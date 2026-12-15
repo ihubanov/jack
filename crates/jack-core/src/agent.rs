@@ -2190,6 +2190,27 @@ const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
 /// number rather than a copied literal.
 pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 
+/// #169 §3.5: the allowance named on the terminal outcome of a spent unattended empty burst.
+///
+/// A burst that walked the whole escape ladder and still got nothing is NOT a clean finish: every
+/// consumer that reads `EndTurn` as success (the #651 rows, a bench result, the operator's pane)
+/// would be told a stalled run was done. So it ends on [`TurnOutcome::BudgetExhausted`], which
+/// carries this allowance and the count of consecutive silent turns that led to it.
+pub const EMPTY_EXHAUSTED_BUDGET: &str = "empty-reply escape rounds";
+
+/// #169 §3.5: how many TERMINAL empty bursts in a row an unattended run may end on before it stops
+/// re-firing ([`EMPTY_REFIRE_CONSEQUENCE`]). One non-empty turn resets the count (E6).
+///
+/// Distinct from [`EMPTY_ESCAPE_ROUNDS`]: that bounds one turn's in-turn ladder, so it is spent
+/// before the turn ever ends. This bounds the run's silent streak across turns, which is the
+/// overnight-loop shape §3.5 exists for — a model answering nothing on turn after turn must stop
+/// being retried rather than be re-armed for another hour's worth of identical silence.
+pub const EMPTY_REFIRE_MAX: u32 = 2;
+
+/// The sentence appended to the outcome note once the streak in [`EMPTY_REFIRE_MAX`] is spent, so
+/// the ending says the bound was reached and not only that one turn failed.
+pub const EMPTY_REFIRE_CONSEQUENCE: &str = "consecutive terminal bursts, so the run stops re-firing";
+
 /// The escape rung's wait, with `JACK_EMPTY_ESCAPE_BASE_MS` able to shorten it.
 ///
 /// The three rungs are ~56 s in total, which is right on a live lane and far too slow for a test
@@ -2222,6 +2243,46 @@ const STALL_NOTIFY_TITLE: &str = "jack: an unattended run stopped on an empty re
 /// The send happens once, at the very end of the turn, so it may block — but a hung webhook must
 /// not hold the process open. Short enough to be invisible beside the escape ladder's own ~56 s.
 const STALL_NOTIFY_DEADLINE_MS: u64 = 3_000;
+
+/// #169 §3.5: the ending a spent unattended empty burst leaves on.
+///
+/// Taken at BOTH terminal arms (the unarmed strand and the spent gate) so the two cannot drift:
+/// one builder, one outcome, one sentence. The outcome is [`TurnOutcome::BudgetExhausted`] rather
+/// than `EndTurn` because a stalled run is not a clean finish, and the `budget` names the allowance
+/// that ran out. `last` says the cross-turn bound ([`EMPTY_REFIRE_MAX`]) is now spent, which flips
+/// the sentence from "re-firing" to the stop — the pair E5/E6 assert.
+fn escalated_empty_ending(
+    messages: Vec<Message>,
+    turns: u32,
+    last_turn: LastTurnFacts,
+    usage: UsageTotals,
+    attempt: u32,
+    last: bool,
+) -> RunResult {
+    let tail = if last {
+        EMPTY_REFIRE_CONSEQUENCE
+    } else {
+        "re-firing the task"
+    };
+    RunResult {
+        messages,
+        // The allowance is named, not merely "a budget": #821 is the same rule one ending over.
+        outcome: TurnOutcome::BudgetExhausted {
+            budget: EMPTY_EXHAUSTED_BUDGET,
+            unproven: None,
+        },
+        turns,
+        // Nothing concluded through the gate — the model never spoke.
+        verified: false,
+        verified_reason: Some(format!(
+            "an unattended run spent its retries, its whole escape ladder and {attempt} \
+             attempt(s) and the model still answered nothing: {tail}"
+        )),
+        last_turn,
+        nudge_error: None,
+        usage,
+    }
+}
 
 /// The configured channel, or `None` when there is none. Read at use.
 fn stall_notify_command() -> Option<String> {
@@ -2501,6 +2562,15 @@ impl RunResult {
         // through to `NotEndTurn`, which exits 0 — the silent pass this issue exists to remove.
         if matches!(self.outcome, TurnOutcome::MalformedToolCalls { .. }) {
             return TurnVerdict::MalformedToolCalls;
+        }
+        // #169 §3.5: a spent unattended empty burst ends `BudgetExhausted` so no consumer reads it
+        // as a clean finish — but `NotEndTurn` would exit 0, and #193 exists precisely so a
+        // no-content turn fails loudly. Judged on the ALLOWANCE, so a refusal-budget stop keeps its
+        // own story and this arm covers exactly this ending.
+        if let TurnOutcome::BudgetExhausted { budget, .. } = &self.outcome {
+            if *budget == EMPTY_EXHAUSTED_BUDGET {
+                return TurnVerdict::Empty(EmptyTurn::NoContent);
+            }
         }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
             return TurnVerdict::NotEndTurn;
@@ -3939,6 +4009,13 @@ pub struct Agent {
     /// cannot change its length — which is what makes a position watermark sound: an index that
     /// has been recorded once never refers to a different message later.
     recorded_upto: AtomicUsize,
+    /// #169 §3.5: how many TERMINAL empty bursts in a row this session has ended on.
+    ///
+    /// On the AGENT, not the run, for the reason the defect was reported: a session's runs are one
+    /// turn each, so a counter that reset every run could never bound an overnight loop. Advanced
+    /// only by an unattended terminal empty burst and cleared by any turn that carried blocks
+    /// (E6 — one answer ends the streak, so sparse blips keep re-firing forever).
+    empty_terminal_turns: AtomicU32,
     /// #798: this session's memory-hold escalation (`crate::memory::HoldEscalation`).
     ///
     /// On the AGENT, not the run, because the defect it fixes was measured in weeks: a hold
@@ -4227,6 +4304,7 @@ impl Agent {
             last_shape: Mutex::new(None),
             retry_tighten: AtomicBool::new(false),
             recorded_upto: AtomicUsize::new(0),
+            empty_terminal_turns: AtomicU32::new(0),
             memory_hold: Mutex::new(crate::memory::HoldEscalation::default()),
             brief: Mutex::new(None),
             reasoning: None,
@@ -5473,7 +5551,25 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<CancelToken>,
     ) -> Result<RunResult, ProviderError> {
-        match self.run_with_impl(messages, observer, cancel).await {
+        let ran = self.run_with_impl(messages, observer, cancel).await;
+        // #169 §3.5 / **E6**: one answer clears the silent streak. Done here, on the returned
+        // transcript, so a single seam covers every way a turn can conclude well (a text answer, a
+        // round of tool calls that then answered, a gate pass) instead of needing an arm each. It
+        // reads the LAST assistant turn because that is the reply that decided the outcome: without
+        // it a long session would stop re-firing after two unrelated hiccups ever, exactly the
+        // "sparse blips re-fire forever" half of E6.
+        if let Ok(run) = &ran {
+            let answered = run
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::Assistant)
+                .is_some_and(|message| !message.content.is_empty());
+            if answered {
+                self.empty_terminal_turns.store(0, Ordering::Relaxed);
+            }
+        }
+        match ran {
             // A sub-agent (`agent_id` set) reports its tokens up to the shared tree cell and keeps
             // its own figure in the result — the spawn seam sums a first pass and a nudge pass from
             // exactly that field, so it must stay this run's own cost.
@@ -7472,6 +7568,31 @@ impl Agent {
                             ));
                         }
                     }
+                    // #169 §3.5 / E5-E6: this arm ends the turn, so it is where the cross-turn
+                    // bound is advanced and the outcome named. `last` is the streak reaching
+                    // [`EMPTY_REFIRE_MAX`] — past it the run stops being re-fired and says so.
+                    let terminal_escape = self.config.unattended || self.config.dispatch.headless;
+                    let next = if terminal_escape {
+                        self.empty_terminal_turns
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1)
+                    } else {
+                        0
+                    };
+                    let last = terminal_escape && next >= EMPTY_REFIRE_MAX;
+                    if terminal_escape {
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "empty strikes {next} of {EMPTY_REFIRE_MAX} consecutive terminal \
+                                 turns — {}",
+                                if last {
+                                    EMPTY_REFIRE_CONSEQUENCE.to_string()
+                                } else {
+                                    "the task is re-fired".to_string()
+                                }
+                            ));
+                        }
+                    }
                     let spent = {
                         let ledger = self.verify_ledger.lock_ok();
                         ledger
@@ -7502,7 +7623,14 @@ impl Agent {
                         // #821: the sentence must name the allowance AND the goal, so this ending
                         // cannot be read as a tool-budget stop with nothing named.
                         (_, TurnOutcome::EndTurn) => TurnOutcome::BudgetExhausted {
-                            budget: "refusal budget",
+                            // §3.5: an UNATTENDED spent burst names its own allowance and stops
+                            // being re-fired at the bound; an attended run keeps the refusal
+                            // wording byte-for-byte (a reader is present and unaffected).
+                            budget: if last {
+                                EMPTY_EXHAUSTED_BUDGET
+                            } else {
+                                "refusal budget"
+                            },
                             unproven,
                         },
                         (_, other) => other,
@@ -7514,9 +7642,15 @@ impl Agent {
                         // The gate refused every time it was allowed to and the model never
                         // answered the last steer, so nothing closed the goals.
                         verified: false,
-                        verified_reason: Some(
-                            "the model answered the verify steer with an empty reply".to_string(),
-                        ),
+                        verified_reason: Some(if terminal_escape {
+                            format!(
+                                "the model answered the verify steer with an empty reply; {}{}",
+                                if last { "" } else { "re-firing the task, " },
+                                if last { EMPTY_REFIRE_CONSEQUENCE.to_string() } else { "next attempt".to_string() }
+                            )
+                        } else {
+                            "the model answered the verify steer with an empty reply".to_string()
+                        }),
                         last_turn,
                         nudge_error: None,
                         usage,
@@ -7675,6 +7809,38 @@ impl Agent {
                                 }
                             ));
                         }
+                    }
+                    // #169 §3.5: an UNATTENDED run does not fall through to `EndTurn` here. The
+                    // escape ladder above is spent by construction (otherwise it would have
+                    // continued), so this is the terminal burst: it is counted, named and returned
+                    // as `BudgetExhausted`, and re-firing stops once the cross-turn bound is spent
+                    // — a permanently-empty model must not loop overnight (§3.5). An attended run
+                    // keeps the shipped fall-through byte-for-byte (§3.5, last bullet).
+                    if self.config.unattended || self.config.dispatch.headless {
+                        let next = self
+                            .empty_terminal_turns
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
+                        let last = next >= EMPTY_REFIRE_MAX;
+                        if let Some(obs) = observer {
+                            obs.notice(&format!(
+                                "empty strike {next} of {EMPTY_REFIRE_MAX} consecutive terminal \
+                                 turns — {}",
+                                if last {
+                                    EMPTY_REFIRE_CONSEQUENCE.to_string()
+                                } else {
+                                    "the task is re-fired".to_string()
+                                }
+                            ));
+                        }
+                        return Ok(escalated_empty_ending(
+                            messages,
+                            turns,
+                            last_turn,
+                            usage,
+                            empty_escapes,
+                            last,
+                        ));
                     }
                 }
                 // #94: WAIT before re-asking. Without it the loop cost one call per round as fast as

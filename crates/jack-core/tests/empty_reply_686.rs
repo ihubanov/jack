@@ -409,7 +409,16 @@ async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
         .run_with(vec![user("say something")], Some(&observer))
         .await
         .expect("turn runs");
-    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+    // §3.5: a spent burst is NOT a clean finish — it ends on the named allowance.
+    assert!(
+        matches!(
+            &result.outcome,
+            TurnOutcome::BudgetExhausted { budget, .. }
+                if *budget == jack_core::EMPTY_EXHAUSTED_BUDGET
+        ),
+        "the run still ends, on the named empty allowance: {:?}",
+        result.outcome
+    );
 
     // The send is made BEFORE the row is written, so a claim in the row means a push landed: read
     // the sink first and the claim second, never the other way round.
@@ -475,7 +484,16 @@ async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
         .run_with(vec![user("say something")], Some(&observer))
         .await
         .expect("turn runs");
-    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+    // §3.5: a spent burst is NOT a clean finish — it ends on the named allowance.
+    assert!(
+        matches!(
+            &result.outcome,
+            TurnOutcome::BudgetExhausted { budget, .. }
+                if *budget == jack_core::EMPTY_EXHAUSTED_BUDGET
+        ),
+        "the run still ends, on the named empty allowance: {:?}",
+        result.outcome
+    );
 
     let row = observer
         .ending_row()
@@ -491,6 +509,130 @@ async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
 
     restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
     restore("JACK_STALL_NOTIFY_CMD", previous_notify);
+}
+
+/// #169 §3.5 **E5**: consecutive empty-terminal turns are BOUNDED, and the last one says so.
+///
+/// The reported failure was an overnight idle loop: every turn escalated, every turn ended, and the
+/// loop simply re-armed for the next one — so the run never stopped and never told anyone. Two
+/// bursts in a row must not read the same: the second must end on the stop sentence, not on
+/// "re-firing", or the bound is a number nothing acts on.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+    std::env::remove_var("JACK_STALL_NOTIFY_CMD");
+
+    let per_burst = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
+    let (agent, calls) = agent_over_config(
+        (0..(per_burst * jack_core::EMPTY_REFIRE_MAX)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    for burst in 1..=jack_core::EMPTY_REFIRE_MAX {
+        let observer = Notices::default();
+        let result = agent
+            .run_with(vec![user("say something")], Some(&observer))
+            .await
+            .expect("turn runs");
+        // E5's other half: never a clean finish, never a silent one.
+        assert!(
+            matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "burst {burst} is a bound stop, got {:?}",
+            result.outcome
+        );
+        let strike = observer
+            .all()
+            .into_iter()
+            .find(|text| text.contains("empty strike"))
+            .unwrap_or_else(|| panic!("burst {burst} must count the streak: {:?}", observer.all()));
+        assert!(
+            strike.contains(&format!("{burst} of {}", jack_core::EMPTY_REFIRE_MAX)),
+            "the row must carry the streak: {strike}"
+        );
+        let last = burst == jack_core::EMPTY_REFIRE_MAX;
+        assert_eq!(
+            strike.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE),
+            last,
+            "only the burst that spends the bound says the run stops: {strike}"
+        );
+    }
+    // The bound is what stops the spending, so no call follows the last burst's own ladder.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        (per_burst * jack_core::EMPTY_REFIRE_MAX) as usize,
+        "the ladder is walked twice and then the run stops"
+    );
+
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
+}
+
+/// #169 §3.5 **E6**: an ANSWERED turn resets the streak, so a long run with sparse blips re-fires
+/// forever while a run with no answer at all still stops.
+///
+/// Without the reset, two unrelated gateway blips an hour apart would spend a shared bound and stop
+/// a perfectly healthy session — the bound would be a session age limit rather than a silence one.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_answered_turn_resets_the_refire_bound() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+    std::env::remove_var("JACK_STALL_NOTIFY_CMD");
+
+    let per_burst = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
+    let mut bodies: Vec<String> = (0..(per_burst * 2)).map(|_| EMPTY_REPLY.to_string()).collect();
+    // The answer sits between the two bursts and must clear the streak both of them built.
+    bodies.push(TEXT_TURN.to_string());
+    bodies.extend((0..per_burst).map(|_| EMPTY_REPLY.to_string()));
+    let (agent, _calls) = agent_over_config(
+        bodies,
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    for _ in 0..jack_core::EMPTY_REFIRE_MAX {
+        agent
+            .run_with(vec![user("say something")], Some(&Notices::default()))
+            .await
+            .expect("turn runs");
+    }
+    // The answered turn is the reset: it is a plain success, on the same agent.
+    let answered = agent
+        .run_with(vec![user("say something")], Some(&Notices::default()))
+        .await
+        .expect("turn runs");
+    assert_eq!(answered.outcome, TurnOutcome::EndTurn, "the answer concludes");
+
+    // A fresh burst therefore starts at one again, not at the bound.
+    let observer = Notices::default();
+    let after = agent
+        .run_with(vec![user("say something")], Some(&observer))
+        .await
+        .expect("turn runs");
+    assert!(matches!(after.outcome, TurnOutcome::BudgetExhausted { .. }));
+    let strike = observer
+        .all()
+        .into_iter()
+        .find(|text| text.contains("empty strike"))
+        .unwrap_or_else(|| panic!("the streak is counted again: {:?}", observer.all()));
+    assert!(
+        strike.contains(&format!("1 of {}", jack_core::EMPTY_REFIRE_MAX)),
+        "the answered turn reset the streak: {strike}"
+    );
+    assert!(
+        !strike.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE),
+        "a fresh streak is not at its bound, so the run re-fires: {strike}"
+    );
+
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
 }
 
 /// Put an environment variable back the way the test found it.
