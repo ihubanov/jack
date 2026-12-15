@@ -3910,6 +3910,17 @@ pub async fn run_interactive(
             message: vital,
         });
     }
+    // #299 part C: the once-a-day update check, on its own thread so nothing about it delays the
+    // session. It only ever READS the signed manifest and compares versions — the install is
+    // deferred to the next launch — so its answer is a standing footer reminder, not an action.
+    // Gated on the configured switch so an operator who does not want the traffic can turn it off.
+    // The thread is never joined: a check still in flight when the session exits dies with it.
+    if crate::update::check_enabled_from(&settings_layers) {
+        let ui = Arc::clone(&ui);
+        crate::update::spawn_background_check(crate::update::Layout::default_prefix(), move |line| {
+            ui.set_ambient_notice(Some(line));
+        });
+    }
     {
         let ui = Arc::clone(&ui);
         let notice_tx = tree_tx.clone();

@@ -43,8 +43,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::flip_lock::FlipLock;
 
@@ -485,7 +487,20 @@ pub fn verify_asset(bytes: &[u8], asset: &Asset) -> Result<()> {
 /// `curl` rather than an HTTP client dependency: it is present on every target this ships on, it
 /// already handles redirects and TLS, and the live-transport HTTP stack is feature-gated off in
 /// the default build. `--fail` makes an HTTP error an error instead of a saved error page.
+///
+/// Unbounded: an install is already slow and is not holding a launch up. A caller that cannot
+/// afford to wait uses [`fetch_within`] instead.
 pub fn fetch(url: &str, dest: &Path) -> Result<()> {
+    fetch_within(url, dest, None)
+}
+
+/// [`fetch`] under a wall-clock cap: curl gives up after `timeout`, so a mirror that accepts the
+/// connection and then stalls cannot hold the caller past it.
+///
+/// This is what makes the background check's budget real. curl's own connect timeout does not help
+/// here — the stall case is an ESTABLISHED connection that stops moving, which only `--max-time`
+/// bounds.
+fn fetch_within(url: &str, dest: &Path, timeout: Option<Duration>) -> Result<()> {
     let out = Command::new("curl")
         .args([
             "--fail",
@@ -495,6 +510,7 @@ pub fn fetch(url: &str, dest: &Path) -> Result<()> {
             "--output",
         ])
         .arg(dest)
+        .args(timeout.map(|t| format!("--max-time={}", t.as_secs())))
         .arg(url)
         .output()
         .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
@@ -1140,6 +1156,258 @@ fn report(layout: &Layout) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+// ---------------------------------------------------------------------------------------------
+// #299 part C: the background version check
+// ---------------------------------------------------------------------------------------------
+
+/// The settings key that switches the background check off (`policy.background_update_check`).
+///
+/// A *policy* key like `policy.local_build`, so it answers to the same three-rung ladder every
+/// other Jack switch uses: the env switch, then the key, then the default — see [`check_enabled`].
+pub const SETTING_KEY: &str = "policy.background_update_check";
+
+/// The env switch, the first rung: `JACK_BACKGROUND_UPDATE_CHECK=0`.
+pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
+
+/// The per-request cap for a background check's two fetches (the manifest and its signature).
+///
+/// [`fetch`] alone is UNBOUNDED — it is curl with no timeout — so a launch must never sit behind a
+/// mirror that accepts the connection and then stops sending. The check therefore uses
+/// [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the only thing that
+/// bounds a stalled connection, which is the case that actually happens on a bad network.
+const CHECK_BUDGET: Duration = Duration::from_secs(5);
+
+/// What one background check did.
+///
+/// A FAILURE is deliberately not an error: the caller is a detached thread that cannot report one
+/// anywhere useful, and a reminder is the whole output. Only an answer worth printing is carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// A release newer than the running build: [`available_notice`] turns it into the reminder.
+    Newer {
+        /// The version the mirror offers.
+        version: String,
+    },
+    /// Nothing to say — an offline machine, a mirror with no newer release, a parse failure.
+    Nothing,
+}
+
+/// Whether the background check should run at all, given the three carriers in priority order:
+/// the env switch, the settings key, then the default of **on**.
+///
+/// OFF is the exception, so every malformed value leaves it armed — a typo must never silently
+/// stop the reminders. The switch and the key are read the same way, an explicit falsy word being
+/// the opt-out, which is exactly [`jack_config::bash_observe_enabled`]'s inversion and is reused
+/// rather than restated.
+#[must_use]
+pub fn check_enabled(switch: Option<&str>, setting: Option<&str>) -> bool {
+    let carrier = switch.filter(|v| jack_config::is_boolean_value(Some(v))).or(setting);
+    jack_config::bash_observe_enabled(carrier)
+}
+
+/// Resolve [`check_enabled`] from this launch's environment and settings layers.
+#[must_use]
+pub fn check_enabled_from(layers: &jack_config::SettingsLayers) -> bool {
+    let setting = match crate::session_facts::resolved_setting(layers, SETTING_KEY) {
+        Some(Value::Bool(on)) => Some(if on { "1" } else { "0" }.to_string()),
+        Some(Value::String(raw)) => Some(raw),
+        _ => None,
+    };
+    check_enabled(
+        jack_config::env_first_set(ENV_KEYS).as_deref(),
+        setting.as_deref(),
+    )
+}
+
+/// The day, as seconds since the epoch, that the next check is due.
+fn due_path(layout: &Layout) -> PathBuf {
+    layout.root().join("check-due")
+}
+
+/// Run one check **now**, off the startup path, and return what it found.
+///
+/// `None` means the check could not COMPLETE — offline, a mirror that stalled, a tampered
+/// manifest, unparseable JSON. The distinction from `Some(Checked::Nothing)` matters to the day
+/// rule: a failure must not spend the day, or one bad network at launch would silence the feature
+/// until tomorrow. Nothing is reported in either case; there is no one to fail to.
+///
+/// Non-blocking is the caller's job: this does the network. Its two fetches run under
+/// [`CHECK_BUDGET`] via [`fetch_within`] — plain [`fetch`] is unbounded.
+///
+/// Deliberately NOT an install: the brief is that the new build applies at the NEXT launch, never
+/// mid-session, so this only ever reads the signed manifest and compares versions.
+#[must_use]
+pub fn check_once() -> Option<Checked> {
+    let Ok(url) = manifest_url() else {
+        return None;
+    };
+    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
+    if fetch_within(&url, &tmp, Some(CHECK_BUDGET)).is_err() {
+        return None;
+    }
+    let Ok(bytes) = fs::read(&tmp) else {
+        return None;
+    };
+    let sig = match fetch_within(
+        &format!("{url}.minisig"),
+        &tmp.with_extension("minisig"),
+        Some(CHECK_BUDGET),
+    ) {
+        Ok(()) => fs::read_to_string(tmp.with_extension("minisig")).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(tmp.with_extension("minisig"));
+
+    // An unsigned or tampered answer must not produce a reminder that names a version nobody
+    // stands behind, so verification is a precondition of the answer rather than a later step.
+    if verify_manifest(&bytes, &sig).is_err() {
+        return None;
+    }
+    let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+        return None;
+    };
+    if manifest.asset(platform_slug()).is_none() {
+        return None;
+    }
+    Some(if is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
+        Checked::Newer {
+            version: manifest.version,
+        }
+    } else {
+        Checked::Nothing
+    })
+}
+
+/// Whether this launch should run the check, against a day already completed.
+///
+/// The stamp is written by [`record_completion`], NOT here, so a check that never finished leaves
+/// no stamp and is retried at the next launch rather than burning the day. Two launches racing
+/// within the same instant can therefore both proceed and both check — harmless, since the check
+/// only reads — while a burst over a day still checks once, which is what the rule is for.
+fn claim_today(layout: &Layout, today: &str) -> bool {
+    let due = due_path(layout);
+    if let Ok(recorded) = fs::read_to_string(due.join("day")) {
+        if !check_due(Some(&recorded), today) {
+            return false;
+        }
+    }
+    fs::create_dir_all(&due).is_ok()
+}
+
+/// Record the day as completed, so the rest of the day's launches skip the check.
+fn record_completion(layout: &Layout, today: &str) {
+    let _ = fs::write(due_path(layout).join("day"), today);
+}
+
+/// Whether a check is DUE: never checked, or last checked on an earlier day.
+///
+/// Whole local dates are compared rather than a duration subtracted, so "once a day" means once per
+/// calendar day (a launch at 23:59 followed by one at 00:01 checks twice, which is what was asked
+/// for) and a clock stepping backwards cannot wedge the feature off.
+#[must_use]
+fn check_due(last: Option<&str>, today: &str) -> bool {
+    last.map(str::trim) != Some(today)
+}
+
+/// The day stamp used by the record, as `YYYY-MM-DD` in UTC.
+///
+/// UTC rather than the local calendar because the record's only job is to stop a second check in
+/// the same day; which midnight bounds it does not matter, and this keeps it free of a timezone
+/// dependency.
+fn today_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Days since the Unix epoch to `(year, month, day)`, by Howard Hinnant's civil-from-days.
+#[must_use]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// One line announcing a newer release, or `None` when the installed version is current.
+///
+/// The installed build is the floor: a manifest no newer than it is not an update, and that is the
+/// same [`is_newer`] rule the installer refuses a downgrade on. A `check`/`install` disagreement
+/// would advertise a version `jack update` then declined to apply.
+#[must_use]
+fn available_notice(candidate: &str, installed: &str) -> Option<String> {
+    is_newer(candidate, installed)
+        .then(|| format!("jack {candidate} available, restart to update (`jack update`)"))
+}
+
+/// The whole background pass, for ONE launch: claim the day, check unless already claimed, and
+/// hand the offered version to `emit` when there is one.
+///
+/// `emit` is a callback rather than a return because the two callers surface the answer very
+/// differently — a TUI footer slot and a stderr line — and neither should have to re-run the check
+/// to get at it. `today` is a parameter so the day boundary is testable without a clock.
+pub fn background_pass(layout: &Layout, today: &str, emit: impl FnOnce(&str)) {
+    if !claim_today(layout, today) {
+        return;
+    }
+    // Only a COMPLETED check spends the day: `None` is a failure and is retried at the next launch.
+    let Some(checked) = check_once() else {
+        return;
+    };
+    record_completion(layout, today);
+    if let Checked::Newer { version } = checked {
+        if let Some(line) = available_notice(&version, env!("CARGO_PKG_VERSION")) {
+            emit(&line);
+        }
+    }
+}
+
+/// Spawn the pass on a detached thread so nothing about it can delay a launch.
+///
+/// The closure owns everything it needs; the caller's `emit` must therefore be `Send`. Returned
+/// handle is dropped, so a launcher never joins — a check still in flight when the process exits
+/// dies with it, which is the correct trade for a reminder.
+pub fn spawn_background_check<F>(layout: Layout, emit: F)
+where
+    F: FnOnce(&str) + Send + 'static,
+{
+    std::thread::spawn(move || background_pass(&layout, &today_stamp(), emit));
+}
+
+/// [`spawn_background_check`] for a caller with no place to push the notice — it hands the answer
+/// back on a channel instead, so a driver can read it whenever it next looks.
+///
+/// `None` means the thread could not be spawned; the caller is expected to treat that as "no
+/// reminder" rather than as a failure, since the check is an optimisation either way.
+#[must_use]
+pub fn spawn_background_check_channel()
+-> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("jack-update-check".into())
+        .spawn(move || {
+            // Always send, even for "nothing": the receiver is on a bounded wait, and an answer
+            // that never arrives would cost the reader the whole timeout for no reason.
+            let mut found = None;
+            background_pass(&Layout::default_prefix(), &today_stamp(), |line| {
+                found = Some(line.to_owned());
+            });
+            let _ = tx.send(found);
+        })
+        .ok()?;
+    Some(rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1729,66 @@ mod tests {
         assert_eq!(stamped_commit("jack 0.2.0"), None);
         // The suite's fixtures are coreutils binaries, so the first group is not the commit.
         assert_eq!(stamped_commit("true (GNU coreutils) 9.1"), None);
+    }
+    /// #299 C: the switch is ON unless something says otherwise, and a malformed value must never
+    /// silently disarm the reminders — a typo is not an opt-out.
+    #[test]
+    fn the_background_check_is_on_by_default() {
+        assert!(check_enabled(None, None));
+        assert!(check_enabled(Some("1"), None));
+        assert!(check_enabled(None, Some("1")));
+        // Malformed values leave it armed, on both carriers.
+        assert!(check_enabled(Some("maybe"), None));
+        assert!(check_enabled(None, Some("maybe")));
+    }
+
+    /// The opt-out, in each spelling the settings ladder accepts.
+    #[test]
+    fn each_falsy_word_turns_the_background_check_off() {
+        for off in ["0", "false", "no", "off"] {
+            assert!(!check_enabled(Some(off), None), "switch {off}");
+            assert!(!check_enabled(None, Some(off)), "setting {off}");
+        }
+    }
+
+    /// The env switch is the FIRST rung: an explicit "on" there outranks a stored "off", which is
+    /// what makes it usable as a one-off launch override.
+    #[test]
+    fn the_env_switch_outranks_the_setting() {
+        assert!(check_enabled(Some("1"), Some("0")));
+        assert!(!check_enabled(Some("0"), Some("1")));
+    }
+
+    /// A day boundary is the trigger, in both directions: the same day is not due, an earlier day
+    /// is, and never having checked is. A clock that steps BACKWARDS still reads as due, which is
+    /// what stops the feature wedging itself off behind a bad timestamp.
+    #[test]
+    fn a_check_is_due_once_a_day() {
+        assert!(check_due(None, "2026-12-14"));
+        assert!(!check_due(Some("2026-12-14"), "2026-12-14"));
+        assert!(check_due(Some("2026-12-13"), "2026-12-14"));
+        assert!(check_due(Some("2026-12-15"), "2026-12-14"));
+        // The record is written with a newline by nothing in particular; trailing space must not
+        // make the same day look different.
+        assert!(!check_due(Some(" 2026-12-14\n"), "2026-12-14"));
+    }
+
+    /// The day arithmetic, including the leap rules that a naive `/ 365` gets wrong.
+    #[test]
+    fn the_day_number_converts_to_a_civil_date() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_700), (2026, 9, 4));
+    }
+
+    /// Only a NEWER offered version is a notice, and the line is the brief's wording verbatim.
+    #[test]
+    fn a_notice_is_only_offered_for_a_newer_version() {
+        assert_eq!(
+            available_notice("0.2.9999", "0.2.0").as_deref(),
+            Some("jack 0.2.9999 available, restart to update (`jack update`)")
+        );
+        assert!(available_notice("0.2.0", "0.2.0").is_none());
+        assert!(available_notice("0.1.0", "0.2.0").is_none());
     }
 }
