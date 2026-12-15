@@ -409,7 +409,16 @@ async fn an_exhausted_unattended_burst_is_sent_out_of_band() {
         .run_with(vec![user("say something")], Some(&observer))
         .await
         .expect("turn runs");
-    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+    // §3.5: a spent burst is NOT a clean finish — it ends on the named allowance.
+    assert!(
+        matches!(
+            &result.outcome,
+            TurnOutcome::BudgetExhausted { budget, .. }
+                if *budget == jack_core::EMPTY_EXHAUSTED_BUDGET
+        ),
+        "the run still ends, on the named empty allowance: {:?}",
+        result.outcome
+    );
 
     // The send is made BEFORE the row is written, so a claim in the row means a push landed: read
     // the sink first and the claim second, never the other way round.
@@ -475,7 +484,16 @@ async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
         .run_with(vec![user("say something")], Some(&observer))
         .await
         .expect("turn runs");
-    assert_eq!(result.outcome, TurnOutcome::EndTurn, "the run still ends");
+    // §3.5: a spent burst is NOT a clean finish — it ends on the named allowance.
+    assert!(
+        matches!(
+            &result.outcome,
+            TurnOutcome::BudgetExhausted { budget, .. }
+                if *budget == jack_core::EMPTY_EXHAUSTED_BUDGET
+        ),
+        "the run still ends, on the named empty allowance: {:?}",
+        result.outcome
+    );
 
     let row = observer
         .ending_row()
@@ -491,6 +509,198 @@ async fn an_unattended_burst_without_a_channel_says_the_row_is_the_floor() {
 
     restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
     restore("JACK_STALL_NOTIFY_CMD", previous_notify);
+}
+
+/// #169 §3.5 **E5**: consecutive empty-terminal bursts are BOUNDED, and the burst that spends the
+/// bound RECOVERS from a fresh small request instead of ending.
+///
+/// The reported failure was an overnight idle loop: every burst escalated, every burst ended, and
+/// the loop simply re-armed for the next one — so the run never stopped and never told anyone. The
+/// operator's rule since is that a budget never stops the job, so a burst that finds the streak
+/// already spent stops ending and instead spends a bounded number of RESEEDS
+/// ([`EMPTY_RECOVER_ROUNDS`]), each clearing the transcript to the bare task.
+///
+/// The shape has two phases, and the first is why this is a LOOP: while the streak is under the
+/// bound a burst still takes the ordinary ladder, falls through, and ENDS the turn (§3.3 re-queues
+/// the continuation). So the first turn re-fires and ends; the turn after it arrives with the
+/// streak already spent, and that one recovers in place — repeatedly, because a recovery continues
+/// the turn — until the allowance is gone and the LAST burst ends with the stop sentence.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+    std::env::remove_var("JACK_STALL_NOTIFY_CMD");
+
+    // One burst is the first call plus every retry. The escape rounds are backoff sleeps between
+    // them, not extra calls, so this is TRIES + 1 and not one more.
+    let per_burst = 1 + TRIES as u32;
+    let bursts = jack_core::EMPTY_REFIRE_MAX + jack_core::EMPTY_RECOVER_ROUNDS;
+    let (agent, calls) = agent_over_config(
+        (0..(per_burst * bursts)).map(|_| EMPTY_REPLY.to_string()),
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    // Run turns until one actually ends on the stop sentence. The bound is spent across turns, so
+    // the turn that ends is not the first: it is the one that arrives with the streak already spent.
+    let mut strikes: Vec<String> = Vec::new();
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        assert!(
+            turns <= bursts,
+            "the run must end within one burst per turn, got {strikes:?}"
+        );
+        let observer = Notices::default();
+        let result = agent
+            .run_with(vec![user("say something")], Some(&observer))
+            .await
+            .expect("turn runs");
+        // E5's other half: never a clean finish, never a silent one.
+        assert!(
+            matches!(result.outcome, TurnOutcome::BudgetExhausted { .. }),
+            "turn {turns} is a bound stop, got {:?}",
+            result.outcome
+        );
+        let rows: Vec<String> = observer
+            .all()
+            .into_iter()
+            .filter(|text| text.contains("empty strike"))
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "turn {turns} must count the streak: {:?}",
+            observer.all()
+        );
+        strikes.extend(rows);
+        // The stop sentence is the terminator: it belongs to the last burst of the last turn.
+        if strikes
+            .last()
+            .is_some_and(|row| row.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE))
+        {
+            break;
+        }
+    }
+
+    // Every burst to the end was spent, so nothing ended the run early.
+    assert_eq!(
+        strikes.len(),
+        bursts as usize,
+        "the run spends the whole allowance before ending: {strikes:?}"
+    );
+    // The recoveries are real: exactly EMPTY_RECOVER_ROUNDS reseeds, and the first of them is on
+    // the burst that spends the bound (zero-indexed, so at EMPTY_REFIRE_MAX - 1).
+    let recovered: Vec<usize> = strikes
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("recovering from a fresh, small request"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        recovered.len(),
+        jack_core::EMPTY_RECOVER_ROUNDS as usize,
+        "the run reseeds a bounded number of times instead of ending: {strikes:?}"
+    );
+    assert_eq!(
+        recovered.first().map(|at| *at as u32),
+        Some(jack_core::EMPTY_REFIRE_MAX - 1),
+        "recovery begins on the burst that spends the bound and not before: {strikes:?}"
+    );
+    // The stop sentence is on the final burst ALONE, so a recovery cannot read as the ending.
+    assert_eq!(
+        strikes
+            .iter()
+            .filter(|row| row.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE))
+            .count(),
+        1,
+        "only the final burst says the run stops: {strikes:?}"
+    );
+    // Each burst walked its own full ladder, so the reseeds were real calls and none were skipped.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        (per_burst * bursts) as usize,
+        "every burst walks the ladder and each reseed costs model calls"
+    );
+
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
+}
+
+/// #169 §3.5 **E6**: an ANSWERED turn resets the streak, so a long run with sparse blips re-fires
+/// forever while a run with no answer at all still stops.
+///
+/// Without the reset, two unrelated gateway blips an hour apart would spend a shared bound and stop
+/// a perfectly healthy session — the bound would be a session age limit rather than a silence one.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_answered_turn_resets_the_refire_bound() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous_escape = std::env::var("JACK_EMPTY_ESCAPE_BASE_MS").ok();
+    std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
+    std::env::remove_var("JACK_STALL_NOTIFY_CMD");
+
+    let per_burst = 1 + TRIES as u32;
+    // A turn's script must cover what that turn really spends. A turn arriving UNDER the bound spends
+    // one burst and ends. A turn arriving with the streak spent does not end: it spends every reseed
+    // (EMPTY_RECOVER_ROUNDS) and then one more burst to end. So the two empty turns before the answer
+    // cost 1 + (EMPTY_RECOVER_ROUNDS + 1) bursts, and the fresh burst after it costs one again.
+    let before_answer = per_burst * (1 + jack_core::EMPTY_RECOVER_ROUNDS + 1);
+    let mut bodies: Vec<String> = (0..before_answer)
+        .map(|_| EMPTY_REPLY.to_string())
+        .collect();
+    // The answer sits after the two bursts and must clear the streak they built.
+    bodies.push(TEXT_TURN.to_string());
+    bodies.extend((0..per_burst).map(|_| EMPTY_REPLY.to_string()));
+    let (agent, _calls) = agent_over_config(
+        bodies,
+        AgentConfig {
+            unattended: true,
+            ..Default::default()
+        },
+    );
+
+    for _ in 0..jack_core::EMPTY_REFIRE_MAX {
+        agent
+            .run_with(vec![user("say something")], Some(&Notices::default()))
+            .await
+            .expect("turn runs");
+    }
+    // The answered turn is the reset: it is a plain success, on the same agent.
+    let answered = agent
+        .run_with(vec![user("say something")], Some(&Notices::default()))
+        .await
+        .expect("turn runs");
+    assert_eq!(
+        answered.outcome,
+        TurnOutcome::EndTurn,
+        "the answer concludes"
+    );
+
+    // A fresh burst therefore starts at one again, not at the bound.
+    let observer = Notices::default();
+    let after = agent
+        .run_with(vec![user("say something")], Some(&observer))
+        .await
+        .expect("turn runs");
+    assert!(matches!(after.outcome, TurnOutcome::BudgetExhausted { .. }));
+    let strike = observer
+        .all()
+        .into_iter()
+        .find(|text| text.contains("empty strike"))
+        .unwrap_or_else(|| panic!("the streak is counted again: {:?}", observer.all()));
+    assert!(
+        strike.contains(&format!("1 of {}", jack_core::EMPTY_REFIRE_MAX)),
+        "the answered turn reset the streak: {strike}"
+    );
+    assert!(
+        !strike.contains(jack_core::EMPTY_REFIRE_CONSEQUENCE),
+        "a fresh streak is not at its bound, so the run re-fires: {strike}"
+    );
+
+    restore("JACK_EMPTY_ESCAPE_BASE_MS", previous_escape);
 }
 
 /// Put an environment variable back the way the test found it.
