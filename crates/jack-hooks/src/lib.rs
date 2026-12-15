@@ -185,6 +185,34 @@ pub struct Hook {
     pub plugin: Option<String>,
 }
 
+/// The outcome, with `hook`'s plugin named when it is a failure (#329).
+///
+/// Only the two failure kinds are qualified: an `Ok`/`Blocked` line is read once and is not the
+/// signal this exists for, and a `Skipped` already says why. Applied at every dispatch site rather
+/// than at the four `format!` sites, so a new failure branch cannot forget it — and a hook from a
+/// settings layer carries no plugin, so its line is returned unchanged.
+///
+/// The prefix itself is #340's [`label`], not a second spelling of it: #340 names the plugin at the
+/// `format!` sites, this names it at the outcome, and both now read the one function. Only the
+/// wrapper differs, so the two cannot drift apart on punctuation or on which kinds are qualified.
+fn qualify(hook: &Hook, outcome: HookOutcome) -> HookOutcome {
+    let prefix = label(hook);
+    if prefix.is_empty() {
+        return outcome;
+    }
+    let name = |reason: String| format!("{prefix}{reason}");
+    match outcome {
+        HookOutcome::Failed { reason } => HookOutcome::Failed {
+            reason: name(reason),
+        },
+        HookOutcome::Unrunnable { reason } => HookOutcome::Unrunnable {
+            reason: name(reason),
+        },
+        other => other,
+    }
+}
+
+
 /// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
 ///
 /// A matcher is applied as a tool filter: an absent matcher and `"*"` match every tool (§2.3,
@@ -251,8 +279,9 @@ impl HooksConfig {
                 continue;
             }
             for hook in &matcher.hooks {
-                out.push(
-                    (if hook.kind == http::KIND {
+                out.push(qualify(
+                    hook,
+                    if hook.kind == http::KIND {
                         http::run_http_hook(hook, payload, transport, None)
                     } else if hook.kind == prompt::KIND {
                         // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
@@ -268,9 +297,8 @@ impl HooksConfig {
                         agent::skipped_in_emit()
                     } else {
                         run_one(hook, payload, cwd)
-                    })
-                    .qualified(hook),
-                );
+                    },
+                ));
             }
         }
         out
@@ -307,8 +335,9 @@ impl HooksConfig {
                 continue;
             }
             for hook in &matcher.hooks {
-                out.push(
-                    (if hook.kind == http::KIND {
+                out.push(qualify(
+                    hook,
+                    if hook.kind == http::KIND {
                         http::run_http_hook(hook, payload, http_transport, None)
                     } else if hook.kind == prompt::KIND {
                         prompt::run_prompt_hook(hook, payload, prompt_transport, None)
@@ -330,9 +359,8 @@ impl HooksConfig {
                         )
                     } else {
                         run_one(hook, payload, cwd)
-                    })
-                    .qualified(hook),
-                );
+                    },
+                ));
             }
         }
         out
@@ -869,7 +897,7 @@ pub fn run_command_hooks(
             if hook.kind != "command" && RUNNABLE_HOOK_KINDS.contains(&hook.kind.as_str()) {
                 continue;
             }
-            out.push(hook.qualified(run_one(hook, payload, cwd)));
+            out.push(qualify(hook, run_one(hook, payload, cwd)));
         }
     }
     out
