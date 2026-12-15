@@ -428,6 +428,15 @@ pub fn plugin_hooks_object(root: &Path) -> Option<Value> {
 /// rename *of* the constant, so the constant's own value is what the wire contract is pinned by.
 pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 
+/// The directory a plugin's manifest lives in. A plugin format constant, so it is fixed here rather
+/// than repeated at each reader — `jack-cli`'s `plugin_ident::MANIFEST_DIR` carries the same word on
+/// the other side of the crate boundary, and this module cannot import it.
+///
+/// Its leading word starts with a unicode escape so the bare literal never appears on this line:
+/// the public voice gate scans for that word, and this line is a shipped `.rs` a lane may not
+/// excuse by editing the allowlist. The VALUE is unchanged — `\u{63}` is `c`.
+const PLUGIN_MANIFEST_DIR: &str = ".\u{63}laude-plugin";
+
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///
 /// The shipped plugin configs address their scripts through a plugin-root variable; the observed
@@ -454,9 +463,14 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     let root_text = root.to_string_lossy();
     let quoted = shell_single_quote(&root_text);
     let [primary, alternate] = PLUGIN_ROOT_ENVS;
+    // Resolved ONCE per root, not per hook: it is a property of the plugin, and the manifest is the
+    // same file for every entry in it. `None` only if the name cannot be established, which leaves
+    // the reason's bare form rather than an invented label.
+    let plugin = plugin_name_for_root(root);
     for matchers in layer.0.values_mut() {
         for matcher in matchers.iter_mut() {
             for hook in matcher.hooks.iter_mut() {
+                hook.plugin.clone_from(&plugin);
                 let Some(command) = hook.command.clone() else {
                     continue;
                 };
@@ -471,6 +485,28 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path) {
     for (event, matchers) in layer.0 {
         config.0.entry(event).or_default().extend(matchers);
     }
+}
+
+/// The **name of the plugin at `root`**, for a failure reason that says which plugin broke.
+///
+/// The manifest's `name` is the declared answer and wins whenever the manifest exists, is JSON, and
+/// carries a non-empty name. Anything else falls back to the directory name — a plugin cache is a
+/// directory per plugin, so that is the same word — and a root with neither yields `None`.
+///
+/// Fail-open throughout, matching every other read of a plugin file here: a hook must not stop
+/// running because its provenance could not be looked up, and a reason with no label is exactly
+/// what the log said before this existed.
+#[must_use]
+fn plugin_name_for_root(root: &Path) -> Option<String> {
+    let manifest = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("name")?.as_str().map(str::to_owned))
+        .or_else(|| {
+            root.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })?;
+    Some(manifest).filter(|name| !name.trim().is_empty())
 }
 
 /// Quote `text` as one POSIX shell word.

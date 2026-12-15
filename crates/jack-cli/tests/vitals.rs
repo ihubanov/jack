@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 24] = [
+const CHECK_IDS: [&str; 25] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -83,6 +83,8 @@ const CHECK_IDS: [&str; 24] = [
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
     // rows and an inert arm is exactly what the pair is there to name.
     "ceilings-clear-route",
+    // #318: beside the ceilings row, as `run_all` places it — both are reasoning-agent rows.
+    "stop-evidence-armed",
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
@@ -876,7 +878,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
     // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
     // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(19));
+    // `stop-evidence-armed` (#318) skips for its own reason — with `JACK_REASONING_STOPS` unset
+    // nothing writes the store, so there is no file to find and a PASS would claim a wiring this
+    // install never armed. That is one more skip, 20.
+    assert_eq!(report["skipped"], json!(20));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

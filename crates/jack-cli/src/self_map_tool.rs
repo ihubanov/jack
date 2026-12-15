@@ -102,7 +102,7 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "hooks",
-        "hook events, their firing order, and the accepted-but-unsupported event",
+        "hook events, their firing order, the payload fields, and the accepted-but-unsupported event",
     ),
     (
         "mcp_servers",
@@ -113,8 +113,20 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
         "the decision, workspace-trust, mode and rule-field vocabulary",
     ),
     (
+        "plugin_loading",
+        "the plugin root order, the consumed entries, and what Jack does NOT support",
+    ),
+    (
+        "project_layout",
+        "the project `.jack/` tier: directories, files, and what sits inside a plugin root",
+    ),
+    (
         "providers",
         "the provider quirks; adapter names stay in code by policy",
+    ),
+    (
+        "settings_layers",
+        "the four settings layers in declared order, and the trust record",
     ),
     (
         "skills",
@@ -123,6 +135,10 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
     (
         "stop_conditions",
         "turn outcomes and stop conditions with their plain-English text",
+    ),
+    (
+        "subcommands",
+        "the top-level subcommands the parser accepts",
     ),
     (
         "tools",
@@ -299,7 +315,7 @@ fn resolve_live(ctx: &ToolContext) -> LiveState {
 }
 
 /// The embedded artifact, parsed once.
-fn embedded_map() -> Result<&'static Value, String> {
+pub(crate) fn embedded_map() -> Result<&'static Value, String> {
     static MAP: OnceLock<Result<Value, String>> = OnceLock::new();
     MAP.get_or_init(|| {
         serde_json::from_str::<Value>(EMBEDDED)

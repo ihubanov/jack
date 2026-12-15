@@ -1127,8 +1127,15 @@ impl Screen {
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
-                SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
-                SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                // `tcflag_t` is `u64` on macOS and `u32` on Linux, and the atomics are `u32`, so
+                // the cast is required on one target and redundant on the other. Clippy only ever
+                // sees the target under test, so it reads the cast as unnecessary on Linux and
+                // `build-macos` reads its absence as E0308. The allow is what lets both hold.
+                #[allow(clippy::unnecessary_cast)]
+                {
+                    SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
+                    SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                }
                 SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             // #557 §5: SIGHUP is a real exit path (the terminal or shell closes, an SSH link
@@ -1919,6 +1926,12 @@ pub async fn run_interactive(
                     output_path: Some(watch.output_path.clone()),
                 })
                 .collect();
+            // #330: sweep before publishing. The TUI cannot reach `jack_tools` (no dependency), so
+            // the host does it here and hands the renderer a count that is already live-only. A
+            // wait whose process group has ended but whose terminal transition never ran — a
+            // `nohup` launcher, a `SIGKILL`ed helper — would otherwise be drawn for the session's
+            // life, which is the operator's "28 monitors" on a session with no monitor child.
+            let _ = jack_tools::active_waits::sweep();
             let _ = monitor_count_tx.send(UiEvent::MonitorsChanged {
                 count: rows.len(),
                 rows,
@@ -5410,6 +5423,12 @@ pub async fn run_interactive(
                             data: image.data.clone(),
                             media_type: image.media_type.clone(),
                         });
+                    }
+                    // #332 phase 2: a prompt about Jack itself gets the matching self-map rows
+                    // pushed ahead of it, so the answer is read off the artifact instead of
+                    // recalled. Once per session, and BEFORE the ask so it can shape the reply.
+                    if let Ok(map) = crate::self_map_tool::embedded_map() {
+                        crate::self_knowledge::inject(&mut history, &text, map);
                     }
                     history.push(Message {
                         role: Role::User,
