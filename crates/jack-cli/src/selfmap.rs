@@ -594,6 +594,11 @@ fn stop_section() -> Value {
             // cannot rebuild one (#412), so the arm exists to satisfy the match and the row follows
             // at the next regen with `ops/self-map-regen.sh --write`.
             StopCondition::SubtaskExhausted => "subtask_exhausted",
+            // #318 item 5: the forced stop. Same treatment again — the emitted `conditions` array
+            // is compiled into the binary that produces it and this branch cannot rebuild one
+            // (#412), so the arm exists to satisfy the match and the row follows at the next regen
+            // with `ops/self-map-regen.sh --write`.
+            StopCondition::ForcedStop => "forced_stop",
         }
     }
     let outcomes = [
