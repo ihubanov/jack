@@ -1459,6 +1459,10 @@ pub(crate) mod tests {
 
     #[test]
     fn an_unqualified_install_with_no_source_refuses_naming_the_fix() {
+        // The argument is a bare name, so `install` first asks whether a directory of that name
+        // exists — which is the process cwd, not this store. A sibling that moves the cwd onto a
+        // tree holding `widget/` turns the refusal into an install, so take the lock.
+        let _cwd = crate::plugin_cmd::tests::cwd_lock();
         let home = Scratch::new("home-none");
         let store = Store::at(home.path());
         let err = install(&store, "widget").expect_err("must refuse");
