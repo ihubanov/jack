@@ -65,8 +65,12 @@ mod toolsel;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
-// #299: the update trust chain — the compiled-in public key that verifies a downloaded build.
+// #299: the update trust chain — the compiled-in public key that verifies a downloaded build, the
+// versioned layout, and the flip/rollback that installs one.
 mod update;
+// #299: the lock around the `current` swap ONLY (mkdir-based, so it is not inherited by a child).
+// Used by the updater alone; the other locks in the tree are untouched.
+mod flip_lock;
 // Jack's built-in self-check (#708, layer 1): the check registry behind `jack vitals` and the
 // TUI's `/vitals`. Unconditional — it must exist in the default build a user and the fleet run,
 // and every probe is deliberately dependency-free (`std::net`) for exactly that reason.
@@ -190,6 +194,10 @@ mod plugin_interop;
 // reference an environment Jack does not set. UNCONDITIONAL and READ-ONLY — std + serde_json only,
 // it never writes, spawns, or enables anything.
 mod plugin_report;
+// The pre-flight behind `jack plugin validate <dir>` (#301). It reads a root and RUNS each hook
+// with a sample event, so a script that hangs or exits off-convention is caught before a session
+// meets it. UNCONDITIONAL — std + serde_json only.
+mod plugin_validate;
 // The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
 // UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
 // the default rustc-1.87 build stays green.
@@ -241,6 +249,11 @@ mod judge_verify_cmd;
 // so it is an explicit command rather than anything on the turn path.
 mod dynmem_cmd;
 mod transcript_cmd;
+// #276: the mid-session verdict on subtasks a new brief superseded — `jack graph resume|drop`.
+// UNCONDITIONAL like `gc` above: it replays one journal and appends state records, so the default
+// build stays green. It is the command the arrival notice prints; without it the notice named a
+// switch that only takes effect at the next restart.
+mod graph_cmd;
 // #696 item 1: the production output observer for long `Bash` calls — Hunch decides what a look at
 // the live tail means. It lives here because this is the only crate that can reach the judge;
 // `jack-tools` owns the trait and the machinery. Gated with the sessions that wire it: both need a
@@ -265,6 +278,12 @@ mod watch_relay;
 // is neither, and an ungated module is dead code there — `-D warnings` reds it.
 #[cfg(feature = "live-transport")]
 mod wait_convert;
+// #298: the reader half of the watch record — what a resumed session does with the watches its
+// dead run left. Gated with the two drivers that call it (`turn`, and `interactive` which `tui`
+// pulls in; `tui` itself implies `live-transport`, so this one gate covers both): a default build
+// has neither, so an ungated module is dead code there and `-D warnings` reds it.
+#[cfg(feature = "live-transport")]
+mod watch_restore;
 // #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
 // server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
 // with the turn: without a provider there is nothing to answer with, and the seam stays
@@ -1003,11 +1022,12 @@ struct Cli {
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand.
     prompt: Option<String>,
 
-    // Subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
-    // `setup-token` manage a native auto-updater and subscription login. Jack ships a signed
-    // tarball and installs the new one, so these exist only to say so — they are here, and counted
-    // present by the surface gate, but they refuse with a named reason and never act. Jack's OWN
-    // hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
+    // Subcommands Jack REFUSES by name (#155 bucket D): `install`, `doctor`, `setup-token` manage a
+    // native auto-updater and subscription login. Jack ships a signed tarball and installs the new
+    // one, so these exist only to say so — they are here, and counted present by the surface gate,
+    // but they refuse with a named reason and never act. `update` was the fourth until #299 made it
+    // ACT on a signed manifest, so it remains in the enum while `install` now points at the tarball
+    // path. Jack's OWN hidden `sage` command (#218) also shares this slot; see [`TopSubcommand`].
     /// Available subcommands.
     #[command(subcommand)]
     command: Option<TopSubcommand>,
@@ -1075,8 +1095,18 @@ struct Cli {
 enum TopSubcommand {
     /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
     Install,
-    /// Not supported: Jack's update is to install the new tarball (`install.sh`), not a native updater.
-    Update,
+    /// Update Jack from a signed release (#299). Checks, downloads, verifies, flips, rolls back.
+    Update {
+        /// Only report whether a newer version exists; never install.
+        #[arg(long, action = ArgAction::SetTrue)]
+        check: bool,
+        /// Apply an update now, ignoring `JACK_AUTO_UPDATE=0`.
+        #[arg(long, action = ArgAction::SetTrue)]
+        now: bool,
+        /// Put the previous version back.
+        #[arg(long, action = ArgAction::SetTrue)]
+        rollback: bool,
+    },
     /// Not supported: `doctor` health-checks a native auto-updater, a subsystem Jack has not.
     Doctor,
     /// Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint.
@@ -1266,6 +1296,18 @@ enum TopSubcommand {
     Dynmem {
         #[command(subcommand)]
         cmd: crate::dynmem_cmd::DynmemCommand,
+    },
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on subtasks a new brief superseded.
+    // The arrival notice pauses those rows and prints these two commands, so until they existed the
+    // notice gave advice the operator could not follow inside the session that printed it (the only
+    // escape was `JACK_RESUME_PLAN=1` at the NEXT restart) and offered no way to retire a row at
+    // all. HIDDEN like `gc`/`dynmem`: an internal control surface, so the pinned visible-command
+    // list is unchanged; both leaves are hidden too, so `jack graph` alone cannot advertise one.
+    /// Settle subtasks a new brief superseded
+    #[command(hide = true)]
+    Graph {
+        #[command(subcommand)]
+        cmd: crate::graph_cmd::GraphCommand,
     },
 }
 
@@ -1489,11 +1531,16 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // means the dispatch order regressed.
             unreachable!("`dynmem` acts; refused_reason is never called with TopSubcommand::Dynmem")
         }
+        TopSubcommand::Graph { .. } => {
+            // #276: `graph` ACTS — `run()` handles it before this is ever called. Reaching here
+            // means the dispatch order regressed.
+            unreachable!("`graph` acts; refused_reason is never called with TopSubcommand::Graph")
+        }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
         }
-        TopSubcommand::Update => {
-            "jack: `update` is not supported: Jack's update is to install the new tarball (`install.sh`)"
+        TopSubcommand::Update { .. } => {
+            unreachable!("`update` acts; refused_reason is never called with TopSubcommand::Update")
         }
         TopSubcommand::Doctor => {
             "jack: `doctor` is not supported: it health-checks an auto-updater Jack does not have"
@@ -2004,8 +2051,24 @@ async fn run(mut cli: Cli) -> ExitCode {
     if let Some(TopSubcommand::Dynmem { cmd }) = &cli.command {
         return dynmem_cmd::run(cmd);
     }
-    // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
-    // counted present by the surface gate) only to refuse — never to act.
+    // #299: `update` ACTS, so it sits above the bucket-D block that would otherwise refuse it.
+    if let Some(TopSubcommand::Update {
+        check,
+        now,
+        rollback,
+    }) = &cli.command
+    {
+        return update::run(*check, *now, *rollback);
+    }
+    // #276: `graph resume|drop` ACTS — the mid-session verdict on the subtasks a new brief
+    // superseded. Below the plugin-dir guard like every acting arm (#280) and before the bucket-D
+    // block, which would otherwise print a refusal for a command that works.
+    if let Some(TopSubcommand::Graph { cmd }) = &cli.command {
+        return graph_cmd::run(cmd);
+    }
+    // #155 bucket D: the three remaining reference subcommands Jack refuses BY NAME. They exist
+    // (and are counted present by the surface gate) only to refuse — never to act. `update` was the
+    // fourth until #299 made it act, which is why it returns above rather than reaching here.
     if let Some(cmd) = &cli.command {
         eprintln!("{}", refused_reason(cmd));
         return ExitCode::from(1);

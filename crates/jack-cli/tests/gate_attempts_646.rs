@@ -25,6 +25,7 @@
 //!    not, which is what makes the sentence evidence of the match rather than boilerplate.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -143,9 +144,7 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
                 let head_end = text.find("\r\n\r\n");
-                let is_judge = head_end
-                    .and_then(|i| text.get(..i))
-                    .is_some_and(|head| head.contains("/v1/judge"));
+                let is_judge = head_end.is_some_and(|_| common::is_judge_request(&text));
                 if is_judge {
                     // Parses as JSON, carries no `results` ⇒ no verdict ⇒ still unreachable.
                     // Returns before the counter below is touched, so a judge call never takes the

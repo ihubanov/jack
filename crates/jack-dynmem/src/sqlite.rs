@@ -37,6 +37,7 @@
 //! `reindex`) and a reader never blocks behind a writer. A connection is opened per operation and
 //! dropped, so nothing is pinned and [`crate::vector::VectorStore`] stays cheaply `Clone`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -211,6 +212,22 @@ fn vec_table_width(name: &str) -> Option<usize> {
     name.strip_prefix("chunks_vec_")?.parse().ok()
 }
 
+/// Every `vec0` table in the file, shadow tables excluded by [`vec_table_width`]'s strictness.
+///
+/// The one place that walks the widths, so a caller that needs the whole dense side does not
+/// re-derive the shadow-table filter and count four entries per width (#289).
+///
+/// # Errors
+/// Propagates a database failure.
+fn vec_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(Result::ok)
+        .filter(|name| vec_table_width(name).is_some())
+        .collect())
+}
+
 /// Create the `vec0` table for `dim` if it is not there, and say whether it now exists.
 ///
 /// A store accumulates one table per width it has ever seen; an embedder swap adds one and leaves the
@@ -223,6 +240,22 @@ fn ensure_vec_table(conn: &Connection, dim: usize) -> rusqlite::Result<()> {
         "CREATE VIRTUAL TABLE IF NOT EXISTS {} USING vec0(embedding float[{dim}])",
         vec_table(dim)
     ))
+}
+
+/// Whether a `vec0` width table of `dim` exists in `conn`'s file — the probe a later write or a test
+/// makes before naming one.
+///
+/// `conn` must be a connection on the index, and must have the `vec0` module registered if it is to
+/// be used for anything but this lookup.
+#[must_use]
+pub fn vec_table_exists(conn: &Connection, dim: usize) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        params![vec_table(dim)],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 /// What one `reindex` did — the report an operator acts on.
@@ -492,17 +525,7 @@ impl Database {
     /// Propagates a database failure.
     pub fn dense_len(&self) -> std::io::Result<usize> {
         let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
-        let tables: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-                .map_err(|e| bad(&self.path, e))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| bad(&self.path, e))?;
-            rows.filter_map(Result::ok)
-                .filter(|name| vec_table_width(name).is_some())
-                .collect()
-        };
+        let tables = vec_tables(&conn).map_err(|e| bad(&self.path, e))?;
         let mut total = 0usize;
         for table in tables {
             let n: i64 = conn
@@ -511,6 +534,113 @@ impl Database {
             total += n as usize;
         }
         Ok(total)
+    }
+
+    /// Which rowids the dense index can rank — every `vec0` entry, summed over its widths.
+    ///
+    /// The membership [`Self::dense_len`] only counts, and the thing `ensure_indexed` diffs against:
+    /// a width is not part of the answer, only whether the row is reachable by KNN at all (#289).
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn dense_ids(&self) -> std::io::Result<HashSet<u64>> {
+        let conn = connect(&self.path, false).map_err(|e| bad(&self.path, e))?;
+        let tables = vec_tables(&conn).map_err(|e| bad(&self.path, e))?;
+        let mut ids = HashSet::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT rowid FROM {table}"))
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| bad(&self.path, e))?;
+            for rowid in rows {
+                ids.insert(rowid.map_err(|e| bad(&self.path, e))? as u64);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Give the dense index every vector the store already holds and it is missing — **missing ids
+    /// only**, so it is cheap to run beside a live session (#289).
+    ///
+    /// The lag this exists for is a write that reached `chunks` and not `vec0`: the idle backfill's
+    /// own `set_vector`, a crash between the two halves of one, anything that got the row durable and
+    /// then died. Reindexing the whole store to recover a handful of rows is what the operator was
+    /// previously told to do by hand, so this is the automatic stand-in — it only ever INSERTs the
+    /// absent entries and never touches a row that is already rankable.
+    ///
+    /// Returns how many entries it restored; `0` means the index was already level and is the
+    /// healthy case, not a failure.
+    ///
+    /// # Errors
+    /// Propagates a database failure, including a `vec0` module that is not registered. A caller on
+    /// the turn path should treat that as fail-open: the rows and their text are untouched, so the
+    /// only loss is that those rows rank on text alone until the next attempt.
+    pub fn ensure_indexed(&self) -> std::io::Result<usize> {
+        let mut conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+        // IMMEDIATE for the same reason `insert` takes it: this reads (the id lookups) and then
+        // writes, and a DEFERRED transaction starting on a read is answered SQLITE_BUSY at once
+        // rather than through the busy handler when a live session is writing.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| bad(&self.path, e))?;
+        let indexed = vec_tables(&tx).map_err(|e| bad(&self.path, e))?;
+        let mut present: HashSet<u64> = HashSet::new();
+        for table in indexed {
+            let mut stmt = tx
+                .prepare(&format!("SELECT rowid FROM {table}"))
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| bad(&self.path, e))?;
+            for rowid in rows {
+                present.insert(rowid.map_err(|e| bad(&self.path, e))? as u64);
+            }
+        }
+        // Every vector-carrying row, with the width taken from `vec_dim` where it is recorded and
+        // from the BLOB only when it is not — the two can only disagree on a row written before the
+        // column existed, and the stored blob is always the truth about its own length.
+        let candidates: Vec<(u64, Option<i64>, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT rowid, vec_dim, vec FROM chunks WHERE vec IS NOT NULL")
+                .map_err(|e| bad(&self.path, e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let rowid: i64 = r.get(0)?;
+                    let dim: Option<i64> = r.get(1)?;
+                    let vec: Vec<u8> = r.get(2)?;
+                    Ok((rowid as u64, dim, vec))
+                })
+                .map_err(|e| bad(&self.path, e))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| bad(&self.path, e))?
+        };
+        let mut restored = 0usize;
+        for (rowid, dim, bytes) in candidates {
+            if present.contains(&rowid) || bytes.is_empty() || bytes.len() % 4 != 0 {
+                continue;
+            }
+            let width = match usize::try_from(dim.unwrap_or(0)) {
+                Ok(0) | Err(_) => bytes.len() / 4,
+                Ok(width) if width * 4 == bytes.len() => width,
+                // A `vec_dim` that does not match the blob cannot be indexed at either width, so the
+                // blob's own length wins — the same choice `record` makes for a fresh row.
+                Ok(_) => bytes.len() / 4,
+            };
+            ensure_vec_table(&tx, width).map_err(|e| bad(&self.path, e))?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                    vec_table(width)
+                ),
+                params![rowid as i64, &bytes],
+            )
+            .map_err(|e| bad(&self.path, e))?;
+            restored += 1;
+        }
+        tx.commit().map_err(|e| bad(&self.path, e))?;
+        Ok(restored)
     }
 
     /// Number of rows (vitals and the migration report).
@@ -531,6 +661,84 @@ impl Database {
     /// Propagates a database failure.
     pub fn is_empty(&self) -> std::io::Result<bool> {
         Ok(self.len()? == 0)
+    }
+
+    /// Drop every `vec0` width table that no row in the index can be placed in, returning the widths
+    /// dropped — the stale-table half of #314.
+    ///
+    /// A width table is stale when the store has no row of that width: nothing will ever rank in it,
+    /// and worse, an insert that picks it by name fails on a dimension mismatch instead of the write
+    /// landing somewhere real. That is the `chunks_vec_6144` case — the table an older build created
+    /// by passing the BLOB's byte length (6144) where the float width (1536) belonged.
+    ///
+    /// The width a table actually holds is measured from the rows, never assumed from its name: a row
+    /// counts for a width when its recorded `vec_dim` is that width, or (when `vec_dim` is absent) its
+    /// BLOB is that many floats long.
+    ///
+    /// Only the parent is dropped first, and the shadows are swept AFTER it. `vec0`'s `xDestroy`
+    /// takes its `_chunks` / `_rowids` / `_vector_chunksNN` / `_info` shadows with it, so dropping
+    /// them first left the parent's own teardown looking for tables already gone — the `SQL logic
+    /// error` the first cut hit and the read polluted every row of (#314). Sweeping afterwards is the
+    /// belt to that brace: `IF EXISTS` means it costs nothing where `xDestroy` did its job, and still
+    /// clears a shadow if some `vec0` build leaves one behind.
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn prune_stale_vec_tables(&self) -> std::io::Result<Vec<usize>> {
+        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+        let mut dropped = Vec::new();
+        for table in vec_tables(&conn).map_err(|e| bad(&self.path, e))? {
+            let Some(width) = vec_table_width(&table) else {
+                continue;
+            };
+            let held: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM chunks WHERE vec_dim = ?1 \
+                     OR (vec_dim IS NULL AND length(vec) = ?2)",
+                    params![width as i64, (width * 4) as i64],
+                    |r| r.get(0),
+                )
+                .map_err(|e| bad(&self.path, e))?;
+            if held > 0 {
+                continue;
+            }
+            // Read the shadow names first — once the parent is gone they can no longer be found.
+            let shadows = self.shadow_tables(&conn, &table)?;
+            conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
+                .map_err(|e| bad(&self.path, e))?;
+            for shadow in shadows {
+                conn.execute(&format!("DROP TABLE IF EXISTS {shadow}"), [])
+                    .map_err(|e| bad(&self.path, e))?;
+            }
+            jack_provider::diag::emit(&format!(
+                "jack: dropped stale dynmem vector table {table} — no row in the index is {width}-dim"
+            ));
+            dropped.push(width);
+        }
+        Ok(dropped)
+    }
+
+    /// Create the `vec0` width table for `dim` if it is absent, through a registered connection.
+    ///
+    /// The test-side door onto [`ensure_vec_table`], so a fixture can plant a table at a width the
+    /// build does not produce (a stale one) without hand-registering the module (#314).
+    ///
+    /// # Errors
+    /// Propagates a database failure.
+    pub fn create_vec_table(&self, dim: usize) -> std::io::Result<()> {
+        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+        ensure_vec_table(&conn, dim).map_err(|e| bad(&self.path, e))
+    }
+
+    /// The `vec0` shadow tables belonging to `parent`, which a plain `DROP` of the parent leaves.
+    fn shadow_tables(&self, conn: &Connection, parent: &str) -> std::io::Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?1")
+            .map_err(|e| bad(&self.path, e))?;
+        let rows = stmt
+            .query_map(params![format!("{parent}_%")], |r| r.get::<_, String>(0))
+            .map_err(|e| bad(&self.path, e))?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 }
 
@@ -580,6 +788,20 @@ pub fn decode_vec(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+/// The embedding WIDTH of a stored vector BLOB: its float count, **not** its byte count.
+///
+/// The two differ by four, and confusing them is what created a stale `chunks_vec_6144` table
+/// beside every real `chunks_vec_1536` one (#314): 1536 floats are 6144 bytes, so a `vec0` built
+/// from `bytes.len()` is four times too wide and then rejects every real vector with "Expected
+/// 6144 dimensions but received 1536" — the index stops being writable while the store is fine.
+///
+/// A width path that already holds `&[f32]` should use `vec.len()`; this is for the paths holding
+/// the [`encode_vec`] BLOB, where `len()` is the wrong quantity.
+#[must_use]
+pub fn vec_width(bytes: &[u8]) -> usize {
+    bytes.len() / 4
 }
 
 impl Database {
@@ -944,11 +1166,15 @@ impl Database {
             );
         }
         if !row.vec.is_empty() {
-            ensure_vec_table(&conn, row.vec.len()).map_err(|e| bad(&self.path, e))?;
+            // #314: `row.vec` is the stored BLOB, so its `len()` is BYTES — `vec_width` gives the
+            // float count the `vec0` table is named by. Using `len()` here created the stale
+            // `chunks_vec_6144` and made every 1536-dim insert fail on a dimension mismatch.
+            let width = vec_width(&row.vec);
+            ensure_vec_table(&conn, width).map_err(|e| bad(&self.path, e))?;
             conn.execute(
                 &format!(
                     "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
-                    vec_table(row.vec.len())
+                    vec_table(width)
                 ),
                 params![rowid, &row.vec],
             )
@@ -1504,6 +1730,74 @@ mod tests {
         let db = db("knn-width");
         assert!(db.knn(&[1.0, 0.0, 0.0], Some("m"), 5).unwrap().is_empty());
         assert!(db.knn(&[], Some("m"), 5).unwrap().is_empty());
+    }
+
+    /// Drop a row's `vec0` entry behind the store's back — the state a crash between a row's two
+    /// writes leaves, which is what `ensure_indexed` exists to repair (#289).
+    fn unindex(db: &Database, id: &str) {
+        let conn = connect(db.path(), true).unwrap();
+        let (rowid, dim): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT rowid, vec_dim FROM chunks WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            &format!(
+                "DELETE FROM {} WHERE rowid = ?1",
+                vec_table(dim.unwrap() as usize)
+            ),
+            params![rowid],
+        )
+        .unwrap();
+    }
+
+    /// The lag a crash leaves is repaired from the rows already held: only the MISSING ids are
+    /// inserted, the entry that was there is not duplicated, and a second run is a no-op.
+    #[test]
+    fn ensure_indexed_restores_only_the_missing_ids() {
+        let db = db("catch-up");
+        db.insert_chunk("stale", "apple", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
+        db.insert_chunk("level", "pear", &[0.0, 1.0], Some("m"), None, None)
+            .unwrap();
+        unindex(&db, "stale");
+        let level_rowid = db
+            .rows()
+            .unwrap()
+            .into_iter()
+            .find(|(_, r)| r.id == "level")
+            .unwrap()
+            .0;
+        assert_eq!(db.dense_len().unwrap(), 1, "one entry is behind the store");
+        assert_eq!(db.dense_ids().unwrap(), HashSet::from([level_rowid]));
+
+        assert_eq!(db.ensure_indexed().unwrap(), 1, "exactly the missing one");
+        assert_eq!(db.dense_len().unwrap(), 2);
+        assert_eq!(db.dense_ids().unwrap().len(), 2);
+        // The restored row is rankable again, and the one that was already there kept its entry.
+        assert_eq!(db.knn(&[1.0, 0.0], Some("m"), 5).unwrap()[0].0, 1);
+        assert_eq!(
+            db.ensure_indexed().unwrap(),
+            0,
+            "a level index has nothing to add"
+        );
+        assert_eq!(db.dense_len().unwrap(), 2);
+    }
+
+    /// A sparse row has no vector to place, so it can never be indexed — the catch-up must not
+    /// invent an entry for one, and an empty index is the healthy "already level" answer.
+    #[test]
+    fn ensure_indexed_leaves_sparse_rows_alone() {
+        let db = db("catch-up-sparse");
+        db.insert_chunk("with", "apple", &[1.0, 0.0], Some("m"), None, None)
+            .unwrap();
+        db.insert_chunk("without", "pear", &[], None, None, None)
+            .unwrap();
+        assert_eq!(db.dense_len().unwrap(), 1);
+        assert_eq!(db.ensure_indexed().unwrap(), 0);
+        assert_eq!(db.dense_len().unwrap(), 1);
     }
 
     #[test]

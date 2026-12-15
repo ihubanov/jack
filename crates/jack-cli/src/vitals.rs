@@ -199,6 +199,12 @@ pub enum Expectation {
     /// state before the background migration finishes. The row therefore reports the migration's own
     /// marker there instead of FAILing, and SKIPs on the jsonl backend, which is the explicit opt-out
     /// and reads the flat store by request.
+    ///
+    /// #289 re-levels the LAG arm on the same reasoning: the store catches its own index up on the
+    /// next start, off the turn path, and records the attempt beside the store. A lag that repair is
+    /// in hand for is therefore a WARN naming its progress — not the FAIL that sent the operator to
+    /// `jack dynmem reindex` over work already running. Only a repair that FAILED, or a lag nothing
+    /// has reached yet, is still a FAIL, and only there is the reindex command still the answer.
     IndexFresh,
     /// No memory write is sitting in the held-write outbox — #125.
     ///
@@ -244,6 +250,13 @@ pub enum Expectation {
     /// registries, so this row is only as fresh as the last publish and SKIPs in a process with no
     /// session.
     ActiveWaits,
+    /// What the last resume did with the watches the session's dead run left (#298).
+    ///
+    /// A resume is the one moment a killed run's in-flight work is either picked back up or quietly
+    /// lost, and the loss is silent: the script is reaped with the process and nothing else records
+    /// that it existed. The row carries both numbers so a resume that dropped a deploy is legible
+    /// afterwards, from outside the session, without re-reading the transcript.
+    WatchesRestored,
 }
 
 impl Expectation {
@@ -274,6 +287,7 @@ impl Expectation {
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
             Self::ActiveWaits => "active-waits",
+            Self::WatchesRestored => "watches",
         }
     }
 
@@ -348,6 +362,10 @@ impl Expectation {
             }
             Self::ActiveWaits => {
                 "the session's waits are counted and aged, so a long one is visible (#91)"
+            }
+            Self::WatchesRestored => {
+                "the last resume's interrupted watches are counted, and the ones code re-armed are \
+                 separated from the ones left for a judge (#298)"
             }
         }
     }
@@ -455,6 +473,11 @@ impl Expectation {
                 "a wait old enough to be a stall: read the row's own names to see which watch, \
                  monitor or agent is holding the session, and its age — then end the turn and let \
                  the wait wake you instead of polling it",
+            ),
+            Self::WatchesRestored => Some(
+                "a resumed session left watches un-re-armed: read the restore block in that \
+                 transcript to see each command and why it was held back — a build, deploy or push \
+                 is never re-run on its own, so arm the ones still worth running",
             ),
         }
     }
@@ -631,6 +654,7 @@ pub fn run_all() -> Vec<Check> {
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
+        check_watches_restored(),
     ]
 }
 
@@ -1672,15 +1696,21 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     // The flat store is the source of truth; an index with fewer rows than it is behind it.
     let (chunks, with_vectors) =
         count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default());
+    let last = db.last_reindex().ok().flatten();
     if rows < chunks {
-        return Check::fail(
+        // Missing ROWS: `ensure_indexed` fills `vec0` entries for rows that already exist, so a row
+        // the index never got is not something the catch-up can place — only a reindex is.
+        return lag_check(
             expectation,
+            &dir,
+            &db,
+            &jack_dynmem::vector::catch_up_verdict(&dir),
             format!(
-                "{rows} row(s) indexed against {chunks} in the store — the index is {} behind; \
-                 {}",
-                chunks - rows,
-                reindex_line(db.last_reindex().ok().flatten())
+                "{rows} row(s) indexed against {chunks} in the store — the index is {} behind",
+                chunks - rows
             ),
+            last,
+            None,
         );
     }
     // Row parity is not enough: a rebuild that restored the text and not the VECTORS leaves every
@@ -1699,14 +1729,27 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         }
     };
     if dense < with_vectors {
-        return Check::fail(
+        // The rows are all here and only their `vec0` entries are missing, which is exactly what
+        // `ensure_indexed` inserts — so this lag the catch-up CAN close.
+        //
+        // #289: a dense lag is written by a PATH, not by the store growing on its own. The idle
+        // sweep, `jack transcript backfill` and a late embed all reach the index through
+        // `set_vector`, so naming them is what tells an operator whether the drift is a backfill
+        // mid-flight (expected, and the next pass closes it) or a writer that bypassed the API.
+        return lag_check(
             expectation,
+            &dir,
+            &db,
+            &jack_dynmem::vector::catch_up_verdict(&dir),
             format!(
                 "{dense} vector(s) indexed against {with_vectors} in the store — the dense index is \
-                 {} short, so those rows rank on text alone; {}",
+                 {} short, so those rows rank on text alone; {}; the writers that reach it are the \
+                 idle backfill sweep, `jack transcript backfill` and a late embed",
                 with_vectors - dense,
                 reindex_line(db.last_reindex().ok().flatten())
             ),
+            last,
+            Some(with_vectors - dense),
         );
     }
     Check::pass(
@@ -1717,6 +1760,131 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
             reindex_line(db.last_reindex().ok().flatten())
         ),
     )
+}
+
+/// A measured lag, read against what the store's own catch-up has to say about it (#289).
+///
+/// The store fills a missing `vec0` entry on every start, so a DENSE lag is usually transient and
+/// the FAIL that sent the operator to `jack dynmem reindex` was a lie about work already in hand.
+/// The repair leaves `catch-up.json` beside the store, and that record decides the level: an attempt
+/// running now is a WARN naming its progress, an attempt that ended in an error is the FAIL (with
+/// the reason, and only there is the command the answer).
+///
+/// `repair` is `Some(expected)` for a lag a catch-up started HERE can close (a short vector index),
+/// and the count is what it should restore; `None` is a lag only a reindex closes (missing ROWS —
+/// `ensure_indexed` fills `vec0` entries for rows that exist, it does not create rows). It gates only
+/// the no-record arm: a repair already recorded is reported the same for either kind of lag, because
+/// whatever set the record is what an operator needs the outcome of.
+///
+/// So the FAIL is reserved for a repair that actually ran and failed, or for a lag nothing can or did
+/// reach. Merely finding a lag is a WARN.
+///
+/// `measured` is the count sentence without its trailing period, so the arm supplies the level and
+/// the sentence supplies the numbers.
+fn lag_check(
+    expectation: Expectation,
+    dir: &Path,
+    db: &jack_dynmem::sqlite::Database,
+    verdict: &jack_dynmem::vector::CatchUpVerdict,
+    measured: String,
+    last: Option<u64>,
+    repair: Option<usize>,
+) -> Check {
+    use jack_dynmem::vector::CatchUpVerdict;
+    match verdict {
+        // The repair is running right now: the row reports it as progress, so an operator reads the
+        // difference between "nothing is doing this" and "this is being done".
+        CatchUpVerdict::CatchingUp { behind, restored } => Check::warn(
+            expectation,
+            format!(
+                "{measured} — catching up now ({restored} of {behind} restored); the store repairs \
+                 its own index, so `jack dynmem reindex` is only needed if this does not finish"
+            ),
+        ),
+        // The repair ran and failed. The rows are untouched and rank on text alone, so this is the
+        // arm that still points at the command — and it says why the automatic way did not work.
+        CatchUpVerdict::Failed { reason } => Check::fail(
+            expectation,
+            format!(
+                "{measured} and the automatic catch-up failed ({reason}); {}",
+                reindex_line(last)
+            ),
+        ),
+        // No record, or a finished one over a lag nobody has seen yet — which is this process, so it
+        // runs the repair itself and reports what it placed. Run to completion rather than spawned:
+        // the caller is a one-shot `vitals`, and the counts it already holds make the diff cheap.
+        CatchUpVerdict::Unrecorded => {
+            let Some(expected) = repair else {
+                // Nothing here can place the row itself, and nothing has tried: the operator is the
+                // only remaining mover.
+                return Check::fail(
+                    expectation,
+                    format!(
+                        "{measured}; the store cannot catch a missing row up by itself — {}",
+                        reindex_line(last)
+                    ),
+                );
+            };
+            // Stated before the work, so a `vitals` interleaved from another terminal reads
+            // "catching up" off the same record rather than measuring the lag afresh and failing it.
+            record_catch_up(dir, "running", expected, 0, None);
+            match db.ensure_indexed() {
+                Ok(0) => {
+                    let why = "the diff found nothing to place";
+                    record_catch_up(dir, "failed", expected, 0, Some(why));
+                    Check::fail(
+                        expectation,
+                        format!(
+                            "{measured}; the catch-up ran and placed nothing, so only a reindex \
+                             closes this — {}",
+                            reindex_line(last)
+                        ),
+                    )
+                }
+                Ok(restored) => {
+                    record_catch_up(dir, "done", expected, restored, None);
+                    Check::warn(
+                        expectation,
+                        format!(
+                            "{measured} — catching up now: {restored} of {expected} placed by this \
+                             run; the store repairs its own index, so `jack dynmem reindex` is only \
+                             needed if this does not finish"
+                        ),
+                    )
+                }
+                Err(err) => {
+                    record_catch_up(dir, "failed", expected, 0, Some(&err.to_string()));
+                    Check::fail(
+                        expectation,
+                        format!(
+                            "{measured} and the automatic catch-up failed ({err}); {}",
+                            reindex_line(last)
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Write the catch-up record the store and this row both read (#289).
+///
+/// The same file and shape [`jack_dynmem::vector::catch_up_verdict`] parses, so a `vitals` that ran
+/// the repair leaves the outcome for every later one — in this process or any other — to read
+/// instead of re-diffing. Fail-open: a record that will not write never changes the row.
+fn record_catch_up(dir: &Path, state: &str, behind: usize, restored: usize, reason: Option<&str>) {
+    let at = now_unix().unwrap_or_default();
+    let reason = match reason {
+        Some(reason) => format!(
+            ",\"reason\":{}",
+            serde_json::Value::String(reason.to_string())
+        ),
+        None => String::new(),
+    };
+    let body = format!(
+        r#"{{"state":"{state}","behind":{behind},"restored":{restored},"at":{at}{reason}}}"#
+    );
+    let _ = std::fs::write(jack_dynmem::vector::catch_up_path(dir), body);
 }
 
 /// No index at all, which since the store became sqlite-by-default is a STATE, not a fault.
@@ -1859,11 +2027,17 @@ fn migration_state_row(
         // `failed` is terminal for THIS run only: the marker is not cleared, so the next start
         // retries. A parity failure is the common one and it is the safe direction — the index was
         // built but not trusted, so guidance is a rebuild, not a manual edit of the marker.
+        //
+        // #314: the retry is the ANSWER, not a footnote, so the row leads with it. A Jack-side cause
+        // (a stale `vec0` width, a dimension mismatch) is fixed by the build that retries, and the
+        // operator should not be sent to `dynmem reindex` for it — that command is only the way out
+        // if a retry on the same build leaves the marker failed again.
         MigrationState::Failed => Check::warn(
             expectation,
             format!(
-                "migration failed: {}; recall stays on the flat store, the next start retries, and \
-                 `jack dynmem reindex` clears the marker and rebuilds",
+                "migration failed: {}; recall stays on the flat store and the next start retries \
+                 automatically once the cause is fixed — run `jack dynmem reindex` only if a retry \
+                 on the same build fails the same way",
                 reason_or(&migration)
             ),
         ),
@@ -2224,6 +2398,47 @@ fn active_waits_check(waits: Option<Vec<(String, u64)>>, warn_after: u64) -> Che
             expectation,
             format!("{line} — past the {}m mark", warn_after / 60),
         );
+    }
+    Check::pass(expectation, line)
+}
+
+/// The last resume's watch counts (#298).
+///
+/// A resume is when a killed run's in-flight work is either picked back up or lost, and the loss is
+/// otherwise silent: the script is reaped with the process and nothing but the record says it was
+/// ever there. The value therefore comes from the record the restore writes, not from this process —
+/// a standalone `jack vitals` has no session and still has to be able to read what happened.
+fn check_watches_restored() -> Check {
+    #[cfg(feature = "live-transport")]
+    {
+        let last = config_home()
+            .as_deref()
+            .and_then(crate::watch_restore::last_restore);
+        watches_restored_check(last)
+    }
+    // The reader is compiled with the transport it shares with both drivers. A build without it
+    // cannot have resumed anything, so the row SKIPs rather than claiming a quiet resume.
+    #[cfg(not(feature = "live-transport"))]
+    {
+        watches_restored_check(None)
+    }
+}
+
+/// The pure core of [`check_watches_restored`], so both arms are testable without a session.
+fn watches_restored_check(last: Option<(u64, u64)>) -> Check {
+    let expectation = Expectation::WatchesRestored;
+    let Some((restorable, restored)) = last else {
+        return Check::skip(
+            expectation,
+            "this box has not resumed a session since the record was introduced",
+        );
+    };
+    if restorable == 0 {
+        return Check::pass(expectation, "the last resume had no watches in flight");
+    }
+    let line = format!("{restorable} restorable / {restored} restored on last resume");
+    if restored < restorable {
+        return Check::warn(expectation, line);
     }
     Check::pass(expectation, line)
 }
@@ -4243,12 +4458,11 @@ mod tests {
         );
     }
 
-    /// An index that exists but is SHORT of the store is behind it — the case a reindex answers.
-    #[test]
-    fn an_index_behind_the_store_fails_and_points_at_reindex() {
-        let home = std::env::temp_dir().join(format!("jack-861-behind-{}", std::process::id()));
-        let dir = home.join("dynmem");
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A config home whose store holds two rows and whose index holds one — the lag the #289 rows
+    /// are all about. Returned as `(home, dir)` so a caller can drop a catch-up record in `dir`.
+    fn behind_store(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let home = dir.parent().expect("a config home").to_path_buf();
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
             dir.join("chunks.jsonl"),
             concat!(
@@ -4259,7 +4473,7 @@ mod tests {
             ),
         )
         .unwrap();
-        match jack_dynmem::sqlite::open(&dir) {
+        match jack_dynmem::sqlite::open(dir) {
             jack_dynmem::sqlite::Open::Ok(db) => {
                 db.insert(&jack_dynmem::sqlite::Row {
                     id: "a".to_string(),
@@ -4276,6 +4490,15 @@ mod tests {
             }
             jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
         }
+        (home, dir.to_path_buf())
+    }
+
+    /// An index that exists but is SHORT of the store is behind it — the case a reindex answers.
+    #[test]
+    fn an_index_behind_the_store_fails_and_points_at_reindex() {
+        let home = temp_home("861-behind-score");
+        let dir = home.join("dynmem");
+        let (home, _) = behind_store(&dir);
         let check = index_fresh(true, Some(&home));
         assert_eq!(check.level, Level::Fail);
         assert!(check.evidence.contains("behind"), "{}", check.evidence);
@@ -4283,6 +4506,164 @@ mod tests {
             Expectation::IndexFresh.fix().unwrap().contains("reindex"),
             "the fix line is what an operator acts on"
         );
+    }
+
+    /// #289: a lag the store's own catch-up is working on right now is progress, not a fault — so
+    /// the row WARNs, with how far the repair has got, and only mentions the command as a fallback.
+    /// This is the case that used to send an operator to a manual reindex over work already running.
+    #[test]
+    fn an_index_behind_the_store_warns_while_the_catch_up_is_running() {
+        let home = temp_home("289-catching");
+        let dir = home.join("dynmem");
+        let (_, _) = behind_store(&dir);
+        std::fs::write(
+            jack_dynmem::vector::catch_up_path(&dir),
+            format!(
+                r#"{{"state":"running","behind":1,"restored":0,"at":{}}}"#,
+                now_unix().expect("a clock")
+            ),
+        )
+        .unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(check.evidence.contains("catching up"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("0 of 1"),
+            "the progress the WARN reports is the one counted: {}",
+            check.evidence
+        );
+    }
+
+    /// #289: a catch-up that ran and FAILED is the arm the fix line was written for, so it stays a
+    /// FAIL — and it says why the automatic way did not work rather than leaving a bare lag.
+    #[test]
+    fn an_index_behind_the_store_fails_when_the_catch_up_failed() {
+        let home = temp_home("289-catch-failed");
+        let dir = home.join("dynmem");
+        let (_, _) = behind_store(&dir);
+        std::fs::write(
+            jack_dynmem::vector::catch_up_path(&dir),
+            format!(
+                r#"{{"state":"failed","behind":1,"restored":0,"at":{},"reason":"disk full"}}"#,
+                now_unix().expect("a clock")
+            ),
+        )
+        .unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(check.evidence.contains("disk full"), "{}", check.evidence);
+        assert!(
+            check.evidence.contains("reindex"),
+            "the command is still the answer here: {}",
+            check.evidence
+        );
+    }
+
+    /// A config home whose store is level on ROWS and short on VECTORS: the row carries a vector
+    /// blob, the index holds the row without its `vec0` entry — the mid-write kill (#289) rather than
+    /// a row that never landed. Returned as `(home, dir)` for a record drop.
+    ///
+    /// The vector is inserted with its blob but no `vec_dim`: `insert` only maintains `vec0` when the
+    /// width is recorded, so the row lands with its vector and without its dense entry — the half
+    /// write, built without reaching past the public API for a raw connection.
+    fn dense_short_store(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let home = dir.parent().expect("a config home").to_path_buf();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("chunks.jsonl"),
+            concat!(r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#, "\n"),
+        )
+        .unwrap();
+        match jack_dynmem::sqlite::open(dir) {
+            jack_dynmem::sqlite::Open::Ok(db) => {
+                db.insert(&jack_dynmem::sqlite::Row {
+                    id: "a".to_string(),
+                    session_id: None,
+                    producer: None,
+                    model: None,
+                    created_at: 0,
+                    meta: None,
+                    text: "one".to_string(),
+                    vec: jack_dynmem::sqlite::encode_vec(&[0.1, 0.2]),
+                    vec_dim: None,
+                })
+                .unwrap();
+                assert_eq!(db.len().unwrap(), 1, "the row landed");
+                assert_eq!(
+                    db.dense_len().unwrap(),
+                    0,
+                    "the vector never reached `vec0`"
+                );
+            }
+            jack_dynmem::sqlite::Open::FellBack(n) => panic!("{n}"),
+        }
+        (home, dir.to_path_buf())
+    }
+
+    /// #289, the DENSE side of the same lever: the row and the vector are two writes, so a kill
+    /// between them leaves row parity intact and the dense index short. A catch-up in hand is a WARN
+    /// here too — the row must not send anybody to a reindex over an entry the next start inserts.
+    #[test]
+    fn a_dense_lag_warns_while_the_catch_up_is_running() {
+        let home = temp_home("289-dense-catching");
+        let dir = home.join("dynmem");
+        let (_, _) = dense_short_store(&dir);
+        std::fs::write(
+            jack_dynmem::vector::catch_up_path(&dir),
+            format!(
+                r#"{{"state":"running","behind":1,"restored":0,"at":{}}}"#,
+                now_unix().expect("a clock")
+            ),
+        )
+        .unwrap();
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(check.evidence.contains("dense index"), "{}", check.evidence);
+        assert!(check.evidence.contains("catching up"), "{}", check.evidence);
+    }
+
+    /// #289, the behaviour the whole row exists for: on a measured DENSE lag with no record, the
+    /// same `vitals` run closes it — WARN "catching up", the `vec0` entry written, the record left
+    /// as `done`. Nothing here refuses to be repaired, so the FAIL is not what the operator gets.
+    #[test]
+    fn a_dense_lag_is_caught_up_by_the_run_that_measures_it() {
+        let home = temp_home("289-dense-selfheal");
+        let dir = home.join("dynmem");
+        let (_, dir) = dense_short_store(&dir);
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(check.evidence.contains("catching up"), "{}", check.evidence);
+        // The repair is not just promised — the entry is there now.
+        let jack_dynmem::sqlite::Open::Ok(db) = jack_dynmem::sqlite::open(&dir) else {
+            panic!("the index reopens")
+        };
+        assert_eq!(db.dense_len().unwrap(), 1, "the vector was placed");
+        assert!(
+            std::fs::read_to_string(jack_dynmem::vector::catch_up_path(&dir))
+                .unwrap_or_default()
+                .contains(r#""state":"done""#),
+            "the outcome is left for the next reader"
+        );
+        // And a second run reads the record and the now-level index, not a lag.
+        assert_ne!(index_fresh(true, Some(&home)).level, Level::Fail);
+    }
+
+    /// The row lag the catch-up CANNOT close: `ensure_indexed` fills `vec0` entries for rows that
+    /// exist, so a row the index never got still FAILs and still names the command — even with no
+    /// record, and it must not claim a "catching up" that would not happen.
+    #[test]
+    fn a_row_lag_with_no_record_still_fails_and_names_the_command() {
+        let home = temp_home("289-row-no-record");
+        let dir = home.join("dynmem");
+        let (_, _) = behind_store(&dir);
+        let check = index_fresh(true, Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            !check.evidence.contains("catching up now"),
+            "no repair was started: {}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("reindex"), "{}", check.evidence);
     }
 
     /// An empty index with the switch on cannot see the transcripts either.
@@ -4369,6 +4750,53 @@ mod tests {
                 check.evidence
             );
         }
+    }
+
+    // ---- #298: the last resume's watch counts -------------------------------------------------
+    //
+    // The counts come from the record a restore writes, so the row cannot report a number the
+    // restore did not produce. A lost watch is otherwise silent — the script dies with the process
+    // and only this line says it was ever there.
+
+    /// No record at all is not a quiet resume: a standalone `vitals` cannot tell, so the row SKIPs.
+    #[test]
+    fn no_watch_record_skips_rather_than_passing() {
+        let check = watches_restored_check(None);
+        assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+    }
+
+    /// A resume with nothing in flight is a real answer, and a clean one.
+    #[test]
+    fn a_resume_with_no_watches_in_flight_passes() {
+        let check = watches_restored_check(Some((0, 0)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+    }
+
+    /// Everything offered came back: PASS, and both halves are on the line so each is readable.
+    #[test]
+    fn a_fully_restored_resume_passes_and_shows_both_counts() {
+        let check = watches_restored_check(Some((2, 2)));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("2 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
+    }
+
+    /// A watch offered and NOT brought back WARNs — that is the loss the row exists for — and still
+    /// names both counts rather than only the shortfall.
+    #[test]
+    fn a_partly_dropped_resume_warns_and_shows_both_counts() {
+        let check = watches_restored_check(Some((3, 2)));
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("3 restorable"),
+            "{}",
+            check.evidence
+        );
+        assert!(check.evidence.contains("2 restored"), "{}", check.evidence);
     }
 
     // ---- #252/#257: the migration marker, arm by arm -----------------------------------------
@@ -4563,14 +4991,23 @@ mod tests {
             "it must say reads stayed on the flat store: {}",
             check.evidence
         );
-        // `failed` is terminal for the run, not the store: the next start retries, and the verb that
-        // clears the marker is named so a parity failure does not send an operator editing JSON.
+        // `failed` is terminal for the run, not the store: the next start retries, and that retry is
+        // the ANSWER rather than a footnote (#314) — a Jack-side cause is fixed by the build that
+        // retries, so the row leads with it. `dynmem reindex` is still named, but as the way out only
+        // for a retry that fails the same way on the same build.
         assert!(
-            check.evidence.contains("the next start retries")
+            check
+                .evidence
+                .contains("the next start retries automatically"),
+            "a failure must lead with the automatic retry: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("dynmem reindex")
                 && check
                     .evidence
-                    .contains("dynmem reindex` clears the marker and rebuilds"),
-            "a failure must name the automatic retry and the rebuild: {}",
+                    .contains("only if a retry on the same build fails the same way"),
+            "the rebuild is offered only for a retry that fails again: {}",
             check.evidence
         );
     }

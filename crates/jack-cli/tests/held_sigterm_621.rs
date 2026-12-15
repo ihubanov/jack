@@ -24,6 +24,7 @@
 //! still working when the signal lands — a run that has already finished would prove nothing.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -59,7 +60,7 @@ fn serve_tool_then_hang() -> (String, Arc<AtomicBool>) {
             // too. It must not consume the one-shot `first`: it would take `TOOL_TURN` and leave the
             // real model request to be parked forever, so the session writes no frame and the signal
             // finds a run that never acted. Answer it as JSON and leave `first` alone.
-            if String::from_utf8_lossy(&request).contains("/v1/judge") {
+            if common::is_judge_request(String::from_utf8_lossy(&request)) {
                 let _ = sock.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                 );

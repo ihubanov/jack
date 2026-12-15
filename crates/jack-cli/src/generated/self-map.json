@@ -235,6 +235,14 @@
           "path": "crates/jack-core/src/dispatch.rs"
         },
         {
+          "name": "JACK_AUTO_UPDATE",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
+          "name": "JACK_BACKGROUND_UPDATE_CHECK",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/src/turn.rs"
         },
@@ -724,6 +732,10 @@
         },
         {
           "name": "JACK_PLUGIN_ROOT",
+          "path": "crates/jack-cli/src/plugin_validate.rs"
+        },
+        {
+          "name": "JACK_PLUGIN_ROOT",
           "path": "crates/jack-core/src/hooks.rs"
         },
         {
@@ -821,6 +833,10 @@
         {
           "name": "JACK_REASONING_TRAINING",
           "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_RELEASE_REPO",
+          "path": "crates/jack-cli/src/update.rs"
         },
         {
           "name": "JACK_REPEAT_NUDGE",
@@ -1133,6 +1149,14 @@
         {
           "name": "JACK_TUI_TEST_PANIC_THREAD",
           "path": "crates/jack-cli/src/interactive.rs"
+        },
+        {
+          "name": "JACK_UPDATE_PUBLIC_KEY",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
+          "name": "JACK_UPDATE_URL",
+          "path": "crates/jack-cli/src/update.rs"
         },
         {
           "name": "JACK_VERIFY_CI_WAITING",
@@ -1482,6 +1506,13 @@
         "no-local-builds",
         "orchestrate",
         "peers",
+        "plugin-agents",
+        "plugin-hooks",
+        "plugin-layout",
+        "plugin-mcp",
+        "plugin-publishing",
+        "plugin-skills",
+        "plugin-testing",
         "remember",
         "review",
         "run",
@@ -1533,8 +1564,6 @@
         "Glob",
         "Grep",
         "TodoWrite",
-        "EnterPlanMode",
-        "ExitPlanMode",
         "AskUserQuestion",
         "Agent",
         "SendMessage",
@@ -1577,13 +1606,13 @@
           "summary": "Performs exact string replacements in files."
         },
         {
-          "eager": true,
+          "eager": false,
           "kind": "builtin",
           "name": "EnterPlanMode",
           "summary": "Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where "
         },
         {
-          "eager": true,
+          "eager": false,
           "kind": "builtin",
           "name": "ExitPlanMode",
           "summary": "Use this tool when you are in plan mode and have finished writing your plan to the plan file and are ready for user approval."

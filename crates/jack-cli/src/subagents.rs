@@ -209,12 +209,17 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
                 // #74: a background child sends `SendMessage` too, so the class reaches its hook
                 // exactly as it does on the lead's turn — this is the same seam, not a second one.
+                // #310: named for this child, so its payloads carry the `agent_id`/`agent_type`
+                // its `SubagentStart` fired with.
                 Arc::new(
-                    jack_core::hooks::HookTurnObserver::new(seam.clone(), None).with_clearance(
-                        crate::peer_locations::clearance_resolver(
-                            crate::peer_locations::peer_locations(),
-                        ),
-                    ),
+                    jack_core::hooks::HookTurnObserver::new(
+                        seam.clone()
+                            .with_agent(job.handle.id.clone(), job.agent_type.clone()),
+                        None,
+                    )
+                    .with_clearance(crate::peer_locations::clearance_resolver(
+                        crate::peer_locations::peer_locations(),
+                    )),
                 ) as Arc<dyn jack_core::TurnObserver>
             });
             let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
@@ -420,7 +425,16 @@ impl Completion {
         // #295 U3, one layer out: on a failed child the report IS the reason, so the tree
         // header can say why instead of a bare `failed`. Captured BEFORE the report is moved
         // into the completion notification below; the clone only happens on the error path.
-        let fail_detail = is_error.then(|| report.clone());
+        //
+        // #120 crit 4: a cancelled child reports `ok` (the stop is the operator's, the partial
+        // findings are real), so the footer could not tell its row from one that answered and
+        // called it done. The marker rides `detail`, which is otherwise filled ONLY on error, so
+        // a `detail` beside `ok = true` never meant anything before.
+        let fail_detail = if cancelled {
+            Some(jack_tui::SUBTASK_CANCELLED_DETAIL.to_string())
+        } else {
+            is_error.then(|| report.clone())
+        };
         // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
         // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
         // reversing these two would let the driver wake, find nothing, and sleep past the

@@ -1,47 +1,84 @@
 #!/usr/bin/env bash
-# Scheduled: report the latest pipeline status so a red build is surfaced without polling by hand.
+# Scheduled: report the latest public `pr-gate` status so a red build is surfaced without polling
+# by hand.
 #
-# #477: reporting the pipeline STATUS is not enough. A blocking job can fail early while the
-# pipeline stays `running` for another 15-20 minutes, and the status line says nothing (measured:
-# p8501 `164366 feature-tui` red at 12:53:59Z, pipeline not `failed` until 13:10:14Z). So after the
-# status line this task now reads the pipeline's JOB inventory through `ops/ci-watch.py`, which
-# emits the EARLY-RED the moment a blocking job goes red.
+# #319: this task used to speak GitLab (`GITLAB_TOKEN`, `/api/v4/projects/13/...`). The board moved
+# to GitHub and the GitLab API is retired, so the whole thing is rewritten on `gh` against the
+# PUBLIC mirror `ihubanov/jack`. jack-internal's OWN Actions are billing-red by design and must never
+# be read: a lane worktree is a clone of jack-internal, so any `gh` call without `-R ihubanov/jack`
+# answers about the wrong repository. That is the mistake this task exists to stop repeating.
 #
-# Never put the token on the curl command line (visible in the process list) and never write it
-# to a temp file: the -K config is fed on STDIN (#486). `ops/ci-watch.py` does the same.
+# #477 still holds, and is why this reads JOBS and not a conclusion: a blocking job can fail early
+# while the run stays `in_progress` for another 15-20 minutes, and the badge says nothing. So after
+# the status line, the newest run's jobs are inventoried and the first blocking failure is printed
+# as an EARLY-RED, whatever the run status says.
+#
+# No token handling: `gh` is already authenticated. `ops/ci-watch.py` is NOT used — it speaks the
+# GitLab API too and is keyed by a pipeline id this task has no way to know.
 set -euo pipefail
-: "${GITLAB_TOKEN:?set GITLAB_TOKEN}"
-: "${GITLAB_PROJECT:=13}"
-# The internal host is NEVER baked in here (#106): resolve it the way every ops tool does, and
-# refuse loudly rather than guess a base.
-API="${GITLAB_API:-${CI_API_V4_URL:-}}"
-case "$API" in
-  "") echo "ci-watch: GITLAB_API / CI_API_V4_URL is unset — refusing to guess an API base" >&2; exit 2 ;;
-  *example.com*) echo "ci-watch: $API is the #106 placeholder — refusing to use it" >&2; exit 2 ;;
-esac
-API="${API%/}"
 
-REPO="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null || true)"
-[ -n "$REPO" ] || { echo "ci-watch: cannot locate the repo root — refusing to guess" >&2; exit 2; }
-WATCH="$REPO/ops/ci-watch.py"
-[ -r "$WATCH" ] || { echo "ci-watch: $WATCH is missing — cannot read the job inventory" >&2; exit 2; }
+REPO="ihubanov/jack"
+WORKFLOW="pr-gate"
+LIMIT="${CI_WATCH_LIMIT:-1}"
 
-# 1. The latest pipeline status (the original behaviour, kept).
-latest="$(printf 'header = "PRIVATE-TOKEN: %s"\n' "$GITLAB_TOKEN" \
-  | curl -sk -K - "$API/projects/$GITLAB_PROJECT/pipelines?per_page=5")" || {
-  echo "FETCH-FAIL — cannot list pipelines for project $GITLAB_PROJECT; state UNKNOWN" >&2; exit 4; }
-[ -n "$latest" ] || { echo "FETCH-FAIL — empty pipeline list; state UNKNOWN" >&2; exit 4; }
-printf '%s' "$latest" | python3 -c '
+command -v gh >/dev/null || { echo "ci-watch: gh is not installed" >&2; exit 2; }
+
+# 1. The newest runs, newest first — the status line the task has always produced.
+runs="$(gh run list -R "$REPO" --workflow "$WORKFLOW" -L "$LIMIT" \
+        --json databaseId,status,conclusion,headBranch,createdAt 2>&1)" || {
+  echo "FETCH-FAIL — cannot list $WORKFLOW runs on $REPO; state UNKNOWN" >&2
+  printf '%s\n' "$runs" >&2
+  exit 4
+}
+[ -n "$runs" ] || { echo "FETCH-FAIL — empty run list on $REPO; state UNKNOWN" >&2; exit 4; }
+
+printf '%s' "$runs" | python3 -c '
 import sys, json
 try:
     d = json.load(sys.stdin)
     assert isinstance(d, list) and d
 except Exception as exc:
-    print("FETCH-FAIL — non-JSON / empty pipeline list (%s); state UNKNOWN" % exc); raise SystemExit(4)
-for p in d:
-    print(p["id"], p["status"], p["ref"], p["created_at"])
-'
+    print("FETCH-FAIL — non-JSON / empty run list (%s); state UNKNOWN" % exc); raise SystemExit(4)
+for r in d:
+    print(r["databaseId"], r["status"], r.get("conclusion") or "-", r["headBranch"], r["createdAt"])
+' || exit 4
 
-# 2. The job inventory of the newest pipeline: the early red the status line hides (#477).
-head_id="$(printf '%s' "$latest" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')"
-exec python3 "$WATCH" --project "$GITLAB_PROJECT" --pipeline "$head_id" --once
+head_id="$(printf '%s' "$runs" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["databaseId"])')"
+
+# 2. That run's job inventory: the early red the status line hides (#477).
+jobs="$(gh run view "$head_id" -R "$REPO" --json status,conclusion,jobs 2>&1)" || {
+  echo "FETCH-FAIL — cannot read run $head_id on $REPO; state UNKNOWN" >&2
+  printf '%s\n' "$jobs" >&2
+  exit 4
+}
+
+printf '%s' "$jobs" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    jobs = d.get("jobs") or []
+except Exception as exc:
+    print("FETCH-FAIL — non-JSON job inventory (%s); state UNKNOWN" % exc); raise SystemExit(4)
+
+BAD = {"failure", "timed_out", "cancelled", "startup_failure"}
+# A red blocking job is the actionable fact and outranks everything printed with it (#217/#477):
+# exit 1 so a wrapper cannot read EARLY-RED as success.
+red = [j for j in jobs if (j.get("conclusion") or "") in BAD]
+for j in sorted(red, key=lambda j: j.get("startedAt") or ""):
+    print("EARLY-RED", j["name"], j.get("conclusion"))
+
+not_run = [j for j in jobs if (j.get("conclusion") or "skipped") == "skipped"]
+for j in not_run:
+    print("NOT-RUN", j["name"])
+
+run_concl = d.get("conclusion") or ""
+if run_concl in BAD:
+    print("TERMINAL preserved: run %s" % run_concl)
+elif run_concl:
+    print("TERMINAL: run %s, %d job(s), %d red, %d not run"
+          % (run_concl, len(jobs), len(red), len(not_run)))
+else:
+    print("IN-PROGRESS: %s, %d job(s)" % (d.get("status") or "-", len(jobs)))
+
+raise SystemExit(1 if red or run_concl in BAD else (5 if not_run else 0))
+'

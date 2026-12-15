@@ -99,10 +99,15 @@ fn serve(fact: &str) -> String {
                     Err(_) => break,
                 }
             }
-            // #838: the session judge rides this same base URL, so its `POST /v1/judge` arrives here
-            // too. It must be answered apart from the script — JSON, and NO `calls` increment — or
-            // it eats the scripted tool turn and the model is handed the text arm on request one.
-            if find_subslice(&buf, b"POST /v1/judge").is_some() {
+            // #838: the session judge rides this same base URL, so its request arrives here too. It
+            // must be answered apart from the script — JSON, and NO `calls` increment — or it eats
+            // the scripted tool turn and the model is handed the text arm on request one.
+            // #278 moved it from `POST /v1/judge` onto the MAIN route: with no judge URL named the
+            // request is an ordinary `POST /v1/messages` with the verdict forced through an
+            // `answer_checks` tool, so the path no longer identifies it and the tool name does.
+            if find_subslice(&buf, b"POST /v1/judge").is_some()
+                || find_subslice(&buf, b"answer_checks").is_some()
+            {
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(response.as_bytes());
                 let _ = sock.flush();

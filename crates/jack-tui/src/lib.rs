@@ -129,6 +129,17 @@ pub struct PoolWait {
 /// never disagree about the spelling.
 pub const GRAPH_SUBTASK_LABEL: &str = "graph subtask ";
 
+/// The `detail` an `AgentFinished` carries when **Esc** stopped the child, rather than the child
+/// ending on its own (#120 crit 4).
+///
+/// It rides `detail` because that field is free exactly here: `subagents.rs` fills it only on
+/// error, so a `detail` beside `ok = true` never meant anything before. That keeps the fix off
+/// the `TurnObserver` trait, which lives in `jack-core` and is shared with every other observer.
+/// A cancelled child reports `ok = true` — the stop is the operator's, and the partial findings
+/// are real — so without this marker its row lands in `Done` and the footer calls a stopped
+/// subtask finished, on the one exit path crit 4 has to demonstrate.
+pub const SUBTASK_CANCELLED_DETAIL: &str = "stopped by Esc";
+
 /// One subtask of the armed round, as the footer names it (#120 crit 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolRow {
@@ -156,6 +167,10 @@ pub enum SubtaskState {
     Exhausted,
     /// The child's loop stopped, verdict still behind the §13 capture.
     Settled,
+    /// Esc stopped the child (#120 crit 4). Distinct from [`Self::Exhausted`] because the stop is
+    /// the operator's and the findings it had gathered are real — and distinct from [`Self::Done`],
+    /// which is where a cancelled row used to land, since a cancelled child still reports `ok`.
+    Cancelled,
 }
 
 impl SubtaskState {
@@ -167,6 +182,7 @@ impl SubtaskState {
             Self::Done => "done",
             Self::Exhausted => "failed",
             Self::Settled => "settling",
+            Self::Cancelled => "cancelled",
         }
     }
 }

@@ -402,12 +402,12 @@ fn the_mcp_help_surface_does_not_advertise_noops() {
 }
 
 #[test]
-fn the_four_refused_commands_refuse_by_name() {
+fn the_remaining_refused_commands_refuse_by_name() {
     // #155 bucket D. They exist (so the surface gate counts them present) only to refuse, naming
-    // what Jack does INSTEAD — never to act.
+    // what Jack does INSTEAD — never to act. `update` has LEFT this set (#299): it now downloads
+    // and installs, covered by `the_update_command_acts_on_a_manifest` below.
     for (cmd, needle) in [
         ("install", "signed tarball"),
-        ("update", "install the new tarball"),
         ("doctor", "auto-updater"),
         ("setup-token", "local endpoint"),
     ] {
@@ -421,20 +421,36 @@ fn the_four_refused_commands_refuse_by_name() {
 }
 
 #[test]
+fn the_update_command_acts_on_a_manifest() {
+    // #299: `update` no longer refuses. `--check` reports the layout and never touches the network,
+    // so it is the one form that runs hermetically in a test; it must SUCCEED and speak in terms of
+    // versions, which is the whole difference from the refusal arm it left.
+    let (code, out, err) = run(&["update", "--check"]);
+    assert_eq!(
+        code,
+        Some(0),
+        "`update --check` must act, not refuse: {err:?}"
+    );
+    assert!(
+        out.contains("current version") || out.contains("no versioned install"),
+        "`update --check` must report the install: {out:?}"
+    );
+}
+
+#[test]
 fn the_plugin_surface_refuses_by_name() {
     // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present).
     // #159/#160 made the STORE verbs act — `install`, `uninstall`, `update`, `list` and the four
-    // `marketplace` children now read and write the config home — so what is left to refuse by name
-    // is a manifest-format `validate`, which must say so and what Jack does instead; never
-    // accept-and-ignore. #741 made `enable`/`disable` ACT — they are the persisted consent that
-    // gates whether a pin is a session root, covered by `the_plugin_enable_and_disable_verbs_act`.
+    // `marketplace` children now read and write the config home. #741 made `enable`/`disable` ACT —
+    // they are the persisted consent that gates whether a pin is a session root, covered by
+    // `the_plugin_enable_and_disable_verbs_act`. #301 made `validate` ACT too (it reads a root and
+    // reports), so it moved out of this list to `the_plugin_validate_verb_acts`.
     //
     // `--plugin-dir` still refuses on a top-level COMMAND with no consuming arm; `agents` consumes
     // it (#158) and a session turn consumes the roots' other payload kinds (#282).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
-        vec!["plugin", "validate", "path"],
         vec!["--plugin-dir", "/tmp/nowhere", "plugin", "list"],
     ] {
         let (code, stdout, err) = run(&args);
@@ -451,6 +467,31 @@ fn the_plugin_surface_refuses_by_name() {
             args.join(" ")
         );
     }
+}
+
+/// #301: `validate` is an ACT now, not a non-coverage refusal.
+///
+/// It reads a plugin root and reports — so a root it cannot read is a *finding* (exit 1, `manifest:`
+/// on stderr), and a bare `validate` is a missing-argument error naming the grammar, never "not
+/// supported". The full green path over the golden example is `plugins_301.rs`; what is pinned here
+/// is only the surface, so the S10 table above cannot silently readmit the old refusal.
+#[test]
+fn the_plugin_validate_verb_acts() {
+    let (code, stdout, err) = run_isolated(&["plugin", "validate", "/tmp/nowhere-301"]);
+    assert_ne!(code, Some(0), "a root that is not there must fail");
+    assert_eq!(stdout, "", "a failed validate prints nothing to stdout");
+    assert!(
+        err.contains("manifest:"),
+        "the failure is a finding naming the check, not a non-coverage refusal: {err:?}"
+    );
+    assert!(!err.contains("not supported"), "validate acts now: {err:?}");
+
+    let (code, _stdout, err) = run_isolated(&["plugin", "validate"]);
+    assert_ne!(code, Some(0), "a bare `validate` names no root");
+    assert!(
+        err.contains("plugin validate <dir>"),
+        "the error must show the grammar that fixes it: {err:?}"
+    );
 }
 
 /// #741: `enable` and `disable` are ACTS now, not non-coverage refusals.
