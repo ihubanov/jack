@@ -15,8 +15,11 @@
 //! well-formed sentence.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod common;
 
 /// A scratch directory removed on drop, so a failing assertion does not leak a tree.
 struct Scratch {
@@ -95,8 +98,16 @@ fn serve(bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
                     }
                 }
                 let text = String::from_utf8_lossy(&buf).to_string();
-                if text.contains("/v1/judge") {
-                    respond(&mut sock, "{}");
+                // The judge rides `JACK_BASE_URL`, so it lands on this stub too and must not take
+                // a lead index: that shifts every later answer, and with the call turn moved off
+                // index 0 the Agent call is never answered and the child is never spawned at all.
+                // #278 moved the judge off `POST /v1/judge` onto the main route, so the body's
+                // forced `answer_checks` tool — not the path — is what routes it. Answered with
+                // the verdict JSON it reads out of `tool_use.input`; anything else and it waits
+                // out its timeout and reports the reply unusable.
+                if let Some(reply) = common::judge_reply_for(&text) {
+                    let _ = sock.write_all(reply.as_bytes());
+                    let _ = sock.flush();
                     return;
                 }
                 bodies.lock().expect("bodies").push(text);
