@@ -878,7 +878,10 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // which configured nothing — it PASSes where the host has the runtime, and WARNs where it does
     // not, because `JACK_RERANK=skip` above has already declined the tier. `settings-profile` (#88)
     // joins them: this install has no profile installed, which is the SKIP the row is built to give.
-    assert_eq!(report["skipped"], json!(19));
+    // `stop-evidence-armed` (#318) skips for its own reason — with `JACK_REASONING_STOPS` unset
+    // nothing writes the store, so there is no file to find and a PASS would claim a wiring this
+    // install never armed. That is one more skip, 20.
+    assert_eq!(report["skipped"], json!(20));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
