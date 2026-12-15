@@ -138,6 +138,15 @@ pub fn report(root: &Path) -> CompatibilityReport {
                 .join(", ")
         ));
     }
+    // #329 c: a payload that declared dependencies but shipped none is flagged HERE, at install
+    // time, so the operator learns before they enable it rather than from a hook failing on every
+    // tool call afterwards. `enable` refuses the same condition; this is the earlier of the two
+    // moments it can be said, and the report is where an install already speaks.
+    if let Some(missing) = super::plugin_install::unmet_dependencies(root) {
+        warnings.push(format!(
+            "{missing} — it stays DISABLED on `jack plugin enable` until they are installed"
+        ));
+    }
     if !mcp_servers(root).is_empty() {
         warnings.push(
             "MCP servers are data until the plugin is enabled: enabling runs their commands"

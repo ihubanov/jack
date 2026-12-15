@@ -96,6 +96,22 @@ fn lockfile(home: &Path) -> serde_json::Value {
     serde_json::from_str(&body).expect("lockfile is JSON")
 }
 
+/// The PROJECT-scoped lockfile, at `<cwd>/.jack/plugins/installed.json` (#329).
+///
+/// `jack` runs with cwd = the scratch root, and a takeover's default scope is now `project`, so this
+/// is where a default takeover writes. Reading `lockfile(home)` instead is exactly the miss that made
+/// these cases fail: the user store stays untouched, which is the behavior under test.
+fn project_lockfile(home: &Path) -> serde_json::Value {
+    let path = home
+        .parent()
+        .expect("home has a scratch parent")
+        .join(".jack")
+        .join("plugins")
+        .join("installed.json");
+    let body = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&body).expect("lockfile is JSON")
+}
+
 #[test]
 fn install_from_a_directory_pins_the_plugin_and_reports_what_it_carries() {
     let scratch = Scratch::new("install");
@@ -329,10 +345,19 @@ fn takeover_plugins_dry_run_lists_the_source_records_entries() {
     assert!(stdout.contains("DRY RUN"), "{stdout}");
     assert!(stderr.contains("nothing was written"), "{stderr}");
 
-    // A dry run writes NOTHING — the lockfile is untouched.
+    // A dry run writes NOTHING — neither lockfile, at either scope (#329).
     assert!(
         !home.join("plugins").join("installed.json").exists(),
-        "a dry run must not write the lockfile"
+        "a dry run must not write the user lockfile"
+    );
+    assert!(
+        !scratch
+            .path
+            .join(".jack")
+            .join("plugins")
+            .join("installed.json")
+            .exists(),
+        "a dry run must not write the project lockfile either"
     );
 }
 
@@ -359,7 +384,7 @@ fn takeover_plugins_installs_the_real_payload_and_skips_the_shipped_one() {
     );
     assert!(out.status.success(), "{}", stderr_of(&out));
 
-    let doc = lockfile(&home);
+    let doc = project_lockfile(&home);
     let plugins = doc["plugins"].as_object().expect("plugins object");
     // `widget` came over and is pinned under the local source id; `squire` did NOT.
     assert!(
@@ -370,8 +395,11 @@ fn takeover_plugins_installs_the_real_payload_and_skips_the_shipped_one() {
         !plugins.contains_key("squire@local"),
         "a plugin Jack ships must not be installed: {doc}"
     );
-    // Inert on arrival, exactly like a hand-run install (§7).
-    assert_eq!(doc["plugins"]["widget@local"]["enabled"], false);
+    // ENABLED on arrival (#329). A bare install is inert, which is what made a takeover land a
+    // payload that loaded nothing; a takeover now enables what it adopted, so the pin is live here
+    // rather than waiting for `plugin enable`. The hand-run install stays inert — that is asserted
+    // in the install cases above, and is the reason this one is worth stating.
+    assert_eq!(doc["plugins"]["widget@local"]["enabled"], true);
 
     // The source tree was only ever READ (§4): the record and the payload are still there.
     assert!(source_root
@@ -411,6 +439,15 @@ fn takeover_plugins_refuses_an_unknown_name() {
     assert!(stderr.contains("widget@some-source"), "{stderr}");
     assert!(
         !home.join("plugins").join("installed.json").exists(),
-        "a refused run must write nothing"
+        "a refused run must write nothing to the user store"
+    );
+    assert!(
+        !scratch
+            .path
+            .join(".jack")
+            .join("plugins")
+            .join("installed.json")
+            .exists(),
+        "a refused run must write nothing to the project store either"
     );
 }
