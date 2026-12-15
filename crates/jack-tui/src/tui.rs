@@ -7540,7 +7540,7 @@ impl<B: Backend> TuiUi<B> {
             // variable, and the mode-switching `!` itself is hidden. Measure the lead first so
             // the wrap, caret park and click hit test all agree with what is painted.
             let shell_prompt = if shell_mode(&composer) {
-                self.shell_prompt(&theme)
+                Some(self.shell_prompt(&theme))
             } else {
                 None
             };
