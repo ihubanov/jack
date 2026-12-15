@@ -171,6 +171,18 @@ pub struct Hook {
     /// derived from the command, and a round-trip through JSON passes the unexpanded text anyway.
     #[serde(skip)]
     pub probe_paths: Vec<std::path::PathBuf>,
+    /// The **plugin whose `hooks/hooks.json` declared this entry**, for the failure line.
+    ///
+    /// A failing hook used to log as a bare `hook PostToolUse failed: …` — the event and an exit
+    /// code, with no way to tell WHICH plugin it belonged to. Measured on a live fleet: one broken
+    /// plugin's hook fired on every tool call for 22 h (11,730 firings, all failing) and the log
+    /// never named it, so the cost was visible while the cause was not.
+    ///
+    /// Filled in by [`jack_core::hooks::merge_plugin_hooks`], the one place a plugin root is known.
+    /// `None` for a user/project/local layer hook, which has no plugin and needs none — the config
+    /// layer itself is the provenance there (and the path is a `settings.json` the operator wrote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 /// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
@@ -947,6 +959,45 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
     }
 }
 
+/// How a hook is named in a failure reason: the **plugin it came from** when it has one.
+///
+/// The event and the reason were never enough to locate a broken hook — a fleet-wide failure read
+/// `hook PostToolUse failed: hook exited with 1` on every tool call and named nothing. The plugin
+/// is the provenance a reader can act on (find the file, fix its `node_modules`, disable it), so
+/// it leads the reason. A layer hook has no plugin and keeps its bare text: its provenance is the
+/// `settings.json` the operator wrote, which the config layer already identifies.
+fn label(hook: &Hook) -> String {
+    match &hook.plugin {
+        Some(plugin) => format!("plugin '{plugin}': "),
+        None => String::new(),
+    }
+}
+
+/// A hook command shortened for a one-line log entry.
+///
+/// A plugin hook's command is the whole expanded shell line — a root export prefix plus the real
+/// script — which pushed the identifying tail far enough right to be useless in a log. The first
+/// token that is not the `export <var>=…;` prefix is what a reader actually needs: for the measured
+/// failure it was `node .../worker-service.cjs hook ... observation`, which named the culprit.
+/// Bounded at [`SHORT_COMMAND_CHARS`] so a pathological command cannot dominate the line.
+fn short(command: &str) -> String {
+    let tail = command
+        .split(';')
+        .map(str::trim)
+        .find(|word| !word.starts_with("export "))
+        .filter(|word| !word.is_empty())
+        .unwrap_or(command)
+        .trim();
+    match tail.char_indices().nth(SHORT_COMMAND_CHARS) {
+        // `…` is one char, so the result stays inside the bound whatever the input encodes.
+        Some((at, _)) => format!("{}…", &tail[..at]),
+        None => tail.to_string(),
+    }
+}
+
+/// Longest command excerpt [`short`] keeps.
+const SHORT_COMMAND_CHARS: usize = 120;
+
 /// Run a single hook entry with its configured timeout.
 fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
     run_one_with_timeout(
@@ -1009,7 +1060,10 @@ fn run_one_with_timeout(
         Ok(child) => child,
         Err(err) => {
             return HookOutcome::Unrunnable {
-                reason: format!("hook command `{command}` could not be spawned: {err}"),
+                reason: format!(
+                    "{}hook command `{command}` could not be spawned: {err}",
+                    label(hook)
+                ),
             }
         }
     };
@@ -1055,13 +1109,16 @@ fn run_one_with_timeout(
                     };
                     HookOutcome::Unrunnable {
                         reason: format!(
-                            "hook command `{command}` could not run: exit {code}{missing}{detail}"
+                            "{}hook command `{command}` could not run: exit {code}{missing}{detail}",
+                            label(hook)
                         ),
                     }
                 } else {
                     HookOutcome::Failed {
                         reason: format!(
-                            "hook exited with {} (fail-open: continuing)",
+                            "{}hook `{}` exited with {} (fail-open: continuing)",
+                            label(hook),
+                            short(command),
                             status.code().map_or("signal".into(), |c| c.to_string())
                         ),
                     }
@@ -1073,7 +1130,9 @@ fn run_one_with_timeout(
                     let _ = child.wait();
                     return HookOutcome::Failed {
                         reason: format!(
-                            "hook timed out after {}s (fail-open: continuing)",
+                            "{}hook `{}` timed out after {}s (fail-open: continuing)",
+                            label(hook),
+                            short(command),
                             timeout.as_secs()
                         ),
                     };
@@ -1082,7 +1141,11 @@ fn run_one_with_timeout(
             }
             Err(err) => {
                 return HookOutcome::Failed {
-                    reason: format!("waiting on hook failed: {err} (fail-open: continuing)"),
+                    reason: format!(
+                        "{}waiting on hook `{}` failed: {err} (fail-open: continuing)",
+                        label(hook),
+                        short(command)
+                    ),
                 }
             }
         }
@@ -1220,6 +1283,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         let payload =
@@ -1248,6 +1312,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
@@ -1268,6 +1333,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
@@ -1288,6 +1354,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         let outcomes = run_command_hooks(&quiet, &json!({}), &dir);
@@ -1350,6 +1417,7 @@ mod tests {
             prompt: None,
             timeout: Some(5),
             probe_paths: Vec::new(),
+            plugin: None,
         };
         let with_matcher = |m: Option<&str>| {
             vec![HookMatcher {
@@ -1408,6 +1476,7 @@ mod tests {
                     prompt: None,
                     timeout: None,
                     probe_paths: Vec::new(),
+                    plugin: None,
                 },
                 Hook {
                     kind: "command".into(),
@@ -1417,6 +1486,7 @@ mod tests {
                     prompt: None,
                     timeout: None,
                     probe_paths: Vec::new(),
+                    plugin: None,
                 },
             ],
         }];
@@ -1568,6 +1638,7 @@ mod tests {
             prompt: None,
             timeout: Some(600),
             probe_paths: Vec::new(),
+            plugin: None,
         };
         let started = Instant::now();
         let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_millis(100));
@@ -1606,6 +1677,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         let outcomes = run_command_hooks(
@@ -1646,6 +1718,7 @@ mod tests {
             prompt: None,
             timeout: Some(5),
             probe_paths: vec![missing.clone()],
+            plugin: None,
         };
         let outcome = run_command_hooks(
             &[HookMatcher {
@@ -1674,6 +1747,7 @@ mod tests {
             prompt: None,
             timeout: Some(5),
             probe_paths: Vec::new(),
+            plugin: None,
         };
         let outcome = run_command_hooks(
             &[HookMatcher {
@@ -1707,6 +1781,7 @@ mod tests {
             prompt: None,
             timeout: Some(5),
             probe_paths: probe,
+            plugin: None,
         };
         let mut cfg = HooksConfig::default();
         cfg.0.insert(
@@ -1724,6 +1799,7 @@ mod tests {
                         Hook {
                             kind: "http".into(),
                             probe_paths: vec![missing.clone()],
+                            plugin: None,
                             ..hook(&missing, Vec::new())
                         },
                         // Neither does a command with no plugin root in it.
@@ -1759,6 +1835,7 @@ mod tests {
                 prompt: None,
                 timeout: Some(5),
                 probe_paths: Vec::new(),
+                plugin: None,
             }],
         }];
         // a Bash call does not match matcher "Read" → the hook did not fire (no outcomes).
