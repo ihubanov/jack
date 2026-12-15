@@ -8,4 +8,4 @@ fix strings were dead code, and `clippy -D warnings` reds on it.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
-| 2026-12-15 | The pinned skip count in `an_unconfigured_install_reports_skip_not_pass` moves 19 → 20, with the reason recorded beside it: on an install with `JACK_REASONING_STOPS` unset the row SKIPs, and a PASS would claim a wiring that install never armed. The registry count elsewhere moves 24 → 25 to match the added slot. | Running `--test vitals` with `--features live-transport` on the Jetson left exactly this one failure — `panicked at crates/jack-cli/tests/vitals.rs:881` on `assert_eq!(report["skipped"], json!(19))` — after 29 passed, so the count is the only pinned number the row moved. | — | — |
+| 2026-12-15 | The row's own body takes `path` by value rather than `&path` into `read_to_string`, which is the same file it just built. | `cargo clippy -p jack-cli --features live-transport,tui --all-targets -- -D warnings` on the Jetson: `error: the borrowed expression implements the required traits` at `crates/jack-cli/src/vitals.rs:3749`, `needless_borrows_for_generic_args`. | — | — |

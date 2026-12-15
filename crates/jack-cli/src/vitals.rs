@@ -3746,7 +3746,7 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
             "JACK_REASONING_STOPS is off, so no evidence is written",
         );
     }
-    let records = match std::fs::read_to_string(&path) {
+    let records = match std::fs::read_to_string(path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
         Err(_) => {
             return Check::warn(
