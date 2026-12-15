@@ -40,7 +40,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-234 switches.
+235 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_REASONING_SITUATION_MATCH` | #640 | on | The fifth switch (#640 §5): the situation-match rule, which refuses a directive whose lesson names a different situation than this decision's. | none | proven (propose default-on) |
 | `JACK_REASONING_STEER` | #640 | unset | The sixth switch: how the recovery steer is worded when a consult produces a pick ([recovery_steer]). | none | run-ending or operator-only (never default) |
 | `JACK_REASONING_STOPS` | #318 | off | The main switch (#318). | none | experimental |
+| `JACK_REASONING_STOPS_FORCE` | #318 | off | The sub-flag for the forced stop arm (item 5, operator-approved): when a signature is proven dead and the model picks a real action on it, the run en… | none | experimental |
 | `JACK_REASONING_STOPS_SWAP` | #318 | off | The sub-flag for the swap arm (item 4), which the peer's Qwen4 arm-F result is still pending on. | none | experimental |
 | `JACK_REASONING_TRAINING` | #788 | off | The switch that says this run is a genuine training run (#788), so exploration may steer it. | none | experimental |
 | `JACK_RELEASE_REPO` | #299 | ? | Whether this is a release build: only the release workflow sets JACK_RELEASE_REPO. | none |  |
@@ -333,7 +334,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_WAIT_CONVERT` | none |
 | `JACK_WEBSEARCH_HUNCH_PICK` | none |
 
-### Experimental with no evidence yet (45) — each needs ONE measurement
+### Experimental with no evidence yet (46) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -370,6 +371,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | `JACK_REASONING_EVAL` | writes emitted during a scored run with the switch on |
 | `JACK_REASONING_EXPLORE` | score variance across seeds, exploration on vs off |
 | `JACK_REASONING_STOPS` | recovery rate on Qwen4, refusal armed vs not |
+| `JACK_REASONING_STOPS_FORCE` | recovery rate on Qwen4, forced stop armed vs not |
 | `JACK_REASONING_STOPS_SWAP` | recovery rate on Qwen4, swap armed vs not |
 | `JACK_REASONING_TRAINING` | score delta on a held-out corpus, steering on vs off |
 | `JACK_SAGE_GATE_ACTIVE` | extra recall round-trips per turn when no gate runs |
