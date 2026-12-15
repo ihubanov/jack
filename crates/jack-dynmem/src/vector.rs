@@ -897,8 +897,15 @@ fn run_migration(dir: PathBuf) {
             crate::migration::write(&dir, &done).ok();
         }
         Err(reason) => {
-            crate::migration::write(&dir, &State::ended("failed", Some(reason), imported, total))
-                .ok();
+            // `count` is recorded even though this marker is unverified: `ended` leaves it at 0, so
+            // a failed gate used to read `count=0` beside `imported=1534` and the two figures could
+            // not be told apart from "the import landed nothing". `count` is what the index really
+            // holds, `imported` what this run inserted; equal figures with a mismatch mean the two
+            // stores contain the same number of rows and the defect is elsewhere (a stale probe
+            // copy, an id swapped for another), not a short import.
+            let mut ended = State::ended("failed", Some(reason), imported, total);
+            ended.count = db.len().unwrap_or(0);
+            crate::migration::write(&dir, &ended).ok();
         }
     }
 }
@@ -906,8 +913,17 @@ fn run_migration(dir: PathBuf) {
 /// How many query samples the parity probe replays, and the `k` it compares at.
 const PARITY_SAMPLES: usize = 3;
 const PARITY_K: usize = 5;
+/// How many hits each side ranks before `PARITY_K` is compared — see the window note in
+/// [`verify_parity_once`].
+const PARITY_WINDOW: usize = PARITY_K * 4;
 /// How many times a `parity mismatch` is re-probed before it is believed (see [`verify_parity`]).
 const PARITY_ATTEMPTS: usize = 3;
+
+/// Read-side failures are immediate; only the two races are worth another shot. Module-level so the
+/// classification itself has a unit test — the historical bug was a classification one.
+fn parity_retryable(reason: &str) -> bool {
+    reason.starts_with("parity mismatch") || reason.starts_with("parity misrank")
+}
 
 /// Prove the index mirrors the flat store before reads may be switched to it.
 ///
@@ -918,10 +934,17 @@ const PARITY_ATTEMPTS: usize = 3;
 ///   query at the same `k` returns the same hit ids in the same order from both. This slice keeps
 ///   ranking identical by design, so any difference is a real defect in the import and worth refusing.
 ///
-/// A `parity mismatch` is retried a few times before it is believed. The block being verified is
+/// A parity mismatch is retried a few times before it is believed. The block being verified is
 /// still live: another session's dual-write lands a row in the index and the JSONL at two instants,
 /// so a single-shot compare can catch the two stores either side of one write and read a genuine
 /// agreement as a defect. A persistent mismatch is still refused — the retry only absorbs the race.
+///
+/// **Every parity failure retries, not just the id-set one.** Both halves race against the
+/// dual-write, and a row landing mid-probe shifts the recall ranking as readily as the id set: it
+/// can enter this probe's frozen copy, or the index, and push a sampled hit out of the top `k` on
+/// one side only. Historically the classification was `reason.starts_with("parity mismatch")` while
+/// the recall half prefixed its error `recall parity mismatch`, so the recall race was never retried
+/// and a live store could fail the gate on the first shot alone.
 ///
 /// Returns the index's row count on success.
 fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Result<usize, String> {
@@ -930,7 +953,7 @@ fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Resu
         match verify_parity_once(dir, db, jsonl) {
             Ok(count) => return Ok(count),
             Err(err) => {
-                if !err.starts_with("parity mismatch") {
+                if !parity_retryable(&err) {
                     return Err(err);
                 }
                 last = err;
@@ -1028,20 +1051,44 @@ fn verify_parity_once(
         .collect();
     let mut outcome = Ok(index_ids.len());
     for query in queries {
-        let got: Vec<String> = search(&indexed, None, &query, PARITY_K)
+        // Rank a window wide enough that a chunk which entered the block mid-probe — and so is
+        // eligible for the top `k` on one side but not yet the other — does not on its own read as
+        // a ranking defect. Ranking is then judged on the WINDOW, the short-list the two stores
+        // agree on, and the two failures are named apart:
+        //
+        // * a sampled hit the index cannot produce at all is `missing` — the import lost a row,
+        //   which is a different bug from a ranking one and must not be reported as it;
+        // * a hit both stores hold but place differently is `misrank` — and only when it crossed
+        //   the top-`k` line, since a swap at position 7 is not a parity break for `k = 5`.
+        // Both sides through the REAL recall path (#314): the probe used to call a gate-only
+        // variant of the index side, so a fix that lived only in the probe could make parity pass
+        // while live SQLite recall still ranked differently — the gate would then hide the very
+        // difference it exists to catch. Same entry point on both stores, same `None` query.
+        let ranked: Vec<String> = search(&indexed, None, &query, PARITY_WINDOW)
             .iter()
             .map(|h| h.id().to_string())
             .collect();
-        let want: Vec<String> = search(&flat, None, &query, PARITY_K)
+        let got: Vec<String> = ranked.iter().take(PARITY_K).cloned().collect();
+        let want: Vec<String> = search(&flat, None, &query, PARITY_WINDOW)
             .iter()
+            .take(PARITY_K)
             .map(|h| h.id().to_string())
             .collect();
-        if got != want {
+        // Store order is the expectation: every store hit must be ranked by the index.
+        let Some(missing) = want.iter().find(|id| !ranked.contains(id)) else {
+            if got == want {
+                continue;
+            }
             outcome = Err(format!(
-                "recall parity mismatch for {query:?}: index {got:?}, store {want:?}"
+                "parity misrank for {query:?}: index {got:?}, store {want:?}"
             ));
             break;
-        }
+        };
+        outcome = Err(format!(
+            "parity mismatch: recall missing {missing:?} from the index for {query:?}: \
+             index {got:?}, store {want:?}"
+        ));
+        break;
     }
     let _ = std::fs::remove_file(&copy);
     outcome
@@ -1102,6 +1149,194 @@ fn maybe_remove_flat_store(dir: &Path) {
         return;
     }
     report_removal(crate::migration::remove_flat_store(dir));
+}
+
+/// One parity probe: the same text ranked at [`PARITY_K`] from both stores (#314).
+pub struct StatusProbe {
+    /// The query text, taken from the store itself so it is a real one.
+    pub query: String,
+    /// What the index ranked.
+    pub index: Vec<String>,
+    /// What the flat store ranked.
+    pub store: Vec<String>,
+}
+
+impl StatusProbe {
+    /// Whether the two agree exactly — same ids, same order.
+    #[must_use]
+    pub fn agrees(&self) -> bool {
+        self.index == self.store
+    }
+}
+
+/// The operator-facing answer to "may this store be switched to SQLite" (#314).
+///
+/// Nothing in [`index_status`] opens the index for write or creates anything: a check that changes
+/// what it measures cannot be run to find out what state a store is in. Every field is `Option` or
+/// empty until it is measured, so "the index is missing" stays distinguishable from "the index is
+/// empty".
+#[derive(Default)]
+pub struct IndexStatus {
+    /// Whether an index file exists at all.
+    pub index_exists: bool,
+    /// Rows in the index, when it could be read.
+    pub index_rows: Option<usize>,
+    /// Ids in the **effective** store (last write per id wins), when it could be read.
+    pub store_rows: Option<usize>,
+    /// Sampled store ids the index does not hold — the import lost them.
+    pub missing_from_index: Vec<String>,
+    /// Index ids the store does not hold — the index invented them.
+    pub extra_in_index: Vec<String>,
+    /// Vectors the dense side has stored.
+    pub vectors_stored: Option<usize>,
+    /// Store rows that carry a vector, so a lag can be sized.
+    pub vectors_expected: Option<usize>,
+    /// The probes, empty when the store could not be read.
+    pub probes: Vec<StatusProbe>,
+    /// Why the index or store could not be read, when that happened.
+    pub error: Option<String>,
+}
+
+impl IndexStatus {
+    /// Every measured signal passes: the id sets agree, every probe agrees, and the dense side has a
+    /// vector for every row that carries one.
+    ///
+    /// Deliberately strict about the probes — there is no "mostly" here. One disagreeing probe is a
+    /// store to investigate before switching, which is the whole point of the command.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.error.is_none()
+            && self.index_exists
+            && self.missing_from_index.is_empty()
+            && self.extra_in_index.is_empty()
+            && !self.probes.is_empty()
+            && self.probes.iter().all(StatusProbe::agrees)
+            && self.vectors_stored == self.vectors_expected
+    }
+}
+
+/// Measure a store for the rollout decision (#314): the marker, the id sets either way, the vector
+/// lag, and [`PARITY_K`]-deep recall parity over recent real queries.
+///
+/// Read-only throughout — the index is opened with [`crate::sqlite::open_read_only`], and the store
+/// is read through a copy-free load. Never calls `prepare`, so no schema is applied and no directory
+/// is created. Recency comes from the index's own `created_at`, newest first, so the probes are the
+/// rows a session would actually query.
+#[must_use]
+pub fn index_status(dir: impl AsRef<Path>) -> IndexStatus {
+    const STATUS_PROBES: usize = 5;
+    let dir = dir.as_ref().to_path_buf();
+    let mut out = IndexStatus::default();
+    // The flat store is `chunks.jsonl` until the migration is verified, and `chunks.jsonl.bak` after
+    // — the verified path RENAMES it (the `.bak` is removed only on a later start). Comparing against
+    // the live name alone would therefore report "no store" for exactly the healthy post-rollout case
+    // this command exists to confirm.
+    let live = crate::migration::jsonl_path(&dir);
+    let jsonl = if live.is_file() {
+        live
+    } else {
+        dir.join(crate::migration::JSONL_BAK)
+    };
+    let Ok(mut store_ids) = crate::migration::jsonl_ids(&jsonl) else {
+        out.error = Some(format!(
+            "the flat store could not be read at {} — a fresh store has no ids to compare",
+            jsonl.display()
+        ));
+        return out;
+    };
+    store_ids.sort_unstable();
+    out.store_rows = Some(store_ids.len());
+    let Some(db) = crate::sqlite::open_read_only(&dir) else {
+        out.error = Some(format!(
+            "no index at {} — nothing has migrated yet",
+            crate::sqlite::index_path(&dir).display()
+        ));
+        return out;
+    };
+    out.index_exists = true;
+    let rows = match db.rows() {
+        Ok(rows) => rows,
+        Err(err) => {
+            out.error = Some(format!("the index could not be read: {err}"));
+            return out;
+        }
+    };
+    let mut index_ids: Vec<String> = rows.iter().map(|(_, r)| r.id.clone()).collect();
+    index_ids.sort_unstable();
+    out.index_rows = Some(index_ids.len());
+    out.vectors_stored = db.dense_len().ok();
+    out.vectors_expected = Some(
+        rows.iter()
+            .filter(|(_, r)| r.vec_dim.is_some_and(|d| d > 0))
+            .count(),
+    );
+    out.missing_from_index = store_ids
+        .iter()
+        .filter(|id| index_ids.binary_search(id).is_err())
+        .cloned()
+        .collect();
+    out.extra_in_index = index_ids
+        .iter()
+        .filter(|id| store_ids.binary_search(id).is_err())
+        .cloned()
+        .collect();
+    // The probes: newest store texts. Both sides rank the same query at the same `k`, off a full
+    // load of each, so a difference is a difference and not a nomination strategy.
+    let mut flat = VectorStore {
+        dir: dir.clone(),
+        file: jsonl.clone(),
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+        db: None,
+        by_rowid: HashMap::new(),
+        reads_from_index: false,
+    };
+    flat.load_from_jsonl();
+    let mut indexed = VectorStore {
+        dir: dir.clone(),
+        file: jsonl,
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+        db: Some(db.clone()),
+        by_rowid: HashMap::new(),
+        reads_from_index: true,
+    };
+    if let Err(err) = indexed.load_from(&db) {
+        out.error = Some(format!("the index could not be loaded: {err}"));
+        return out;
+    }
+    let mut recent = rows;
+    recent.sort_by_key(|(_, r)| std::cmp::Reverse(r.created_at));
+    // Text by id off the flat side, so the probe ranks a real string rather than a re-read.
+    let mut text_by_id: HashMap<&str, String> = HashMap::new();
+    for chunk in &flat.chunks {
+        if let Some(text) = flat.text(chunk) {
+            if !text.trim().is_empty() {
+                text_by_id.insert(chunk.id.as_str(), text.into_owned());
+            }
+        }
+    }
+    for (_, row) in recent {
+        if out.probes.len() >= STATUS_PROBES {
+            break;
+        }
+        let Some(text) = text_by_id.get(row.id.as_str()) else {
+            continue;
+        };
+        let query: String = text.chars().take(120).collect();
+        out.probes.push(StatusProbe {
+            index: search(&indexed, None, &query, PARITY_K)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect(),
+            store: search(&flat, None, &query, PARITY_K)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect(),
+            query,
+        });
+    }
+    out
 }
 
 /// The one notice per removal outcome.
@@ -1791,15 +2026,21 @@ pub fn search_scoped<'a>(
     // #252: the index nominates candidates only once reads have actually been SWITCHED to it. While
     // the migration runs the resident index is the JSONL one and the scan below is the answer, so a
     // `by_rowid` map filled from a half-built index must not start deciding rankings early.
+    // #314: ONE scorer on both backends. Built here, outside either arm, so the index arm and the
+    // scan arm cannot drift apart. FTS answers in its own `bm25` — a built-in `k1 = 1.2` and an IDF
+    // clamped at `1e-6` — so a short keyword-heavy chunk outranked a dense one here and not on the
+    // store, and switching backends changed which memories came back. FTS still NOMINATES (its
+    // blocking is what makes a hit it never named read as `missing`), but the ORDER is now this
+    // scorer's, so the two backends return the same top-k.
+    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
     let ranked: Vec<usize> = match store
         .db
         .as_ref()
         .filter(|_| store.reads_from_index)
-        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible))
+        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible, &bm25))
     {
         Some(ranked) => ranked,
         None => {
-            let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
             let sparse: Vec<f64> = candidates
                 .iter()
                 .map(|&i| match read(&mut handle, &chunks[i]) {
@@ -1854,11 +2095,12 @@ pub fn search_scoped<'a>(
 
 /// #861: the ranked chunk indices for one query, taken from the index rather than by scanning.
 ///
-/// The two signals are the index's own — FTS5's `bm25` ordering for the sparse half, a `vec0` KNN
-/// for the dense one. Both answer in rowids and are resolved through [`VectorStore::by_rowid`],
-/// then narrowed by exactly the rules the scan already applied (`eligible`, the caller's scope, and
-/// the #227 namespace rule), so the fusion sees the pool the scan would have seen without touching
-/// a row neither signal nominated.
+/// The two signals are the index's own **sources** — FTS5 nominates the sparse candidates and a
+/// `vec0` KNN the dense ones — but the sparse ORDER is the caller's scorer (`bm25`, #314), not
+/// FTS5's, exactly as the scan arm ranks. Both answer in rowids and are resolved through
+/// [`VectorStore::by_rowid`], then narrowed by exactly the rules the scan already applied
+/// (`eligible`, the caller's scope, and the #227 namespace rule), so the fusion sees the pool the
+/// scan would have seen without touching a row neither signal nominated.
 ///
 /// `None` when the index nominated nothing at all: the caller then falls back to the scan, which is
 /// how a query whose terms match no FTS token — or a store with no `vec0` table at this width — still
@@ -1871,6 +2113,7 @@ fn index_rank(
     query_text: &str,
     k: usize,
     eligible: &impl Fn(&Chunk) -> bool,
+    bm25: &Bm25Query,
 ) -> Option<Vec<usize>> {
     let chunks = &store.chunks;
     let pool = k.saturating_mul(INDEX_POOL_FACTOR).max(INDEX_POOL_MIN);
@@ -1879,12 +2122,45 @@ fn index_rank(
             .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
             .collect()
     };
-    // The sparse half, kept in the index's own rank order. `in_namespace` is applied here rather
+    // The sparse half: FTS **nominates**, `bm25` **orders** that window (#314). FTS's own `bm25`
+    // is a different scorer — a built-in `k1` and an IDF clamped at `1e-6` — so its order put a
+    // short keyword-heavy chunk above a dense one here while the store put it below, and switching
+    // backends changed which memories came back. Nomination stays with FTS because its blocking is
+    // what makes a hit it never named read as `missing`. `in_namespace` is applied here rather
     // than in SQL because it admits the NULL-namespace wildcard, which the dense KNN excludes.
-    let sparse: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
+    let nominated: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
         .into_iter()
         .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
         .collect();
+    // One handle for the whole scoring pass, as the scan path takes (#574).
+    let mut handle = std::fs::File::open(&store.file).ok();
+    let sparse: Vec<usize> = if nominated.is_empty() {
+        Vec::new()
+    } else {
+        let scored: Vec<(usize, f64)> = nominated
+            .into_iter()
+            .map(|i| {
+                let text = match &chunks[i].text {
+                    ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
+                    ChunkText::OnDisk { off, len } => {
+                        handle.as_mut().and_then(|h| read_at(h, *off, *len))
+                    }
+                    // #861: the sqlite locator, one indexed lookup each.
+                    ChunkText::Rowid(rowid) => db.text(*rowid).ok().flatten(),
+                };
+                // Unreadable text scores 0.0 rather than dropping: it stays rankable, as the scan
+                // does, so the pool a fusion sees is the same set either way.
+                let score = text
+                    .map(|text| bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)))
+                    .unwrap_or(0.0);
+                (i, score)
+            })
+            .collect();
+        order_desc(&scored.iter().map(|(_, score)| *score).collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|j| scored.get(j).map(|(i, _)| *i))
+            .collect()
+    };
     // The dense half, restricted in SQL to the query's own space and re-checked here, because only
     // a same-space, same-width, non-empty vector may be compared (#227).
     let dense: Vec<(usize, f64)> = match query {
@@ -3321,6 +3597,267 @@ mod tests {
             2,
             "the rewritten store is the id set the index holds"
         );
+    }
+
+    /// `dynmem migrate --status`'s measurement (#314): a healthy store reads healthy, and each way
+    /// the store can be wrong is named rather than folded into one "not ready".
+    ///
+    /// The read-only half is the point — this must be runnable against a live store, so it opens the
+    /// index without `prepare` and creates nothing. A store with no index gets the error, not a
+    /// freshly created one.
+    #[test]
+    fn the_status_check_names_each_way_a_store_is_unready() {
+        let d = seeded("status", &["a", "b", "c"]);
+        let jsonl = crate::migration::jsonl_path(&d);
+
+        // No index yet: a fact, and nothing is created by looking.
+        let none = index_status(&d);
+        assert!(!none.index_exists);
+        assert!(!none.is_healthy());
+        assert!(none.error.unwrap().contains("no index"));
+        assert!(
+            !crate::sqlite::index_path(&d).exists(),
+            "the status check must not create an index"
+        );
+
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        let ok = index_status(&d);
+        assert!(ok.error.is_none(), "{:?}", ok.error);
+        assert_eq!((ok.index_rows, ok.store_rows), (Some(3), Some(3)));
+        assert!(ok.missing_from_index.is_empty() && ok.extra_in_index.is_empty());
+        assert_eq!(
+            ok.vectors_stored, ok.vectors_expected,
+            "the dense lag reads 0"
+        );
+        assert_eq!(
+            ok.probes.len(),
+            3,
+            "every row is sampled on a store this small"
+        );
+        assert!(
+            ok.probes.iter().all(StatusProbe::agrees),
+            "identical stores agree"
+        );
+        assert!(ok.is_healthy());
+
+        // An id the index invents, then one it lost: each is reported on its own side.
+        db.insert_chunk("ghost", "not in the store", &[], None, None, None)
+            .unwrap();
+        let extra = index_status(&d);
+        assert_eq!(extra.extra_in_index, vec!["ghost".to_string()]);
+        assert!(extra.missing_from_index.is_empty());
+        assert!(!extra.is_healthy());
+
+        let extra_db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        extra_db.delete("a").unwrap();
+        let missing = index_status(&d);
+        assert_eq!(missing.missing_from_index, vec!["a".to_string()]);
+        assert!(!missing.is_healthy());
+    }
+
+    /// After a verified rollout the flat store is `chunks.jsonl.bak`, not `chunks.jsonl` — the live
+    /// path renames it. Comparing against the live name alone would make every healthy post-rollout
+    /// store read "no store", which is exactly the state the check is asked to confirm.
+    #[test]
+    fn the_status_check_reads_the_retired_flat_store() {
+        let d = seeded("status-bak", &["a", "b"]);
+        let live = crate::migration::jsonl_path(&d);
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &live).unwrap();
+        std::fs::rename(&live, d.join(crate::migration::JSONL_BAK)).unwrap();
+
+        let status = index_status(&d);
+        assert!(status.error.is_none(), "{:?}", status.error);
+        assert_eq!(status.store_rows, Some(2), "the .bak is the store now");
+        assert!(status.is_healthy());
+    }
+
+    /// The classification the gate turns on. Both mismatch shapes race a concurrent dual-write and
+    /// must retry; a read-side failure must not, since retrying a broken index only costs three
+    /// attempts before the same refusal.
+    ///
+    /// The recall half used to prefix `recall parity mismatch`, which the old
+    /// `starts_with("parity mismatch")` test did not match: a live store that lost the recall race
+    /// on its first shot failed the migration outright.
+    #[test]
+    fn both_parity_mismatch_shapes_retry_and_read_failures_do_not() {
+        for racing in [
+            "parity mismatch: the index holds 1 id(s), the store 2 — 1 missing, 0 extra",
+            "parity mismatch: recall missing \"chunk\" from the index for \"chunk\": index [], store [\"a\"]",
+            "parity misrank for \"chunk\": index [\"a\", \"b\"], store [\"b\", \"a\"]",
+        ] {
+            assert!(parity_retryable(racing), "must retry: {racing}");
+        }
+        for immediate in [
+            "the index could not be read for verification: disk I/O error",
+            "chunks.jsonl is unreadable: no such file",
+            "the probe copy failed: No space left on device",
+        ] {
+            assert!(!parity_retryable(immediate), "must not retry: {immediate}");
+        }
+    }
+
+    /// #314: the probe compared the index's FTS5 `bm25` against the JSONL scan's [`Bm25Query`] — two
+    /// different scorers — and called the difference a misrank on a real store.
+    ///
+    /// FTS5's `bm25` is not Jack's: it applies its built-in `k1 = 1.2` (the parity SQL passes no
+    /// `k1`) and clamps its IDF at `1e-6`, while the scan uses `BM25_K1 = 1.5` and
+    /// `ln(1 + (n - nt + 0.5)/(nt + 0.5))`, positive for every term. When a term the whole corpus
+    /// carries ("the" in a transcript store) scores `1e-6` on one side and `0.17` on the other, a
+    /// short keyword-ish doc outranks a dense one and the top-5 reorders. Neither corpus nor ids are
+    /// at fault: the two sides simply never used one scorer.
+    ///
+    /// The corpus below is deliberately small and the top-5 is a genuine cut (10 docs), so the swap
+    /// at the top is a real disagreement rather than the whole set fitting under `k`.
+    #[test]
+    fn the_parity_probe_scores_both_sides_with_one_bm25() {
+        let d = tmpdir("parity-bm25-scorer");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let docs: Vec<(&str, &str)> = vec![
+            ("a", "the the alpha y z w x y"),
+            ("b", "the alpha x y x"),
+            ("c", "the z x"),
+            ("e", "the the"),
+            ("f", "alpha y"),
+            ("g", "the"),
+            ("h", "qq rr"),
+            ("i", "ss tt uu"),
+            ("j", "vv"),
+            ("k", "ww xx"),
+        ];
+        let text: String = docs
+            .iter()
+            .map(|(id, body)| format!("{}\n", row_json(id, body, &[1.0, 0.0])))
+            .collect();
+        std::fs::write(&jsonl, &text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+
+        // First, show the disagreement is REAL: FTS5's own `bm25` order differs from the store's on
+        // this corpus. Taken straight from `db.fts`, not from `search` — since the fix, `search`
+        // no longer returns FTS5's order, so asserting `search(indexed) != search(flat)` would now
+        // prove nothing. The store is loaded from the index so `by_rowid` resolves the rowids.
+        let mut fts_store = open_indexed(&d, Vec::new());
+        fts_store.load_from(&db).unwrap();
+        let fts_order: Vec<String> = db
+            .fts("the alpha", PARITY_WINDOW)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(rowid, _)| fts_store.by_rowid.get(&rowid).copied())
+            .map(|i| fts_store.chunks[i].id.clone())
+            .take(5)
+            .collect();
+        let store_order: Vec<String> = {
+            let flat = open_flat(&d);
+            search(&flat, None, "the alpha", 5)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect()
+        };
+        assert_ne!(
+            fts_order, store_order,
+            "FTS5's own scorer must disagree with Jack's here, or the test proves nothing"
+        );
+
+        // Now the point: the LIVE index recall must give the store's order, because both sides run
+        // the store's own BM25 (#314). Not a gate-only variant — this is the path a session uses.
+        let index_order: Vec<String> = search(&fts_store, None, "the alpha", 5)
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        assert_eq!(
+            index_order, store_order,
+            "live index recall must rank exactly as the store does"
+        );
+        assert_eq!(verify_parity(&d, &db, &jsonl).unwrap(), docs.len());
+    }
+
+    /// #314's live shape: rows are appended and dual-written WHILE the migration is inside the gate,
+    /// and the gate must still verify. The store's newest rows belong to a session writing through
+    /// the migration, so the probe's frozen copy and its index can disagree about a row that is
+    /// legitimately in both. The retry absorbs it, and the marker must say so rather than fail.
+    #[test]
+    fn a_row_appended_mid_gate_does_not_fail_the_migration() {
+        let d = tmpdir("parity-mid-gate");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = String::new();
+        for (id, vec) in [("a", [1.0, 0.0]), ("b", [0.0, 1.0])] {
+            text.push_str(&row_json(id, "chunk", &vec));
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, &text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        assert_eq!(verify_parity(&d, &db, &jsonl).unwrap(), 2);
+
+        // A session appends a newer row and dual-writes it — the store first, the index second, as
+        // the live path does. Seen at this instant the id sets differ by exactly one.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jsonl)
+            .unwrap();
+        f.write_all(format!("{}\n", row_json("c", "chunk newest", &[1.0, 0.0])).as_bytes())
+            .unwrap();
+        let _ = verify_parity(&d, &db, &jsonl).unwrap_err();
+        db.insert_chunk("c", "chunk newest", &[1.0, 0.0], None, None, None)
+            .unwrap();
+        // Both stores hold all three: the row was in flight, not lost.
+        assert_eq!(
+            verify_parity(&d, &db, &jsonl).unwrap(),
+            3,
+            "a row written throughout belongs in both stores and verifies"
+        );
+    }
+
+    /// The gate's outcome branch must record the size of the index it refused. `ended` leaves
+    /// `count` at 0, so a failed run used to read `count=0` next to `imported=1534` and looked like
+    /// an import that landed nothing — while the actual disagreement was elsewhere.
+    #[test]
+    fn a_failed_marker_reports_the_index_size_beside_the_import() {
+        let d = tmpdir("parity-failed-count");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = String::new();
+        for id in ["a", "b"] {
+            text.push_str(&row_json(id, "chunk", &[1.0, 0.0]));
+            text.push('\n');
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+        // Force the gate to refuse: the index gains a row the store does not have.
+        db.insert_chunk("ghost", "x", &[], None, None, None)
+            .unwrap();
+        let mut ended = crate::migration::State::ended(
+            "failed",
+            Some(verify_parity(&d, &db, &jsonl).unwrap_err()),
+            2,
+            2,
+        );
+        ended.count = db.len().unwrap();
+        assert_eq!(ended.count, 3, "the marker must name the index's real size");
+        assert!(!ended.is_verified());
     }
 
     /// The whole run end to end over a store that has rewritten a chunk — the live shape (#271:

@@ -506,7 +506,17 @@ impl<'a> Pool<'a> {
         let swept = self.claims.sweep(self.pace.now_ms())?;
         // The sweep decides *which* leases are dead; the journal records it, so a resumed session
         // replays a reclaimed row back to `Open` rather than to a claim nobody holds.
+        //
+        // #328: a dead lease is not an unfinished row. A row settles `Done` (or `Exhausted`) and KEEPS
+        // its lease until the pass ends, so a leaked lease on a finished row expires and is swept on
+        // the next run — and recording `Open` over `Done` re-arms it. `ready_subtasks` filters `Done`
+        // faithfully; the sweep was putting the row back on the frontier behind it, which is the
+        // re-offer of a succeeded subtask. Only a row still unfinished is reopened.
         for id in &swept {
+            let current = self.journal.replay().ok().and_then(|g| g.state(id));
+            if matches!(current, Some(NodeState::Done) | Some(NodeState::Exhausted)) {
+                continue;
+            }
             self.record_state(id, NodeState::Open)?;
         }
 
@@ -1340,6 +1350,73 @@ mod tests {
                 "`{id}` must be Done"
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #328 acceptance: a `Done` row whose lease expired is not handed out again.
+    ///
+    /// A row settles `Done` and keeps its lease until the pass ends, so a leaked lease expires and
+    /// is swept on the next run. The sweep used to record `Open` unconditionally, which put a
+    /// finished row back on the frontier behind `ready_subtasks`' `Done` filter — the re-offer of a
+    /// subtask that had already succeeded.
+    #[test]
+    fn a_done_row_whose_lease_expired_is_not_offered_again() {
+        let dir = scratch("done-swept");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["finished"]);
+
+        // Claimed at t=0 with a 1 ms lease, then settled `Done` without releasing it: dead from the
+        // sweep's point of view, while the work is plainly finished.
+        claims.claim("finished", 0, 1).expect("claim the row");
+        journal
+            .append(&GraphEvent::State {
+                id: "finished".into(),
+                state: NodeState::Done,
+                ts: 0,
+            })
+            .expect("settle the row");
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal).with_pace(clock.as_ref());
+        let report = pool
+            .run(&["finished".to_string()], |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+
+        assert_eq!(report.swept, 1, "the stale lease is reclaimed");
+        // `run` claims whatever list it is given, so `claimed` is 1 either way — the re-offer is
+        // visible at the level above, and is pinned there. What the sweep decides HERE is the state
+        // record, and that is what this test exists for: the settled row must not be written back
+        // to `Open`.
+        assert_eq!(
+            journal.replay().expect("replay").state("finished"),
+            Some(NodeState::Done),
+            "the sweep must leave the row Done, not write Open over it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The opposite control for #328: a swept row that is NOT finished is still reopened, so the fix
+    /// cannot pass by simply never recording `Open`.
+    #[test]
+    fn a_swept_row_that_is_unfinished_is_still_reopened() {
+        let dir = scratch("open-swept");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["abandoned"]);
+
+        // Claimed and never settled: a crashed worker. The lease expires and the row is still work.
+        claims.claim("abandoned", 0, 1).expect("claim the row");
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal).with_pace(clock.as_ref());
+        let report = pool
+            .run(&["abandoned".to_string()], |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+
+        assert_eq!(report.swept, 1, "the dead lease is reclaimed");
+        assert_eq!(report.claimed, 1, "an unfinished row is offered again");
+        assert_eq!(report.done, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

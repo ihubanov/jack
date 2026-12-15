@@ -570,6 +570,9 @@ impl ToolSet {
 // and fed by the registries that own the waits rather than by the TUI's idle loop: the checker
 // (`vitals`) is compiled in the default build, so its feed has to be too.
 pub mod active_waits;
+// #303: an exclusive lock held by an open file description and released by the kernel, so there is
+// no stale-judgement-then-unlink window to lose a freshly taken lock in.
+pub mod advisory_lock;
 mod ask_user_question;
 mod bash;
 // #577: a worker's result as a typed value. Registered on the CHILD path only (see

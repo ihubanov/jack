@@ -20010,6 +20010,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #120 criterion 2, the other widened arm: a round that **reclaimed an expired lease** puts the
+    /// sweep count on the line, so a reclaim leaves a trace instead of passing invisibly.
+    ///
+    /// The refused test beside this one covers `already_claimed > 0` and deliberately uses an
+    /// unexpired lease so the sweep cannot fire. This is the mirror arm: a lease that is expired
+    /// (its holder pid is alive, so expiry alone makes it dead) is reclaimed before any worker
+    /// claims, and `swept` is what the old line dropped entirely — it printed neither the field nor,
+    /// when the reclaim was the only thing that happened, a line at all.
+    ///
+    /// The swept lease belongs to a row that is **`Done`**, and that is load-bearing twice over.
+    /// `Pool::run` records `Open` for every id it reclaims and replay refuses a `State` for a node
+    /// the graph does not hold, so the swept row must exist in the journal or the round fails on an
+    /// `UnknownNode`. And because a `Done` row is filtered out of the frontier, the sweep cannot
+    /// hand it straight back to a worker: `claimed` stays 0, so `swept` cannot be riding on a claim.
+    /// (A ready row's lease is reclaimed and re-won microseconds later, which folds the count back
+    /// into `claimed` and hides which arm fired.)
+    ///
+    /// The one live row is held outright, so the round claims nothing and the line can only be here
+    /// because of the sweep. The reclaim does put that row back on the frontier as `Open`, which is
+    /// why the sweep count — not `pending` — is what this asserts.
+    #[tokio::test]
+    async fn a_round_that_sweeps_an_expired_lease_puts_the_sweep_count_on_the_line() {
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-120-swept-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+
+        // A two-row journal: `s0` is live frontier, `ghost` is already Done and out of it.
+        let journal = journal_with_readers(1, &dir);
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "ghost".to_string(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "summary": "ghost", "write_set": [] }),
+            })
+            .expect("ghost");
+        journal
+            .append(&jack_graph::GraphEvent::State {
+                id: "ghost".to_string(),
+                state: jack_graph::NodeState::Done,
+                ts: 2,
+            })
+            .expect("ghost done");
+
+        let claims_dir = dir.join("claims");
+        std::fs::create_dir_all(&claims_dir).expect("claims");
+        let claims = jack_graph::claims::Claims::new(&claims_dir);
+        // The live holder: unexpired, so the one ready row cannot be won and this stays a refusal.
+        std::fs::write(
+            claims.path_for("s0"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token": "[REDACTED]",
+                    "pid": std::process::id(),
+                    "expires_at_ms": u64::MAX,
+                })
+            ),
+        )
+        .expect("hold the row");
+        // The stale lease: expired, and on a row the frontier no longer offers, so it is swept only.
+        std::fs::write(
+            claims.path_for("ghost"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token": "[REDACTED]",
+                    "pid": std::process::id(),
+                    "expires_at_ms": 0,
+                })
+            ),
+        )
+        .expect("the stale lease");
+
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("ran", 1)
+            },
+        );
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir);
+
+        let log = crate::test_support::install_debug_sink();
+        let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+
+        let report = agent.run_graph_pool().expect("the pool is armed");
+        assert_eq!(
+            (report.claimed, report.swept),
+            (0, 1),
+            "the stale lease is reclaimed and the live row refused; nothing is claimed"
+        );
+
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let fresh = written.get(before as usize..).unwrap_or_default();
+        assert!(
+            fresh.contains("swept=1"),
+            "a reclaim must be countable from the line it leaves, got {fresh:?}"
+        );
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #313 follow-up: an empty turn that stopped on the output cap must be retried, not silently
     /// end the run. The live main loop hit exactly this (round 19, `max_tokens`, 15 646 thinking
     /// chars, 0 text) and then sent no request again. The retry request must NOT carry the empty
