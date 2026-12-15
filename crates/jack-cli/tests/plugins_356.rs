@@ -27,6 +27,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+// The captured literals, resolved at RUN time rather than spelled here. jack-cli has no lib target,
+// so a test target cannot `use` the crate's module; `#[path]` pulls the SAME source file in (the
+// idiom `plugins_301.rs` uses), which keeps one definition of the names.
+#[allow(dead_code)]
+#[path = "../src/plugin_ident.rs"]
+mod plugin_ident;
+
 /// The one `<plugin>:<skill>` element the fixture plugin contributes to `--dump-skills --json`.
 const WIDGET_SKILL: &str = "widget:demo";
 
@@ -73,9 +80,10 @@ impl Drop for Scratch {
 
 /// One plugin root, with every component kind the compatibility report names.
 fn plugin_root(dir: &Path, name: &str) {
-    fs::create_dir_all(dir.join(".claude-plugin")).expect("manifest dir");
+    fs::create_dir_all(dir.join(plugin_ident::MANIFEST_DIR)).expect("manifest dir");
     fs::write(
-        dir.join(".claude-plugin").join("plugin.json"),
+        dir.join(plugin_ident::MANIFEST_DIR)
+            .join(plugin_ident::PLUGIN_FILE),
         format!(r#"{{"name":"{name}","version":"1.2.3","description":"a demo"}}"#),
     )
     .expect("manifest");
