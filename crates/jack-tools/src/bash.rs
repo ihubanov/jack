@@ -63,7 +63,7 @@
 //! (nothing to disable). The schema bytes are unchanged: the captured tool contract is not ours
 //! to rewrite here.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -104,6 +104,22 @@ const PIPE_DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
 const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// How long a **default** foreground call is waited on before it is moved to the background.
+///
+/// The 120 s default is a ceiling, not a wait: measured across a day of fleet logs, 1.7% of `Bash`
+/// calls held 40.3% of all `Bash` time and 34 calls over five minutes held 6.7 h on their own, with
+/// every observe look on the 60 s tick adding to it. A call the model gains nothing from watching
+/// should not hold the turn for two minutes.
+///
+/// A budget never STOPS the job. When this expires the command keeps running — the spawned group is
+/// handed to the background supervisor, which reports on it — and the model is told the new task
+/// id, never that the command failed. That is the operator's rule for every budget here.
+///
+/// Only the DEFAULT is shortened. A caller that names a `timeout` already knows the command is slow
+/// (that is what the field is for), so it keeps the wait it asked for: the escalation is the
+/// explicit ask, and no history of previous durations needs to be recorded to honour it.
+const FOREGROUND_WAIT_MS: u64 = 15_000;
 /// Maximum command timeout accepted.
 ///
 /// #9: one hour. The ceiling was ten minutes, and the measured cost of that was a cliff: across a
@@ -606,6 +622,10 @@ pub struct Bash {
     /// #696: the first look's offset, normally [`crate::observe::FIRST_LOOK`]. A field so a test
     /// can drive the schedule in milliseconds instead of sleeping through a real 30 s interval.
     look_first: Duration,
+    /// #916: how long a DEFAULT foreground call is waited on before it is moved to the background,
+    /// normally [`FOREGROUND_WAIT_MS`]. A field, like `look_first`, so a test drives it instead of
+    /// sleeping the production 15 s.
+    foreground_budget: Duration,
     /// #775: the previous signal death, so the second identical opaque one can ask for diagnosis
     /// instead of inviting a third blind retry.
     #[cfg(unix)]
@@ -661,6 +681,7 @@ impl Bash {
             // Wired by the session (`with_observer`); unwired means every look is `Continue`.
             observer: crate::observe::ObserverSlot::default(),
             look_first: crate::observe::FIRST_LOOK,
+            foreground_budget: Duration::from_millis(FOREGROUND_WAIT_MS),
             #[cfg(unix)]
             recent: RecentDeaths::default(),
             // #816: OFF unless `JACK_POLL_BACKOFF` says otherwise. Off is the pre-#816 path: no
@@ -787,6 +808,17 @@ impl Bash {
         self
     }
 
+    /// Override the DEFAULT foreground wait budget (#916), for tests that must not sleep 15 s.
+    ///
+    /// The production value is [`FOREGROUND_WAIT_MS`], chosen from a measured cost distribution
+    /// rather than from what a test can afford to sleep — hence the field. A caller that wants no
+    /// budget at all does it by naming a `timeout`, which is the same switch production uses.
+    #[must_use]
+    pub fn with_foreground_budget(mut self, budget: Duration) -> Self {
+        self.foreground_budget = budget;
+        self
+    }
+
     /// Override the confinement decision for this tool (#428).
     ///
     /// The session resolves it from [`SANDBOX_ENV`] in [`Self::with_env`]; this setter exists so a
@@ -837,7 +869,7 @@ impl Tool for Bash {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. Ask for the room a long build needs — an over-max value is clamped and the result says so."
+                    "description": "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. Naming one also keeps the call in the FOREGROUND for that whole wait instead of the 15s default budget, after which an unnamed call is moved to the background rather than killed. Ask for the room a long build needs — an over-max value is clamped and the result says so."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -880,6 +912,25 @@ impl Tool for Bash {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         let timeout_ms = requested_ms.min(MAX_TIMEOUT_MS);
+        // #Cost4: whether this is an UNNAMED-timeout call, which alone takes the short wait budget.
+        // Asked separately from the `requested_ms` default so the two cannot drift: a `timeout`
+        // field present at all means the caller measured this command before.
+        let timeout_at_default = input.get("timeout").and_then(Value::as_u64).is_none();
+        // #Cost4: the wait budget. Only a DEFAULT call takes it, and only where background shells
+        // can be supervised. A caller that named its own `timeout` already expects slowness and
+        // keeps the deadline kill instead.
+        //
+        // Not `cfg`-gated: it is built on every platform so `foreground_budget` is always read, and
+        // a platform without adoption simply never reaches the `cfg(unix)` handover — which is the
+        // same behaviour it had before the budget existed.
+        let budget: Option<(Duration, std::sync::Arc<dyn crate::BackgroundShells>)> =
+            if timeout_at_default {
+                ctx.background
+                    .clone()
+                    .map(|shells| (self.foreground_budget, shells))
+            } else {
+                None
+            };
         // #9: a ceiling the caller cannot see is only met by tripping it. Say so in the same result,
         // so an over-long ask is legible as "clamped" rather than as "the command hung" — the model
         // then has the choice of lowering the work or moving it to the background instead of
@@ -1051,6 +1102,16 @@ impl Tool for Bash {
                     // `get()` already clones out of the shared slot; a look with nothing wired is
                     // `Continue`, so `None` here is the armed-but-unwired case, not an error.
                     self.observe.then(|| (self.observer.get(), self.look_first)),
+                    // The model's own label for the shell's job view; the command stands in when it
+                    // named none. Read once, so the budget path and `spawn_background` agree.
+                    input
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or(command),
+                    // Cloned per call: the closure re-runs the path on each hold cycle.
+                    budget.clone(),
                 ),
             )
         };
@@ -1576,6 +1637,132 @@ const BACKGROUND_TAIL_LINES: usize = 120;
 /// #431: byte cap on that tail, so one enormous line cannot bloat the fold.
 const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 
+/// #916: hand a STILL-RUNNING foreground shell to the background supervisor.
+///
+/// Nothing is signalled: the shell keeps its session and process group, what it has already written
+/// is copied into a job capture file, and a reaper thread takes over reaping the child, appending
+/// what it writes next, and depositing the completion. The model is told the work continues — the
+/// operator's rule that a budget never stops the job.
+///
+/// The reaper appends to a FILE, not into the in-call channels: the call is returning and takes its
+/// readers with it, so both drains are FORWARDED into the capture file rather than read directly.
+///
+/// The job ends with the shell's `wait`, as a `run_in_background` job does once its own launcher
+/// exits, and the group is taken down after [`PIPE_DRAIN_GRACE`] so a descendant holding the pipes
+/// cannot keep the drains from ending.
+///
+/// `Err` gives BACK everything the caller still owns — the child (for the deadline kill) and both
+/// drains (for the accumulated-output read after the loop). A failed handover must leave the call
+/// exactly as it was, not merely fall through with pieces missing. Only the capture file and its
+/// directory can fail, and every one of those steps returns all three rather than dropping them;
+/// the reaper thread itself uses the panicking [`std::thread::spawn`], so there is no third
+/// failure site to thread them through.
+///
+/// `cfg(unix)`: adoption reaps a process GROUP and the completion carries a signal number, neither
+/// of which exists on Windows — and the single call site is already inside a `cfg(unix)` block, so
+/// without this attribute the whole function would be dead code there.
+/// What a failed adoption hands back: the child, both drains, and the error. Named because clippy
+/// reads the four-tuple inline as `type_complexity`.
+#[cfg(unix)]
+type AdoptHandback = (
+    std::process::Child,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
+    std::io::Error,
+);
+
+#[cfg(unix)]
+fn adopt_running(
+    group: u32,
+    shells: &std::sync::Arc<dyn crate::BackgroundShells>,
+    command: &str,
+    description: &str,
+    out_rx: mpsc::Receiver<Vec<u8>>,
+    err_rx: mpsc::Receiver<Vec<u8>>,
+    mut child: std::process::Child,
+) -> Result<crate::ShellJob, AdoptHandback> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    // Every fallible step hands the caller's pieces back, so it can take the deadline path instead.
+    macro_rules! step {
+        ($fallible:expr) => {
+            match $fallible {
+                Ok(value) => value,
+                Err(err) => return Err((child, out_rx, err_rx, err)),
+            }
+        };
+    }
+    step!(std::fs::create_dir_all(shells.output_dir()));
+    let job = crate::ShellJob {
+        id: format!("shell-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        description: description.to_string(),
+        command: command.to_string(),
+        output_path: shells
+            .output_dir()
+            .join(format!("shell-{group}-detached.log")),
+        process_group: Some(group),
+    };
+    let file = step!(std::fs::File::create(&job.output_path));
+    // Registered BEFORE the reaper starts, so a completion can never arrive for an untracked job.
+    shells.started(&job);
+
+    let started_at = Instant::now();
+    let (id, output_path) = (job.id.clone(), job.output_path.clone());
+    let shells = std::sync::Arc::clone(shells);
+    let described = description.to_string();
+    let ran = command.to_string();
+    std::thread::spawn(move || {
+        // Both drains FORWARD rather than read: the pipe readers stayed behind in the call. A drain
+        // thread ends by dropping its sender, so `Err` here is the normal end of that stream, not a
+        // failure. The chunks are written through CLONES of the capture file, so the original
+        // handle stays open here and keeps the file alive for the tail read below.
+        let mut sinks = Vec::new();
+        for (rx, sink) in [(out_rx, file.try_clone()), (err_rx, file.try_clone())] {
+            let Ok(mut sink) = sink else { continue };
+            sinks.push(std::thread::spawn(move || {
+                while let Ok(chunk) = rx.recv() {
+                    if sink.write_all(&chunk).is_err() || sink.flush().is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        let status = child.wait();
+        // The child is reaped, but a descendant can still hold a pipe open — the very reason the
+        // in-call drain was bounded. Taking the group down is what lets both drains reach their
+        // end, and the work the call was waiting on is over, so this is the one kill.
+        std::thread::sleep(PIPE_DRAIN_GRACE);
+        kill_group(group);
+        for sink in sinks {
+            let _ = sink.join();
+        }
+        // The group is down, so it is no longer live. The call left it in `live_groups` when it
+        // handed the job over (#916), because the EXIT path (#396) must reach it while it runs;
+        // this is where it goes, the same moment the `run_in_background` monitor un-tracks its own.
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+        shells.finished(crate::ShellCompletion {
+            id,
+            description: described,
+            command: ran,
+            output_tail: read_tail(&output_path),
+            exit_code: status
+                .as_ref()
+                .ok()
+                .and_then(std::process::ExitStatus::code),
+            signal: status
+                .as_ref()
+                .ok()
+                .and_then(std::os::unix::process::ExitStatusExt::signal),
+            elapsed: started_at.elapsed(),
+            output_path,
+        });
+    });
+    Ok(job)
+}
+
 /// #431: start a command as a detached job and return at once, with the job's id and output path.
 ///
 /// The spawn path is the foreground one — profile shell, `-c`, `current_dir`, its own process
@@ -1971,6 +2158,15 @@ fn run(
         Option<std::sync::Arc<dyn crate::observe::OutputObserver>>,
         Duration,
     )>,
+    // The model's own label for the shell's job view; the command stands in when it named none.
+    // Read here rather than at the adopt call so the budget path and `spawn_background` agree.
+    // Unused on a platform without adoption, where nothing builds a job from this call.
+    #[cfg_attr(not(unix), allow(unused_variables))] description: &str,
+    // The BACKGROUND WAIT BUDGET: how long this call is waited on before the shell is adopted by
+    // the background supervisor instead of holding the turn. `None` waits forever (the pre-budget
+    // path, and what a platform without background shells gets — where it is simply never consulted,
+    // since the handover is `cfg(unix)`).
+    budget: Option<(Duration, std::sync::Arc<dyn crate::BackgroundShells>)>,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
@@ -2048,8 +2244,13 @@ fn run(
     // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
     let mut out = child.stdout.take().expect("stdout piped");
     let mut err = child.stderr.take().expect("stderr piped");
+    // `mut` because a failed handover gives these back (#916) and the loop rebinds them. `Option`
+    // because a handover MOVES them into the reaper thread while this call still returns past the
+    // drain below: the owners are taken for the handover and put back if it does not happen.
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
+    let mut out_rx = Some(out_rx);
+    let mut err_rx = Some(err_rx);
     // #696: the live tail both drain threads feed and the wait loop looks at. `None` when
     // observation is off, so the pre-#696 path allocates nothing and never takes a lock.
     //
@@ -2142,6 +2343,11 @@ fn run(
     // the whole process group is signalled — a cancelled helper must not finish (or reach) a
     // write and push after the lead stopped it.
     let mut stopped_by_caller = false;
+    // The call ran out of WAIT BUDGET and the still-running shell was handed to the background
+    // supervisor. Not an error and not `interrupted`: nothing was signalled.
+    // Only the `cfg(unix)` handover ever assigns it, so it is never mutated elsewhere.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut detached: Option<crate::ShellJob> = None;
     // #696: the look that has been asked and whose answer has not arrived yet — at most one at a
     // time, so the schedule keeps its serial shape (a look is only ever taken after the previous
     // answer came back).
@@ -2201,6 +2407,48 @@ fn run(
                     wait_for_group_exit(group);
                     stopped_by_caller = true;
                     break None;
+                }
+                // #Cost4: the WAIT BUDGET expired. Nothing is signalled — the shell keeps running
+                // and the background supervisor adopts it, so the model is told where the output
+                // goes instead of being told the command failed. Checked before the wall clock
+                // because the budget is always the shorter of the two for a default call; a caller
+                // that NAMED a timeout keeps the old kill-at-deadline escalation below.
+                // `cfg` because `budget` is `None` on a platform without adoption, so this can
+                // never be reached there — the value would otherwise not resolve.
+                // `detached.is_none()` is read as a plain bool, not as part of the `if let`
+                // scrutinee: `detached` is ASSIGNED below, and a scrutinee tuple would hold its
+                // borrow across the body (E0506).
+                #[cfg(unix)]
+                if detached.is_none() {
+                    if let Some((budget, shells)) = budget.as_ref() {
+                        if started.elapsed() >= *budget {
+                            // `take`n, not moved: the drain after the loop still owns the
+                            // receivers, so an adopted call leaves `None` there (it reads the
+                            // capture file instead) and a refused one gets them straight back.
+                            match adopt_running(
+                                group,
+                                shells,
+                                command,
+                                description,
+                                out_rx.take().expect("drains are held unless adopted"),
+                                err_rx.take().expect("drains are held unless adopted"),
+                                child,
+                            ) {
+                                Ok(job) => {
+                                    detached = Some(job);
+                                    break None;
+                                }
+                                // Could not adopt (no capture file, say). Everything comes BACK, so
+                                // the call continues exactly as it was — the deadline kill has a
+                                // live handle and the output read below still has its drains.
+                                Err((returned, back_out, back_err, _)) => {
+                                    child = returned;
+                                    out_rx = Some(back_out);
+                                    err_rx = Some(back_err);
+                                }
+                            }
+                        }
+                    }
                 }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -2337,14 +2585,22 @@ fn run(
     // #396: BOUNDED drain. EOF normally arrives the instant the shell exits; it never arrives when
     // a descendant inherited the pipe. Waiting on `recv()` there blocked the tool call — and with it
     // the runtime worker the exit path joins — for as long as the descendant lived.
+    //
+    // After a #916 handover both receivers are `None`: they went with the job into its reaper
+    // thread, which is appending to the capture file. `out_bytes`/`stderr` are then simply empty,
+    // and `stderr` on the result already says where the output went.
     let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-    let mut out_bytes = out_rx
-        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-        .ok();
-    let mut err_bytes = err_rx
-        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-        .ok();
-    if out_bytes.is_none() || err_bytes.is_none() {
+    let mut out_bytes = out_rx.as_ref().and_then(|rx| {
+        rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    });
+    let mut err_bytes = err_rx.as_ref().and_then(|rx| {
+        rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    });
+    // NOT after a handover: the group is deliberately still running, and killing it here would
+    // end the very job this call just promised continues.
+    if detached.is_none() && (out_bytes.is_none() || err_bytes.is_none()) {
         // A descendant still holds a pipe: take the group down, then collect what the buffers
         // already carry (the shell's own output stays intact — only the orphan is killed).
         #[cfg(unix)]
@@ -2355,10 +2611,14 @@ fn run(
         #[cfg(unix)]
         wait_for_group_exit(group);
         if out_bytes.is_none() {
-            out_bytes = out_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+            out_bytes = out_rx
+                .as_ref()
+                .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok());
         }
         if err_bytes.is_none() {
-            err_bytes = err_rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok();
+            err_bytes = err_rx
+                .as_ref()
+                .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok());
         }
     }
     let stdout = String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned();
@@ -2366,13 +2626,20 @@ fn run(
     // The reader threads are dropped, never joined: one may still sit in `read()` behind a
     // descendant that has not exited yet, and joining it would restore the very hang above.
     drop((t_out, t_err));
+    // NOT after a #916 handover: the group is still running, and `live_groups` is the EXIT path's
+    // table (#396) — a `^D` between this return and the job ending must still find it. The reaper
+    // that owns the job un-tracks it once the group is down, as the `run_in_background` monitor
+    // does.
     #[cfg(unix)]
-    live_groups()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&group);
+    if detached.is_none() {
+        live_groups()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+    }
     // #435: the call is no longer waiting on this group, so `Esc` must not signal it afterwards —
-    // an untracked-then-killed later would be a group id the OS may have reused.
+    // an untracked-then-killed later would be a group id the OS may have reused. True for a
+    // handover too: the caller has stopped waiting, and `Esc` is scoped to what is being waited on.
     #[cfg(unix)]
     foreground_groups()
         .lock()
@@ -2385,6 +2652,37 @@ fn run(
         return Outcome::error(format!(
             "Bash: command cancelled by the user\n{stdout}{stderr}"
         ));
+    }
+    // BEFORE the timeout branch: an adopted call may also have outlived the wall clock by the few
+    // ms the handover took. Success shape, not error — the command is alive and its output is
+    // still being captured, so reporting a failure would invite a duplicate re-run.
+    if let Some(job) = detached {
+        // Rendered in the caller's own unit: the budget is 15 s in production but milliseconds in a
+        // test, and "after 0s" would read as a bug.
+        let waited = budget.as_ref().map_or(String::new(), |(budget, _)| {
+            if budget.as_secs() >= 1 {
+                format!("{}s", budget.as_secs())
+            } else {
+                format!("{}ms", budget.as_millis())
+            }
+        });
+        return Outcome::Ok {
+            content: format!(
+                "Bash: still running after {waited}, so it was moved to the background — nothing \
+                 was killed. It reports when it finishes; `BashOutput` reads the output log \
+                 meanwhile.\nOutput so far:\n{stdout}{stderr}"
+            ),
+            data: Some(json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                // `false` deliberately: nothing was signalled, so a caller branching on the flag
+                // still gets the process's own result through the completion.
+                "interrupted": false,
+                "background": true,
+                "shell_id": job.id,
+                "output_path": job.output_path.display().to_string(),
+            })),
+        };
     }
     if interrupted {
         return Outcome::error(format!(
@@ -3384,6 +3682,93 @@ mod tests {
             ),
             "switch on must name the tool: {message}"
         );
+    }
+
+    /// #916: a DEFAULT call is not waited on forever — it is moved to the background, and it is
+    /// moved there ALIVE. The two halves are asserted together because either alone is satisfiable
+    /// by the old behaviour: an `Ok` with no job would be "detached but nothing running", and a
+    /// completion alone would be "killed and reported as a timeout".
+    ///
+    /// The budget is driven to 200 ms against a 5 s sleep, so the call detaches at once. The budget
+    /// is a field for exactly this reason (`with_foreground_budget`), like `look_first` above.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_default_call_detaches_instead_of_being_killed() {
+        let (shells, ctx) = recording_shells("916-detach");
+        let started = std::time::Instant::now();
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(200))
+            .call(json!({ "command": "sleep 5" }), &ctx)
+            .await;
+        let waited = started.elapsed();
+
+        // The wait is the BUDGET, not the 5 s command — the whole point of the item.
+        assert!(
+            waited < Duration::from_secs(3),
+            "the call waited {waited:?} instead of detaching at its budget"
+        );
+        match out {
+            Outcome::Ok { content, data } => {
+                // Success, not an error: nothing was signalled.
+                assert!(
+                    content.contains("still running") && content.contains("background"),
+                    "the result does not say the work continues: {content}"
+                );
+                // The wait is reported in the caller's own unit, so a test budget of 200 ms cannot
+                // render as a bare "after 0s".
+                assert!(
+                    content.contains("after 200ms"),
+                    "the budget is not stated: {content}"
+                );
+                assert!(
+                    content.contains("output"),
+                    "no hint where the output goes: {content}"
+                );
+                let data = data.expect("the detached result carries its job in `data`");
+                assert_eq!(data["background"], true);
+                assert_eq!(data["interrupted"], false, "nothing was killed");
+                assert!(data["shell_id"].is_string(), "no job id to watch: {data}");
+            }
+            other => panic!("expected a detached success, got {other:?}"),
+        }
+        // It must still be RUNNING: `sleep 5` cannot have finished inside the budget.
+        let job = shells
+            .0
+            .started
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the detached job was never registered");
+        let status = std::process::Command::new("sh")
+            .args(["-c", &format!("kill -0 {}", job.process_group.unwrap())])
+            .status()
+            .expect("kill -0");
+        assert!(
+            status.success(),
+            "the detached command was killed, not left running"
+        );
+    }
+
+    /// #916: a caller that NAMED a `timeout` keeps the old full wait — the same command under a
+    /// short explicit timeout is KILLED rather than detached, and reports the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_timeout_still_kills_and_reports_it() {
+        let (_shells, ctx) = recording_shells("916-named");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(100))
+            .call(json!({ "command": "sleep 5", "timeout": 300 }), &ctx)
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("timed out"),
+                    "an explicit timeout must still be a timeout: {message}"
+                );
+            }
+            other => panic!("expected a timeout error, got {other:?}"),
+        }
     }
 
     /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
