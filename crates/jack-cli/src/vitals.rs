@@ -2027,11 +2027,17 @@ fn migration_state_row(
         // `failed` is terminal for THIS run only: the marker is not cleared, so the next start
         // retries. A parity failure is the common one and it is the safe direction — the index was
         // built but not trusted, so guidance is a rebuild, not a manual edit of the marker.
+        //
+        // #314: the retry is the ANSWER, not a footnote, so the row leads with it. A Jack-side cause
+        // (a stale `vec0` width, a dimension mismatch) is fixed by the build that retries, and the
+        // operator should not be sent to `dynmem reindex` for it — that command is only the way out
+        // if a retry on the same build leaves the marker failed again.
         MigrationState::Failed => Check::warn(
             expectation,
             format!(
-                "migration failed: {}; recall stays on the flat store, the next start retries, and \
-                 `jack dynmem reindex` clears the marker and rebuilds",
+                "migration failed: {}; recall stays on the flat store and the next start retries \
+                 automatically once the cause is fixed — run `jack dynmem reindex` only if a retry \
+                 on the same build fails the same way",
                 reason_or(&migration)
             ),
         ),
@@ -4985,14 +4991,23 @@ mod tests {
             "it must say reads stayed on the flat store: {}",
             check.evidence
         );
-        // `failed` is terminal for the run, not the store: the next start retries, and the verb that
-        // clears the marker is named so a parity failure does not send an operator editing JSON.
+        // `failed` is terminal for the run, not the store: the next start retries, and that retry is
+        // the ANSWER rather than a footnote (#314) — a Jack-side cause is fixed by the build that
+        // retries, so the row leads with it. `dynmem reindex` is still named, but as the way out only
+        // for a retry that fails the same way on the same build.
         assert!(
-            check.evidence.contains("the next start retries")
+            check
+                .evidence
+                .contains("the next start retries automatically"),
+            "a failure must lead with the automatic retry: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("dynmem reindex")
                 && check
                     .evidence
-                    .contains("dynmem reindex` clears the marker and rebuilds"),
-            "a failure must name the automatic retry and the rebuild: {}",
+                    .contains("only if a retry on the same build fails the same way"),
+            "the rebuild is offered only for a retry that fails again: {}",
             check.evidence
         );
     }
