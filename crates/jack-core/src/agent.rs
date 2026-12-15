@@ -6073,6 +6073,12 @@ impl Agent {
         // boundary below: the round's `tool_result` must be in the transcript first, or the
         // `tool_use` is left unpaired.
         let mut converted_end: Option<TurnOutcome> = None;
+        // #318 rule (1): the forced stop a call in THIS round asked for, set at the recovery
+        // verdict site and consumed at the round boundary below for the same reason as
+        // `converted_end`: the round's `tool_result` must be in the transcript first so every
+        // `tool_use` stays paired. The switch (`stops_force`) is read at the verdict site, so an
+        // install with it off never sets this and is byte-identical to one without the arm.
+        let mut forced_stop: Option<(String, String)> = None;
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
@@ -8822,6 +8828,29 @@ impl Agent {
                                                 }
                                                 stop_pending = Some((sig, picked_action.clone()));
                                             }
+                                            // #318 rule (1): the forced stop. The evidence proves
+                                            // this signature dead — enough dead proofs and not one
+                                            // fixable — and the model picked a real action on it.
+                                            // Gated on its own sub-flag and held to the round
+                                            // boundary before the run is ended; with the flag off
+                                            // the verdict is a no-op, so the refusal arm keeps
+                                            // shipping alone.
+                                            crate::reasoning_stops::StopVerdict::ForceStop {
+                                                signature,
+                                                dead,
+                                                fixable,
+                                            } => {
+                                                if window.settings().stops_force {
+                                                    window.decision_counters().bump_stop_forced();
+                                                    jack_provider::debug::log(&format!(
+                                                        "reasoning-stops: forced stop \
+                                                         sig={signature:?} dead={dead} \
+                                                         fixable={fixable}"
+                                                    ));
+                                                    forced_stop =
+                                                        Some((signature, picked_action.clone()));
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -9270,6 +9299,36 @@ impl Agent {
                     return Ok(RunResult {
                         messages,
                         outcome,
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
+                // #318 rule (1): the forced stop an earlier round asked for. Consumed HERE, at the
+                // round boundary and for the same reason as `converted_end` above — the round's
+                // `tool_result` is already in the transcript, so every `tool_use` stays paired and
+                // the run ends on a VALID history. No message is pushed to the model: the run ends
+                // here, so a turn handed to it could never be answered, and
+                // `StopCondition::ForcedStop`'s own `plain_english` sentence is what the UI, the
+                // transcript line and `failure_detail` already render.
+                if let Some((signature, action)) = forced_stop.take() {
+                    if let Some(obs) = observer {
+                        obs.notice(
+                            "reasoning-stops: forced stop — the evidence proves this failure a dead \
+                             end, so the run was stopped",
+                        );
+                    }
+                    jack_provider::debug::log(&format!(
+                        "reasoning-stops: forced stop ended run agent={} turns={turns} \
+                         sig={signature:?} action={action:?}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                    ));
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::StopCondition(StopCondition::ForcedStop),
                         turns,
                         verified: false,
                         verified_reason: None,
