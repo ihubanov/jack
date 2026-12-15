@@ -3917,9 +3917,12 @@ pub async fn run_interactive(
     // The thread is never joined: a check still in flight when the session exits dies with it.
     if crate::update::check_enabled_from(&settings_layers) {
         let ui = Arc::clone(&ui);
-        crate::update::spawn_background_check(crate::update::Layout::default_prefix(), move |line| {
-            ui.set_ambient_notice(Some(line));
-        });
+        crate::update::spawn_background_check(
+            crate::update::Layout::default_prefix(),
+            move |line| {
+                ui.set_ambient_notice(Some(line));
+            },
+        );
     }
     {
         let ui = Arc::clone(&ui);

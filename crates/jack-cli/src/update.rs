@@ -1201,7 +1201,9 @@ pub enum Checked {
 /// rather than restated.
 #[must_use]
 pub fn check_enabled(switch: Option<&str>, setting: Option<&str>) -> bool {
-    let carrier = switch.filter(|v| jack_config::is_boolean_value(Some(v))).or(setting);
+    let carrier = switch
+        .filter(|v| jack_config::is_boolean_value(Some(v)))
+        .or(setting);
     jack_config::bash_observe_enabled(carrier)
 }
 
@@ -1390,8 +1392,7 @@ where
 /// `None` means the thread could not be spawned; the caller is expected to treat that as "no
 /// reminder" rather than as a failure, since the check is an optimisation either way.
 #[must_use]
-pub fn spawn_background_check_channel()
--> Option<std::sync::mpsc::Receiver<Option<String>>> {
+pub fn spawn_background_check_channel() -> Option<std::sync::mpsc::Receiver<Option<String>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("jack-update-check".into())
