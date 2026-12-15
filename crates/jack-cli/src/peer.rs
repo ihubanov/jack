@@ -854,6 +854,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&unbound_home);
     }
 
+    /// #333: a peer send to a session that is mid-tool-call still comes back `delivered` at once,
+    /// and the message is there for the very next step.
+    ///
+    /// The reported shape: `SendMessage` to a busy session returned "Timed out sending to
+    /// …/<pid>.sock" with delivery `unconfirmed`, while the message HAD landed and the receiver
+    /// acted on it at its next tool call. The sender could not tell `/lost` from `/delivered`, so
+    /// it re-sent and duplicated. Queueing is the receiver's job; the socket must accept and ack
+    /// into the inbox whatever the turn is doing.
+    ///
+    /// The ack is written by the inbox before `on_message` runs (#908), so this pins that at the
+    /// PRODUCTION seam — the real `SessionPeer::bind` wiring, the real transport, and a callback
+    /// that blocks exactly as the journal-and-queue step blocks while the turn owns its locks. A
+    /// regression to "ack after the callback" fails the 1 s bound below with a readable number
+    /// instead of a bare io error, and the item assertion fails too: the ack and the queue are
+    /// both the sender's answer.
+    #[test]
+    fn a_peer_send_to_a_mid_tool_call_session_acks_inside_one_second() {
+        let home = scratch_home("mid-tool");
+        let socket = scratch_socket("mid-tool");
+
+        // Stands in for the turn holding the lock the queue step needs: released only at the end.
+        // `serve` requires `Send + Sync` and a bare `Receiver` is not `Sync`, so both ends sit
+        // behind a mutex; only one thread touches the receiver at a time, so it never contends.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let entered_rx = std::sync::Mutex::new(entered_rx);
+        let inbox_state = jack_core::peer_inbox::PeerInboxState::new();
+        // `PeerInboxState` is already Arc-backed and `Clone` — every clone is the same inbox.
+        let seen_by_next_step = inbox_state.clone();
+
+        let peer = SessionPeer::paths(&home, Some(&socket))
+            .with_peer_inbox(inbox_state.clone())
+            .bind(
+                &home,
+                "session-333",
+                Path::new("/work"),
+                Some("busy-333".to_string()),
+                move |_frame| {
+                    // Announce that the callback is IN, then block as a mid-turn does.
+                    let _ = entered_tx.send(());
+                    let _ = gate_rx.lock().unwrap().recv();
+                },
+            )
+            .expect("bind");
+
+        // `send_message_tracked` is the exact function `deliver_tracked` uses for a Jack peer, so
+        // this measures the clock the sender actually runs on.
+        let started = std::time::Instant::now();
+        let reply = jack_peer::client::send_message_tracked(
+            &format!("uds:{}", socket.display()),
+            "peerA-333",
+            "JACK-#333-MID-TOOL",
+            "uds:/tmp/jack-1000/1.sock",
+        )
+        .expect("the socket must accept while a turn is busy");
+        let elapsed = started.elapsed();
+
+        // The ack, and specifically a DELIVERED one — the receipt the sender was denied.
+        match &reply {
+            jack_peer::Reply::Frame(frame) => assert!(
+                frame.is_delivered(),
+                "a busy receiver must ack delivered, got {frame:?}"
+            ),
+            other => panic!("a busy receiver must ack delivered, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the ack waited {elapsed:?} — a busy session must ack inside 1s"
+        );
+
+        // The callback had NOT returned when the ack arrived: it is parked on `gate`, so the
+        // frame reaching the queue at this instant is precisely the mid-tool-call shape.
+        entered_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the frame must reach the queue step");
+        // And it is there for the next step, which is what makes the ack true rather than a lie.
+        let queued = seen_by_next_step.unpresented();
+        assert!(
+            queued
+                .iter()
+                .any(|item| item.text.contains("JACK-#333-MID-TOOL")),
+            "the acked message must be waiting for the next step, got {:?}",
+            queued.iter().map(|i| i.text.clone()).collect::<Vec<_>>()
+        );
+
+        // …and NOT a duplicate: one send is one item, or the sender's re-send is for nothing.
+        assert_eq!(seen_by_next_step.open().len(), 1, "exactly one item");
+
+        drop(gate);
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// #534: the runner's identity cell excludes this session's own address by default.
     #[tokio::test]
     async fn list_peers_runner_excludes_its_own_bound_entry() {

@@ -1025,6 +1025,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the session start is byte-identical to the pre-#680 path.
     jack_core::tool_inventory::ensure_tool_inventory(&mut messages, &prep.cwd);
+    // #332 phase 2: a prompt ABOUT JACK gets the matching self-map rows ahead of it, so the first
+    // answer is read off the artifact rather than recalled. Best-effort (`Err` means only a broken
+    // embedded artifact, which `self_map` itself reports) and pushed BEFORE the ask below.
+    if let Ok(map) = crate::self_map_tool::embedded_map() {
+        crate::self_knowledge::inject(&mut messages, prompt, map);
+    }
     // #299 part C: the same once-a-day update check the interactive host runs. This driver has no
     // footer, so the answer goes to stderr at exit instead. Spawned HERE, not at the end, so the
     // network time overlaps the turn; the receiver is read once on the way out and never awaited,
@@ -2506,6 +2512,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // `run_turn` would be unreachable from every trial that could measure it (the #592 lesson).
         if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
             prep.agent.set_evidence_tag(true);
+        }
+        // #332 phase 2: the held path's own ask is `text`, so the self-knowledge gate reads it and
+        // pushes ahead of the frame below. `inject` is once-per-session, so a held session that
+        // answers several Jack questions still carries one copy.
+        if let Ok(map) = crate::self_map_tool::embedded_map() {
+            crate::self_knowledge::inject(&mut messages, &text, map);
         }
         messages.push(Message {
             role: Role::User,
