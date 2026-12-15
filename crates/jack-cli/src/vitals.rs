@@ -3733,7 +3733,11 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dir = crate::turn::run_lessons_root(&cwd, home);
-    stop_evidence_row_at(&dir.join(crate::turn::STOP_EVIDENCE_FILE), true)
+    stop_evidence_row_at(
+        &dir.join(crate::turn::STOP_EVIDENCE_FILE),
+        true,
+        settings.stops_swap,
+    )
 }
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
@@ -3744,7 +3748,7 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 /// `-D warnings` declared it dead; a bare `#[cfg(test)]` would be just as wrong, because the gated
 /// caller needs it in the shipped binary too.
 #[cfg(any(feature = "live-transport", test))]
-fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
+fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
         return Check::skip(
@@ -3752,17 +3756,25 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
             "JACK_REASONING_STOPS is off, so no evidence is written",
         );
     }
+    // #318 item 6: which of the two arms is armed is part of what this row reports. With the swap
+    // sub-flag off the store still fills from the refusal arm, so a bare record count would call two
+    // very different configurations the same thing — and the A/B is read off exactly that pair.
+    let arms = if swap_on {
+        "refusal and swap arms"
+    } else {
+        "refusal arm only (JACK_REASONING_STOPS_SWAP is off)"
+    };
     let records = match std::fs::read_to_string(path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
         Err(_) => {
             return Check::warn(
                 expectation,
                 format!(
-                    "the rule is on but {} does not exist yet — it is created by the first failed \
-                     call that the rule decides, so this is expected on a fresh arm and a miss if \
-                     the install has been failing since it was turned on",
-                    path.display()
-                ),
+                "the rule is on ({arms}) but {} does not exist yet — it is created by the first \
+                     failed call that the rule decides, so this is expected on a fresh arm and a \
+                     miss if the install has been failing since it was turned on",
+                path.display()
+            ),
             )
         }
     };
@@ -3771,14 +3783,14 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
     if records > 0 {
         return Check::pass(
             expectation,
-            format!("{records} evidence record(s) at {}", path.display()),
+            format!("{records} evidence record(s) at {}, {arms}", path.display()),
         );
     }
     Check::warn(
         expectation,
         format!(
-            "{} exists but holds no records — the store armed and nothing has settled yet; a run \
-             with failures should add one per cleared pick",
+            "{} exists but holds no records — the store armed ({arms}) and nothing has settled yet; \
+             a run with failures should add one per cleared pick",
             path.display()
         ),
     )
@@ -6332,7 +6344,7 @@ mod tests {
     #[test]
     fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             check.evidence.contains("stop-evidence.jsonl"),
@@ -6341,7 +6353,7 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             !check.evidence.contains("does not exist"),
@@ -6354,7 +6366,7 @@ mod tests {
             "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
         )
         .expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
         assert!(
             check.evidence.contains("1 evidence record"),
@@ -6367,9 +6379,46 @@ mod tests {
     #[test]
     fn an_off_stop_switch_skips_the_evidence_row() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false, false);
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
+    }
+
+    /// The row names which of the two arms is armed (#318 item 6). The refusal arm fills the same
+    /// store, so without this a swap-on arm and a swap-off arm read identically — and the sub-flag
+    /// is exactly what the A/B varies.
+    #[test]
+    fn the_stop_evidence_row_names_the_arm_the_swap_flag_arms() {
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
+        std::fs::write(
+            dir.path().join("stop-evidence.jsonl"),
+            "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
+        )
+        .expect("write");
+        let path = dir.path().join("stop-evidence.jsonl");
+
+        let swapped = stop_evidence_row_at(&path, true, true);
+        assert_eq!(swapped.level, Level::Pass, "{}", swapped.evidence);
+        assert!(
+            swapped.evidence.contains("refusal and swap arms"),
+            "{}",
+            swapped.evidence
+        );
+
+        let refusal_only = stop_evidence_row_at(&path, true, false);
+        assert_eq!(refusal_only.level, Level::Pass, "{}", refusal_only.evidence);
+        assert!(
+            refusal_only
+                .evidence
+                .contains("JACK_REASONING_STOPS_SWAP is off"),
+            "{}",
+            refusal_only.evidence
+        );
+        assert!(
+            !refusal_only.evidence.contains("swap arms"),
+            "{}",
+            refusal_only.evidence
+        );
     }
 
     /// #796: the report is a TABLE. The golden rows below are the whole contract: a named
