@@ -430,6 +430,38 @@ pub fn plugin_hooks_object(root: &Path) -> Option<Value> {
 /// rename *of* the constant, so the constant's own value is what the wire contract is pinned by.
 pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT"];
 
+/// The manifest **file** inside the manifest directory. A plain word the voice gate does not know,
+/// so it stays here; the **directory** name carries the vendor word and is therefore a parameter
+/// ([`session_hooks`] → [`merge_plugin_hooks`] → [`plugin_name_of`]) handed down from
+/// `jack_cli::plugin_ident::MANIFEST_DIR` — the one definition of it — instead of being spelled
+/// again in this crate, which cannot depend on the CLI and so cannot name the constant.
+const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
+
+/// The **name of the plugin at `root`**, for a failure reason that says which plugin broke (#329).
+///
+/// Fails open: a hook must not stop running because its provenance could not be looked up, and a
+/// reason with no label is exactly what the log said before this existed.
+///
+/// The manifest is the right source — it is the name the operator sees in `jack plugin list` and
+/// types to `disable` — and the directory is the honest fallback when it will not parse, because a
+/// failure line naming a path is still worth more than one naming nothing. Never a `String` from a
+/// second source: the operator has to be able to copy the word into `jack plugin disable`.
+fn plugin_name_of(root: &Path, manifest_dir: &str) -> String {
+    let manifest = root.join(manifest_dir).join(PLUGIN_MANIFEST_FILE);
+    if let Ok(text) = std::fs::read_to_string(&manifest) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(name) = value.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///
 /// The shipped plugin configs address their scripts through a plugin-root variable; the observed
@@ -449,40 +481,6 @@ pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT
 /// expanding, so a hook whose script is absent can be named **before** the first tool call
 /// ([`jack_hooks::unrunnable_hooks`]) instead of exiting `127` into what used to be an ordinary
 /// fail-open outcome.
-
-/// The **name of the plugin at `root`**, for a failure reason that says which plugin broke (#329).
-///
-/// Fails open: a hook must not stop running because its provenance could not be looked up, and a
-/// reason with no label is exactly what the log said before this existed.
-///
-/// The manifest is the right source — it is the name the operator sees in `jack plugin list` and
-/// types to `disable` — and the directory is the honest fallback when it will not parse, because a
-/// failure line naming a path is still worth more than one naming nothing. Never a `String` from a
-/// second source: the operator has to be able to copy the word into `jack plugin disable`.
-///
-/// The manifest **file** inside the manifest directory. A plain word the voice gate does not know,
-/// so it stays here; the **directory** name carries the vendor word and is therefore a parameter
-/// ([`session_hooks`] → [`merge_plugin_hooks`] → [`plugin_name_of`]) handed down from
-/// `jack_cli::plugin_ident::MANIFEST_DIR` — the one definition of it — instead of being spelled
-/// again in this crate, which cannot depend on the CLI and so cannot name the constant.
-const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
-
-fn plugin_name_of(root: &Path, manifest_dir: &str) -> String {
-    let manifest = root.join(manifest_dir).join(PLUGIN_MANIFEST_FILE);
-    if let Ok(text) = std::fs::read_to_string(&manifest) {
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            if let Some(name) = value.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    return name.to_string();
-                }
-            }
-        }
-    }
-    root.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.to_string_lossy().into_owned())
-}
-
 fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path, manifest_dir: &str) {
     let Ok(mut layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) else {
         return;
