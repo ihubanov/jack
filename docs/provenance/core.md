@@ -1111,6 +1111,20 @@ resolves, through `turn`'s own filename constant rather than a second literal th
 |---|---|---|---|---|
 | 2026-12-15 | **`vitals` has a `stop-evidence-armed` row: PASS when the sidecar holds records, WARN when it is absent or empty, SKIP when `JACK_REASONING_STOPS` is off.** The row resolves `run_lessons_root(cwd, config_home)` and joins the now-`pub(crate)` `turn::STOP_EVIDENCE_FILE`, so it names the file the run itself would open. An absent file is WARN and not FAIL because the sidecar is created by the first failed call the rule decides, which a fresh arm legitimately has none of. The pure core `stop_evidence_row_at(dir, switch_on)` takes the directory rather than reading the environment, so every arm is testable. | **The gap, found by grepping the callers:** with the switch on, `record_stop_fixable` had exactly one production caller (agent.rs, success after a recovery pick) while `record_stop_dead_if_stuck` had NONE — so `dead` stayed 0 for every signature and the refusal's `dead == 0` guard could never block. `record_fixable` was confirmed to bump both `tries` and the per-action `clears` the swap ranks on, which is why the fix was the missing caller and not the store. **The row was then necessary because tests cannot see it:** each test arms the store with `with_stop_evidence`, which is the exact call the loop could omit, so a green test proves the store works and says nothing about whether the run reaches it. | — | — (`crates/jack-cli/src/vitals.rs`) |
 
+# Provenance — core — the swap's evidence and the armed-arm name (#318 phase 2)
+
+Phase 1 landed the rule and its decision, and both are already proven by the module's own tests: the
+swap fires only on a pick with [`MIN_SWAP_TRIES`] tries and no clears, only towards an action with
+[`MIN_FIXABLE_PROOFS`] clears, ranked by the `(ok+1)/(n+2)` posterior mean with a name tie-break so
+the choice is the same on every run, and an exploration pick is skipped because code chose it rather
+than the model. What phase 2 adds is not more rule — it is that the rule's **evidence becomes
+readable** once it fires, which is issue item 6.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-15 | `StopVerdict::Swap` carries `tries` and `clears`, so the `reasoning-stops: swapped stop` debug line states the evidence (`from=… tries=N to=… clears=M`) instead of naming two actions and leaving the reader to replay the store. The counts are the values `decide` actually ranked on, so the line cannot disagree with the decision. | The swap's tests assert the rule but the log site (`agent.rs`) formatted only `from`/`to`; `the_swap_fires_and_picks_the_higher_posterior_mean` now also asserts `tries == 4` and `clears == 3` from the `(retry,4,0)/(narrow,3,3)` record it seeds, which pins the carried values to the ranking inputs. | — | — (`crates/jack-core/src/reasoning_stops.rs`) |
+| 2026-12-15 | The `stop-evidence-armed` vitals row names which arm is armed: "refusal and swap arms" with `JACK_REASONING_STOPS_SWAP` on, "refusal arm only (JACK_REASONING_STOPS_SWAP is off)" without it, in the WARN texts and the PASS count alike. | The refusal arm fills the same store, so a bare record count reported a swap-on and a swap-off install as the same thing — and that pair is exactly what the A/B varies. `the_stop_evidence_row_names_the_arm_the_swap_flag_arms` asserts both strings and that the refusal-only text does not contain "swap arms". | — | — (`crates/jack-cli/src/vitals.rs`) |
+
 # Provenance — core — #324: a mid-turn recalled item is cued at most once per turn
 
 Observation-backed provenance for the #324 fix. Evidence rev is **`f1ef1e56`**, the last branch

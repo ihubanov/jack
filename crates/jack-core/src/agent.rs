@@ -8516,6 +8516,8 @@ impl Agent {
                                             crate::reasoning_stops::StopVerdict::Swap {
                                                 from,
                                                 to,
+                                                tries,
+                                                clears,
                                                 directive,
                                                 ..
                                             } => {
@@ -8525,7 +8527,8 @@ impl Agent {
                                                     window.decision_counters().bump_stop_swapped();
                                                     jack_provider::debug::log(&format!(
                                                         "reasoning-stops: swapped stop sig={sig:?} \
-                                                         from={from:?} to={to:?}"
+                                                         from={from:?} tries={tries} to={to:?} \
+                                                         clears={clears}"
                                                     ));
                                                 }
                                                 stop_pending = Some((sig, picked_action.clone()));
