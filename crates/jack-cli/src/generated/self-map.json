@@ -720,6 +720,10 @@
         },
         {
           "name": "JACK_PLUGIN_ROOT",
+          "path": "crates/jack-cli/src/plugin_validate.rs"
+        },
+        {
+          "name": "JACK_PLUGIN_ROOT",
           "path": "crates/jack-core/src/hooks.rs"
         },
         {
@@ -1286,7 +1290,8 @@
             "../jack-graph",
             "../jack-hooks",
             "../jack-perm",
-            "../jack-skills"
+            "../jack-skills",
+            "../jack-tools"
           ]
         },
         {
@@ -1394,6 +1399,7 @@
             "../jack-config",
             "../jack-context",
             "../jack-graph",
+            "../jack-hooks",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"
@@ -1488,6 +1494,13 @@
         "no-local-builds",
         "orchestrate",
         "peers",
+        "plugin-agents",
+        "plugin-hooks",
+        "plugin-layout",
+        "plugin-mcp",
+        "plugin-publishing",
+        "plugin-skills",
+        "plugin-testing",
         "remember",
         "review",
         "run",
