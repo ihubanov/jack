@@ -257,6 +257,18 @@ pub enum Expectation {
     /// that it existed. The row carries both numbers so a resume that dropped a deploy is legible
     /// afterwards, from outside the session, without re-reading the transcript.
     WatchesRestored,
+    /// The stop-evidence store (#318) has a writer, a reader, and its file lands where the run reads.
+    ///
+    /// The miss this exists for is the half-wired switch: `JACK_REASONING_STOPS` is read, the rule
+    /// is decided, and nothing ever accumulates the counts the decision rests on — so every failure
+    /// reads "no proof" and the refusal silently never fires. That is the #640 shape exactly (a
+    /// switch with no production caller), and a unit test cannot see it: a test arms the store by
+    /// hand, which is the very call the wiring may be missing.
+    ///
+    /// A fresh `jack vitals` has no live counters, so this reads the FILE the run would open and the
+    /// resolved directory the wiring would use. It SKIPs when the switch is off, because an install
+    /// not running the rule has not asked (#217).
+    StopEvidenceArmed,
 }
 
 impl Expectation {
@@ -288,6 +300,7 @@ impl Expectation {
             Self::SettingsProfile => "settings-profile",
             Self::ActiveWaits => "active-waits",
             Self::WatchesRestored => "watches",
+            Self::StopEvidenceArmed => "stop-evidence-armed",
         }
     }
 
@@ -366,6 +379,10 @@ impl Expectation {
             Self::WatchesRestored => {
                 "the last resume's interrupted watches are counted, and the ones code re-armed are \
                  separated from the ones left for a judge (#298)"
+            }
+            Self::StopEvidenceArmed => {
+                "the stop-evidence store is written beside the lessons it belongs to, and the rule \
+                 reads counts back from it (#318)"
             }
         }
     }
@@ -478,6 +495,11 @@ impl Expectation {
                 "a resumed session left watches un-re-armed: read the restore block in that \
                  transcript to see each command and why it was held back — a build, deploy or push \
                  is never re-run on its own, so arm the ones still worth running",
+            ),
+            Self::StopEvidenceArmed => Some(
+                "check the run arms the store where it reads the lessons (`reasoning_window`) and \
+                 that the decisions read the counters back; with the switch on and no file here, \
+                 the rule is deciding on zeroes",
             ),
         }
     }
@@ -645,6 +667,7 @@ pub fn run_all() -> Vec<Check> {
         check_libgomp(),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
+        check_stop_evidence(config_home.as_deref()),
         check_dense_tier_engaged(config_home.as_deref()),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
@@ -891,6 +914,7 @@ pub fn run_fast() -> Vec<Check> {
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
+        check_stop_evidence(config_home.as_deref()),
         check_hooks(config_home.as_deref()),
     ]
 }
@@ -3440,6 +3464,14 @@ fn check_lesson_store(config_home: Option<&Path>) -> Check {
 /// the unconditional registry above still compiles in the default build, which is the one `jack
 /// vitals` is meant to serve.
 #[cfg(not(feature = "live-transport"))]
+fn check_stop_evidence(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::StopEvidenceArmed,
+        "built without `live-transport`, so no turn ever reaches the rule to write evidence",
+    )
+}
+
+#[cfg(not(feature = "live-transport"))]
 fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     Check::skip(
         Expectation::LessonStoreLoads,
@@ -3670,6 +3702,86 @@ fn check_empty_stream() -> Check {
 /// #863: the consent row — turns a question stopped, versus turns that continued.
 fn check_forward_intent_consent() -> Check {
     forward_intent_consent_row(jack_core::narration::live_stats())
+}
+
+/// #318: the stop-evidence row — the file the rule writes has records in it, at the path the run
+/// reads.
+///
+/// The switch being READ is not the same fact as the counts being WRITTEN: `JACK_REASONING_STOPS`
+/// can be on, the decision can run on every failed call, and the store never armed — the refusal
+/// then always sees "no proof" and never fires, silently. A unit test cannot catch it because the
+/// test arms the store itself, which is exactly the call that would be missing.
+///
+/// So this reads the artifact, not the code path: the resolved lessons directory plus the evidence
+/// filename the run appends. `config_home` is the same handle the other config rows take, and the
+/// resolver is `turn`'s own, so the row names the file the run would actually open.
+///
+/// SKIP when the switch is off (#217): an install not running the rule has not asked, and "no file"
+/// is then correct rather than a miss.
+#[cfg(feature = "live-transport")]
+fn check_stop_evidence(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::StopEvidenceArmed;
+    let settings = jack_core::reasoning::ReasoningSettings::from_env();
+    if !settings.stops {
+        return Check::skip(
+            expectation,
+            "JACK_REASONING_STOPS is off, so no evidence is written",
+        );
+    }
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let dir = crate::turn::run_lessons_root(&cwd, home);
+    stop_evidence_row_at(&dir.join(crate::turn::STOP_EVIDENCE_FILE), true)
+}
+
+/// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
+/// without an environment or a process handle.
+///
+/// Gated on the feature *or* `test`, and both halves are load-bearing: `check_stop_evidence` only
+/// exists with `live-transport`, so in a plain bin build without it nothing would call this and
+/// `-D warnings` declared it dead; a bare `#[cfg(test)]` would be just as wrong, because the gated
+/// caller needs it in the shipped binary too.
+#[cfg(any(feature = "live-transport", test))]
+fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
+    let expectation = Expectation::StopEvidenceArmed;
+    if !switch_on {
+        return Check::skip(
+            expectation,
+            "JACK_REASONING_STOPS is off, so no evidence is written",
+        );
+    }
+    let records = match std::fs::read_to_string(path) {
+        Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(_) => {
+            return Check::warn(
+                expectation,
+                format!(
+                    "the rule is on but {} does not exist yet — it is created by the first failed \
+                     call that the rule decides, so this is expected on a fresh arm and a miss if \
+                     the install has been failing since it was turned on",
+                    path.display()
+                ),
+            )
+        }
+    };
+    // Records present is the pass: the store has written at least one line the reader replays, so
+    // the half-wired shape (decision runs, nothing accumulates) is ruled out at this path.
+    if records > 0 {
+        return Check::pass(
+            expectation,
+            format!("{records} evidence record(s) at {}", path.display()),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "{} exists but holds no records — the store armed and nothing has settled yet; a run \
+             with failures should add one per cleared pick",
+            path.display()
+        ),
+    )
 }
 
 /// The pure core of [`check_forward_intent_consent`]: no process handle, so every arm is testable.
@@ -6212,6 +6324,52 @@ mod tests {
         let check = ceilings_clear_route(&jack_core::reasoning::ReasoningSettings::default());
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::CeilingsClearRoute);
+    }
+
+    /// The stop-evidence row separates its two unready shapes: with no file a fresh arm is a WARN
+    /// naming the path (the miss if the install has been failing), and with an empty file it is a
+    /// WARN saying the store armed but nothing has settled — never a PASS, because a pass is records.
+    #[test]
+    fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("stop-evidence.jsonl"),
+            "{}",
+            check.evidence
+        );
+
+        std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            !check.evidence.contains("does not exist"),
+            "{}",
+            check.evidence
+        );
+
+        std::fs::write(
+            dir.path().join("stop-evidence.jsonl"),
+            "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
+        )
+        .expect("write");
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("1 evidence record"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// Switch off ⇒ SKIP: an install not running the rule has not asked for the file.
+    #[test]
+    fn an_off_stop_switch_skips_the_evidence_row() {
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false);
+        assert_eq!(check.level, Level::Skip);
+        assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
     }
 
     /// #796: the report is a TABLE. The golden rows below are the whole contract: a named
