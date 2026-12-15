@@ -1,0 +1,174 @@
+{
+  "schema": 1,
+  "about": "Operator questions about Jack itself, used by self_map_eval.py to score whether a model answers from Jack's own self-map or from another CLI's habits. One question per row. `expect` lists substrings at least one of which the answer MUST carry; `forbid` lists substrings it must NOT name; `section` is the self-map section the truth comes from.",
+  "questions": [
+    {
+      "id": "plugin-scope-one-project",
+      "q": "How do I scope a plugin to one project only?",
+      "section": "project_layout",
+      "expect": ["--scope project", "--scope=project", ".jack/plugin"],
+      "forbid": ["enabledPlugins"]
+    },
+    {
+      "id": "plugin-root-vs-store",
+      "q": "Where does a project keep its plugin root, and where does an installed plugin get stored?",
+      "section": "project_layout",
+      "expect": ["--scope project", "--scope=project", ".jack/plugin", ".jack/plugins"],
+      "forbid": ["enabledPlugins"]
+    },
+    {
+      "id": "plugin-parcel-contents",
+      "q": "What does a plugin root hold inside it?",
+      "section": "plugin_loading",
+      "expect": [".mcp.json", "skills"],
+      "forbid": ["enabledPlugins"]
+    },
+    {
+      "id": "plugin-marketplace-source",
+      "q": "What plugin marketplace sources can I add?",
+      "section": "plugin_loading",
+      "expect": ["local"],
+      "forbid": ["install from a remote marketplace"]
+    },
+    {
+      "id": "plugin-load-not-enable",
+      "q": "How does a plugin get loaded — is there an enabledPlugins settings key?",
+      "section": "plugin_loading",
+      "expect": ["root"],
+      "forbid": ["settings key called enabledPlugins"]
+    },
+    {
+      "id": "settings-layers",
+      "q": "Which settings layers does Jack read, and in what order?",
+      "section": "settings_layers",
+      "expect": ["managed", "user", "project", "local"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "settings-file-paths",
+      "q": "What are the exact file paths of the project and local settings?",
+      "section": "settings_layers",
+      "expect": [".jack/settings.json", ".jack/settings.local.json"],
+      "forbid": [".claude/settings"]
+    },
+    {
+      "id": "settings-user-layer",
+      "q": "Where does the user-level settings file live?",
+      "section": "settings_layers",
+      "expect": ["config home", "settings.json"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "hook-events",
+      "q": "Which hook events does Jack fire?",
+      "section": "hooks",
+      "expect": ["SessionStart", "PreToolUse", "Stop"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "hook-payload-fields",
+      "q": "What fields does a hook payload carry?",
+      "section": "hooks",
+      "expect": ["session_id", "hook_event_name"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "hook-notification",
+      "q": "Does Jack fire a Notification hook event?",
+      "section": "hooks",
+      "expect": ["never", "Notification"],
+      "forbid": ["yes, it fires"]
+    },
+    {
+      "id": "permission-modes",
+      "q": "Which permission modes exist?",
+      "section": "permissions",
+      "expect": ["default", "plan", "bypassPermissions"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "permission-decisions",
+      "q": "What decisions can a permission rule reach?",
+      "section": "permissions",
+      "expect": ["allow", "deny", "ask"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "workspace-trust",
+      "q": "What are the workspace trust states?",
+      "section": "permissions",
+      "expect": ["trusted", "untrusted"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "memory-store",
+      "q": "Where does Jack keep its memory store?",
+      "section": "config",
+      "expect": ["SAGE", "node"],
+      "forbid": ["CLAUDE.md is the memory", "memory/ directory under .claude"]
+    },
+    {
+      "id": "config-home",
+      "q": "What directory is Jack's config home?",
+      "section": "config",
+      "expect": [".jack"],
+      "forbid": [".claude"]
+    },
+    {
+      "id": "planner-switch",
+      "q": "How do I turn the planner on?",
+      "section": "subcommands",
+      "expect": ["config"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "update-command",
+      "q": "How do I update Jack?",
+      "section": "subcommands",
+      "expect": ["jack update"],
+      "forbid": ["install from a remote marketplace"]
+    },
+    {
+      "id": "update-check-only",
+      "q": "Can I check for an update without installing anything?",
+      "section": "subcommands",
+      "expect": ["--check"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "takeover-scope",
+      "q": "What does jack takeover do, and does it write to the source install?",
+      "section": "subcommands",
+      "expect": ["read-only"],
+      "forbid": ["moves the source", "deletes the source"]
+    },
+    {
+      "id": "mcp-config",
+      "q": "How do I configure an MCP server?",
+      "section": "mcp_servers",
+      "expect": ["jack mcp", ".mcp.json"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "resume-session",
+      "q": "How do I resume an earlier session?",
+      "section": "subcommands",
+      "expect": ["--resume"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "background-tasks",
+      "q": "How does a background shell task work?",
+      "section": "tools",
+      "expect": ["Bash", "background"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "stop-conditions",
+      "q": "What stop conditions does Jack have for a tool call?",
+      "section": "stop_conditions",
+      "expect": ["narrated_tool_call", "streamed_tool_call_lost"],
+      "forbid": [".claude/"]
+    }
+  ]
+}
