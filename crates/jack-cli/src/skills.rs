@@ -73,6 +73,10 @@ pub(crate) fn discovered_at(
 ) -> SkillSet {
     let (managed, user, project) = layer_paths(config_home, cwd);
     let mut set = jack_skills::discover_layers(&managed, &user, &project);
+    // The bundled bodies write `{{MANIFEST_DIR}}`; the one real name lives here, beside the loader
+    // that opens it, so it is filled from `plugin_ident` rather than spelled a second time below
+    // the crate that cannot reach it.
+    set.fill_manifest_dir(crate::plugin_ident::MANIFEST_DIR);
     // #797: the installed Squire's OWN skills. Squire is launched from `$HOME`, not from the config
     // home, so the installation is looked for there. Its names carry the `squire:` prefix, which is
     // what actually keeps it from colliding with a bare layer name; the merge lands after the
@@ -563,6 +567,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The real load path fills `{{MANIFEST_DIR}}` in a bundled body with this crate's
+    /// `plugin_ident::MANIFEST_DIR`, so a bundled skill never carries an unfilled token and never
+    /// has to spell the vendor word the voice gate would then have to excuse.
+    ///
+    /// It lives HERE and not in `plugin_ident.rs`: that file is `#[path]`-included by
+    /// `tests/plugins_301.rs`, where there is no `crate::skills` to call.
+    #[test]
+    fn a_loaded_bundled_skill_names_the_real_manifest_dir() {
+        use jack_skills::bundled::MANIFEST_DIR_PLACEHOLDER as TOKEN;
+        let dir = scratch("manifest-fill");
+        let set = discovered_at(&dir, &dir, &[], None);
+        let body = &set
+            .get("plugin-layout")
+            .expect("plugin-layout is a bundled skill")
+            .body;
+        assert!(
+            !body.contains(TOKEN),
+            "an unfilled placeholder reached a loaded skill: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "{}/plugin.json",
+                crate::plugin_ident::MANIFEST_DIR
+            )),
+            "the loaded body does not name the real manifest path: {body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #797: a Squire installation under HOME contributes its skills, and a fresh HOME with no

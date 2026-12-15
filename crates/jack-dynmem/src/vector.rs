@@ -840,6 +840,23 @@ fn run_migration(dir: PathBuf) {
             return;
         }
     };
+    // #314: a `vec0` table belonging to a width the store no longer has can only hurt — nothing
+    // ranks in it, and the moment an insert names it the write fails on a dimension mismatch while
+    // the store itself is fine. Pruned here, before the import, so a table left by an older build
+    // (the `chunks_vec_6144` a bytes-vs-floats bug created) is gone by the time anything reads or
+    // writes the dense side. Best effort: a prune that fails must not stop a migration that would
+    // otherwise work, so the error is a notice and the import carries on.
+    match db.prune_stale_vec_tables() {
+        Ok(dropped) if dropped.is_empty() => {}
+        Ok(dropped) => jack_provider::diag::emit(&format!(
+            "jack: dynmem migration dropped {} stale vector table(s) at width(s) {dropped:?} — \
+             no row in the store has that width",
+            dropped.len()
+        )),
+        Err(err) => jack_provider::diag::emit(&format!(
+            "jack: dynmem could not prune stale vector tables: {err}"
+        )),
+    }
     // The figure is written DURING the run, not only after it (#271): a 20-minute import that only
     // recorded `imported` at the end read as `0` throughout, so vitals could not tell a slow run
     // from a stalled one. Only the counters a watcher needs are refreshed per tick, so the run's
@@ -3179,6 +3196,62 @@ mod tests {
         assert_eq!(
             state.imported, 2,
             "only the two missing rows were imported — it resumed, it did not restart"
+        );
+    }
+
+    /// #314, the live failure: a real store's index carried a `chunks_vec_6144` table left by an
+    /// older build, and every 1536-float insert was then refused with "Expected 6144 dimensions but
+    /// received 1536" — the migration died at 13786/15245 with the store itself perfectly fine.
+    ///
+    /// The stale table must not survive the migration: it matches no row's width, nothing can ever
+    /// rank in it, and while it exists the dense side is unwritable. The run must also finish, so the
+    /// index count equals the store count and the marker verifies.
+    #[test]
+    fn a_stale_wider_vec_table_does_not_stop_the_migration() {
+        // The issue's own store shape: every row is 1536-dim, and an empty `chunks_vec_6144` sits in
+        // the index from an older build.
+        let d = tmpdir("stale-width");
+        std::fs::create_dir_all(&d).unwrap();
+        let vec = [0.25_f32; 1536];
+        let mut file = String::new();
+        for id in ["a", "b", "c"] {
+            file.push_str(&row_json(id, &format!("text of {id}"), &vec));
+            file.push('\n');
+        }
+        std::fs::write(crate::migration::jsonl_path(&d), file).unwrap();
+        // The width a 1536-float vector really is, and the table name the bug derived from its BYTE
+        // length — 6144. `vec_width` gets the first right; the stale table carries the second.
+        let width = crate::sqlite::vec_width(&crate::sqlite::encode_vec(&vec));
+        assert_eq!(width, 1536, "1536 floats are a 1536-dim vector");
+        let stale = width * 4;
+        assert_eq!(stale, 6144, "the bug named the table from the byte count");
+        match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db.create_vec_table(stale).unwrap(),
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        }
+        // The migration, from its own start, so the prune runs where it really runs.
+        hold(&d);
+        let _s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+
+        let state = crate::migration::read(&d).expect("a terminal marker");
+        assert!(
+            state.is_verified(),
+            "the run must verify, not fail on a dimension mismatch: {state:?}"
+        );
+        assert_eq!(
+            index_rows(&d),
+            lines(&d),
+            "the index must hold every row in the store"
+        );
+        let conn = rusqlite::Connection::open(crate::sqlite::index_path(&d)).unwrap();
+        assert!(
+            !crate::sqlite::vec_table_exists(&conn, stale),
+            "the stale table must be dropped, not left for the next insert to pick"
+        );
+        assert!(
+            crate::sqlite::vec_table_exists(&conn, 1536),
+            "the real width table must exist — that is where the vectors belong"
         );
     }
 
