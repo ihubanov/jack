@@ -202,6 +202,10 @@ pub mod narration;
 // order, the matching selection, the bounds and the counters. Off by default (`ReasoningSettings`),
 // and it makes no model call: the transport half is a separate slice.
 pub mod reasoning;
+// #318 (fix E): the reasoning ladder's retrospective STOP evidence — a normalized situation
+// signature, the fixable/dead counts behind it, and the refuse-a-give-up / swap-a-dead-action
+// verdict. Pure and disk-only: it makes no model call and is armed separately (`stops`).
+pub mod reasoning_stops;
 // #640: the REAL embedding similarity for the reasoning agent's lesson ranking. [`reasoning::Similarity`]
 // declares the seam and ships [`reasoning::TokenOverlap`] as a stated stand-in; the maze instrument
 // check may not run on a stand-in, so this module ranks through Jack's gateway `POST /v1/embeddings`
