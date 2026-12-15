@@ -2509,6 +2509,48 @@ mod tests {
         fields
     }
 
+    /// #329: merging a plugin's hooks stamps each one with the plugin's manifest name, so a later
+    /// failure can name it. The manifest is the source because it is the word the operator types to
+    /// `jack plugin disable`; nothing else in the process holds it beside the root.
+    #[test]
+    fn a_merged_plugin_hook_carries_the_plugin_name() {
+        let root = temp_dir("plugin-name").join("memory-kit");
+        std::fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
+        std::fs::write(
+            root.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"memory-kit","version":"1.0.0"}"#,
+        )
+        .expect("manifest");
+        let hooks = json!({"PostToolUse":[{"matcher":"*","hooks":[
+            {"type":"command","command":"$CLAUDE_PLUGIN_ROOT/hooks/x.sh"}
+        ]}]});
+
+        let mut config = HooksConfig::default();
+        merge_plugin_hooks(&mut config, &hooks, &root);
+
+        let hook = &config.0["PostToolUse"][0].hooks[0];
+        assert_eq!(hook.plugin.as_deref(), Some("memory-kit"));
+    }
+
+    /// A root whose manifest will not parse still gets NAMED, by its directory — a failure line
+    /// naming a path beats one naming nothing.
+    #[test]
+    fn an_unreadable_manifest_falls_back_to_the_directory_name() {
+        let root = temp_dir("plugin-noname").join("broken-kit");
+        std::fs::create_dir_all(&root).expect("root");
+        let hooks = json!({"PostToolUse":[{"matcher":"*","hooks":[
+            {"type":"command","command":"run"}
+        ]}]});
+
+        let mut config = HooksConfig::default();
+        merge_plugin_hooks(&mut config, &hooks, &root);
+
+        assert_eq!(
+            config.0["PostToolUse"][0].hooks[0].plugin.as_deref(),
+            Some("broken-kit")
+        );
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("jack-256-tool-hooks-{tag}-{}", std::process::id()));

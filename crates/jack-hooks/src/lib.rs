@@ -1319,6 +1319,64 @@ mod tests {
         assert!(matches!(outcomes[0], HookOutcome::Failed { .. }));
     }
 
+    /// #329: a failure from a PLUGIN's hook names the plugin.
+    ///
+    /// The incident's line read `hook PostToolUse failed: hook exited with 1` — it named the event,
+    /// which the operator already knew, not the plugin, which is the only thing they could disable.
+    /// Stamped here (the emit path, where `plugin` is set) rather than at the log call, so a caller
+    /// that reports the outcome in its own words still carries the name.
+    #[test]
+    fn a_failure_names_the_plugin_it_came_from() {
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("exit 1".into()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(5),
+                probe_paths: Vec::new(),
+                plugin: Some("memory-kit".into()),
+            }],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        let HookOutcome::Failed { reason } = &outcomes[0] else {
+            panic!("expected Failed, got {:?}", outcomes[0]);
+        };
+        assert!(reason.contains("plugin `memory-kit`"), "{reason}");
+        assert!(
+            reason.contains("exited with 1"),
+            "the cause survives: {reason}"
+        );
+    }
+
+    /// A hook from a settings layer has no plugin, and its line is unchanged — the prefix appears
+    /// only where there is something to name.
+    #[test]
+    fn a_failure_from_a_settings_layer_names_no_plugin() {
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("exit 1".into()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(5),
+                probe_paths: Vec::new(),
+                plugin: None,
+            }],
+        }];
+        let HookOutcome::Failed { reason } = &run_command_hooks(&matchers, &json!({}), &dir)[0]
+        else {
+            panic!("expected Failed");
+        };
+        assert!(!reason.contains("plugin `"), "{reason}");
+    }
+
     #[test]
     fn exit_two_blocks_with_stderr() {
         // Declared extension: exit code 2 blocks; the child's stderr is the denial reason.
