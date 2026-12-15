@@ -37,7 +37,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -156,7 +156,22 @@ def handle(c):
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 host, _, port = bind.rpartition(":")
-s.bind((host, int(port)))
+# A FIXED port can be transiently unavailable: another test's ephemeral listener holding it, or a
+# socket of our own previous run still in TIME_WAIT. `SO_REUSEADDR` covers the second case on Linux
+# but not the first, and a failed bind used to kill this process with stderr on /dev/null — so the
+# harness only saw the address file never appear, 30 s later, with no cause (#343). Wait for the
+# port rather than assume it, and say why on stderr if it never frees.
+deadline = time.time() + 20
+while True:
+    try:
+        s.bind((host, int(port)))
+        break
+    except OSError as err:
+        if time.time() >= deadline:
+            import sys
+            print("stand-in node could not bind %s: %s" % (bind, err), file=sys.stderr)
+            raise
+        time.sleep(0.05)
 s.listen(16)
 with open(addr_path + ".tmp", "w") as f:
     f.write("%s:%d" % s.getsockname()[:2])
@@ -570,6 +585,34 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// A port this test OWNS, drawn below the ephemeral range rather than from it.
+///
+/// `127.0.0.1:0` asks the kernel for a port out of `ip_local_port_range` (32768-60999 here), which
+/// is the same pool every OTHER client on the box draws from — including this suite's own gateway
+/// listener. A node that takes its address from that pool can therefore have its port re-used by a
+/// stranger between `drop(node)` and the foreign node's re-bind on the same address, which is the
+/// race this test was reported for (#343). Below the range the two sources are disjoint by
+/// construction, and the bind still proves the port itself is free.
+fn own_port() -> u16 {
+    // A shared cursor, not a scan from the same base: these arms run on PARALLEL threads of one
+    // test binary, so two of them scanning from 20000 would each find it free in turn (the first
+    // listener is dropped before the node binds) and hand the same port to two nodes. Handing out
+    // and then trying successive values keeps every concurrent call on a different port.
+    static NEXT: AtomicU16 = AtomicU16::new(20000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 30000, "ran out of ports below the ephemeral range");
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// [`own_port`] as a bind string for [`start_node`].
+fn own_addr() -> String {
+    format!("127.0.0.1:{}", own_port())
+}
+
 /// What one run produced, once it has ended.
 struct Run {
     stderr: String,
@@ -729,7 +772,7 @@ fn a_restarted_node_is_re_attached_without_restarting_jack() {
     std::fs::create_dir_all(&home).expect("create the config home");
 
     // Node A: the node this session attaches to at startup.
-    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    let node_a = start_node(&dir, "a", &own_addr(), OLD_CONTENT);
     let old_addr = node_a.addr.clone();
     write_sentinel(&home, node_a.pid, &node_a.addr);
     let old_url = format!("http://{}", node_a.addr);
@@ -785,7 +828,7 @@ fn a_restarted_node_is_re_attached_without_restarting_jack() {
     );
 
     // Node B: the restart, on a NEW port, with the sentinel refreshed to name it.
-    let node_b = start_node(&dir, "b", "127.0.0.1:0", NEW_CONTENT);
+    let node_b = start_node(&dir, "b", &own_addr(), NEW_CONTENT);
     assert_ne!(
         node_b.addr, old_addr,
         "the restarted node must come back on a different port, or the test proves nothing"
@@ -858,7 +901,7 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
     std::fs::create_dir_all(&home).expect("create the config home");
 
     // The node the session attaches to, then loses.
-    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    let node_a = start_node(&dir, "a", &own_addr(), OLD_CONTENT);
     let old_addr = node_a.addr.clone();
     write_sentinel(&home, node_a.pid, &node_a.addr);
     let old_url = format!("http://{}", node_a.addr);
@@ -991,7 +1034,7 @@ fn a_lost_node_is_respawned_by_the_session_that_finds_it_gone() {
 
     // Node A: what this session attaches to at startup. Killed below, and its sentinel is LEFT in
     // place so the re-probe has a recorded-but-dead claim to read.
-    let node_a = start_node(&dir, "a", "127.0.0.1:0", OLD_CONTENT);
+    let node_a = start_node(&dir, "a", &own_addr(), OLD_CONTENT);
     write_sentinel(&home, node_a.pid, &node_a.addr);
     let old_url = format!("http://{}", node_a.addr);
 
