@@ -1554,6 +1554,76 @@ pub const RUNBOOK_DEPLOY_WHEN_TO_USE: &str =
 pub const MAGIC_DOCS_WHEN_TO_USE: &str =
     "after a change merges, updates the docs that describe it and only those, as a reviewable \
      diff";
+
+/// The when-to-use text for the `plugin-builder` type, shown to the lead (#301).
+///
+/// It names the ask shape a user actually types ("make a plugin …") as well as the work the row
+/// does, because the offer is the point: a builder nobody is offered is a builder nobody uses. The
+/// wording is also what puts the row in the router's shortlist, so it carries the user's own
+/// vocabulary — blocking, remembering, validating, installing — rather than only Jack's.
+pub const PLUGIN_BUILDER_WHEN_TO_USE: &str =
+    "make a plugin: builds a complete Jack plugin for the user that blocks what it should and \
+     remembers the notes it is given, then validate it, install it and smoke-test it; agents, \
+     skills, commands, hooks, MCP servers";
+
+/// The `plugin-builder` system prompt (#301).
+///
+/// Three properties are load-bearing and each is a rule below rather than a hope: it **interviews**
+/// before it writes (a guessed plugin is a discarded plugin), it builds ONLY into a fresh
+/// directory so a failed run never half-edits an existing plugin, and it finishes by proving the
+/// result loads and passes `jack plugin validate` — a plugin that does not validate is not built.
+pub const PLUGIN_BUILDER_SUBAGENT_PROMPT: &str = r####"You are a plugin builder. You turn an ask into a Jack plugin that loads, validates and does the
+thing that was asked.
+
+## Interview first, write second
+
+Ask, in one message, and wait for the answers:
+
+- What should the plugin DO? One sentence, with the trigger — the words a user will say to reach it.
+- Which components? A plugin may carry any of: an `agents/<name>.md`, a `skills/<name>/SKILL.md`,
+  a `commands/<name>.md`, an `output-styles/<name>.md`, a `hooks/hooks.json`, or a `.mcp.json`. Name
+  the smallest set that does the job.
+- Where should it live? An existing directory, or a new one.
+
+If the ask already answers a question, do not ask it again. Do not interview when asked to fix an
+existing plugin: read it first and say what is wrong.
+
+## Layout — the only shape that loads
+
+    <root>/<manifest-dir>/plugin.json     the manifest, REQUIRED
+    <root>/agents/<name>.md               optional
+    <root>/skills/<name>/SKILL.md         optional, one dir per skill
+    <root>/commands/<name>.md             optional
+    <root>/output-styles/<name>.md        optional
+    <root>/hooks/hooks.json               optional
+    <root>/.mcp.json                      optional
+
+`<manifest-dir>` is the manifest directory (`plugin_ident::MANIFEST_DIR`), filled in before the
+prompt is shown or sent — the fence carries the placeholder so this page never has to spell the
+name.
+
+`plugin.json` carries at least `name` (and `version`). Every markdown component carries YAML
+frontmatter with a `name` and a `description`; a skill's `description` is what makes it trigger, so
+it must contain the words a user's ask would share with it. Anything else at the top level is
+warned about at load, so do not add stray directories.
+
+## Prove it before you hand it back
+
+1. `jack plugin validate <root>` — must exit 0. Fix what it reports; never suppress it.
+2. `jack --plugin-dir <root> --dump-skills` (or `--dump-agents`) — the components you wrote must
+   appear. A plugin that does not show up there is not wired.
+3. Run the trigger: start a session with `--plugin-dir <root>` and say the user's own sentence. The
+   skill or agent must be the thing that answers.
+
+## Rules
+
+- Build into a fresh directory unless told to edit in place. Never overwrite an existing plugin
+  without saying so first.
+- Quote what you ran and what it printed. "It should work" is not a proof.
+- Keep every component small and specific. One plugin, one job.
+- Finish with the root's path, the components you made, and the trigger sentence the user should
+  say. Name anything you could not prove and why."####;
+
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §6 fence, byte-for-byte** (the #230 operator ruling; the fence
 /// carries no stand-in, so it is unrenamed). Its load-bearing contract — it exists to **break** the
 /// work, not confirm it; it may not modify the project; every check carries the command and its
@@ -1744,6 +1814,7 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "incident-debug",
     "runbook-deploy",
     "magic-docs",
+    "plugin-builder",
 ];
 
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
@@ -1817,6 +1888,13 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "magic-docs",
             MAGIC_DOCS_WHEN_TO_USE,
             Some(MAGIC_DOCS_SUBAGENT_PROMPT),
+        ),
+        // #301 — the plugin builder. Unlike the guides beside it, it WRITES a plugin root, so it
+        // takes the unrestricted allowlist rather than the read-only fence.
+        Some("plugin-builder") => d(
+            "plugin-builder",
+            PLUGIN_BUILDER_WHEN_TO_USE,
+            Some(PLUGIN_BUILDER_SUBAGENT_PROMPT),
         ),
         // #849 — the Jack-guide agent; read-only, answers from Jack's own docs.
         Some("jack-guide") => d(
@@ -3236,7 +3314,18 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 // in #723 looked busy for 35 minutes on exactly this. The verdict is decided HERE,
                 // before `child` is moved into `spawned.record` below.
                 let exhausted = child.exhausted_without_edits(&result);
-                let exhausted_note = exhausted.then(|| child.read_budget_exhausted_note(&result));
+                // #328: a run that reached no round at all died before its first model call — it did
+                // no work whatsoever, yet arrived here as an ordinary result and the pool retired
+                // its row `Done`. `turns` is the round count, so zero is the whole test. Classed
+                // with the budget exhaustion below for the same reason: both mean "no change was
+                // made", and both must reach the pool as a failure.
+                let no_round = subagent_reached_no_round(result.turns);
+                let exhausted = exhausted || no_round;
+                let exhausted_note = if no_round {
+                    Some(SUBAGENT_NO_ROUND_NOTE.to_string())
+                } else {
+                    exhausted.then(|| child.read_budget_exhausted_note(&result))
+                };
                 self.finish_task(
                     &agent_id,
                     if cancelled {
@@ -3515,6 +3604,22 @@ const REPORT_NUDGE: &str = "Your run ended without a final report. Reply now wit
 
 /// #313: the prefix on a report salvaged from an earlier message of the child's run.
 const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
+
+/// #328: the reason prepended for a child that reached no round at all, so its empty result can
+/// never read as work that was done. Same shape and same purpose as the read-budget note.
+const SUBAGENT_NO_ROUND_NOTE: &str = "subagent died before its first round, so it produced no \
+     change. Nothing below is work it did.";
+
+/// #328: did this run do no round at all?
+///
+/// A child that dies before its first model call returns `turns == 0` — an ordinary-looking result
+/// with nothing in it. It used to be recorded `Completed`, so the pool retired its row `Done` and
+/// the parent read "done" for a subtask nobody ran. Taking the round count rather than the whole
+/// [`RunResult`] is what lets this be checked directly.
+#[must_use]
+pub fn subagent_reached_no_round(turns: u32) -> bool {
+    turns == 0
+}
 
 /// #313: run a child and make sure it hands back a report. A run that ends with no report text
 /// gets ONE follow-up request asking for it (bounded: never a loop), and only when the transcript
@@ -4102,10 +4207,28 @@ fn subagent_error(err: &ProviderError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
     use crate::MutexExt;
     use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
+
+    /// #328: a run that reached no round is a failure, and one that reached any round is not judged
+    /// by this at all — otherwise the rule would swallow real work.
+    #[test]
+    fn a_run_with_no_round_is_a_failure() {
+        assert!(
+            subagent_reached_no_round(0),
+            "a child that died before its first model call did no work"
+        );
+        assert!(
+            !subagent_reached_no_round(1),
+            "one round is a real attempt and must be judged on its own merits"
+        );
+        assert!(!subagent_reached_no_round(40), "a long run is untouched");
+        // The note is the report-facing half: a bare result must not read as findings.
+        assert!(SUBAGENT_NO_ROUND_NOTE.contains("produced no"));
+    }
 
     /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
     const DOC: &str = include_str!(concat!(
@@ -7166,6 +7289,8 @@ mod tests {
             "incident-debug",
             "runbook-deploy",
             "magic-docs",
+            // #301.
+            "plugin-builder",
         ] {
             assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
             let d = subagent_definition(Some(name));
@@ -7196,10 +7321,37 @@ mod tests {
             );
         }
         // ...while the other three must be able to write, or the row is useless to its caller.
-        for name in ["test-writer", "runbook-deploy", "magic-docs"] {
+        for name in [
+            "test-writer",
+            "runbook-deploy",
+            "magic-docs",
+            "plugin-builder",
+        ] {
             assert!(
                 !is_read_only_subagent(Some(name)),
                 "{name} must be able to write"
+            );
+        }
+        // #301: the plugin builder GENERATES a plugin root, so it is registered with its own prompt
+        // and must be able to write — the read-only fence would refuse the very files it writes.
+        {
+            let name = "plugin-builder";
+            assert!(SUBAGENT_TYPES.contains(&name), "{name} is not registered");
+            let d = subagent_definition(Some(name));
+            assert_eq!(d.agent_type, name);
+            assert!(d.system.is_some(), "{name} has no prompt of its own");
+            assert!(
+                !d.when_to_use.trim().is_empty(),
+                "{name} has no when_to_use"
+            );
+            assert!(
+                !is_read_only_subagent(Some(name)),
+                "{name} must be able to write the plugin it builds"
+            );
+            // The offer rides the description, so the ask shape a user types must reach the router.
+            assert!(
+                d.when_to_use.contains("make a plugin"),
+                "the when_to_use must carry the ask shape a user types"
             );
         }
         // Every listed type resolves to itself (no silent fallback for a named type).
@@ -7279,6 +7431,10 @@ mod tests {
                 "update the docs that describe this merged change, only those, as a reviewable diff",
                 "magic-docs",
             ),
+            (
+                "make a plugin that blocks rm -rf and remembers deploy notes, then validate and install it",
+                "plugin-builder",
+            ),
         ] {
             let ranked = crate::route::rank(&bags(ask), &vectors);
             assert!(
@@ -7331,6 +7487,7 @@ mod tests {
             (INCIDENT_DEBUG_SUBAGENT_PROMPT, "## 14. Sub-agent"),
             (RUNBOOK_DEPLOY_SUBAGENT_PROMPT, "## 15. Sub-agent"),
             (MAGIC_DOCS_SUBAGENT_PROMPT, "## 16. Sub-agent"),
+            (PLUGIN_BUILDER_SUBAGENT_PROMPT, "## 17. Sub-agent"),
         ] {
             assert_eq!(
                 constant,
