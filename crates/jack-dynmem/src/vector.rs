@@ -916,6 +916,12 @@ const PARITY_K: usize = 5;
 /// How many hits each side ranks before `PARITY_K` is compared — see the window note in
 /// [`verify_parity_once`].
 const PARITY_WINDOW: usize = PARITY_K * 4;
+/// How many hits a scoring parity probe reads per side before it re-scores them.
+///
+/// The probe nominates [`PARITY_WINDOW`] per side and scores exactly those: whatever the two
+/// scorers disagree about, a hit one side nominated and the other did not is then a `missing` the
+/// probe names, rather than a ranking it silently ignores.
+const PARITY_SCORE_POOL: usize = PARITY_WINDOW;
 /// How many times a `parity mismatch` is re-probed before it is believed (see [`verify_parity`]).
 const PARITY_ATTEMPTS: usize = 3;
 
@@ -1060,7 +1066,7 @@ fn verify_parity_once(
         //   which is a different bug from a ranking one and must not be reported as it;
         // * a hit both stores hold but place differently is `misrank` — and only when it crossed
         //   the top-`k` line, since a swap at position 7 is not a parity break for `k = 5`.
-        let ranked: Vec<String> = search(&indexed, None, &query, PARITY_WINDOW)
+        let ranked: Vec<String> = search_index_bm25(&indexed, &query, PARITY_WINDOW)
             .iter()
             .map(|h| h.id().to_string())
             .collect();
@@ -1957,6 +1963,57 @@ pub fn search<'a>(
     // The store-wide default is exactly the scoped search with an always-true predicate, so the two
     // paths share one implementation.
     search_scoped(store, query, query_text, k, |_| true)
+}
+
+/// Sparse top-`k` scored by the store's own BM25 over the candidates the INDEX nominates (#314).
+///
+/// The parity probe spans two backends, and the index answers in FTS5's `bm25` — a different scorer
+/// from the JSONL scan's ([`Bm25Query`]). A hit the index nominated ranks last on the
+/// sparse side, so a doc one side found and the other did not surfaces as `missing` rather than
+/// vanishing from a window neither scorer agreed on.
+#[must_use]
+pub fn search_index_bm25<'a>(
+    store: &'a VectorStore,
+    query_text: &str,
+    k: usize,
+) -> Vec<SearchHit<'a>> {
+    let chunks = &store.chunks;
+    let Some(db) = store.db.as_ref() else {
+        return Vec::new();
+    };
+    let nominated = db.fts(query_text, PARITY_SCORE_POOL).unwrap_or_default();
+    if nominated.is_empty() {
+        return Vec::new();
+    }
+    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
+    // One file handle for the whole scoring pass, exactly as the scan path does (#574).
+    let mut handle = std::fs::File::open(&store.file).ok();
+    let scored: Vec<(usize, f64)> = nominated
+        .into_iter()
+        .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
+        .map(|i| {
+            let text = match &chunks[i].text {
+                ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
+                ChunkText::OnDisk { off, len } => {
+                    handle.as_mut().and_then(|h| read_at(h, *off, *len))
+                }
+                ChunkText::Rowid(rowid) => db.text(*rowid).ok().flatten(),
+            };
+            let score = text
+                .map(|text| bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)))
+                .unwrap_or(0.0);
+            (i, score)
+        })
+        .collect();
+    order_desc(&scored.iter().map(|(_, score)| *score).collect::<Vec<_>>())
+        .into_iter()
+        .filter_map(|j| scored.get(j).copied())
+        .take(k)
+        .map(|(i, _)| SearchHit {
+            chunk: &chunks[i],
+            text: Cow::Borrowed(""),
+        })
+        .collect()
 }
 
 /// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
@@ -3660,6 +3717,79 @@ mod tests {
         ] {
             assert!(!parity_retryable(immediate), "must not retry: {immediate}");
         }
+    }
+
+    /// #314: the probe compared the index's FTS5 `bm25` against the JSONL scan's [`Bm25Query`] — two
+    /// different scorers — and called the difference a misrank on a real store.
+    ///
+    /// FTS5's `bm25` is not Jack's: it applies its built-in `k1 = 1.2` (the parity SQL passes no
+    /// `k1`) and clamps its IDF at `1e-6`, while the scan uses `BM25_K1 = 1.5` and
+    /// `ln(1 + (n - nt + 0.5)/(nt + 0.5))`, positive for every term. When a term the whole corpus
+    /// carries ("the" in a transcript store) scores `1e-6` on one side and `0.17` on the other, a
+    /// short keyword-ish doc outranks a dense one and the top-5 reorders. Neither corpus nor ids are
+    /// at fault: the two sides simply never used one scorer.
+    ///
+    /// The corpus below is deliberately small and the top-5 is a genuine cut (10 docs), so the swap
+    /// at the top is a real disagreement rather than the whole set fitting under `k`.
+    #[test]
+    fn the_parity_probe_scores_both_sides_with_one_bm25() {
+        let d = tmpdir("parity-bm25-scorer");
+        std::fs::create_dir_all(&d).unwrap();
+        let jsonl = crate::migration::jsonl_path(&d);
+        let docs: Vec<(&str, &str)> = vec![
+            ("a", "the the alpha y z w x y"),
+            ("b", "the alpha x y x"),
+            ("c", "the z x"),
+            ("e", "the the"),
+            ("f", "alpha y"),
+            ("g", "the"),
+            ("h", "qq rr"),
+            ("i", "ss tt uu"),
+            ("j", "vv"),
+            ("k", "ww xx"),
+        ];
+        let text: String = docs
+            .iter()
+            .map(|(id, body)| format!("{}\n", row_json(id, body, &[1.0, 0.0])))
+            .collect();
+        std::fs::write(&jsonl, &text).unwrap();
+        let db = match crate::sqlite::open(&d) {
+            crate::sqlite::Open::Ok(db) => db,
+            crate::sqlite::Open::FellBack(err) => panic!("index unusable: {err}"),
+        };
+        crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
+
+        // The two scorers really do disagree here — otherwise this test would pass untouched.
+        // Both index-side stores are loaded from the index itself, so `by_rowid` is populated the
+        // way the probe's `indexed` store is.
+        let mut fts_store = open_indexed(&d, Vec::new());
+        fts_store.load_from(&db).unwrap();
+        let index_order: Vec<String> = search(&fts_store, None, "the alpha", 5)
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        let store_order: Vec<String> = {
+            let flat = open_flat(&d);
+            search(&flat, None, "the alpha", 5)
+                .iter()
+                .map(|h| h.id().to_string())
+                .collect()
+        };
+        assert_ne!(
+            index_order, store_order,
+            "FTS5's own scorer must disagree with Jack's on this corpus, or the test proves nothing"
+        );
+
+        // What the probe compares is the index's own scorer against the store's — and that agrees.
+        let index_bm25: Vec<String> = search_index_bm25(&fts_store, "the alpha", 5)
+            .iter()
+            .map(|h| h.id().to_string())
+            .collect();
+        assert_eq!(
+            index_bm25, store_order,
+            "the probe must hold the index to the store's scorer, not to FTS5's"
+        );
+        assert_eq!(verify_parity(&d, &db, &jsonl).unwrap(), docs.len());
     }
 
     /// #314's live shape: rows are appended and dual-written WHILE the migration is inside the gate,
