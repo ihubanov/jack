@@ -488,15 +488,31 @@ pub(crate) fn reasoning_window(
     // every driver reaches — and only when the debug sink is installed, so the line reports the
     // same value the store is opened with and an ordinary launch stays silent.
     log_lessons_root(&lessons);
-    Some(jack_core::reasoning::ReasoningWindow::new(
+    let mut window = jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons.dir)),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(
+            lessons.dir.clone(),
+        )),
         scope,
         settings,
-    ))
+    );
+    // #318 (fix E): the stop evidence, beside the lessons it is the retrospective half of. Armed only
+    // with `stops`, because an install that never turns the rule on has not asked for the file — and
+    // the path is the RESOLVED lessons directory, so a batch that mounts one sees its own evidence
+    // rather than the config home's.
+    if settings.stops {
+        window.with_stop_evidence(lessons.dir.join(STOP_EVIDENCE_FILE));
+    }
+    Some(window)
 }
+
+/// #318: the stop evidence sidecar's file name inside the lessons directory.
+///
+/// Public because `vitals` resolves the same file for its arming row: a second literal there could
+/// drift from the one the run actually writes.
+pub(crate) const STOP_EVIDENCE_FILE: &str = "stop-evidence.jsonl";
 
 /// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
 /// `UserPromptSubmit`.
@@ -3355,7 +3371,8 @@ fn task_end_summary(
         // `Arc` the loop wrote into, so `consulted=1` here and `kind=consulted` on the decision line
         // are ONE reading of one counter, which is the whole claim the seeded arm makes.
         "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
-         consulted={} declined={} abandoned={} store_failed={} steers={} {} \
+         consulted={} declined={} abandoned={} store_failed={} steers={} stop_refused={} \
+         stop_swapped={} {} \
          lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
          scope={} role={}",
         kind.as_str(),
@@ -3370,6 +3387,10 @@ fn task_end_summary(
         tally.abandoned,
         tally.store_failed,
         tally.steers,
+        // #318: the stop rule's two halves. Always present, so an OFF run's zero is the A/B arm
+        // rather than a field the reader has to know is missing.
+        tally.stop_refused,
+        tally.stop_swapped,
         // #721: the four directive counts, rendered by their own type so the field set and the
         // counters cannot drift apart.
         tally.directives.to_fields(),
@@ -9793,6 +9814,9 @@ mod task_end_summary_tests {
             abandoned: 0,
             store_failed: 0,
             steers: 1,
+            // #318: the refusal is a subset of steers, and the swap stays 0 without its sub-arm.
+            stop_refused: 1,
+            stop_swapped: 0,
             // #721: asked is one MORE than the three reply buckets, because a fourth reply was a
             // call that never answered — the partition the summary must keep readable.
             directives: DirectiveCounts {
