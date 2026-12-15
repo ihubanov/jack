@@ -212,7 +212,6 @@ fn qualify(hook: &Hook, outcome: HookOutcome) -> HookOutcome {
     }
 }
 
-
 /// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
 ///
 /// A matcher is applied as a tool filter: an absent matcher and `"*"` match every tool (§2.3,
@@ -1381,7 +1380,7 @@ mod tests {
         let HookOutcome::Failed { reason } = &outcomes[0] else {
             panic!("expected Failed, got {:?}", outcomes[0]);
         };
-        assert!(reason.contains("plugin `memory-kit`"), "{reason}");
+        assert!(reason.contains("plugin 'memory-kit'"), "{reason}");
         assert!(
             reason.contains("exited with 1"),
             "the cause survives: {reason}"

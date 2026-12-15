@@ -515,7 +515,6 @@ fn merge_plugin_hooks(config: &mut HooksConfig, hooks: &Value, root: &Path, mani
     }
 }
 
-
 /// Quote `text` as one POSIX shell word.
 fn shell_single_quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -3808,7 +3807,7 @@ mod tests {
         assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
         assert!(
-            gate.notices[0].contains("plugin `memory-kit`"),
+            gate.notices[0].contains("plugin 'memory-kit'"),
             "the line names the plugin to disable: {:?}",
             gate.notices
         );
