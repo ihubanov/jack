@@ -589,7 +589,10 @@ mod tests {
             "an unfilled placeholder reached a loaded skill: {body}"
         );
         assert!(
-            body.contains(&format!("{}/plugin.json", crate::plugin_ident::MANIFEST_DIR)),
+            body.contains(&format!(
+                "{}/plugin.json",
+                crate::plugin_ident::MANIFEST_DIR
+            )),
             "the loaded body does not name the real manifest path: {body}"
         );
         let _ = std::fs::remove_dir_all(&dir);
