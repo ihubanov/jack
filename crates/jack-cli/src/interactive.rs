@@ -1127,8 +1127,15 @@ impl Screen {
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
-                SAVED_IFLAG.store(tio.c_iflag, std::sync::atomic::Ordering::SeqCst);
-                SAVED_LFLAG.store(tio.c_lflag, std::sync::atomic::Ordering::SeqCst);
+                // `tcflag_t` is `u64` on macOS and `u32` on Linux, and the atomics are `u32`, so
+                // the cast is required on one target and redundant on the other. Clippy only ever
+                // sees the target under test, so it reads the cast as unnecessary on Linux and
+                // `build-macos` reads its absence as E0308. The allow is what lets both hold.
+                #[allow(clippy::unnecessary_cast)]
+                {
+                    SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
+                    SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                }
                 SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             // #557 §5: SIGHUP is a real exit path (the terminal or shell closes, an SSH link
