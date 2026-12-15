@@ -488,15 +488,26 @@ pub(crate) fn reasoning_window(
     // every driver reaches — and only when the debug sink is installed, so the line reports the
     // same value the store is opened with and an ordinary launch stays silent.
     log_lessons_root(&lessons);
-    Some(jack_core::reasoning::ReasoningWindow::new(
+    let mut window = jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons.dir)),
+        Arc::new(jack_core::reasoning::LessonFileStore::open(lessons.dir.clone())),
         scope,
         settings,
-    ))
+    );
+    // #318 (fix E): the stop evidence, beside the lessons it is the retrospective half of. Armed only
+    // with `stops`, because an install that never turns the rule on has not asked for the file — and
+    // the path is the RESOLVED lessons directory, so a batch that mounts one sees its own evidence
+    // rather than the config home's.
+    if settings.stops {
+        window.with_stop_evidence(lessons.dir.join(STOP_EVIDENCE_FILE));
+    }
+    Some(window)
 }
+
+/// #318: the stop evidence sidecar's file name inside the lessons directory.
+const STOP_EVIDENCE_FILE: &str = "stop-evidence.jsonl";
 
 /// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
 /// `UserPromptSubmit`.
