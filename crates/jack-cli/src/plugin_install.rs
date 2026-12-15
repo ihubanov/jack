@@ -1204,6 +1204,38 @@ pub fn disable(store: &Store, raw: &str) -> Result<String, String> {
     set_enabled(store, raw, false)
 }
 
+/// The lockfiles that imply a plugin's runtime dependencies must be installed beside it.
+///
+/// Only shapes that name a Node-style module graph, and only these: a lockfile alone (`package.json`
+/// with no lockfile is a manifest, not a resolved graph) says the plugin expects deps it did not
+/// ship.
+const DEPENDENCY_LOCKFILES: &[&str] = &["package-lock.json", "yarn.lock", "pnpm-lock.yaml"];
+
+/// What is missing from a cached payload that declared dependencies, or `None` when it declared
+/// none or installed them properly (#329 c).
+///
+/// The check is `node_modules` PRESENT, not "has a plausible subdirectory": the failure being fixed
+/// was a hook that could not resolve any of its imports, so any populated-looking tree that does not
+/// actually hold the modules is the case to catch.
+#[must_use]
+pub(crate) fn unmet_dependencies(root: &Path) -> Option<String> {
+    let lockfile = DEPENDENCY_LOCKFILES
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())?;
+    let modules = root.join("node_modules");
+    if modules.is_dir() && std::fs::read_dir(&modules).is_ok_and(|mut dir| dir.next().is_some()) {
+        return None;
+    }
+    let lock = lockfile
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(format!(
+        "it ships {lock} but no installed dependencies (node_modules)"
+    ))
+}
+
 fn set_enabled(store: &Store, raw: &str, want: bool) -> Result<String, String> {
     let request = parse_request(raw)?;
     let mut installed = store.installed()?;
@@ -1217,6 +1249,23 @@ fn set_enabled(store: &Store, raw: &str, want: bool) -> Result<String, String> {
             "{key} is already {}",
             if want { "enabled" } else { "disabled" }
         ));
+    }
+    // #329 requirement (c): a payload carrying a dependency lockfile but no installed dependencies
+    // is refused rather than enabled silently. Its hooks would run against a missing module graph
+    // and fail on EVERY tool call — the failure that ran for a day across every session on the
+    // machine — so the loud moment has to be here, where the operator asked for it, not in a log
+    // line nobody reads. The pin stays installed and disabled: the bytes are fine, only their
+    // dependencies are absent.
+    if want {
+        if let Some(missing) =
+            unmet_dependencies(&plugins_dir(&store.home).join(&entry.install_path))
+        {
+            return Err(format!(
+                "{key} stays DISABLED: {missing}\n\
+                 install its dependencies in the cached copy, then run `jack plugin enable {raw}` \
+                 again — enabling now would run its hooks against a missing module graph"
+            ));
+        }
     }
     // `enabled` is the only field this verb moves: an enable is not an install, so nothing is
     // re-copied and no digest changes.
@@ -1639,6 +1688,84 @@ pub(crate) mod tests {
             .remove("widget@local")
             .expect("pin");
         assert!(plugins_dir(home.path()).join(&entry.install_path).is_dir());
+    }
+
+    /// #329 c: a payload that declared dependencies but shipped none is REFUSED at enable and stays
+    /// disabled. The case is a lockfile with no `node_modules` — the plugin that failed a hook on
+    /// every tool call for a day in every session. Allowing the enable would have reproduced it
+    /// silently, which is the whole bug.
+    #[test]
+    fn a_plugin_with_a_lockfile_and_no_dependencies_is_not_enabled_silently() {
+        let plugin = Scratch::new("deps-src");
+        let home = Scratch::new("deps-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        std::fs::write(dir.join("package-lock.json"), "{}").expect("lockfile");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+
+        let refused = enable(&store, "widget").expect_err("enable must be refused");
+        assert!(refused.contains("stays DISABLED"), "{refused}");
+        assert!(refused.contains("package-lock.json"), "{refused}");
+        assert!(refused.contains("node_modules"), "{refused}");
+
+        let entry = store
+            .installed()
+            .expect("lockfile")
+            .remove("widget@local")
+            .expect("pin");
+        assert!(
+            !entry.enabled,
+            "the refused enable must leave the pin disabled"
+        );
+        assert!(
+            installed_roots(&store).is_empty(),
+            "a refused enable must not load it"
+        );
+    }
+
+    /// The same plugin, with its dependencies installed, enables normally — the check is the
+    /// dependency graph, not the presence of a lockfile.
+    #[test]
+    fn a_plugin_with_its_dependencies_installed_enables() {
+        let plugin = Scratch::new("deps-ok-src");
+        let home = Scratch::new("deps-ok-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        std::fs::write(dir.join("package-lock.json"), "{}").expect("lockfile");
+        std::fs::create_dir_all(dir.join("node_modules").join("left-pad")).expect("modules");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+        enable(&store, "widget").expect("enable with deps present");
+        let entry = store
+            .installed()
+            .expect("lockfile")
+            .remove("widget@local")
+            .expect("pin");
+        assert!(entry.enabled);
+    }
+
+    /// An EMPTY `node_modules` is the unmet case: the directory existed and held nothing, which is
+    /// what a bare `npm install --package-lock-only` leaves behind.
+    #[test]
+    fn an_empty_node_modules_is_still_unmet() {
+        let plugin = Scratch::new("deps-empty-src");
+        let home = Scratch::new("deps-empty-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        std::fs::write(dir.join("yarn.lock"), "").expect("lockfile");
+        std::fs::create_dir_all(dir.join("node_modules")).expect("modules");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+        enable(&store, "widget").expect_err("an empty node_modules is not installed deps");
+    }
+
+    /// No lockfile at all means the plugin declared no dependencies, so nothing is refused.
+    #[test]
+    fn a_plugin_without_a_lockfile_enables() {
+        let plugin = Scratch::new("nodeps-src");
+        let home = Scratch::new("nodeps-home");
+        let dir = local_plugin(plugin.path(), "widget");
+        let store = Store::at(home.path());
+        install(&store, &dir.to_string_lossy()).expect("install");
+        enable(&store, "widget").expect("a plugin with no lockfile enables");
     }
 
     /// lockfile spec §5: an ENABLED plugin refuses to uninstall until it is disabled.

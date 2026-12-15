@@ -126,6 +126,14 @@ pub struct PluginsArgs {
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
+    /// Install user-wide instead of into this project's `.jack/`.
+    ///
+    /// #329: the default is PROJECT. A takeover adopts one migrated project's plugins, so pinning
+    /// them user-wide enlisted every session on the machine — and a plugin copied without its
+    /// dependencies then failed a hook on every tool call everywhere. A user-wide install is the
+    /// deliberate choice, so it takes the flag rather than the default.
+    #[arg(long)]
+    pub user: bool,
 }
 
 /// `takeover detect` — recon; always the first command (spec §3.2).
@@ -1508,6 +1516,28 @@ fn session_import(
     Outcome::Ok
 }
 
+/// The plugin store for a takeover's scope, resolved the same way `plugin_cmd::scoped_store` does.
+///
+/// #329: `project` is `<cwd>/.jack`, which is the store the session load path ALSO reads as a root
+/// when the cwd is that project — so an install here loads in this project's sessions and nowhere
+/// else. Resolving the cwd once here, rather than taking a directory, keeps the two readers
+/// agreeing; a takeover that ran from a different directory would otherwise pin into one project
+/// while the operator believed it was another.
+fn plugin_scope_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
+    match scope {
+        "user" => Ok(crate::plugin_install::Store::at(
+            &source::destination_home()?
+        )),
+        "project" => {
+            let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+            Ok(crate::plugin_install::Store::at(
+                &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
+            ))
+        }
+        other => Err(format!("unknown scope `{other}`: pass user or project")),
+    }
+}
+
 /// `plugins` (#741) — list and install the source install's plugins.
 ///
 /// The source's `installed_plugins.json` is the whole input; the installs go through the SAME
@@ -1516,10 +1546,6 @@ fn session_import(
 fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
     let root = match resolved_root(args.root.as_deref()) {
         Ok(root) => root,
-        Err(e) => return fail(&e, streams),
-    };
-    let home = match source::destination_home() {
-        Ok(home) => home,
         Err(e) => return fail(&e, streams),
     };
     let recorded = match plugins::read_record(&root.path) {
@@ -1544,7 +1570,18 @@ fn run_plugins(args: &PluginsArgs, streams: &mut Streams) -> Outcome {
         return Outcome::Ok;
     }
 
-    let store = crate::plugin_install::Store::at(&home);
+    // #329: PROJECT by default. The adopted plugins belong to the migrated project, not to the
+    // machine — a user-wide pin enlists every session, which is how one dependency-less plugin came
+    // to fail a hook on every tool call everywhere. `--user` is the deliberate opt-out.
+    let scope = if args.user { "user" } else { "project" };
+    let store = match plugin_scope_store(scope) {
+        Ok(store) => store,
+        Err(e) => return fail(&e, streams),
+    };
+    streams.err(&format!(
+        "takeover: installing plugins into the {scope} scope ({})",
+        store.home.display()
+    ));
     let plan = match plugins::plan(&recorded, &store, &args.only, args.force) {
         Ok(plan) => plan,
         Err(e) => return fail(&e, streams),
