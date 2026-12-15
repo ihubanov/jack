@@ -5991,6 +5991,19 @@ impl Agent {
         // the tool calls that follow it (see `PendingOutcomes`). Run-scoped for the same reason
         // `recovery_asked` is: a steer issued in one round is settled by a call in the next.
         let mut recovery_pending = PendingOutcomes::new(self.graph_journal.clone());
+        // #318 (fix E): the recovery pick still awaiting its outcome — `(signature, action)` for the
+        // stop evidence. A call that SUCCEEDS after a pick proves that pick cleared that signature;
+        // the counts live in the window's evidence store and are read only with the switch on.
+        // Run-scoped for the same reason `recovery_pending` is: the outcome of a steer is always the
+        // NEXT call, never the one that raised it.
+        let mut stop_pending: Option<(String, String)> = None;
+        // #318: the tries this RUN has watched fail on a signature the store's own counts do not
+        // carry. The store's only writer is a clear, so a pick that was retried and failed again
+        // would otherwise leave no trace at all — and "tried three times, never once worked" is
+        // exactly the evidence the swap rule ranks on. Summed with the store's counts at the
+        // decision, never instead of them.
+        let mut stop_tries: std::collections::HashMap<(String, String), u32> =
+            std::collections::HashMap::new();
         // #647 (§A.3): how many turn-end refusals this run has already handed back to the model.
         // It replaces the old `blocked_once` bool, which could only say "has it been refused yet":
         // the budget is the run's (`verify.max_refusals`), the refusal text names the counter, and a
@@ -8339,6 +8352,29 @@ impl Agent {
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state),
                     );
+                    // #318 (fix E): settle the previous recovery pick against THIS call, which is
+                    // the only thing that can say whether it worked. A success is a fixable proof;
+                    // a failure on the SAME signature is a try that did not clear it — the one count
+                    // the store cannot keep, because its only writer is a clear. A failure on a
+                    // different signature says nothing about the pick and leaves it pending. With
+                    // the switch off this is one `None` check.
+                    if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
+                        if let Some((sig, action)) = stop_pending.as_ref() {
+                            if out.is_error {
+                                if crate::reasoning_stops::situation_signature(&name, &out.content)
+                                    == *sig
+                                {
+                                    *stop_tries
+                                        .entry((sig.clone(), action.clone()))
+                                        .or_insert(0) += 1;
+                                    stop_pending = None;
+                                }
+                            } else {
+                                window.record_stop_fixable(sig, action);
+                                stop_pending = None;
+                            }
+                        }
+                    }
                     // #640 stage 1: the recovery choice, raised on a call that FAILED (§1.2). With
                     // the gate off `self.reasoning` is `None` and this block is skipped whole, so no
                     // choice is built, nothing is matched or journalled, and the round is identical
@@ -8400,6 +8436,105 @@ impl Agent {
                                 // loop's own number instead of re-deriving one from the journal.
                                 if recovery_line.is_some() {
                                     window.decision_counters().bump_steer();
+                                }
+                                // #318 (fix E): the retrospective stop rule, against the pick the
+                                // window just made. Only the four recovery kinds are offered as
+                                // swap TARGETS — an exploration pick is code's own experiment, not
+                                // an action with a record, so swapping to it would trade one guess
+                                // for another. The store's own counts are summed with the tries
+                                // this run watched fail.
+                                if window.settings().stops {
+                                    let picked_label = consultation.record.pick.clone();
+                                    let picked_kind = picked_label.as_ref().and_then(|label| {
+                                        consultation
+                                            .record
+                                            .options
+                                            .iter()
+                                            .find(|option| &option.label == label)
+                                            .and_then(|option| option.kind.clone())
+                                    });
+                                    if let Some(picked_kind) = picked_kind {
+                                        let picked_action = picked_label
+                                            .as_ref()
+                                            .and_then(|label| {
+                                                consultation
+                                                    .record
+                                                    .options
+                                                    .iter()
+                                                    .find(|option| &option.label == label)
+                                                    .map(|option| option.match_text.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        let sig = crate::reasoning_stops::situation_signature(
+                                            &name,
+                                            &out.content,
+                                        );
+                                        let tried: Vec<(&str, u32, u32)> =
+                                            crate::reasoning::RECOVERY_KINDS
+                                                .iter()
+                                                .map(|action| {
+                                                    (
+                                                        *action,
+                                                        stop_tries
+                                                            .get(&(
+                                                                sig.clone(),
+                                                                (*action).to_string(),
+                                                            ))
+                                                            .copied()
+                                                            .unwrap_or(0)
+                                                            + window.stop_tries_for(&sig, action),
+                                                        window.stop_clears_for(&sig, action),
+                                                    )
+                                                })
+                                                .collect();
+                                        let verdict = window.stop_verdict(
+                                            &sig,
+                                            &picked_kind,
+                                            &picked_action,
+                                            &tried,
+                                        );
+                                        // The rule never acts for the model: `RefuseStop` appends
+                                        // its sentence to the steer that already exists, so a
+                                        // give-up is argued with rather than vetoed — the house
+                                        // rule that nothing is ended by Jack's own checks.
+                                        match verdict {
+                                            crate::reasoning_stops::StopVerdict::Allow => {}
+                                            crate::reasoning_stops::StopVerdict::RefuseStop {
+                                                fixable,
+                                                directive,
+                                                ..
+                                            } => {
+                                                recovery_line =
+                                                    append_directive(recovery_line, &directive);
+                                                window.decision_counters().bump_stop_refused();
+                                                jack_provider::debug::log(&format!(
+                                                    "reasoning-stops: refused stop sig={sig:?} \
+                                                     fixable={fixable}"
+                                                ));
+                                                stop_pending = Some((sig, picked_action.clone()));
+                                            }
+                                            crate::reasoning_stops::StopVerdict::Swap {
+                                                from,
+                                                to,
+                                                tries,
+                                                clears,
+                                                directive,
+                                                ..
+                                            } => {
+                                                if window.settings().stops_swap {
+                                                    recovery_line =
+                                                        append_directive(recovery_line, &directive);
+                                                    window.decision_counters().bump_stop_swapped();
+                                                    jack_provider::debug::log(&format!(
+                                                        "reasoning-stops: swapped stop sig={sig:?} \
+                                                         from={from:?} tries={tries} to={to:?} \
+                                                         clears={clears}"
+                                                    ));
+                                                }
+                                                stop_pending = Some((sig, picked_action.clone()));
+                                            }
+                                        }
+                                    }
                                 }
                                 // The journal is the only thing that outlives the run, so the record
                                 // is written before the verdict is acted on (§10.1).
@@ -10240,6 +10375,16 @@ impl Agent {
             // judged is never recorded verified" applies. It keeps its own name on
             // `verified_reason`, because `outcome` alone cannot say it: this ending is `EndTurn`,
             // the same word a judged pass ends with.
+            // #318 (fix E): the run ended with a recovery pick still unsettled — the last steer on
+            // it raised no call that could judge it. That, and only that, is a dead end: nothing
+            // ever cleared the signature, which is what lets the refusal rest on `dead == 0` and
+            // makes a signature that keeps ending here stop being refused. Recorded here because
+            // this is the exit every path reaches with `stop_pending` still in scope.
+            if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
+                if let Some((sig, _action)) = stop_pending.as_ref() {
+                    window.record_stop_dead_if_stuck(sig, false);
+                }
+            }
             let verified = !crate::verify::is_handoff_turn(&used) && code_unjudged.is_none();
             return Ok(RunResult {
                 messages,
@@ -18694,6 +18839,21 @@ fn narration_names_a_tool(turn: &jack_provider::AssistantTurn, tools: &[ToolDefi
     })
 }
 
+/// #318: put the stop rule's sentence beside the recovery steer, keeping the steer if it exists.
+///
+/// Takes and returns the `Option` rather than a `&mut` because a swap can be decided on a round that
+/// raised no steer of its own, and a directive the model never sees would still count as applied.
+fn append_directive(line: Option<String>, directive: &str) -> Option<String> {
+    Some(match line {
+        Some(mut line) => {
+            line.push(' ');
+            line.push_str(directive);
+            line
+        }
+        None => directive.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19838,6 +19998,138 @@ mod tests {
         assert!(
             fresh.contains("pending=1"),
             "the refused row is still open and must be reported as pending, got {fresh:?}"
+        );
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #120 criterion 2, the other widened arm: a round that **reclaimed an expired lease** puts the
+    /// sweep count on the line, so a reclaim leaves a trace instead of passing invisibly.
+    ///
+    /// The refused test beside this one covers `already_claimed > 0` and deliberately uses an
+    /// unexpired lease so the sweep cannot fire. This is the mirror arm: a lease that is expired
+    /// (its holder pid is alive, so expiry alone makes it dead) is reclaimed before any worker
+    /// claims, and `swept` is what the old line dropped entirely — it printed neither the field nor,
+    /// when the reclaim was the only thing that happened, a line at all.
+    ///
+    /// The swept lease belongs to a row that is **`Done`**, and that is load-bearing twice over.
+    /// `Pool::run` records `Open` for every id it reclaims and replay refuses a `State` for a node
+    /// the graph does not hold, so the swept row must exist in the journal or the round fails on an
+    /// `UnknownNode`. And because a `Done` row is filtered out of the frontier, the sweep cannot
+    /// hand it straight back to a worker: `claimed` stays 0, so `swept` cannot be riding on a claim.
+    /// (A ready row's lease is reclaimed and re-won microseconds later, which folds the count back
+    /// into `claimed` and hides which arm fired.)
+    ///
+    /// The one live row is held outright, so the round claims nothing and the line can only be here
+    /// because of the sweep. The reclaim does put that row back on the frontier as `Open`, which is
+    /// why the sweep count — not `pending` — is what this asserts.
+    #[tokio::test]
+    async fn a_round_that_sweeps_an_expired_lease_puts_the_sweep_count_on_the_line() {
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-120-swept-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+
+        // A two-row journal: `s0` is live frontier, `ghost` is already Done and out of it.
+        let journal = journal_with_readers(1, &dir);
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "ghost".to_string(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "summary": "ghost", "write_set": [] }),
+            })
+            .expect("ghost");
+        journal
+            .append(&jack_graph::GraphEvent::State {
+                id: "ghost".to_string(),
+                state: jack_graph::NodeState::Done,
+                ts: 2,
+            })
+            .expect("ghost done");
+
+        let claims_dir = dir.join("claims");
+        std::fs::create_dir_all(&claims_dir).expect("claims");
+        let claims = jack_graph::claims::Claims::new(&claims_dir);
+        // The live holder: unexpired, so the one ready row cannot be won and this stays a refusal.
+        std::fs::write(
+            claims.path_for("s0"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token": "[REDACTED]",
+                    "pid": std::process::id(),
+                    "expires_at_ms": u64::MAX,
+                })
+            ),
+        )
+        .expect("hold the row");
+        // The stale lease: expired, and on a row the frontier no longer offers, so it is swept only.
+        std::fs::write(
+            claims.path_for("ghost"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token": "[REDACTED]",
+                    "pid": std::process::id(),
+                    "expires_at_ms": 0,
+                })
+            ),
+        )
+        .expect("the stale lease");
+
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("ran", 1)
+            },
+        );
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir);
+
+        let log = crate::test_support::install_debug_sink();
+        let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+
+        let report = agent.run_graph_pool().expect("the pool is armed");
+        assert_eq!(
+            (report.claimed, report.swept),
+            (0, 1),
+            "the stale lease is reclaimed and the live row refused; nothing is claimed"
+        );
+
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let fresh = written.get(before as usize..).unwrap_or_default();
+        assert!(
+            fresh.contains("swept=1"),
+            "a reclaim must be countable from the line it leaves, got {fresh:?}"
         );
 
         for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {

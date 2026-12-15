@@ -18537,7 +18537,16 @@ fn gate126_a_tool_command_that_runs_stty_sane_cannot_break_enter_submits() {
         "the Bash turn never completed after `stty sane < /dev/tty` (#745):\n{}",
         sess.grid_text()
     );
-    // (b) The line discipline is unchanged.
+    // (b) The line discipline is unchanged — measured once the turn has actually SETTLED.
+    //
+    // The report text is not that point: it is painted well before the driver leaves its turn
+    // sub-loop (#532), and the raw-mode restore lands at the turn's end, so a read taken on the
+    // text can beat the restore on a loaded runner. It reds only inside a full parallel suite —
+    // alone it passes 3/3 on this branch and 3/3 on main, and test time for the SAME test on main
+    // spread 1.2s to 20.6s, which is the load moving underneath it (#336). `wait_idle` waits for
+    // the idle row on a SETTLED frame, so the measurement is taken at the end rather than near it.
+    // No sleeps: a fixed delay measures the machine, not Jack.
+    sess.wait_idle();
     let (_, lflag) = sess
         .line_flags()
         .expect("the pty's termios is readable after the tool turn");
@@ -23267,16 +23276,21 @@ fn gate211_a_cancel_after_the_turn_ended_is_a_no_op_and_the_pane_stays_live() {
             "trial {n} never finished, so there was nothing to cancel late:\n{}",
             sess.grid_text()
         );
-        // Land the Esc just after the report renders. A turn still LIVE here would be cancelled
-        // legitimately and print the marker, so the delay is what makes a marker a defect.
-        // A STREAM of Escs, not one. The window is as short as one loop poll — from the turn thread
-        // pushing its result to the loop polling `done_rx` — so a single keystroke at a fixed offset
-        // lands inside it only by luck (measured 1/5). A stream spanning the window always has one
-        // arriving in it. An Esc that lands before the turn ends is a legitimate cancel, and the
-        // stream starts after the report is on screen, so the answer stays either way (#229 req 3
-        // keeps a streamed partial; a completed turn keeps all of it).
-        // Esc STRAIGHT AWAY, no settle: the window closes for good once the loop is back at the
-        // idle composer, so any delay measured from "the report is on screen" is pure overshoot.
+        // Land the Esc only once the session is genuinely IDLE. A turn still LIVE here would be
+        // cancelled legitimately and print the marker, so the trigger is what makes a marker a
+        // defect.
+        //
+        // The report TEXT is not that trigger: it is painted well before the driver leaves its turn
+        // sub-loop (#532 says the same of the mode cycle), and on a loaded runner those two drift
+        // apart by most of a second. Waiting on the text alone therefore Escapes into a live turn
+        // and the cancel is legitimate — gate211 red at trial 4 with 25/40 frames marked on
+        // 2026-12-15, then fully green on an identical rerun, which is the race and not the guard.
+        // `wait_idle` waits for the idle row on a SETTLED frame — the composer is back, the turn
+        // sub-loop has returned — so the burst below starts after the end.
+        //
+        // A STREAM of Escs is still used, not one: even from a settled pane a lone keystroke is one
+        // coin toss, and the burst costs nothing on the frames that are already idle.
+        sess.wait_idle();
         let mut marked = 0usize;
         for _ in 0..40 {
             sess.send(&[0x1b]); // Esc

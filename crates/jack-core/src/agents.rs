@@ -3314,7 +3314,18 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 // in #723 looked busy for 35 minutes on exactly this. The verdict is decided HERE,
                 // before `child` is moved into `spawned.record` below.
                 let exhausted = child.exhausted_without_edits(&result);
-                let exhausted_note = exhausted.then(|| child.read_budget_exhausted_note(&result));
+                // #328: a run that reached no round at all died before its first model call — it did
+                // no work whatsoever, yet arrived here as an ordinary result and the pool retired
+                // its row `Done`. `turns` is the round count, so zero is the whole test. Classed
+                // with the budget exhaustion below for the same reason: both mean "no change was
+                // made", and both must reach the pool as a failure.
+                let no_round = subagent_reached_no_round(result.turns);
+                let exhausted = exhausted || no_round;
+                let exhausted_note = if no_round {
+                    Some(SUBAGENT_NO_ROUND_NOTE.to_string())
+                } else {
+                    exhausted.then(|| child.read_budget_exhausted_note(&result))
+                };
                 self.finish_task(
                     &agent_id,
                     if cancelled {
@@ -3593,6 +3604,22 @@ const REPORT_NUDGE: &str = "Your run ended without a final report. Reply now wit
 
 /// #313: the prefix on a report salvaged from an earlier message of the child's run.
 const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
+
+/// #328: the reason prepended for a child that reached no round at all, so its empty result can
+/// never read as work that was done. Same shape and same purpose as the read-budget note.
+const SUBAGENT_NO_ROUND_NOTE: &str = "subagent died before its first round, so it produced no \
+     change. Nothing below is work it did.";
+
+/// #328: did this run do no round at all?
+///
+/// A child that dies before its first model call returns `turns == 0` — an ordinary-looking result
+/// with nothing in it. It used to be recorded `Completed`, so the pool retired its row `Done` and
+/// the parent read "done" for a subtask nobody ran. Taking the round count rather than the whole
+/// [`RunResult`] is what lets this be checked directly.
+#[must_use]
+pub fn subagent_reached_no_round(turns: u32) -> bool {
+    turns == 0
+}
 
 /// #313: run a child and make sure it hands back a report. A run that ends with no report text
 /// gets ONE follow-up request asking for it (bounded: never a loop), and only when the transcript
@@ -4180,10 +4207,28 @@ fn subagent_error(err: &ProviderError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
     use crate::MutexExt;
     use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
+
+    /// #328: a run that reached no round is a failure, and one that reached any round is not judged
+    /// by this at all — otherwise the rule would swallow real work.
+    #[test]
+    fn a_run_with_no_round_is_a_failure() {
+        assert!(
+            subagent_reached_no_round(0),
+            "a child that died before its first model call did no work"
+        );
+        assert!(
+            !subagent_reached_no_round(1),
+            "one round is a real attempt and must be judged on its own merits"
+        );
+        assert!(!subagent_reached_no_round(40), "a long run is untouched");
+        // The note is the report-facing half: a bare result must not read as findings.
+        assert!(SUBAGENT_NO_ROUND_NOTE.contains("produced no"));
+    }
 
     /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
     const DOC: &str = include_str!(concat!(

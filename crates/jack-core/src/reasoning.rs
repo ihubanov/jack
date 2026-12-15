@@ -398,6 +398,25 @@ pub struct ReasoningSettings {
     /// so a stray `JACK_REASONING_EXPLORE=1` cannot force a never-tried option onto a real task.
     /// `explore` is still the switch — a run that never arms it cannot explore whatever this says.
     pub run_kind: RunKind,
+    /// #318 (fix E): **refuse a give-up on a signature the evidence proves fixable**
+    /// ([`crate::reasoning_stops::ENV_REASONING_STOPS`]). Off by default.
+    ///
+    /// Independent of [`Self::gate`] on purpose. The gate decides whether a consultation happens at
+    /// all; this decides what is DONE with the pick once it exists, and its counts accumulate even
+    /// while it is off (a refusal that never fires still writes evidence). Arming it with the gate
+    /// off does nothing, because there is then no pick to overrule.
+    ///
+    /// A refusal never ends the turn: it injects a directive beside the steer and the model decides,
+    /// which is the house rule that the job is never stopped by Jack's own checks.
+    pub stops: bool,
+    /// #318 item 4: the **swap** half — steer a hopeless repeated pick to the action that has
+    /// actually cleared this signature ([`crate::reasoning_stops::ENV_REASONING_STOPS_SWAP`]).
+    /// Off by default.
+    ///
+    /// Its own switch rather than a part of [`Self::stops`], because the measured swap result is
+    /// still pending: the refusal half can ship, be measured and be kept without the swap ever
+    /// being armed, and an arm that changed both at once could not be attributed to either.
+    pub stops_swap: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -416,6 +435,8 @@ impl Default for ReasoningSettings {
             count_fill_rewrite: true,
             explore: false,
             run_kind: RunKind::Interactive,
+            stops: false,
+            stops_swap: false,
         }
     }
 }
@@ -467,6 +488,14 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_EXPLORE) {
             settings.explore = truthy(&value);
+        }
+        // #318: the stop refusal and its swap sub-arm. The same `truthy` parser as their siblings,
+        // so `0` is off and `1` is on rather than a third spelling of "off" existing here alone.
+        if let Some(value) = get(crate::reasoning_stops::ENV_REASONING_STOPS) {
+            settings.stops = truthy(&value);
+        }
+        if let Some(value) = get(crate::reasoning_stops::ENV_REASONING_STOPS_SWAP) {
+            settings.stops_swap = truthy(&value);
         }
         // Resolved here, beside the switch it governs, so the run kind exploration reads is the
         // same value the write half takes: one environment, one reading, no chance of a run that
@@ -2241,6 +2270,15 @@ pub struct ReasoningWindow {
     /// Unused unless [`ReasoningSettings::explore`] is armed, so a default-off run pays only an
     /// `Arc` clone.
     ledger: Arc<ExplorationLedger>,
+    /// #318: the retrospective stop evidence, when the caller supplied a place for it.
+    ///
+    /// `None` until [`Self::with_stop_evidence`] is called, and that IS the arming rule: a harness
+    /// that never calls it — every test, and the CLI unless the switch is on — opens no file and
+    /// keeps the run byte-identical. Shared for the same reason `counters` is: the window is cloned
+    /// into the [`crate::Agent`] while the loop writes, and two stores would learn two disjoint sets
+    /// of counts. A `Mutex` rather than atomics because the store is a map, and the lock is taken
+    /// only on a failed call with the switch on.
+    stops: Arc<Mutex<Option<crate::reasoning_stops::StopEvidence>>>,
 }
 
 /// #752 candidate 3: what this episode has already **taken** and already **explored**.
@@ -2315,6 +2353,107 @@ impl ReasoningWindow {
             settings,
             counters: Arc::new(DecisionCounters::new()),
             ledger: Arc::new(ExplorationLedger::new()),
+            stops: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// #318: arm the stop evidence at `path`, replaying whatever it already holds.
+    ///
+    /// Takes `&mut self` and is called on the window **before** it is handed to
+    /// [`crate::Agent::with_reasoning`], so the store exists by the time the loop can write to it.
+    /// The caller decides whether to call this at all (the CLI only under
+    /// [`ReasoningSettings::stops`]); the window's `settings` are already resolved here, and the
+    /// two are read together so a run cannot record evidence it will never consult.
+    pub fn with_stop_evidence(&mut self, path: impl Into<std::path::PathBuf>) {
+        *self.stops.lock_ok() = Some(crate::reasoning_stops::StopEvidence::open(path));
+    }
+
+    /// #318: the open evidence store, when it was armed.
+    ///
+    /// The loop takes this lock for the short decisions it makes on a failed call, and never holds
+    /// it across the consult — the store is a cache of counts, so nothing else needs it meanwhile.
+    fn stop_evidence(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, Option<crate::reasoning_stops::StopEvidence>>> {
+        if self.stops.lock_ok().is_none() {
+            return None;
+        }
+        Some(self.stops.lock_ok())
+    }
+
+    /// #318: record that `action` **cleared** `signature` — one fixable proof, from a call that
+    /// followed a recovery pick on that signature and succeeded.
+    pub fn record_stop_fixable(&self, signature: &str, action: &str) {
+        if let Some(mut store) = self.stop_evidence() {
+            if let Some(store) = store.as_mut() {
+                store.record_fixable(signature, action);
+            }
+        }
+    }
+
+    /// #318: record that a run ended **stuck** on `signature` and nothing ever cleared it.
+    pub fn record_stop_dead(&self, signature: &str) {
+        if let Some(mut store) = self.stop_evidence() {
+            if let Some(store) = store.as_mut() {
+                store.record_dead(signature);
+            }
+        }
+    }
+
+    /// #318: the stop verdict for one failed call's pick, or [`crate::reasoning_stops::StopVerdict::Allow`]
+    /// when nothing is armed.
+    ///
+    /// Everything the rule needs is read off the store under this window's lock, so the caller only
+    /// names the actions it wants considered (the four recovery kinds) and the count of tries this
+    /// RUN has watched fail — which the store cannot know, because its only writer is a clear.
+    /// Taking `tried` from the caller and the signatures from here is what keeps
+    /// [`crate::reasoning_stops::decide`]'s thresholds honest: a caller that passed its own guesses
+    /// for the counts could pass a number the store does not hold.
+    pub fn stop_verdict(
+        &self,
+        signature: &str,
+        picked_kind: &str,
+        picked_action: &str,
+        tried: &[(&str, u32, u32)],
+    ) -> crate::reasoning_stops::StopVerdict {
+        use crate::reasoning_stops::StopVerdict;
+        let Some(store) = self.stop_evidence() else {
+            return StopVerdict::Allow;
+        };
+        let Some(store) = store.as_ref() else {
+            return StopVerdict::Allow;
+        };
+        crate::reasoning_stops::decide(store, signature, picked_kind, picked_action, tried)
+    }
+
+    /// #318: how many times `action` has already been tried on `signature`, per the store.
+    ///
+    /// The store counts a try only where it also counts a clear, so this is a floor: the caller adds
+    /// the tries it watched fail in this run on top.
+    #[must_use]
+    pub fn stop_tries_for(&self, signature: &str, action: &str) -> u32 {
+        self.stop_evidence()
+            .and_then(|store| store.as_ref().map(|store| store.tries(signature, action)))
+            .unwrap_or(0)
+    }
+
+    /// #318: how many times `action` has CLEARED `signature`, per the store.
+    #[must_use]
+    pub fn stop_clears_for(&self, signature: &str, action: &str) -> u32 {
+        self.stop_evidence()
+            .and_then(|store| store.as_ref().map(|store| store.clears(signature, action)))
+            .unwrap_or(0)
+    }
+
+    /// #318: mark `signature` DEAD — the run ended stuck on it and nothing ever cleared it.
+    ///
+    /// Called once at the run's end when a failure outlived its last recovery steer. Only that shape
+    /// is a dead end: a run that ended for another reason (budget, a model stop on a different
+    /// failure) never proved anything about the signature, and counting it dead would poison the
+    /// `dead == 0` condition the refusal rests on.
+    pub fn record_stop_dead_if_stuck(&self, signature: &str, cleared: bool) {
+        if !cleared {
+            self.record_stop_dead(signature);
         }
     }
 
@@ -9364,6 +9503,19 @@ pub struct DecisionCounters {
     directives_malformed: AtomicU64,
     /// #721 phase 2: of `applied`, how many needed the kind-name fallback.
     directives_mapped: AtomicU64,
+    /// #318: give-ups the `stops` switch REFUSED on a signature the evidence proved fixable.
+    ///
+    /// The number the A/B reads: an ON arm with a non-zero `stop_refused` proves the rule fired,
+    /// and the OFF arm's zero proves the two runs differed in exactly this and nothing else. Counted
+    /// at the same seam as `steers` — where a line actually reaches the round — because a refusal
+    /// that was never written down did not reach the model either.
+    stop_refused: AtomicU64,
+    /// #318: picks REWRITTEN to a proven action by the swap rule (only with `stops_swap` on).
+    ///
+    /// Separate from `stop_refused` because the two arms are separate switches: with the swap off
+    /// this stays 0 while refusals still count, so an A/B can tell "the refusal half fired" from
+    /// "the swap half fired" without reading the log.
+    stop_swapped: AtomicU64,
 }
 
 impl DecisionCounters {
@@ -9397,6 +9549,20 @@ impl DecisionCounters {
         self.steers.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    /// #318: count one give-up the stop rule refused.
+    ///
+    /// `pub(crate)` for the same reason [`Self::bump_steer`] is: the only caller is the agent's
+    /// application seam, which is the one place that knows the refusal was actually put in front of
+    /// the model rather than only decided.
+    pub(crate) fn bump_stop_refused(&self) {
+        self.stop_refused.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// #318: count one pick the swap rule REWROTE to a proven action.
+    pub(crate) fn bump_stop_swapped(&self) {
+        self.stop_swapped.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     /// #721: add one consultation's directive replies, by what the parser made of each.
     ///
     /// Called once per consultation with the counts that consultation reports, so a reply is
@@ -9426,6 +9592,8 @@ impl DecisionCounters {
             abandoned: self.abandoned.load(AtomicOrdering::Relaxed),
             store_failed: self.store_failed.load(AtomicOrdering::Relaxed),
             steers: self.steers.load(AtomicOrdering::Relaxed),
+            stop_refused: self.stop_refused.load(AtomicOrdering::Relaxed),
+            stop_swapped: self.stop_swapped.load(AtomicOrdering::Relaxed),
             directives: DirectiveCounts {
                 asked: self.directives_asked.load(AtomicOrdering::Relaxed),
                 applied: self.directives_applied.load(AtomicOrdering::Relaxed),
@@ -9452,6 +9620,16 @@ pub struct DecisionTally {
     pub store_failed: u64,
     /// Recovery picks rendered into a turn — the count an A/B reads to prove the model was steered.
     pub steers: u64,
+    /// #318: give-ups refused on proven-fixable evidence — the count the `stops` A/B reads.
+    ///
+    /// A subset of `steers`, never a counter of its own kind: a refusal is a steer, and this says
+    /// how many of them were a stop rule firing rather than a plain pick being named.
+    pub stop_refused: u64,
+    /// #318: picks the swap rule rewrote onto a proven action (swap sub-arm only).
+    ///
+    /// Separate from `stop_refused` so an A/B can tell the two halves apart: with
+    /// `JACK_REASONING_STOPS_SWAP` unset this stays 0 while refusals still count.
+    pub stop_swapped: u64,
     /// #721: what the directive calls did this run, split by what the parser made of each reply.
     ///
     /// A block rather than four more flat fields because these four are ONE fact per run — the
@@ -9507,13 +9685,16 @@ impl DecisionTally {
     #[must_use]
     pub fn to_line(self) -> String {
         format!(
-            "consults={} consulted={} declined={} abandoned={} store_failed={} steers={}",
+            "consults={} consulted={} declined={} abandoned={} store_failed={} steers={} \
+             stop_refused={} stop_swapped={}",
             self.consults,
             self.consulted,
             self.declined,
             self.abandoned,
             self.store_failed,
-            self.steers
+            self.steers,
+            self.stop_refused,
+            self.stop_swapped
         )
     }
 }
