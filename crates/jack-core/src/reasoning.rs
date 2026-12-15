@@ -9592,6 +9592,7 @@ impl DecisionCounters {
             store_failed: self.store_failed.load(AtomicOrdering::Relaxed),
             steers: self.steers.load(AtomicOrdering::Relaxed),
             stop_refused: self.stop_refused.load(AtomicOrdering::Relaxed),
+            stop_swapped: self.stop_swapped.load(AtomicOrdering::Relaxed),
             directives: DirectiveCounts {
                 asked: self.directives_asked.load(AtomicOrdering::Relaxed),
                 applied: self.directives_applied.load(AtomicOrdering::Relaxed),

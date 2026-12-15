@@ -8506,10 +8506,10 @@ impl Agent {
                                                     &directive,
                                                 );
                                                 window.decision_counters().bump_stop_refused();
-                                                crate::debug!(
+                                                jack_provider::debug::log(&format!(
                                                     "reasoning-stops: refused stop sig={sig:?} \
                                                      fixable={fixable}"
-                                                );
+                                                ));
                                                 stop_pending =
                                                     Some((sig, picked_action.clone()));
                                             }
@@ -8525,10 +8525,10 @@ impl Agent {
                                                         &directive,
                                                     );
                                                     window.decision_counters().bump_stop_swapped();
-                                                    crate::debug!(
+                                                    jack_provider::debug::log(&format!(
                                                         "reasoning-stops: swapped stop sig={sig:?} \
                                                          from={from:?} to={to:?}"
-                                                    );
+                                                    ));
                                                 }
                                                 stop_pending =
                                                     Some((sig, picked_action.clone()));
