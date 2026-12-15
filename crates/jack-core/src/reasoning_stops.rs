@@ -535,6 +535,12 @@ pub enum StopVerdict {
         from: String,
         /// The proven action to take instead.
         to: String,
+        /// How many times `from` had been tried on this signature without clearing it. Carried so
+        /// the debug line states the evidence rather than naming two actions and leaving the reader
+        /// to replay the store to find out why (#318 item 6).
+        tries: u32,
+        /// How many times `to` had cleared this signature. The other half of the same evidence.
+        clears: u32,
         /// The steer, to be injected verbatim.
         directive: String,
     },
@@ -623,6 +629,8 @@ pub fn decide(
         signature: signature.to_string(),
         from: picked_action.to_string(),
         to: to.to_string(),
+        tries: picked_tries,
+        clears,
         directive: format!(
             "`{picked_action}` has been tried {picked_tries} times on this failure and has never \
              cleared it, while `{to}` has cleared it {clears} times. Take `{to}` instead."
@@ -796,11 +804,22 @@ mod tests {
             "retry",
             &[("retry", 4, 0), ("narrow", 3, 3), ("change-approach", 2, 2)],
         );
-        let StopVerdict::Swap { from, to, .. } = verdict else {
+        let StopVerdict::Swap {
+            from,
+            to,
+            tries,
+            clears,
+            ..
+        } = verdict
+        else {
             panic!("a dead action with a proven alternative must swap");
         };
         assert_eq!(from, "retry");
         assert_eq!(to, "narrow");
+        // The counts travel with the verdict: the caller's log states the evidence, so a reader of
+        // the trace can tell why without replaying the store (#318 item 6).
+        assert_eq!(tries, 4);
+        assert_eq!(clears, 3);
     }
 
     #[test]
@@ -825,6 +844,8 @@ mod tests {
                 signature: sig.clone(),
                 from: "retry".into(),
                 to: "grind".into(),
+                tries: 3,
+                clears: 2,
                 directive: "`retry` has been tried 3 times on this failure and has never cleared \
                             it, while `grind` has cleared it 2 times. Take `grind` instead."
                     .into(),
@@ -894,6 +915,8 @@ mod tests {
                 signature: sig.clone(),
                 from: "retry".into(),
                 to: "alpha".into(),
+                tries: 3,
+                clears: 2,
                 directive: "`retry` has been tried 3 times on this failure and has never cleared \
                             it, while `alpha` has cleared it 2 times. Take `alpha` instead."
                     .into(),
