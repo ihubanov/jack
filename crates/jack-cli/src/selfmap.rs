@@ -86,6 +86,9 @@ fn build(root: &Path) -> Result<String, String> {
             "project_layout": project_layout_section(),
             "plugin_loading": plugin_loading_section(),
             "settings_layers": settings_layers_section(),
+            "sage": sage_section(),
+            "hunch": hunch_section(root),
+            "dynmem": dynmem_section(),
         },
     });
     let mut text = serde_json::to_string_pretty(&document)
@@ -1142,12 +1145,251 @@ fn settings_layers_section() -> Value {
     })
 }
 
+// --- sage, Hunch and dynmem (#332 phase 4) ----------------------------------------------------
+
+/// SAGE: the long-term memory client, its switches, and the tools that drive it.
+///
+/// Every switch name is read from the `jack_config` constant that REGISTERS it, so a rename or a
+/// removal in `jack-config` moves the map with the code instead of leaving a hand-typed literal
+/// behind. The memory-mode arms come from [`jack_config::MemoryMode`] itself for the same reason.
+fn sage_section() -> Value {
+    let memory_modes: Vec<&'static str> = [
+        jack_config::MemoryMode::Managed,
+        jack_config::MemoryMode::Remote,
+        jack_config::MemoryMode::Off,
+    ]
+    .into_iter()
+    .map(jack_config::MemoryMode::as_str)
+    .collect();
+    json!({
+        "role": "long-term memory: the SAGE client, its node, and the recall/remember/reflect/kanban surface",
+        "crate": "jack-sage",
+        "tools": [
+            "sage_recall",
+            "sage_remember",
+            "sage_reflect",
+            "sage_turn",
+            "sage_backlog",
+            "sage_task",
+        ],
+        "memory_mode": {
+            "keys": jack_config::MEMORY_KEYS,
+            "arms": memory_modes,
+            "default": "managed",
+            "arms_note": "managed attaches to or starts Jack's own node; remote uses JACK_SAGE_URL and starts nothing locally; off disables the node, the judge, recall and write",
+        },
+        "recall_outcome": {
+            "arms": ["records", "withheld", "empty"],
+            "error": "Err(SageError) is BROKEN/unreachable; Ok(Empty) means the node answered and no data exists — never collapsed",
+        },
+        "wire": {
+            "call": "POST /v1/memory/hybrid by default, falling open to /v1/memory/query or the text lane",
+            "embed": "POST /v1/embed",
+        },
+        "switches": {
+            "memory": jack_config::MEMORY_KEYS,
+            "node_url": jack_config::SAGE_URL_KEYS,
+            "embed_url": jack_config::EMBED_URL_KEYS,
+            "embed_model": jack_config::EMBED_MODEL_KEYS,
+            "embed_api_key": jack_config::EMBED_API_KEY_KEYS,
+            "embed_max_tokens": jack_config::EMBED_MAX_TOKENS_KEYS,
+            "rerank_url": jack_config::RERANK_URL_KEYS,
+            "rerank_model": jack_config::RERANK_MODEL_KEYS,
+            "rerank_kind": jack_config::RERANK_KIND_KEYS,
+            "rerank_api_key": jack_config::RERANK_API_KEY_KEYS,
+            "memory_prefetch": jack_config::MEMORY_PREFETCH_KEYS,
+            "memory_hotset": jack_config::MEMORY_HOTSET_KEYS,
+        },
+        "commands": ["jack sage", "jack vitals"],
+        "fail_open": "a recall that cannot be made is reported as broken, never as an empty store",
+    })
+}
+
+/// A `KEY=value` line from the release `bundle.lock` (comments are full-line only).
+fn lock_str(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Hunch: the dynmem judge, its bundle pin, the capability probe and the switches that select it.
+///
+/// The version pin is read from `bundle.lock` rather than retyped here: the lock is the pin of
+/// record (`ops/sage-bundle-gate.sh` verifies against it), so a bumped `HUNCH_TAG` moves the map
+/// with the artifact. A missing lock leaves the pin fields `null` rather than failing the map.
+fn hunch_section(root: &Path) -> Value {
+    let bundle = fs::read_to_string(root.join("bundle.lock")).unwrap_or_default();
+    let pin = |key: &str| lock_str(&bundle, key);
+    json!({
+        "role": "the dynmem judge: a bundled Python zipapp invoked as `python3 <path>`, fail-open on every path",
+        "bundle_pin": {
+            "tag": pin("HUNCH_TAG"),
+            "sha": pin("HUNCH_SHA"),
+            "required": pin("HUNCH_REQUIRED"),
+            "licence": pin("HUNCH_LICENCE"),
+        },
+        "python_runtime": {
+            "version": pin("PYTHON_RUNTIME_VERSION"),
+            "release": pin("PYTHON_RUNTIME_RELEASE"),
+            "triple": pin("PYTHON_RUNTIME_TRIPLE"),
+            "licence": pin("PYTHON_RUNTIME_LICENCE"),
+            "pin": "the version and release come from `bundle.lock`; the bundle's judge is invoked as `python3 <path>`",
+        },
+        "probe": {
+            "command": "python -m hunch probe [model] --json",
+            "schema": "hunch.probe/1",
+            "modes": ["one_token", "deliberate", "sample", "unsupported"],
+        },
+        "defaults": {
+            "url": jack_dynmem::judge::DEFAULT_JUDGE_URL,
+            "timeout_ms": jack_dynmem::judge::DEFAULT_JUDGE_TIMEOUT_MS,
+            "unsure_low": jack_dynmem::judge::UNSURE_LOW,
+            "unsure_high": jack_dynmem::judge::UNSURE_HIGH,
+            "main_route_tool": jack_dynmem::judge::MAIN_ROUTE_TOOL,
+            "main_route_path": jack_dynmem::judge::MAIN_ROUTE_PATH,
+        },
+        "switches": {
+            "url": jack_config::JUDGE_URL_KEYS,
+            "model": jack_config::JUDGE_MODEL_KEYS,
+            "api_key": jack_config::JUDGE_API_KEY_KEYS,
+            "child": jack_config::JUDGE_CHILD_KEYS,
+            "managed_config": jack_config::JUDGE_MANAGED_CONFIG_KEYS,
+            "manifest": jack_config::JUDGE_MANIFEST_KEYS,
+            "provider_auto": jack_config::JUDGE_PROVIDER_AUTO_KEYS,
+            "capture": jack_config::JUDGE_CAPTURE_KEYS,
+            "cold_timeout_ms": jack_config::JUDGE_COLD_TIMEOUT_MS_KEYS,
+            "deadline_ms": jack_config::JUDGE_DEADLINE_KEYS,
+            "mode": jack_dynmem::judge::JUDGE_MODE_KEYS,
+        },
+        "commands": ["jack judge verify", "jack vitals"],
+        "fail_open": "an unreachable judge is a quiet no-op, never an error on the turn path",
+    })
+}
+
+/// dynmem: the dynamic-memory transcript tier, its stores, and the switches that bound it.
+///
+/// The store and scope switches state their DEFAULT as the code does: `jsonl` is the store default
+/// until the A/B passes, and recall is session-scoped unless `JACK_DYNMEM_SCOPE=project` opts in.
+fn dynmem_section() -> Value {
+    json!({
+        "role": "the dynamic-memory transcript tier: verbatim transcript chunks, the derived index, and the judge-backed folds",
+        "crate": "jack-dynmem",
+        "stores": {
+            "chunks": "<config_home>/dynmem/chunks.jsonl",
+            "sqlite_index": jack_dynmem::sqlite::INDEX_FILE,
+            "catch_up": jack_dynmem::vector::CATCH_UP_FILE,
+            "done_log": jack_dynmem::done::DONE_FILE_NAME,
+            "open_log": jack_dynmem::open::OPEN_FILE_NAME,
+        },
+        "store_switch": {
+            "keys": jack_config::DYNMEM_STORE_KEYS,
+            "default": "jsonl",
+            "arms": ["jsonl", "sqlite"],
+            "note": "only the backend is switched; the JSONL transcripts stay the source of truth and the index is rebuildable with `jack dynmem reindex`",
+        },
+        "scope_switch": {
+            "keys": jack_config::DYNMEM_SCOPE_KEYS,
+            "default": "session",
+            "opt_in": "project",
+        },
+        "switches": {
+            "thread": jack_config::DYN_MEM_THREAD_KEYS,
+            "thread_groups": jack_config::DYN_MEM_THREAD_GROUPS_KEYS,
+            "qexpand": jack_config::DYN_MEM_QEXPAND_KEYS,
+            "reportback": jack_config::DYN_MEM_REPORTBACK_KEYS,
+            "sufficiency_gate": jack_config::DYN_MEM_SUFFICIENCY_GATE_KEYS,
+            "cueless_bound": jack_config::DYN_MEM_CUELESS_BOUND_KEYS,
+            "debug": jack_config::DYN_MEM_DEBUG_KEYS,
+            "debug_file": jack_config::DYN_MEM_DEBUG_FILE_KEYS,
+        },
+        "toggle_defaults": {
+            "thread": "on",
+            "thread_groups": "on",
+            "qexpand": "on",
+            "reportback": "on",
+            "cueless_bound": "on",
+            "sufficiency_gate": "off",
+        },
+        "commands": ["jack dynmem reindex", "jack vitals"],
+        "fail_open": "an embed or judge miss degrades recall quality, it does not break the session",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        crates_section, dev_only_crate_names, hooks_section, is_shipped_source,
-        plugin_loading_section, project_layout_section, test_module_start,
+        crates_section, dev_only_crate_names, dynmem_section, hooks_section, hunch_section,
+        is_shipped_source, lock_str, plugin_loading_section, project_layout_section, sage_section,
+        test_module_start,
     };
+    use serde_json::json;
+    use std::path::Path;
+
+    /// The three memory sections name the switches the code REGISTERS, so a rename in `jack-config`
+    /// moves the map with it. Each section is checked against its own `*_KEYS` constant rather than
+    /// a retyped literal, which is what makes this a drift guard and not a second copy.
+    #[test]
+    fn the_memory_sections_carry_their_registered_switches() {
+        let sage = sage_section();
+        assert_eq!(sage["switches"]["memory"], json!(jack_config::MEMORY_KEYS));
+        assert_eq!(
+            sage["switches"]["node_url"],
+            json!(jack_config::SAGE_URL_KEYS)
+        );
+        assert_eq!(
+            sage["switches"]["memory_hotset"],
+            json!(jack_config::MEMORY_HOTSET_KEYS)
+        );
+        assert_eq!(sage["memory_mode"]["keys"], json!(jack_config::MEMORY_KEYS));
+        let arms: Vec<&str> = sage["memory_mode"]["arms"]
+            .as_array()
+            .expect("arms is an array")
+            .iter()
+            .map(|v| v.as_str().expect("arm is a string"))
+            .collect();
+        assert_eq!(arms, ["managed", "remote", "off"]);
+
+        let hunch = hunch_section(Path::new("<root>"));
+        assert_eq!(hunch["switches"]["url"], json!(jack_config::JUDGE_URL_KEYS));
+        assert_eq!(
+            hunch["switches"]["mode"],
+            json!(jack_dynmem::judge::JUDGE_MODE_KEYS)
+        );
+        assert_eq!(
+            hunch["defaults"]["url"],
+            json!(jack_dynmem::judge::DEFAULT_JUDGE_URL)
+        );
+
+        let dynmem = dynmem_section();
+        assert_eq!(
+            dynmem["store_switch"]["keys"],
+            json!(jack_config::DYNMEM_STORE_KEYS)
+        );
+        assert_eq!(
+            dynmem["scope_switch"]["keys"],
+            json!(jack_config::DYNMEM_SCOPE_KEYS)
+        );
+        assert_eq!(
+            dynmem["switches"]["thread"],
+            json!(jack_config::DYN_MEM_THREAD_KEYS)
+        );
+        assert_eq!(
+            dynmem["stores"]["sqlite_index"],
+            json!(jack_dynmem::sqlite::INDEX_FILE)
+        );
+    }
+
+    /// `lock_str` reads only full-line-uncommented `KEY=value` lines, so a commented example in
+    /// `bundle.lock` cannot satisfy a pin the release actually carries.
+    #[test]
+    fn lock_str_ignores_commented_keys_and_missing_values() {
+        let text = "# HUNCH_TAG=v0.0.0-commented\nHUNCH_TAG=v1.2.3\nEMPTY=\n";
+        assert_eq!(lock_str(text, "HUNCH_TAG").as_deref(), Some("v1.2.3"));
+        assert_eq!(lock_str(text, "EMPTY"), None);
+        assert_eq!(lock_str(text, "ABSENT"), None);
+    }
 
     /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
     /// change `test_module_start` to `text.find(MARKER)` and this reds on the first assert —
