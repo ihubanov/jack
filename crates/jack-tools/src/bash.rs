@@ -63,7 +63,7 @@
 //! (nothing to disable). The schema bytes are unchanged: the captured tool contract is not ours
 //! to rewrite here.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -1669,7 +1669,7 @@ fn adopt_running(
     description: &str,
     out_rx: mpsc::Receiver<Vec<u8>>,
     err_rx: mpsc::Receiver<Vec<u8>>,
-    child: std::process::Child,
+    mut child: std::process::Child,
 ) -> Result<
     crate::ShellJob,
     (
@@ -1715,7 +1715,7 @@ fn adopt_running(
         // failure. The chunks are written through CLONES of the capture file, so the original
         // handle stays open here and keeps the file alive for the tail read below.
         let mut sinks = Vec::new();
-        for (rx, mut sink) in [(out_rx, file.try_clone()), (err_rx, file.try_clone())] {
+        for (rx, sink) in [(out_rx, file.try_clone()), (err_rx, file.try_clone())] {
             let Ok(mut sink) = sink else { continue };
             sinks.push(std::thread::spawn(move || {
                 while let Ok(chunk) = rx.recv() {

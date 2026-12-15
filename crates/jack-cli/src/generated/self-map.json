@@ -1432,14 +1432,23 @@
       "workspace_version": "0.2.0"
     },
     "hooks": {
+      "common_fields": [
+        "session_id",
+        "transcript_path",
+        "cwd",
+        "hook_event_name"
+      ],
+      "declared_but_never_fired": [
+        "Notification"
+      ],
       "events": [
         "SessionStart",
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
+        "PostToolUseFailure",
         "Stop",
         "SessionEnd",
-        "Notification",
         "SubagentStop",
         "SubagentStart"
       ],
@@ -1450,6 +1459,84 @@
         "PostToolUse",
         "Stop",
         "SessionEnd"
+      ],
+      "payload_fields": [
+        {
+          "event": "SessionStart",
+          "fields": [
+            "source",
+            "watches?"
+          ]
+        },
+        {
+          "event": "UserPromptSubmit",
+          "fields": [
+            "prompt",
+            "permission_mode?"
+          ]
+        },
+        {
+          "event": "PreToolUse",
+          "fields": [
+            "tool_name",
+            "tool_input",
+            "tool_use_id",
+            "agent_id?",
+            "agent_type?"
+          ]
+        },
+        {
+          "event": "PostToolUse",
+          "fields": [
+            "tool_name",
+            "tool_input",
+            "tool_use_id",
+            "tool_response",
+            "agent_id?",
+            "agent_type?"
+          ]
+        },
+        {
+          "event": "PostToolUseFailure",
+          "fields": [
+            "tool_name",
+            "tool_input",
+            "tool_use_id",
+            "error",
+            "is_interrupt",
+            "agent_id?",
+            "agent_type?"
+          ]
+        },
+        {
+          "event": "Stop",
+          "fields": [
+            "stop_hook_active",
+            "last_assistant_message",
+            "permission_mode?"
+          ]
+        },
+        {
+          "event": "SessionEnd",
+          "fields": [
+            "reason",
+            "watches?"
+          ]
+        },
+        {
+          "event": "SubagentStart",
+          "fields": [
+            "agent_id",
+            "agent_type"
+          ]
+        },
+        {
+          "event": "SubagentStop",
+          "fields": [
+            "agent_id",
+            "agent_type"
+          ]
+        }
       ],
       "unsupported_events": [
         "PreCompact"
@@ -1489,11 +1576,115 @@
         "trusted"
       ]
     },
+    "plugin_loading": {
+      "consumed_entries": [
+        ".claude-plugin",
+        "agents",
+        "skills",
+        "commands",
+        "output-styles",
+        "hooks",
+        ".mcp.json"
+      ],
+      "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
+      "marketplace": {
+        "acting": [
+          "add",
+          "list",
+          "remove",
+          "update"
+        ],
+        "site": "crates/jack-cli/src/plugin_install.rs:969",
+        "sources": "local directory only"
+      },
+      "not_supported": [
+        {
+          "detail": "no settings key of this name is read; a plugin is loaded by its ROOT, not enabled by a settings flag",
+          "item": "enabledPlugins"
+        },
+        {
+          "detail": "an `https` catalog is refused by name; only a local directory is accepted (plugin_install.rs:974)",
+          "item": "remote marketplace source"
+        },
+        {
+          "detail": "the remaining `plugin` leaves parse and refuse with a sentence naming the non-coverage",
+          "item": "plugin leaves beyond the marketplace store"
+        }
+      ],
+      "project_tier_discovery": "the launch wrapper passes <cwd>/.jack/plugin as --plugin-dir; the binary itself does not scan it",
+      "root_order": [
+        {
+          "precedence": 1,
+          "tier": "explicit",
+          "via": "--plugin-dir"
+        },
+        {
+          "precedence": 2,
+          "tier": "project",
+          "via": "<cwd>/.jack/plugin"
+        },
+        {
+          "precedence": 3,
+          "tier": "installed",
+          "via": "the installed plugin cache"
+        }
+      ]
+    },
+    "project_layout": {
+      "directories": [
+        {
+          "kind": "plugin root",
+          "path": "<cwd>/.jack/plugin",
+          "site": "crates/jack-cli/src/main.rs:1797"
+        },
+        {
+          "kind": "project plugin store",
+          "path": "<cwd>/.jack/plugins",
+          "site": "crates/jack-cli/src/plugin_cmd.rs:247"
+        },
+        {
+          "kind": "project skill layer",
+          "path": "<cwd>/.jack/skills",
+          "site": "crates/jack-cli/src/skills.rs:42"
+        }
+      ],
+      "files": [
+        "<cwd>/.jack/settings.json",
+        "<cwd>/.jack/settings.local.json"
+      ],
+      "inside_a_plugin_root": [
+        ".claude-plugin",
+        "agents",
+        "skills",
+        "commands",
+        "output-styles",
+        "hooks",
+        ".mcp.json"
+      ],
+      "root": "<cwd>/.jack",
+      "tier": ".jack"
+    },
     "providers": {
       "quirks": {
         "narrates_instead_of_calling": false,
         "no_stream_toolcalls": false
       }
+    },
+    "settings_layers": {
+      "layers": {
+        "local": "<cwd>/.jack/settings.local.json",
+        "managed": "/etc/jack/managed-settings.json",
+        "project": "<cwd>/.jack/settings.json",
+        "user": "<config-home>/settings.json"
+      },
+      "order": [
+        "managed",
+        "user",
+        "project",
+        "local"
+      ],
+      "precedence_established": false,
+      "trust_record": "trusted-workspaces.json"
     },
     "skills": {
       "bundled": [
@@ -1553,6 +1744,34 @@
         "stop_gate_prevented",
         "budget_exhausted",
         "child_bound"
+      ]
+    },
+    "subcommands": {
+      "top_level": [
+        "agents",
+        "auth",
+        "commands",
+        "config",
+        "doctor",
+        "dynmem",
+        "gc",
+        "graph",
+        "herdr",
+        "hooks",
+        "install",
+        "judge",
+        "mcp",
+        "plugin",
+        "review-queue",
+        "sage",
+        "setup-token",
+        "skills",
+        "takeover",
+        "transcript",
+        "update",
+        "vitals",
+        "worktree-gc",
+        "worktrees"
       ]
     },
     "tools": {
