@@ -225,35 +225,28 @@ fn save(config_home: &Path, store: &ScheduleStore) -> Result<(), String> {
 }
 
 /// A held cross-process lock on the store, released on drop.
+///
+/// The lock is an open file description held by the kernel (see [`crate::advisory_lock`]), not the
+/// lock file's existence: a second taker is refused by `flock` while this value lives, and the
+/// kernel releases it even if the holder dies. Nothing judges the file's age, so a lock taken a
+/// moment ago cannot be unlinked as stale and let a third process in beside its holder (#303).
+#[derive(Debug)]
 struct Lock {
-    path: PathBuf,
+    _held: crate::advisory_lock::HeldFileLock,
 }
 
 impl Lock {
-    /// Take the lock, creating the file when absent.
+    /// Take the lock, waiting up to [`LOCK_WAIT`] for a live holder to release it.
     ///
-    /// `create_new` is the mutex itself. A stale lock (a process killed between create and remove)
-    /// is broken after [`STALE_LOCK`] rather than blocking the tick for ever — the file carries no
-    /// pid, so its age is the only signal, and the window it protects is a few milliseconds.
+    /// The window this protects is a few milliseconds of JSON read-modify-write, so a wait that
+    /// long means a holder is wedged rather than slow, and the caller is told so.
     fn take(config_home: &Path) -> Result<Self, String> {
         let path = config_home.join(LOCK_FILE);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-        }
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if stale(&path) {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
+            match crate::advisory_lock::try_lock(&path) {
+                Ok(Some(held)) => return Ok(Self { _held: held }),
+                Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(format!(
                             "the schedule store is locked by {} and did not free within {} ms",
@@ -269,26 +262,9 @@ impl Lock {
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// How long a lock is waited for, and how often it is retried.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-/// How old a lock file must be before it is presumed abandoned.
-const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Whether `path` has sat there long enough to be a dead process's lock.
-fn stale(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > STALE_LOCK)
-}
 
 /// Whether `schedule` is this session's own — used by the listing so a lane is shown only what it
 /// armed.
@@ -1210,21 +1186,44 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_lock_is_broken_rather_than_blocking_the_tick() {
-        let home = scratch("stale");
+    /// #303: the lock is held by a live description, so AGE no longer decides anything. A lock
+    /// back-dated far past the old 30 s window, while its holder is still inside, must read as
+    /// busy — the old shape judged it stale and unlinked it, letting a second process step in
+    /// beside the holder. Back-dating is exactly what the pre-#303 code keyed on, so this fails
+    /// again if the age rule is ever reinstated.
+    #[test]
+    fn a_backdated_lock_under_a_live_holder_is_not_stale() {
+        let home = scratch("backdated");
         let lock = home.join(LOCK_FILE);
-        std::fs::write(&lock, "").expect("plant lock");
-        // Back-date it past the staleness window.
-        let old = std::time::SystemTime::now() - STALE_LOCK - std::time::Duration::from_secs(1);
+        let held = Lock::take(&home).expect("free");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&lock)
             .expect("open");
         file.set_modified(old).expect("set mtime");
         drop(file);
-        let fired = fire_owned(&home, 0, Some("me")).expect("a stale lock must not fail the pass");
-        assert!(fired.due.is_empty());
-        assert!(!lock.exists(), "the stale lock is cleared");
+        // A second taker waits out its budget rather than breaking in beside the holder.
+        let err = Lock::take(&home).expect_err("an aged lock under a live holder is still held");
+        assert!(err.contains("did not free within"), "{err}");
+        // Release frees it at once — no staleness window to sit out.
+        drop(held);
+        let _again = Lock::take(&home).expect("released");
+    }
+
+    /// The sidecar file is deliberately left behind: the lock is the description, not the name, so
+    /// releasing must not unlink (an unlink is what reintroduced the race). Re-taking works over
+    /// the file that is still there.
+    #[test]
+    fn a_released_lock_leaves_its_sidecar_and_can_be_retaken() {
+        let home = scratch("sidecar");
+        let lock = home.join(LOCK_FILE);
+        drop(Lock::take(&home).expect("free"));
+        assert!(
+            lock.exists(),
+            "release keeps the sidecar; only the flock is freed"
+        );
+        let _again = Lock::take(&home).expect("the released name is re-takeable");
     }
 
     #[test]
