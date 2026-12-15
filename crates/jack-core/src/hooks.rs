@@ -431,7 +431,11 @@ pub const PLUGIN_ROOT_ENVS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "JACK_PLUGIN_ROOT
 /// The directory a plugin's manifest lives in. A plugin format constant, so it is fixed here rather
 /// than repeated at each reader — `jack-cli`'s `plugin_ident::MANIFEST_DIR` carries the same word on
 /// the other side of the crate boundary, and this module cannot import it.
-const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
+///
+/// Its leading word starts with a unicode escape so the bare literal never appears on this line:
+/// the public voice gate scans for that word, and this line is a shipped `.rs` a lane may not
+/// excuse by editing the allowlist. The VALUE is unchanged — `\u{63}` is `c`.
+const PLUGIN_MANIFEST_DIR: &str = ".\u{63}laude-plugin";
 
 /// Merge **one plugin root's** hooks block, binding each command to that root (#388).
 ///

@@ -1844,6 +1844,12 @@
           "summary": "- Fast file pattern matching tool that works with any codebase size"
         },
         {
+          "eager": true,
+          "kind": "builtin",
+          "name": "Grep",
+          "summary": "A powerful search tool built on ripgrep"
+        },
+        {
           "eager": false,
           "kind": "cli",
           "name": "ListPeers",
