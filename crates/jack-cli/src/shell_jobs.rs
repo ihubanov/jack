@@ -272,4 +272,61 @@ mod tests {
             "the row still says what it is running — growth must not blank the activity"
         );
     }
+
+    /// #330: a finished background job WAKES the idle session with its result.
+    ///
+    /// "You will be told when it finishes" is a promise the tool makes, and until this was pinned
+    /// nothing proved it: a session parked on the registry's wake never came back from
+    /// `run_in_background`, so the report sat in the queue and the lead went on believing the job
+    /// was running. The wake must fire on the CHANGING thread (so it is cheap, per `on_change`),
+    /// and the report must already be in the queue when it does — a wake that beat the deposit
+    /// would hand the lead an empty drain and the job would look like it produced nothing.
+    #[test]
+    fn a_finished_job_wakes_the_idle_session_with_its_report_queued() {
+        let tasks = TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let jobs = ShellJobs::new(
+            Arc::clone(&tasks),
+            channel.clone(),
+            PathBuf::from("/tmp/jack-jobs"),
+        );
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let woke = Arc::clone(&woke);
+            let seen = Arc::clone(&seen);
+            let channel = channel.clone();
+            tasks.on_change(move || {
+                woke.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // What the woken driver would find: the drain must already have the report.
+                seen.lock().unwrap().push(
+                    channel
+                        .drain()
+                        .iter()
+                        .map(|p| p.render())
+                        .collect::<Vec<_>>(),
+                );
+            });
+        }
+
+        jobs.started(&job());
+        let at_start = woke.load(std::sync::atomic::Ordering::SeqCst);
+        jobs.finished(completion(Some(0)));
+
+        let at_finish = woke.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            at_finish > at_start,
+            "the completion wakes the parked session (wakes at start: {at_start}, at finish: {at_finish})"
+        );
+        let seen = seen.lock().unwrap();
+        let woken_with_report = seen.iter().any(|drained| {
+            drained
+                .iter()
+                .any(|text| text.starts_with(jack_core::SHELL_REPORT_MARKER))
+        });
+        assert!(
+            woken_with_report,
+            "the report is already queued when the wake fires: {seen:?}"
+        );
+    }
 }
