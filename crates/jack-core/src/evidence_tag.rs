@@ -519,12 +519,14 @@ fn figures(text: &str) -> Vec<Claim> {
         while k < chars.len() && chars[k].1 == ' ' {
             k += 1;
         }
+        // Byte offsets throughout: `k` indexes `chars`, so it may never meet `text[..]` directly.
         let spaced = k > j;
-        let word_start = k;
+        let word_start = chars.get(k).map_or(text.len(), |c| c.0);
         while k < chars.len() && (is_word_char(chars[k].1) || chars[k].1 == '%') {
             k += 1;
         }
-        let word = text[word_start..chars.get(k).map_or(text.len(), |c| c.0)].to_ascii_lowercase();
+        let word_end = chars.get(k).map_or(text.len(), |c| c.0);
+        let word = text[word_start..word_end].to_ascii_lowercase();
         let Some((kind, unit, factor)) = unit_of(&word, spaced) else {
             i = j;
             continue;
@@ -700,5 +702,61 @@ mod tests {
         assert!(first_contradiction(&claims).is_none());
         let claims = classify("5 files counted twice and 3 files", &[]);
         assert!(first_contradiction(&claims).is_some());
+    }
+
+    /// `§`, an em dash and Cyrillic are all multibyte, so each shifts the char index away from the
+    /// byte offset. Before the fix the slice at `word_start` began mid-character (or too far right)
+    /// and the panic was `byte index N is not a char boundary`, i.e. exit 101 on a plain answer.
+    #[test]
+    fn a_multibyte_char_before_a_figure_does_not_panic_and_tags_as_ascii() {
+        for prefix in ["§ ", "— ", "обемът е ", "🚀 "] {
+            for figure in ["224G", "240 GB", "5%"] {
+                let reply = format!("{prefix}{figure} on disk");
+                let claims = classify(&reply, &[]);
+                assert_eq!(
+                    claims.len(),
+                    1,
+                    "{reply:?} must still find exactly the one figure"
+                );
+                assert_eq!(
+                    claims[0].raw, figure,
+                    "{reply:?} must tag the same bytes as the ASCII case"
+                );
+            }
+        }
+    }
+
+    /// The same mix reached through `mark`, which slices the answer at the claim's offsets: an
+    /// answer is re-emitted with the marks around it, so a boundary panic there loses the reply.
+    #[test]
+    fn a_multibyte_answer_is_remarked_at_the_same_place_as_ascii() {
+        let reply = "обемът е 240 GB on disk";
+        let claims = classify(reply, &[]);
+        assert_eq!(
+            mark(reply, &claims),
+            "обемът е 240 GB on disk",
+            "a figure with no contradicting pair keeps its text"
+        );
+
+        // And with a second figure the marks land on both, past the multibyte prefix.
+        let reply = "— 240 GB against 224G";
+        let claims = classify(reply, &[]);
+        assert!(
+            first_contradiction(&claims).is_some(),
+            "the pair still contradicts behind an em dash"
+        );
+        assert_eq!(mark(reply, &claims), "— ~240 GB against ~224G");
+    }
+
+    /// A multibyte char immediately ADJACENT to the digits, and one at the very end of the answer,
+    /// are the two ends where the char index and the byte offset differ most.
+    #[test]
+    fn a_multibyte_char_against_the_figure_and_at_the_end_are_both_safe() {
+        for reply in ["240 GB—", "240 GB обем", "§224G", "240 GB, обемът е 5%"] {
+            let claims = classify(reply, &[]);
+            assert!(!claims.is_empty(), "{reply:?} must still find its figures");
+            let marked = mark(reply, &claims);
+            assert!(marked.contains("GB") || marked.contains('%'), "{reply:?}");
+        }
     }
 }
