@@ -831,6 +831,14 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_REASONING_STOPS",
+          "path": "crates/jack-core/src/reasoning_stops.rs"
+        },
+        {
+          "name": "JACK_REASONING_STOPS_SWAP",
+          "path": "crates/jack-core/src/reasoning_stops.rs"
+        },
+        {
           "name": "JACK_REASONING_TRAINING",
           "path": "crates/jack-core/src/reasoning.rs"
         },
