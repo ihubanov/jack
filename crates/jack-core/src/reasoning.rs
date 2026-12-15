@@ -417,6 +417,13 @@ pub struct ReasoningSettings {
     /// still pending: the refusal half can ship, be measured and be kept without the swap ever
     /// being armed, and an arm that changed both at once could not be attributed to either.
     pub stops_swap: bool,
+    /// #318 rule (1): the **forced stop** — end the run on a signature proven dead
+    /// ([`crate::reasoning_stops::ENV_REASONING_STOPS_FORCE`]). Off by default.
+    ///
+    /// Its own switch rather than a part of [`Self::stops`]: this arm ENDS the job rather than
+    /// arguing with a give-up, so it ships and is measured separately from the refusal and the
+    /// swap.
+    pub stops_force: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -437,6 +444,7 @@ impl Default for ReasoningSettings {
             run_kind: RunKind::Interactive,
             stops: false,
             stops_swap: false,
+            stops_force: false,
         }
     }
 }
@@ -496,6 +504,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(crate::reasoning_stops::ENV_REASONING_STOPS_SWAP) {
             settings.stops_swap = truthy(&value);
+        }
+        if let Some(value) = get(crate::reasoning_stops::ENV_REASONING_STOPS_FORCE) {
+            settings.stops_force = truthy(&value);
         }
         // Resolved here, beside the switch it governs, so the run kind exploration reads is the
         // same value the write half takes: one environment, one reading, no chance of a run that
@@ -9516,6 +9527,12 @@ pub struct DecisionCounters {
     /// this stays 0 while refusals still count, so an A/B can tell "the refusal half fired" from
     /// "the swap half fired" without reading the log.
     stop_swapped: AtomicU64,
+    /// #318 rule (1): give-ups the `stops_force` switch ended the task on.
+    ///
+    /// Counted at the same application seam as the other stop counters: a run where the
+    /// switch is off, or where no signature qualified, renders `stop_forced=0` rather
+    /// than a missing field, so the ON/OFF A/B reads one line.
+    stop_forced: AtomicU64,
 }
 
 impl DecisionCounters {
@@ -9563,6 +9580,11 @@ impl DecisionCounters {
         self.stop_swapped.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    /// #318 rule (1): count one give-up the force rule ended the task on.
+    pub(crate) fn bump_stop_forced(&self) {
+        self.stop_forced.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     /// #721: add one consultation's directive replies, by what the parser made of each.
     ///
     /// Called once per consultation with the counts that consultation reports, so a reply is
@@ -9594,6 +9616,7 @@ impl DecisionCounters {
             steers: self.steers.load(AtomicOrdering::Relaxed),
             stop_refused: self.stop_refused.load(AtomicOrdering::Relaxed),
             stop_swapped: self.stop_swapped.load(AtomicOrdering::Relaxed),
+            stop_forced: self.stop_forced.load(AtomicOrdering::Relaxed),
             directives: DirectiveCounts {
                 asked: self.directives_asked.load(AtomicOrdering::Relaxed),
                 applied: self.directives_applied.load(AtomicOrdering::Relaxed),
@@ -9630,6 +9653,12 @@ pub struct DecisionTally {
     /// Separate from `stop_refused` so an A/B can tell the two halves apart: with
     /// `JACK_REASONING_STOPS_SWAP` unset this stays 0 while refusals still count.
     pub stop_swapped: u64,
+    /// #318 rule (1): give-ups ended by the force switch (`dead >= 2`, `fixable == 0`).
+    ///
+    /// Separate from the other two stop counters because it is the one that ENDS the
+    /// task: a non-zero value on an ON arm proves the rule ended a job, while an OFF
+    /// arm's zero is the A/B baseline.
+    pub stop_forced: u64,
     /// #721: what the directive calls did this run, split by what the parser made of each reply.
     ///
     /// A block rather than four more flat fields because these four are ONE fact per run — the
@@ -9686,7 +9715,7 @@ impl DecisionTally {
     pub fn to_line(self) -> String {
         format!(
             "consults={} consulted={} declined={} abandoned={} store_failed={} steers={} \
-             stop_refused={} stop_swapped={}",
+             stop_refused={} stop_swapped={} stop_forced={}",
             self.consults,
             self.consulted,
             self.declined,
@@ -9694,7 +9723,8 @@ impl DecisionTally {
             self.store_failed,
             self.steers,
             self.stop_refused,
-            self.stop_swapped
+            self.stop_swapped,
+            self.stop_forced
         )
     }
 }

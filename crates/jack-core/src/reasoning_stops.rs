@@ -818,6 +818,63 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_stop_needs_two_dead_proofs_and_no_fixable_proof() {
+        let (mut evidence, _root) = store("force");
+        let sig = situation_signature("Bash", "error: broken pipe");
+        evidence.record_dead(&sig);
+        assert_eq!(
+            decide(&evidence, &sig, "retry", "retry", &[("retry", 1, 0)]),
+            StopVerdict::Allow,
+            "one dead proof is one ended run, not a pattern"
+        );
+        evidence.record_dead(&sig);
+        let verdict = decide(&evidence, &sig, "retry", "retry", &[("retry", 1, 0)]);
+        let StopVerdict::ForceStop {
+            signature,
+            dead,
+            fixable,
+        } = verdict
+        else {
+            panic!("two dead proofs and no fixable proof must force the stop");
+        };
+        assert_eq!(signature, sig);
+        assert_eq!(dead, 2);
+        assert_eq!(fixable, 0);
+    }
+
+    #[test]
+    fn mixed_evidence_never_forces_a_stop() {
+        let (mut evidence, _root) = store("force-mixed");
+        let sig = situation_signature("Bash", "error: broken pipe");
+        evidence.record_dead(&sig);
+        evidence.record_dead(&sig);
+        evidence.record_fixable(&sig, "narrow");
+        assert_eq!(
+            decide(&evidence, &sig, "retry", "retry", &[("retry", 1, 0)]),
+            StopVerdict::Allow,
+            "a signature that has ever cleared is not proven dead"
+        );
+    }
+
+    #[test]
+    fn a_give_up_or_exploration_pick_is_never_forced_to_a_stop() {
+        let (mut evidence, _root) = store("force-pick");
+        let sig = situation_signature("Bash", "error: broken pipe");
+        evidence.record_dead(&sig);
+        evidence.record_dead(&sig);
+        assert_eq!(
+            decide(&evidence, &sig, "stop", "", &[]),
+            StopVerdict::Allow,
+            "the give-up kind is not a real action"
+        );
+        assert_eq!(
+            decide(&evidence, &sig, "explore", "", &[]),
+            StopVerdict::Allow,
+            "an exploration pick is code's, not the model's"
+        );
+    }
+
+    #[test]
     fn a_real_pick_on_a_proven_fixable_signature_is_left_alone() {
         let (mut evidence, _root) = store("real");
         let sig = situation_signature("Bash", "error: broken pipe");

@@ -3737,6 +3737,7 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
         &dir.join(crate::turn::STOP_EVIDENCE_FILE),
         true,
         settings.stops_swap,
+        settings.stops_force,
     )
 }
 
@@ -3748,7 +3749,7 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 /// `-D warnings` declared it dead; a bare `#[cfg(test)]` would be just as wrong, because the gated
 /// caller needs it in the shipped binary too.
 #[cfg(any(feature = "live-transport", test))]
-fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
+fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool, force_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
         return Check::skip(
@@ -3756,13 +3757,23 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
             "JACK_REASONING_STOPS is off, so no evidence is written",
         );
     }
-    // #318 item 6: which of the two arms is armed is part of what this row reports. With the swap
-    // sub-flag off the store still fills from the refusal arm, so a bare record count would call two
-    // very different configurations the same thing — and the A/B is read off exactly that pair.
-    let arms = if swap_on {
-        "refusal and swap arms"
-    } else {
-        "refusal arm only (JACK_REASONING_STOPS_SWAP is off)"
+    // #318 item 6: which arms are armed is part of what this row reports. With the swap sub-flag off
+    // the store still fills from the refusal arm, so a bare record count would call two very
+    // different configurations the same thing — and the A/B is read off exactly that pair. The
+    // forced-stop flag is named the same way, because it decides whether a dead signature ENDS a
+    // run rather than being refused.
+    let arms = match (swap_on, force_on) {
+        (true, true) => "refusal, swap and force arms".to_string(),
+        (true, false) => {
+            "refusal and swap arms (JACK_REASONING_STOPS_FORCE is off)".to_string()
+        }
+        (false, true) => {
+            "refusal and force arms (JACK_REASONING_STOPS_SWAP is off)".to_string()
+        }
+        (false, false) => {
+            "refusal arm only (JACK_REASONING_STOPS_SWAP is off, JACK_REASONING_STOPS_FORCE is off)"
+                .to_string()
+        }
     };
     let records = match std::fs::read_to_string(path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
@@ -6344,7 +6355,8 @@ mod tests {
     #[test]
     fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             check.evidence.contains("stop-evidence.jsonl"),
@@ -6353,7 +6365,8 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             !check.evidence.contains("does not exist"),
@@ -6366,7 +6379,8 @@ mod tests {
             "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
         )
         .expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
         assert!(
             check.evidence.contains("1 evidence record"),
@@ -6379,7 +6393,8 @@ mod tests {
     #[test]
     fn an_off_stop_switch_skips_the_evidence_row() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false, false, false);
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
     }
@@ -6397,7 +6412,7 @@ mod tests {
         .expect("write");
         let path = dir.path().join("stop-evidence.jsonl");
 
-        let swapped = stop_evidence_row_at(&path, true, true);
+        let swapped = stop_evidence_row_at(&path, true, true, false);
         assert_eq!(swapped.level, Level::Pass, "{}", swapped.evidence);
         assert!(
             swapped.evidence.contains("refusal and swap arms"),
@@ -6405,7 +6420,7 @@ mod tests {
             swapped.evidence
         );
 
-        let refusal_only = stop_evidence_row_at(&path, true, false);
+        let refusal_only = stop_evidence_row_at(&path, true, false, false);
         assert_eq!(refusal_only.level, Level::Pass, "{}", refusal_only.evidence);
         assert!(
             refusal_only
@@ -6418,6 +6433,45 @@ mod tests {
             !refusal_only.evidence.contains("swap arms"),
             "{}",
             refusal_only.evidence
+        );
+    }
+
+    /// #318 rule (1): the forced stop has its own sub-flag, so the row must name it too — the same
+    /// reason the swap arm is named: a force-on install ends dead tasks, and a force-off install
+    /// only refuses, and the two must not read the same in vitals.
+    #[test]
+    fn the_stop_evidence_row_names_the_arm_the_force_flag_arms() {
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
+        std::fs::write(
+            dir.path().join("stop-evidence.jsonl"),
+            "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
+        )
+        .expect("write");
+        let path = dir.path().join("stop-evidence.jsonl");
+
+        let forced = stop_evidence_row_at(&path, true, false, true);
+        assert_eq!(forced.level, Level::Pass, "{}", forced.evidence);
+        assert!(
+            forced.evidence.contains("refusal and force arms"),
+            "{}",
+            forced.evidence
+        );
+
+        let both = stop_evidence_row_at(&path, true, true, true);
+        assert_eq!(both.level, Level::Pass, "{}", both.evidence);
+        assert!(
+            both.evidence.contains("refusal, swap and force arms"),
+            "{}",
+            both.evidence
+        );
+
+        let force_off = stop_evidence_row_at(&path, true, true, false);
+        assert!(
+            force_off
+                .evidence
+                .contains("JACK_REASONING_STOPS_FORCE is off"),
+            "{}",
+            force_off.evidence
         );
     }
 
