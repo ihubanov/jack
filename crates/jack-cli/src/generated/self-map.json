@@ -231,10 +231,6 @@
           "path": "crates/jack-cli/src/update.rs"
         },
         {
-          "name": "JACK_BACKGROUND_UPDATE_CHECK",
-          "path": "crates/jack-cli/src/update.rs"
-        },
-        {
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/src/turn.rs"
         },
@@ -721,10 +717,6 @@
         {
           "name": "JACK_PERM_DENY",
           "path": "crates/jack-cli/src/toolsel.rs"
-        },
-        {
-          "name": "JACK_PLUGIN_ROOT",
-          "path": "crates/jack-cli/src/plugin_validate.rs"
         },
         {
           "name": "JACK_PLUGIN_ROOT",
@@ -1294,8 +1286,7 @@
             "../jack-graph",
             "../jack-hooks",
             "../jack-perm",
-            "../jack-skills",
-            "../jack-tools"
+            "../jack-skills"
           ]
         },
         {
@@ -1403,7 +1394,6 @@
             "../jack-config",
             "../jack-context",
             "../jack-graph",
-            "../jack-hooks",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"
@@ -1498,13 +1488,6 @@
         "no-local-builds",
         "orchestrate",
         "peers",
-        "plugin-agents",
-        "plugin-hooks",
-        "plugin-layout",
-        "plugin-mcp",
-        "plugin-publishing",
-        "plugin-skills",
-        "plugin-testing",
         "remember",
         "review",
         "run",
