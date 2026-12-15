@@ -923,10 +923,6 @@ mod tests {
         // the overlay — the last of the always-on half, still above the dynamic boundary.
         statics.push(apply_voice(roster_first::SPEC_ROSTER_FIRST));
 
-        // #332 phase 2: the self-truth rule rides immediately after `roster_first` — the last of
-        // the always-on half, and still above the dynamic boundary.
-        statics.push(self_truth::SPEC_SELF_TRUTH.to_string());
-
         // #332 phase 2: the self-truth rule, registered immediately after `roster_first` — the last
         // of the always-on half, still above the dynamic boundary. Jack's own text, voiced.
         statics.push(apply_voice(self_truth::SPEC_SELF_TRUTH));
