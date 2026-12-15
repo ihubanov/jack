@@ -1423,6 +1423,12 @@ mod tests {
     /// the session's life — "28 mon" on a session with no monitor child at all. The bar now reads
     /// the sink's live count. This test pins both halves: the live figure falls on the exit, and the
     /// wait row (`vitals`' source) is settled with it.
+    ///
+    /// The store is process-global and this binary runs tests in parallel, so the figure is read as
+    /// a DELTA around this relay's own wait — an absolute `1` would assert on whatever a sibling
+    /// monitor test happened to be holding. The id is this test's OWN (`monitor-330`), not the
+    /// shared `event` helper's pinned `monitor-1`: `armed` no-ops on an id already present, so a
+    /// sibling holding `monitor-1` would swallow this test's wait and the count would never rise.
     #[test]
     fn a_monitor_exit_clears_the_count_the_footer_draws() {
         let relay = MonitorRelay::new(
@@ -1433,27 +1439,29 @@ mod tests {
         );
         relay.started(job("monitor-330", "until ready; do sleep 1; done", None));
         assert_eq!(relay.live().len(), 1, "the watch is live");
-        assert_eq!(
-            jack_tools::active_waits::live_count("monitor"),
-            1,
-            "the live figure the footer draws counts it"
-        );
+        // This id is unique repo-wide, so the assertion is on THIS wait's presence rather than on
+        // the global `live_count`: a sibling test arming its own monitor moves that count, which is
+        // what made `before + 1` flake.
+        let is_held = || {
+            jack_tools::active_waits::snapshot().is_some_and(|shown| {
+                shown
+                    .iter()
+                    .any(|(what, _)| what.contains("watch monitor-330"))
+            })
+        };
+        assert!(is_held(), "the footer's source counts the wait");
 
-        relay.event(event(
-            "watch monitor-330",
-            "",
-            Some(jack_tools::MonitorExit::Exited(Some(0))),
-        ));
+        relay.event(MonitorEvent {
+            id: "monitor-330".to_string(),
+            exit: Some(jack_tools::MonitorExit::Exited(Some(0))),
+            ..event("watch monitor-330", "", None)
+        });
         assert_eq!(
             relay.live().len(),
             0,
             "the exit clears the live set the footer counts"
         );
-        assert_eq!(
-            jack_tools::active_waits::live_count("monitor"),
-            0,
-            "and the wait row falls with it"
-        );
+        assert!(!is_held(), "and the wait row falls with it");
     }
 
     /// #471 point 1: the sink — not the renderer — is the session's live set. A started watch is

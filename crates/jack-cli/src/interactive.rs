@@ -1127,8 +1127,8 @@ impl Screen {
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
-                SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
-                SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                SAVED_IFLAG.store(tio.c_iflag, std::sync::atomic::Ordering::SeqCst);
+                SAVED_LFLAG.store(tio.c_lflag, std::sync::atomic::Ordering::SeqCst);
                 SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             // #557 §5: SIGHUP is a real exit path (the terminal or shell closes, an SSH link
@@ -1919,6 +1919,12 @@ pub async fn run_interactive(
                     output_path: Some(watch.output_path.clone()),
                 })
                 .collect();
+            // #330: sweep before publishing. The TUI cannot reach `jack_tools` (no dependency), so
+            // the host does it here and hands the renderer a count that is already live-only. A
+            // wait whose process group has ended but whose terminal transition never ran — a
+            // `nohup` launcher, a `SIGKILL`ed helper — would otherwise be drawn for the session's
+            // life, which is the operator's "28 monitors" on a session with no monitor child.
+            let _ = jack_tools::active_waits::sweep();
             let _ = monitor_count_tx.send(UiEvent::MonitorsChanged {
                 count: rows.len(),
                 rows,

@@ -4617,13 +4617,6 @@ impl<B: Backend> TuiUi<B> {
         if let Some(text) = crate::irc::lag_field(lag) {
             fields.push(field_group(&text, field_style));
         }
-        // #330: the waits store is swept before it is counted. A wait whose process group has ended
-        // but whose terminal transition never ran would otherwise be drawn for the session's life —
-        // the operator's "28 monitors" on a session with no monitor child at all. The pre-check is
-        // cheap (it only probes when some entry HAS a group), so an idle frame costs nothing.
-        if jack_tools::active_waits::any_dead() {
-            let _ = jack_tools::active_waits::sweep();
-        }
         // Act: everything running right now, broken down by kind (#772 §3) — the turn's own calls
         // in flight, live sub-agents, background shells and armed monitors. Each count is read from
         // the structure that already holds it, so the bar and the activity panel cannot disagree

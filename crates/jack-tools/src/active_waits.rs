@@ -198,7 +198,7 @@ mod tests {
     /// The store is process-global, so each test uses its own id and reads the shared set.
     #[test]
     fn an_armed_wait_shows_with_its_kind_and_disappears_when_settled() {
-        armed("watch", "test-arm", "CI jobs for the MR".to_string());
+        armed("watch", "test-arm", "CI jobs for the MR".to_string(), None);
         let shown = snapshot().expect("a session is registered");
         assert!(
             shown
@@ -246,13 +246,20 @@ mod tests {
     ///
     /// The "dead" group is a real one this test starts and reaps, not a guessed id, so the probe is
     /// exercised end to end. `bash -c :` in its own group is gone within a moment.
+    ///
+    /// `process_group(0)` is load-bearing: `group_alive` probes `kill(-gid, 0)`, so a child left in
+    /// the test harness's own group answers for the TEST BINARY, not itself — every wait then reads
+    /// as live and the sweep drops nothing. Each child is made its own group leader, exactly as the
+    /// product does.
     #[cfg(unix)]
     #[test]
     fn a_swept_wait_whose_group_ended_is_dropped_and_a_live_one_is_kept() {
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let mut dead = Command::new("bash")
             .arg("-c")
             .arg("exit 0")
+            .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -261,6 +268,7 @@ mod tests {
         let mut live = Command::new("bash")
             .arg("-c")
             .arg("sleep 30")
+            .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -329,13 +337,18 @@ mod tests {
 
     /// #330: `any_dead` is the cheap pre-check the renderer runs — false when every group lives, so
     /// an idle frame does not pay for a sweep it does not need.
+    ///
+    /// `process_group(0)` as in the sweep test: without it the child shares the harness's group, and
+    /// `kill(-pid, 0)` on a non-leader pid answers ESRCH, so every wait would read as already dead.
     #[cfg(unix)]
     #[test]
     fn any_dead_is_false_when_every_held_group_is_running() {
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let mut live = Command::new("bash")
             .arg("-c")
             .arg("sleep 30")
+            .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -346,6 +359,10 @@ mod tests {
             "still going".to_string(),
             Some(live.id()),
         );
+        // The store is process-global, so a sibling test can leave an already-dead entry behind and
+        // `any_dead` would answer for that instead of for this one. Sweep first, so what remains is
+        // this test's own live group.
+        let _ = sweep();
         assert!(!any_dead(), "nothing has ended");
         settled("test-anydead-live");
         let _ = live.kill();

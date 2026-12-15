@@ -4847,7 +4847,12 @@ mod tests {
             Outcome::Ok { content, .. } => content,
             other => panic!("expected the dispatch result, got {other:?}"),
         };
-        assert!(content.contains("started"));
+        // The tool's content describes the JOB, not the command's stdout — the command's own
+        // "started" goes to the job's output file, not into the dispatch result.
+        assert!(
+            content.contains("Command running in background with id"),
+            "the dispatch result names the job: {content}"
+        );
         // The store is process-global and the test binary runs tests in parallel, so the entry is
         // identified by its unique description rather than by a bare count.
         let deadline = Instant::now() + Duration::from_secs(20);

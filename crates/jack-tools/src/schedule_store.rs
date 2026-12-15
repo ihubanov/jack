@@ -1834,12 +1834,12 @@ mod tests {
             }
             served += fired.due.len();
             assert!(
-                load(&home)
+                !load(&home)
                     .expect("load")
                     .schedules
                     .iter()
-                    .all(|s| s.id != added.id)
-                    || true
+                    .any(|s| s.id == added.id),
+                "a fired one-shot is not still armed"
             );
             if load(&home).expect("load").schedules.is_empty() {
                 break;
