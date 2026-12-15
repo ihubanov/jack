@@ -591,6 +591,12 @@ pub fn decide(
         };
     }
 
+    // An EXPLORATION pick is code's own experiment, not an action with a record, so there is
+    // nothing to swap away from and nothing that could have cleared this signature. Skipped here
+    // rather than at the caller so every caller inherits it.
+    if !crate::reasoning::RECOVERY_KINDS.contains(&picked_kind) {
+        return StopVerdict::Allow;
+    }
     // The swap: the picked action has been tried and never worked, and something else has.
     if picked_tries < MIN_SWAP_TRIES || picked_clears > 0 {
         return StopVerdict::Allow;
