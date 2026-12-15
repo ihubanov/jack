@@ -844,6 +844,8 @@ mod tests {
                 signature: sig.clone(),
                 from: "retry".into(),
                 to: "grind".into(),
+                tries: 3,
+                clears: 2,
                 directive: "`retry` has been tried 3 times on this failure and has never cleared \
                             it, while `grind` has cleared it 2 times. Take `grind` instead."
                     .into(),
@@ -913,6 +915,8 @@ mod tests {
                 signature: sig.clone(),
                 from: "retry".into(),
                 to: "alpha".into(),
+                tries: 3,
+                clears: 2,
                 directive: "`retry` has been tried 3 times on this failure and has never cleared \
                             it, while `alpha` has cleared it 2 times. Take `alpha` instead."
                     .into(),
