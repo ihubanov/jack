@@ -648,6 +648,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
             name: name.to_string(),
             body: body.to_string(),
             description: String::new(),
+            argument_hint: String::new(),
         }
     }
 

@@ -693,6 +693,40 @@ pub struct PluginCommandDef {
     /// (#796). Empty when the file declares none; the listing then draws a bare name. `#535`
     /// modelled the body only, so this is read here rather than left unread.
     pub description: String,
+    /// The frontmatter `argument-hint:` (e.g. `"[--fix]"`) — the usage line the `/` menu expansion
+    /// shows under a loaded command (#350). Empty when the file declares none.
+    pub argument_hint: String,
+}
+
+impl PluginCommandDef {
+    /// The one-line annotation the completion menu shows beside this command (#350).
+    ///
+    /// Fallback order from the issue: the frontmatter `description:`, then the first non-empty
+    /// body line, then `command from <plugin>` — never a generic placeholder.
+    #[must_use]
+    pub fn menu_description(&self) -> String {
+        if let Some(line) = self
+            .description
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            return line.to_string();
+        }
+        if let Some(line) = self.body.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+        let plugin = self.name.split_once(':').map_or("plugin", |(p, _)| p);
+        format!("command from {plugin}")
+    }
+
+    /// The usage line for the menu expansion: `/name <argument-hint>`, or `None` when the file
+    /// declares no hint (#350).
+    #[must_use]
+    pub fn menu_usage(&self) -> Option<String> {
+        let hint = self.argument_hint.trim();
+        (!hint.is_empty()).then(|| format!("/{} {hint}", self.name))
+    }
 }
 
 /// Discover and parse each root's `commands/*.md` for dispatch (#535).
@@ -722,6 +756,7 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
                 name: format!("{plugin}:{stem}"),
                 body,
                 description: md_description(&path),
+                argument_hint: md_frontmatter(&path, "argument-hint").unwrap_or_default(),
             });
         }
     }
@@ -1934,5 +1969,67 @@ pub(crate) mod tests {
                 command.name
             );
         }
+    }
+
+    /// #350: `argument-hint:` is read off the frontmatter and rendered as `/name <hint>`; a file
+    /// without one has no usage line.
+    #[test]
+    fn an_argument_hint_becomes_the_menu_usage_line() {
+        let root = ScratchRoot::new("hint");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"review"}"#);
+        root.write(
+            "commands/ship.md",
+            "---\ndescription: Ship it.\nargument-hint: \"[--fix]\"\n---\nBody.\n",
+        );
+        root.write(
+            "commands/bare.md",
+            "---\ndescription: No hint.\n---\nBody.\n",
+        );
+
+        let commands = plugin_commands(std::slice::from_ref(&root.0));
+        assert_eq!(commands.len(), 2);
+        let ship = commands
+            .iter()
+            .find(|c| c.name == "review:ship")
+            .expect("ship");
+        assert_eq!(ship.argument_hint, "[--fix]");
+        assert_eq!(ship.menu_usage().as_deref(), Some("/review:ship [--fix]"));
+        let bare = commands
+            .iter()
+            .find(|c| c.name == "review:bare")
+            .expect("bare");
+        assert_eq!(bare.argument_hint, "");
+        assert_eq!(bare.menu_usage(), None);
+    }
+
+    /// #350 fallback order: a description when present, else the first non-empty body line, else
+    /// `command from <plugin>` — never the generic placeholder.
+    #[test]
+    fn a_loaded_commands_menu_description_falls_back_to_body_then_plugin() {
+        let with_desc = PluginCommandDef {
+            name: "review:ship".into(),
+            body: "Body line.".into(),
+            description: "Ship the build.".into(),
+            argument_hint: String::new(),
+        };
+        assert_eq!(with_desc.menu_description(), "Ship the build.");
+
+        let body_only = PluginCommandDef {
+            description: String::new(),
+            body: "\n  First real line.  \nSecond.\n".into(),
+            ..with_desc.clone()
+        };
+        assert_eq!(body_only.menu_description(), "First real line.");
+
+        let neither = PluginCommandDef {
+            body: "   \n".into(),
+            ..with_desc
+        };
+        assert_eq!(neither.menu_description(), "command from review");
     }
 }
