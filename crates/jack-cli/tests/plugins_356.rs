@@ -435,10 +435,7 @@ fn project_disable_removes_a_positive_project_record() {
         "after removing the positive record the plugin must not load in A: {in_a:?}"
     );
     let in_b = dumped_plugin_skills(&home, &project_b);
-    assert!(
-        !widget_loads(&in_b),
-        "and B never loaded it: {in_b:?}"
-    );
+    assert!(!widget_loads(&in_b), "and B never loaded it: {in_b:?}");
     assert!(
         !user_pin_enabled(&home, "widget@local"),
         "the user-wide pin must still be disabled"

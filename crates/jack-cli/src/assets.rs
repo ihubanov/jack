@@ -643,7 +643,13 @@ pub(crate) fn hooks_rows(
             let path = plugin_root(plugin_dirs, Some(&plugin))
                 .map(|root| root.join("hooks").join("hooks.json"))
                 .unwrap_or_else(|| PathBuf::from("<plugin>").join("hooks").join("hooks.json"));
-            push_hook_events(&mut rows, events, &format!("plugin:{plugin}"), &path, &excluded);
+            push_hook_events(
+                &mut rows,
+                events,
+                &format!("plugin:{plugin}"),
+                &path,
+                &excluded,
+            );
         }
     }
     rows
