@@ -1661,6 +1661,16 @@ const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 /// `cfg(unix)`: adoption reaps a process GROUP and the completion carries a signal number, neither
 /// of which exists on Windows — and the single call site is already inside a `cfg(unix)` block, so
 /// without this attribute the whole function would be dead code there.
+/// What a failed adoption hands back: the child, both drains, and the error. Named because clippy
+/// reads the four-tuple inline as `type_complexity`.
+#[cfg(unix)]
+type AdoptHandback = (
+    std::process::Child,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
+    std::io::Error,
+);
+
 #[cfg(unix)]
 fn adopt_running(
     group: u32,
@@ -1670,15 +1680,7 @@ fn adopt_running(
     out_rx: mpsc::Receiver<Vec<u8>>,
     err_rx: mpsc::Receiver<Vec<u8>>,
     mut child: std::process::Child,
-) -> Result<
-    crate::ShellJob,
-    (
-        std::process::Child,
-        mpsc::Receiver<Vec<u8>>,
-        mpsc::Receiver<Vec<u8>>,
-        std::io::Error,
-    ),
-> {
+) -> Result<crate::ShellJob, AdoptHandback> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     // Every fallible step hands the caller's pieces back, so it can take the deadline path instead.
