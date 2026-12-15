@@ -46,6 +46,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde::Deserialize;
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 use serde_json::Value;
 
 use crate::flip_lock::FlipLock;
@@ -1164,9 +1165,11 @@ fn report(layout: &Layout) -> std::process::ExitCode {
 ///
 /// A *policy* key like `policy.local_build`, so it answers to the same three-rung ladder every
 /// other Jack switch uses: the env switch, then the key, then the default — see [`check_enabled`].
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub const SETTING_KEY: &str = "policy.background_update_check";
 
 /// The env switch, the first rung: `JACK_BACKGROUND_UPDATE_CHECK=0`.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 
 /// The per-request cap for a background check's two fetches (the manifest and its signature).
@@ -1175,6 +1178,7 @@ pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 /// mirror that accepts the connection and then stops sending. The check therefore uses
 /// [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the only thing that
 /// bounds a stalled connection, which is the case that actually happens on a bad network.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
 
 /// What one background check did.
@@ -1182,6 +1186,7 @@ const CHECK_BUDGET: Duration = Duration::from_secs(5);
 /// A FAILURE is deliberately not an error: the caller is a detached thread that cannot report one
 /// anywhere useful, and a reminder is the whole output. Only an answer worth printing is carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub enum Checked {
     /// A release newer than the running build: [`available_notice`] turns it into the reminder.
     Newer {
@@ -1200,6 +1205,7 @@ pub enum Checked {
 /// the opt-out, which is exactly [`jack_config::bash_observe_enabled`]'s inversion and is reused
 /// rather than restated.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn check_enabled(switch: Option<&str>, setting: Option<&str>) -> bool {
     let carrier = switch
         .filter(|v| jack_config::is_boolean_value(Some(v)))
@@ -1209,6 +1215,7 @@ pub fn check_enabled(switch: Option<&str>, setting: Option<&str>) -> bool {
 
 /// Resolve [`check_enabled`] from this launch's environment and settings layers.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn check_enabled_from(layers: &jack_config::SettingsLayers) -> bool {
     let setting = match crate::session_facts::resolved_setting(layers, SETTING_KEY) {
         Some(Value::Bool(on)) => Some(if on { "1" } else { "0" }.to_string()),
@@ -1222,6 +1229,7 @@ pub fn check_enabled_from(layers: &jack_config::SettingsLayers) -> bool {
 }
 
 /// The day, as seconds since the epoch, that the next check is due.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn due_path(layout: &Layout) -> PathBuf {
     layout.root().join("check-due")
 }
@@ -1239,6 +1247,7 @@ fn due_path(layout: &Layout) -> PathBuf {
 /// Deliberately NOT an install: the brief is that the new build applies at the NEXT launch, never
 /// mid-session, so this only ever reads the signed manifest and compares versions.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn check_once() -> Option<Checked> {
     let Ok(url) = manifest_url() else {
         return None;
@@ -1269,9 +1278,7 @@ pub fn check_once() -> Option<Checked> {
     let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
         return None;
     };
-    if manifest.asset(platform_slug()).is_none() {
-        return None;
-    }
+    manifest.asset(platform_slug())?;
     Some(if is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
         Checked::Newer {
             version: manifest.version,
@@ -1287,6 +1294,7 @@ pub fn check_once() -> Option<Checked> {
 /// no stamp and is retried at the next launch rather than burning the day. Two launches racing
 /// within the same instant can therefore both proceed and both check — harmless, since the check
 /// only reads — while a burst over a day still checks once, which is what the rule is for.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn claim_today(layout: &Layout, today: &str) -> bool {
     let due = due_path(layout);
     if let Ok(recorded) = fs::read_to_string(due.join("day")) {
@@ -1298,6 +1306,7 @@ fn claim_today(layout: &Layout, today: &str) -> bool {
 }
 
 /// Record the day as completed, so the rest of the day's launches skip the check.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn record_completion(layout: &Layout, today: &str) {
     let _ = fs::write(due_path(layout).join("day"), today);
 }
@@ -1308,6 +1317,7 @@ fn record_completion(layout: &Layout, today: &str) {
 /// calendar day (a launch at 23:59 followed by one at 00:01 checks twice, which is what was asked
 /// for) and a clock stepping backwards cannot wedge the feature off.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn check_due(last: Option<&str>, today: &str) -> bool {
     last.map(str::trim) != Some(today)
 }
@@ -1317,6 +1327,7 @@ fn check_due(last: Option<&str>, today: &str) -> bool {
 /// UTC rather than the local calendar because the record's only job is to stop a second check in
 /// the same day; which midnight bounds it does not matter, and this keeps it free of a timezone
 /// dependency.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn today_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1328,6 +1339,7 @@ fn today_stamp() -> String {
 
 /// Days since the Unix epoch to `(year, month, day)`, by Howard Hinnant's civil-from-days.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1347,6 +1359,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// same [`is_newer`] rule the installer refuses a downgrade on. A `check`/`install` disagreement
 /// would advertise a version `jack update` then declined to apply.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 fn available_notice(candidate: &str, installed: &str) -> Option<String> {
     is_newer(candidate, installed)
         .then(|| format!("jack {candidate} available, restart to update (`jack update`)"))
@@ -1358,6 +1371,7 @@ fn available_notice(candidate: &str, installed: &str) -> Option<String> {
 /// `emit` is a callback rather than a return because the two callers surface the answer very
 /// differently — a TUI footer slot and a stderr line — and neither should have to re-run the check
 /// to get at it. `today` is a parameter so the day boundary is testable without a clock.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn background_pass(layout: &Layout, today: &str, emit: impl FnOnce(&str)) {
     if !claim_today(layout, today) {
         return;
@@ -1379,6 +1393,7 @@ pub fn background_pass(layout: &Layout, today: &str, emit: impl FnOnce(&str)) {
 /// The closure owns everything it needs; the caller's `emit` must therefore be `Send`. Returned
 /// handle is dropped, so a launcher never joins — a check still in flight when the process exits
 /// dies with it, which is the correct trade for a reminder.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn spawn_background_check<F>(layout: Layout, emit: F)
 where
     F: FnOnce(&str) + Send + 'static,
@@ -1392,6 +1407,7 @@ where
 /// `None` means the thread could not be spawned; the caller is expected to treat that as "no
 /// reminder" rather than as a failure, since the check is an optimisation either way.
 #[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn spawn_background_check_channel() -> Option<std::sync::mpsc::Receiver<Option<String>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -1734,6 +1750,7 @@ mod tests {
     /// #299 C: the switch is ON unless something says otherwise, and a malformed value must never
     /// silently disarm the reminders — a typo is not an opt-out.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn the_background_check_is_on_by_default() {
         assert!(check_enabled(None, None));
         assert!(check_enabled(Some("1"), None));
@@ -1745,6 +1762,7 @@ mod tests {
 
     /// The opt-out, in each spelling the settings ladder accepts.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn each_falsy_word_turns_the_background_check_off() {
         for off in ["0", "false", "no", "off"] {
             assert!(!check_enabled(Some(off), None), "switch {off}");
@@ -1755,6 +1773,7 @@ mod tests {
     /// The env switch is the FIRST rung: an explicit "on" there outranks a stored "off", which is
     /// what makes it usable as a one-off launch override.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn the_env_switch_outranks_the_setting() {
         assert!(check_enabled(Some("1"), Some("0")));
         assert!(!check_enabled(Some("0"), Some("1")));
@@ -1764,6 +1783,7 @@ mod tests {
     /// is, and never having checked is. A clock that steps BACKWARDS still reads as due, which is
     /// what stops the feature wedging itself off behind a bad timestamp.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn a_check_is_due_once_a_day() {
         assert!(check_due(None, "2026-12-14"));
         assert!(!check_due(Some("2026-12-14"), "2026-12-14"));
@@ -1776,6 +1796,7 @@ mod tests {
 
     /// The day arithmetic, including the leap rules that a naive `/ 365` gets wrong.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn the_day_number_converts_to_a_civil_date() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
@@ -1784,6 +1805,7 @@ mod tests {
 
     /// Only a NEWER offered version is a notice, and the line is the brief's wording verbatim.
     #[test]
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     fn a_notice_is_only_offered_for_a_newer_version() {
         assert_eq!(
             available_notice("0.2.9999", "0.2.0").as_deref(),

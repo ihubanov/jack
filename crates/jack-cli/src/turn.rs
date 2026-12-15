@@ -1016,7 +1016,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let update_rx = {
         let layers = jack_config::SettingsLayers::resolve(&prep.cwd, &prep.config_home);
         crate::update::check_enabled_from(&layers)
-            .then(|| crate::update::spawn_background_check_channel())
+            .then(crate::update::spawn_background_check_channel)
             .flatten()
     };
     messages.push(Message {
