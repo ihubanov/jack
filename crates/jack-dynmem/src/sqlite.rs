@@ -448,20 +448,6 @@ impl Database {
     }
 }
 
-/// Open the index for READING ALONE: no directory created, no schema applied, no pragma written.
-///
-/// [`open`] is the right call when a session is about to use the index and may need it created or
-/// migrated. A diagnostic wants the file exactly as it lies — `dynmem migrate --status` must not
-/// create an index, bump a schema, or repair anything, because a checker that changes what it
-/// measures cannot be run to find out what state the store is in (#314).
-///
-/// `None` when there is no index file at all, which is a fact worth reporting rather than an error.
-#[must_use]
-pub fn open_read_only(dir: impl AsRef<Path>) -> Option<Database> {
-    let path = index_path(dir.as_ref());
-    path.is_file().then_some(Database { path })
-}
-
 /// Open (creating or migrating as needed) the index under `dir`.
 ///
 /// A missing directory is created. Everything that can go wrong — an unreadable file, a corrupt
