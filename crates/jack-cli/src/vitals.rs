@@ -3756,12 +3756,12 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dir = crate::turn::run_lessons_root(&cwd, home);
-    stop_evidence_row_at(&dir, true)
+    stop_evidence_row_at(&dir.join(crate::turn::STOP_EVIDENCE_FILE), true)
 }
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
 /// without an environment or a process handle.
-fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
+fn stop_evidence_row_at(path: &Path, switch_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
         return Check::skip(
@@ -3769,7 +3769,6 @@ fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
             "JACK_REASONING_STOPS is off, so no evidence is written",
         );
     }
-    let path = dir.join(crate::turn::STOP_EVIDENCE_FILE);
     let records = match std::fs::read_to_string(&path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
         Err(_) => {
@@ -6349,7 +6348,7 @@ mod tests {
     #[test]
     fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(dir.path(), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             check.evidence.contains("stop-evidence.jsonl"),
@@ -6358,7 +6357,7 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
-        let check = stop_evidence_row_at(dir.path(), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             !check.evidence.contains("does not exist"),
@@ -6371,7 +6370,7 @@ mod tests {
             "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
         )
         .expect("write");
-        let check = stop_evidence_row_at(dir.path(), true);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
         assert!(
             check.evidence.contains("1 evidence record"),
@@ -6384,7 +6383,7 @@ mod tests {
     #[test]
     fn an_off_stop_switch_skips_the_evidence_row() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(dir.path(), false);
+        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false);
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
     }
