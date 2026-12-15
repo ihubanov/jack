@@ -2402,17 +2402,18 @@ impl ReasoningWindow {
     /// #318: the stop verdict for one failed call's pick, or [`crate::reasoning_stops::StopVerdict::Allow`]
     /// when nothing is armed.
     ///
-    /// Everything the rule needs is read off the store under one lock, including the `tried` list —
-    /// which is why the caller only names the actions it wants considered (the four recovery kinds,
-    /// filtered of an exploration pick) and the counts come from here rather than from the caller.
-    /// Reading them here is what keeps [`crate::reasoning_stops::decide`]'s thresholds honest: a
-    /// caller that passed its own guesses could pass a count the store does not hold.
+    /// Everything the rule needs is read off the store under this window's lock, so the caller only
+    /// names the actions it wants considered (the four recovery kinds) and the count of tries this
+    /// RUN has watched fail — which the store cannot know, because its only writer is a clear.
+    /// Taking `tried` from the caller and the signatures from here is what keeps
+    /// [`crate::reasoning_stops::decide`]'s thresholds honest: a caller that passed its own guesses
+    /// for the counts could pass a number the store does not hold.
     pub fn stop_verdict(
         &self,
         signature: &str,
         picked_kind: &str,
         picked_action: &str,
-        actions: &[&str],
+        tried: &[(&str, u32, u32)],
     ) -> crate::reasoning_stops::StopVerdict {
         use crate::reasoning_stops::StopVerdict;
         let Some(store) = self.stop_evidence() else {
@@ -2421,17 +2422,38 @@ impl ReasoningWindow {
         let Some(store) = store.as_ref() else {
             return StopVerdict::Allow;
         };
-        let tried: Vec<(&str, u32, u32)> = actions
-            .iter()
-            .map(|action| {
-                (
-                    *action,
-                    store.tries(signature, action),
-                    store.clears(signature, action),
-                )
-            })
-            .collect();
-        crate::reasoning_stops::decide(store, signature, picked_kind, picked_action, &tried)
+        crate::reasoning_stops::decide(store, signature, picked_kind, picked_action, tried)
+    }
+
+    /// #318: how many times `action` has already been tried on `signature`, per the store.
+    ///
+    /// The store counts a try only where it also counts a clear, so this is a floor: the caller adds
+    /// the tries it watched fail in this run on top.
+    #[must_use]
+    pub fn stop_tries_for(&self, signature: &str, action: &str) -> u32 {
+        self.stop_evidence()
+            .and_then(|store| store.as_ref().map(|store| store.tries(signature, action)))
+            .unwrap_or(0)
+    }
+
+    /// #318: how many times `action` has CLEARED `signature`, per the store.
+    #[must_use]
+    pub fn stop_clears_for(&self, signature: &str, action: &str) -> u32 {
+        self.stop_evidence()
+            .and_then(|store| store.as_ref().map(|store| store.clears(signature, action)))
+            .unwrap_or(0)
+    }
+
+    /// #318: mark `signature` DEAD — the run ended stuck on it and nothing ever cleared it.
+    ///
+    /// Called once at the run's end when a failure outlived its last recovery steer. Only that shape
+    /// is a dead end: a run that ended for another reason (budget, a model stop on a different
+    /// failure) never proved anything about the signature, and counting it dead would poison the
+    /// `dead == 0` condition the refusal rests on.
+    pub fn record_stop_dead_if_stuck(&self, signature: &str, cleared: bool) {
+        if !cleared {
+            self.record_stop_dead(signature);
+        }
     }
 
     /// #704 gap 1: the decision tally this window has counted so far.
@@ -9487,6 +9509,12 @@ pub struct DecisionCounters {
     /// at the same seam as `steers` — where a line actually reaches the round — because a refusal
     /// that was never written down did not reach the model either.
     stop_refused: AtomicU64,
+    /// #318: picks REWRITTEN to a proven action by the swap rule (only with `stops_swap` on).
+    ///
+    /// Separate from `stop_refused` because the two arms are separate switches: with the swap off
+    /// this stays 0 while refusals still count, so an A/B can tell "the refusal half fired" from
+    /// "the swap half fired" without reading the log.
+    stop_swapped: AtomicU64,
 }
 
 impl DecisionCounters {
@@ -9527,6 +9555,11 @@ impl DecisionCounters {
     /// the model rather than only decided.
     pub(crate) fn bump_stop_refused(&self) {
         self.stop_refused.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// #318: count one pick the swap rule REWROTE to a proven action.
+    pub(crate) fn bump_stop_swapped(&self) {
+        self.stop_swapped.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// #721: add one consultation's directive replies, by what the parser made of each.
@@ -9590,6 +9623,11 @@ pub struct DecisionTally {
     /// A subset of `steers`, never a counter of its own kind: a refusal is a steer, and this says
     /// how many of them were a stop rule firing rather than a plain pick being named.
     pub stop_refused: u64,
+    /// #318: picks the swap rule rewrote onto a proven action (swap sub-arm only).
+    ///
+    /// Separate from `stop_refused` so an A/B can tell the two halves apart: with
+    /// `JACK_REASONING_STOPS_SWAP` unset this stays 0 while refusals still count.
+    pub stop_swapped: u64,
     /// #721: what the directive calls did this run, split by what the parser made of each reply.
     ///
     /// A block rather than four more flat fields because these four are ONE fact per run — the
@@ -9646,14 +9684,15 @@ impl DecisionTally {
     pub fn to_line(self) -> String {
         format!(
             "consults={} consulted={} declined={} abandoned={} store_failed={} steers={} \
-             stop_refused={}",
+             stop_refused={} stop_swapped={}",
             self.consults,
             self.consulted,
             self.declined,
             self.abandoned,
             self.store_failed,
             self.steers,
-            self.stop_refused
+            self.stop_refused,
+            self.stop_swapped
         )
     }
 }

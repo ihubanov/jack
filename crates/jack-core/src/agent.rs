@@ -5991,6 +5991,19 @@ impl Agent {
         // the tool calls that follow it (see `PendingOutcomes`). Run-scoped for the same reason
         // `recovery_asked` is: a steer issued in one round is settled by a call in the next.
         let mut recovery_pending = PendingOutcomes::new(self.graph_journal.clone());
+        // #318 (fix E): the recovery pick still awaiting its outcome — `(signature, action)` for the
+        // stop evidence. A call that SUCCEEDS after a pick proves that pick cleared that signature;
+        // the counts live in the window's evidence store and are read only with the switch on.
+        // Run-scoped for the same reason `recovery_pending` is: the outcome of a steer is always the
+        // NEXT call, never the one that raised it.
+        let mut stop_pending: Option<(String, String)> = None;
+        // #318: the tries this RUN has watched fail on a signature the store's own counts do not
+        // carry. The store's only writer is a clear, so a pick that was retried and failed again
+        // would otherwise leave no trace at all — and "tried three times, never once worked" is
+        // exactly the evidence the swap rule ranks on. Summed with the store's counts at the
+        // decision, never instead of them.
+        let mut stop_tries: std::collections::HashMap<(String, String), u32> =
+            std::collections::HashMap::new();
         // #647 (§A.3): how many turn-end refusals this run has already handed back to the model.
         // It replaces the old `blocked_once` bool, which could only say "has it been refused yet":
         // the budget is the run's (`verify.max_refusals`), the refusal text names the counter, and a
@@ -8339,6 +8352,29 @@ impl Agent {
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state),
                     );
+                    // #318 (fix E): settle the previous recovery pick against THIS call, which is
+                    // the only thing that can say whether it worked. A success is a fixable proof;
+                    // a failure on the SAME signature is a try that did not clear it — the one count
+                    // the store cannot keep, because its only writer is a clear. A failure on a
+                    // different signature says nothing about the pick and leaves it pending. With
+                    // the switch off this is one `None` check.
+                    if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
+                        if let Some((sig, action)) = stop_pending.as_ref() {
+                            if out.is_error {
+                                if crate::reasoning_stops::situation_signature(&name, &out.content)
+                                    == *sig
+                                {
+                                    *stop_tries
+                                        .entry((sig.clone(), action.clone()))
+                                        .or_insert(0) += 1;
+                                    stop_pending = None;
+                                }
+                            } else {
+                                window.record_stop_fixable(sig, action);
+                                stop_pending = None;
+                            }
+                        }
+                    }
                     // #640 stage 1: the recovery choice, raised on a call that FAILED (§1.2). With
                     // the gate off `self.reasoning` is `None` and this block is skipped whole, so no
                     // choice is built, nothing is matched or journalled, and the round is identical
@@ -8400,6 +8436,105 @@ impl Agent {
                                 // loop's own number instead of re-deriving one from the journal.
                                 if recovery_line.is_some() {
                                     window.decision_counters().bump_steer();
+                                }
+                                // #318 (fix E): the retrospective stop rule, against the pick the
+                                // window just made. Only the four recovery kinds are offered as
+                                // swap TARGETS — an exploration pick is code's own experiment, not
+                                // an action with a record, so swapping to it would trade one guess
+                                // for another. The store's own counts are summed with the tries
+                                // this run watched fail.
+                                if window.settings().stops {
+                                    let picked_label = consultation.record.pick.clone();
+                                    let picked_kind = picked_label.as_ref().and_then(|label| {
+                                        consultation
+                                            .record
+                                            .options
+                                            .iter()
+                                            .find(|option| &option.label == label)
+                                            .and_then(|option| option.kind.clone())
+                                    });
+                                    if let Some(picked_kind) = picked_kind {
+                                        let picked_action = picked_label
+                                            .as_ref()
+                                            .and_then(|label| {
+                                                consultation
+                                                    .record
+                                                    .options
+                                                    .iter()
+                                                    .find(|option| &option.label == label)
+                                                    .map(|option| option.match_text.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        let sig = crate::reasoning_stops::situation_signature(
+                                            &name,
+                                            &out.content,
+                                        );
+                                        let tried: Vec<(&str, u32, u32)> =
+                                            crate::reasoning::RECOVERY_KINDS
+                                                .iter()
+                                                .map(|action| {
+                                                    (
+                                                        *action,
+                                                        stop_tries
+                                                            .get(&(sig.clone(), (*action).to_string()))
+                                                            .copied()
+                                                            .unwrap_or(0)
+                                                            + window.stop_tries_for(&sig, action),
+                                                        window.stop_clears_for(&sig, action),
+                                                    )
+                                                })
+                                                .collect();
+                                        let verdict = window.stop_verdict(
+                                            &sig,
+                                            &picked_kind,
+                                            &picked_action,
+                                            &tried,
+                                        );
+                                        // The rule never acts for the model: `RefuseStop` appends
+                                        // its sentence to the steer that already exists, so a
+                                        // give-up is argued with rather than vetoed — the house
+                                        // rule that nothing is ended by Jack's own checks.
+                                        match verdict {
+                                            crate::reasoning_stops::StopVerdict::Allow => {}
+                                            crate::reasoning_stops::StopVerdict::RefuseStop {
+                                                fixable,
+                                                directive,
+                                                ..
+                                            } => {
+                                                recovery_line = append_directive(
+                                                    recovery_line,
+                                                    &directive,
+                                                );
+                                                window.decision_counters().bump_stop_refused();
+                                                crate::debug!(
+                                                    "reasoning-stops: refused stop sig={sig:?} \
+                                                     fixable={fixable}"
+                                                );
+                                                stop_pending =
+                                                    Some((sig, picked_action.clone()));
+                                            }
+                                            crate::reasoning_stops::StopVerdict::Swap {
+                                                from,
+                                                to,
+                                                directive,
+                                                ..
+                                            } => {
+                                                if window.settings().stops_swap {
+                                                    recovery_line = append_directive(
+                                                        recovery_line,
+                                                        &directive,
+                                                    );
+                                                    window.decision_counters().bump_stop_swapped();
+                                                    crate::debug!(
+                                                        "reasoning-stops: swapped stop sig={sig:?} \
+                                                         from={from:?} to={to:?}"
+                                                    );
+                                                }
+                                                stop_pending =
+                                                    Some((sig, picked_action.clone()));
+                                            }
+                                        }
+                                    }
                                 }
                                 // The journal is the only thing that outlives the run, so the record
                                 // is written before the verdict is acted on (§10.1).
@@ -18691,6 +18826,21 @@ fn narration_names_a_tool(turn: &jack_provider::AssistantTurn, tools: &[ToolDefi
         turn.blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(&def.name)))
+    })
+}
+
+/// #318: put the stop rule's sentence beside the recovery steer, keeping the steer if it exists.
+///
+/// Takes and returns the `Option` rather than a `&mut` because a swap can be decided on a round that
+/// raised no steer of its own, and a directive the model never sees would still count as applied.
+fn append_directive(line: Option<String>, directive: &str) -> Option<String> {
+    Some(match line {
+        Some(mut line) => {
+            line.push(' ');
+            line.push_str(directive);
+            line
+        }
+        None => directive.to_string(),
     })
 }
 
