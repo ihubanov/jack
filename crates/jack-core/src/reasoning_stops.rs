@@ -31,8 +31,12 @@
 //! while `dead == 0`, because a signature that has also been a dead end is not proven fixable, and
 //! refusing a give-up on it would be exactly the wrong stop the rule exists to prevent.
 //!
-//! A **forced stop is out of scope** (#318 item 5): Jack's standing rule is that the job is never
-//! stopped by Jack's own checks. Nothing here ends a run; [`StopVerdict`] can only refuse or swap.
+//! A **forced stop** (#318 item 5, operator-approved) is rule (1): a signature the evidence proves
+//! dead — at least [`MIN_DEAD_PROOFS`] dead proofs and NOT ONE fixable proof — ends the job when
+//! the model picks a real action on it. It is gated on its own switch
+//! ([`ENV_REASONING_STOPS_FORCE`], default OFF) at the caller, which is where the job can actually
+//! be ended; [`decide`] only returns [`StopVerdict::ForceStop`]. Mixed evidence — any fixable proof
+//! at all — never forces: a signature that has ever been cleared is not proven dead.
 //!
 //! ## Exploration is the caller's filter
 //!
@@ -66,6 +70,15 @@ pub const ENV_REASONING_STOPS: &str = "JACK_REASONING_STOPS";
 /// The sub-flag for the **swap** arm (item 4), which the peer's Qwen4 arm-F result is still
 /// pending on. Separate so the refusal half can ship alone.
 pub const ENV_REASONING_STOPS_SWAP: &str = "JACK_REASONING_STOPS_SWAP";
+
+/// The sub-flag for the **forced stop** arm (item 5, operator-approved): when a signature is
+/// proven dead and the model picks a real action on it, the run ends (a give-up). Default OFF,
+/// separate so the refusal half keeps shipping alone.
+pub const ENV_REASONING_STOPS_FORCE: &str = "JACK_REASONING_STOPS_FORCE";
+
+/// Dead proofs a signature needs before a real action on it is forced to a stop, when it has no
+/// fixable proof at all. One dead proof is one ended run; two are a pattern.
+pub const MIN_DEAD_PROOFS: u32 = 2;
 
 /// Independent fixable proofs a signature needs before a give-up on it is refused, and clears an
 /// action needs before it is nominated as the target. The issue's "at least 2 independent fixable
@@ -544,6 +557,17 @@ pub enum StopVerdict {
         /// The steer, to be injected verbatim.
         directive: String,
     },
+    /// Rule (1), the forced stop (#318 item 5, operator-approved): the signature is proven dead —
+    /// at least [`MIN_DEAD_PROOFS`] dead proofs and no fixable proof — and the model picked a real
+    /// action on it, so the caller ends the run (a give-up).
+    ForceStop {
+        /// The signature proven dead.
+        signature: String,
+        /// The dead proofs behind the verdict.
+        dead: u32,
+        /// The fixable proofs behind the verdict (always zero when this variant is returned).
+        fixable: u32,
+    },
 }
 
 /// The two rules of #318, as one decision. `picked_kind` is the model's own pick and
@@ -575,6 +599,26 @@ pub fn decide(
             },
             |(_, tries, clears)| (*tries, *clears),
         );
+
+    // Rule (1), the forced stop (#318 item 5): a signature the evidence proves dead — at least
+    // `MIN_DEAD_PROOFS` dead proofs and NOT ONE fixable proof — ends the run when the model picks
+    // a real action on it. Evaluated before the give-up refusal and before the swap; the give-up
+    // kind and an exploration pick are not real actions, so neither can force.
+    if picked_kind != crate::reasoning::RECOVERY_STOP_KIND
+        && crate::reasoning::RECOVERY_KINDS.contains(&picked_kind)
+    {
+        let dead = evidence.dead(signature);
+        let fixable = evidence.fixable(signature);
+        // Mixed evidence never forces: any fixable proof at all means the signature has been
+        // cleared, so it is not proven dead.
+        if dead >= MIN_DEAD_PROOFS && fixable == 0 {
+            return StopVerdict::ForceStop {
+                signature: signature.to_string(),
+                dead,
+                fixable,
+            };
+        }
+    }
 
     if picked_kind == crate::reasoning::RECOVERY_STOP_KIND {
         let fixable = evidence.fixable(signature);
