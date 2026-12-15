@@ -5424,6 +5424,12 @@ pub async fn run_interactive(
                             media_type: image.media_type.clone(),
                         });
                     }
+                    // #332 phase 2: a prompt about Jack itself gets the matching self-map rows
+                    // pushed ahead of it, so the answer is read off the artifact instead of
+                    // recalled. Once per session, and BEFORE the ask so it can shape the reply.
+                    if let Ok(map) = crate::self_map_tool::embedded_map() {
+                        crate::self_knowledge::inject(&mut history, &text, map);
+                    }
                     history.push(Message {
                         role: Role::User,
                         content,
