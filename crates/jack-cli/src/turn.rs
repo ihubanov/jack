@@ -3384,7 +3384,7 @@ fn task_end_summary(
         // are ONE reading of one counter, which is the whole claim the seeded arm makes.
         "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
          consulted={} declined={} abandoned={} store_failed={} steers={} stop_refused={} \
-         stop_swapped={} stop_forced={} {} \
+         stop_swapped={} stop_force={} {} \
          lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
          scope={} role={}",
         kind.as_str(),
@@ -9879,7 +9879,7 @@ mod task_end_summary_tests {
             // readable as the A/B baseline rather than a field the reader has to know is missing.
             "stop_refused=1",
             "stop_swapped=0",
-            "stop_forced=0",
+            "stop_force=0",
             "choices=7",
             "inert=unreadable",
             "scope=recovery",
@@ -9926,7 +9926,7 @@ mod task_end_summary_tests {
             "steers=0",
             "stop_refused=0",
             "stop_swapped=0",
-            "stop_forced=0",
+            "stop_force=0",
             // #721: the four directive counts are present at zero too, and the model field renders
             // `-` rather than an empty value a parser would read as a model named nothing.
             "directives_asked=0",

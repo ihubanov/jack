@@ -9530,7 +9530,7 @@ pub struct DecisionCounters {
     /// #318 rule (1): give-ups the `stops_force` switch ended the task on.
     ///
     /// Counted at the same application seam as the other stop counters: a run where the
-    /// switch is off, or where no signature qualified, renders `stop_forced=0` rather
+    /// switch is off, or where no signature qualified, renders `stop_force=0` rather
     /// than a missing field, so the ON/OFF A/B reads one line.
     stop_forced: AtomicU64,
 }
@@ -9715,7 +9715,7 @@ impl DecisionTally {
     pub fn to_line(self) -> String {
         format!(
             "consults={} consulted={} declined={} abandoned={} store_failed={} steers={} \
-             stop_refused={} stop_swapped={} stop_forced={}",
+             stop_refused={} stop_swapped={} stop_force={}",
             self.consults,
             self.consulted,
             self.declined,
@@ -13381,6 +13381,46 @@ mod tests {
         });
         assert!(!settings.is_on(), "PARTS alone must not arm the agent");
         assert!(settings.parts);
+    }
+
+    /// #318 rule (1): the forced-stop switch ships OFF, arms only from its own variable, and is
+    /// independent of the gate, the refusal half and the swap half.
+    #[test]
+    fn stops_force_defaults_off_and_env_arms_it_alone() {
+        assert!(
+            !ReasoningSettings::default().stops_force,
+            "JACK_REASONING_STOPS_FORCE must default OFF"
+        );
+        assert!(
+            !ReasoningSettings::from_get(|_| None).stops_force,
+            "an unset environment must leave the forced stop OFF"
+        );
+        for falsy in ["0", "false"] {
+            let settings = ReasoningSettings::from_get(|key| {
+                (key == crate::reasoning_stops::ENV_REASONING_STOPS_FORCE)
+                    .then(|| falsy.to_string())
+            });
+            assert!(!settings.stops_force, "{falsy:?} must resolve OFF");
+        }
+        let forced = ReasoningSettings::from_get(|key| {
+            (key == crate::reasoning_stops::ENV_REASONING_STOPS_FORCE).then(|| "1".to_string())
+        });
+        assert!(
+            forced.stops_force,
+            "an explicit truthy value arms the forced stop"
+        );
+        assert!(
+            !forced.is_on(),
+            "the force switch must not arm the main gate"
+        );
+        assert!(
+            !forced.stops,
+            "the force switch must not arm the refusal half"
+        );
+        assert!(
+            !forced.stops_swap,
+            "the force switch must not arm the swap half"
+        );
     }
 
     /// The two call ceilings are overridable per run, and the override is what the choice actually
