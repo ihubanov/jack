@@ -231,6 +231,10 @@
           "path": "crates/jack-cli/src/update.rs"
         },
         {
+          "name": "JACK_BACKGROUND_UPDATE_CHECK",
+          "path": "crates/jack-cli/src/update.rs"
+        },
+        {
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/src/turn.rs"
         },

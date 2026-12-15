@@ -1238,6 +1238,12 @@ pub struct TuiUi<B: Backend> {
     /// monitor that finished during a long turn looked silent. The turn loop pushes the newest
     /// queued report here from its own tick, and `TurnFinished` clears it.
     live_notice: Mutex<Option<String>>,
+    /// #299 part C: a notice that OUTLIVES the turn that set it — the "update available" reminder.
+    ///
+    /// Kept apart from [`Self::live_notice`] because that one is cleared by `TurnFinished`, and an
+    /// update reminder is not this turn's business: it belongs to the session and stands until the
+    /// operator restarts.
+    ambient_notice: Mutex<Option<String>>,
     /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
     /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
     /// animation deterministically; the offset is derived from it by [`marquee_window`].
@@ -1775,6 +1781,7 @@ impl<B: Backend> TuiUi<B> {
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
+            ambient_notice: Mutex::new(None),
             marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
@@ -3796,6 +3803,25 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #299 part C: the update reminder — a notice that survives the turn that set it.
+    ///
+    /// Unlike [`Self::set_live_notice`], `TurnFinished` does not clear this: "an update is
+    /// available" is a fact about the install, not about the running turn, and it should still be
+    /// on screen when the turn ends. Shortened and marqueed by the same rules as a live notice, so
+    /// a narrow bar clips it the same way rather than pushing the row past the edge.
+    pub fn set_ambient_notice(&self, message: Option<&str>) {
+        let shortened = message.map(crate::notice::shorten);
+        {
+            let mut slot = self.ambient_notice.lock().unwrap();
+            if *slot == shortened {
+                return;
+            }
+            *slot = shortened;
+        }
+        self.marquee_frame.store(0, Ordering::Relaxed);
+        self.draw();
+    }
+
     /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
     /// so the caller can keep one timer and never measure the bar itself.
     ///
@@ -4300,6 +4326,12 @@ impl<B: Backend> TuiUi<B> {
                     // instead — the one row that can always spare the words. Pushed as a chip so the
                     // fitter protects it: the mode is state, the hints are optional copy.
                     let mut chips = chips;
+                    // #299 part C: the update reminder leads the chips — it is the one chip that
+                    // asks for an action the operator can only take AFTER the session, so it must
+                    // not be the one the fitter drops first.
+                    if let Some(ambient) = self.ambient_notice.lock().unwrap().clone() {
+                        chips.insert(0, ambient);
+                    }
                     if !badge_here {
                         chips.push(mode.to_string());
                     }

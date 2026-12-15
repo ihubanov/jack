@@ -36,11 +36,11 @@ polarity in the house wording and names its issue, add a row to
 
 ## FAILING
 
-- 7 switch(es) have NO curated row: JACK_AUTO_UPDATE, JACK_RELEASE_REPO, JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE, JACK_UPDATE_PUBLIC_KEY, JACK_UPDATE_URL
+- 8 switch(es) have NO curated row: JACK_AUTO_UPDATE, JACK_BACKGROUND_UPDATE_CHECK, JACK_RELEASE_REPO, JACK_RESUME_PLAN, JACK_STALL_NOTIFY_CMD, JACK_STALL_NOTIFY_TITLE, JACK_UPDATE_PUBLIC_KEY, JACK_UPDATE_URL
 
 ## The switches
 
-231 switches.
+232 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -51,6 +51,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_AUTODISPATCH_GATE` | #303 | off | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | experimental |
 | `JACK_AUTODISPATCH_WORKERS` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
 | `JACK_AUTO_UPDATE` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
+| `JACK_BACKGROUND_UPDATE_CHECK` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_BACKGROUND_WAIT_SECS` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_OBSERVE` | #696 | on | The one switch that arms output observation for long Bash calls (#696). | #696 | proven (propose default-on) |
