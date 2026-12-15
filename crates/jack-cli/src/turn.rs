@@ -507,7 +507,10 @@ pub(crate) fn reasoning_window(
 }
 
 /// #318: the stop evidence sidecar's file name inside the lessons directory.
-const STOP_EVIDENCE_FILE: &str = "stop-evidence.jsonl";
+///
+/// Public because `vitals` resolves the same file for its arming row: a second literal there could
+/// drift from the one the run actually writes.
+pub(crate) const STOP_EVIDENCE_FILE: &str = "stop-evidence.jsonl";
 
 /// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
 /// `UserPromptSubmit`.
