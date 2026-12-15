@@ -7555,11 +7555,7 @@ impl<B: Backend> TuiUi<B> {
                 Some((shown, bang)) => (shown, bang),
                 None => (composer.clone(), usize::MAX),
             };
-            let composer_w = f
-                .area()
-                .width
-                .saturating_sub(lead_w)
-                .max(1);
+            let composer_w = f.area().width.saturating_sub(lead_w).max(1);
             // Read the caret once: the wrap carries it onto a row and the park puts the cursor on
             // the row it landed in, so the two cannot disagree about where it is.
             let caret_char = *self.composer_cursor.lock().unwrap() as usize;
@@ -8086,7 +8082,9 @@ impl<B: Backend> TuiUi<B> {
                         vec![Span::styled("\u{276f} ", Style::default().fg(prompt_color))]
                     }
                 } else if theme.is_irc() {
-                    vec![Span::raw(crate::irc::prompt_cont(&self.nick.lock().unwrap()))]
+                    vec![Span::raw(crate::irc::prompt_cont(
+                        &self.nick.lock().unwrap(),
+                    ))]
                 } else {
                     vec![Span::raw("  ")]
                 };
@@ -19040,10 +19038,7 @@ mod tests {
         } else {
             cwd.display().to_string()
         };
-        let shell_lead = format!(
-            "sniffski\u{3004}{}:{}$ ",
-            ui.hostname, home_display
-        );
+        let shell_lead = format!("sniffski\u{3004}{}:{}$ ", ui.hostname, home_display);
         let composer_text = |ui: &TuiUi<TestBackend>| {
             ui.draw();
             let term = ui.terminal.lock().unwrap();
@@ -19054,9 +19049,7 @@ mod tests {
                         .map(|x| buf[(x, y)].symbol())
                         .collect::<String>()
                 })
-                .find(|line| {
-                    line.contains('\u{276f}') || line.contains('\u{3004}')
-                })
+                .find(|line| line.contains('\u{276f}') || line.contains('\u{3004}'))
                 .unwrap_or_default()
         };
 
