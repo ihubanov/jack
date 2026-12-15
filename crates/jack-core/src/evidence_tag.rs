@@ -756,7 +756,10 @@ mod tests {
             let claims = classify(reply, &[]);
             assert!(!claims.is_empty(), "{reply:?} must still find its figures");
             let marked = mark(reply, &claims);
-            assert!(marked.contains(CARRIED_MARK), "{reply:?} must carry the mark");
+            assert!(
+                marked.contains(CARRIED_MARK),
+                "{reply:?} must carry the mark"
+            );
             assert_eq!(
                 marked.replace(CARRIED_MARK, ""),
                 reply,
