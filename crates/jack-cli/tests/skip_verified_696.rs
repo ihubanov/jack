@@ -37,6 +37,8 @@
 
 #![cfg(feature = "live-transport")]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -223,11 +225,11 @@ fn serve(script: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                 // its POST arrives here too. Answer it as JSON and leave the counter alone — a
                 // judge body would consume a scripted turn and shift every later arm.
                 //
-                // Discriminate on the forced `answer_checks` tool, not on the body shape: since
-                // #278 the judge is an ordinary `POST /v1/messages` carrying its own `messages`
-                // array, so "JSON and no messages" let it through to the counter, which served the
-                // dispatch `tool_turn` and the graded turn one answer early.
-                if text.contains("answer_checks") || text.contains("/v1/judge") {
+                // #364: the bare `answer_checks` substring is not enough — the phase-4 `hunch`
+                // self-knowledge row carries `"main_route_tool": "answer_checks"` and is inlined
+                // into any prompt with a subject word, so a lead turn now contains the literal.
+                // The judge is the request that FORCES the tool through `tool_choice`.
+                if common::is_judge_request(&text) {
                     let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(r.as_bytes());
                     let _ = sock.flush();
