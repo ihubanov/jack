@@ -1005,7 +1005,7 @@ fn verify_parity_once(
             sorted_jsonl.len(),
             sorted_jsonl
                 .iter()
-                .filter(|id| !sorted_index.binary_search(id).is_ok())
+                .filter(|id| sorted_index.binary_search(id).is_err())
                 .count(),
             sorted_index
                 .iter()

@@ -290,6 +290,13 @@ pub async fn restore(ctx: &Restore<'_>) -> (Outcome, Option<String>) {
         restored,
         dropped: watches.len().saturating_sub(restored),
     };
+    // #330: a resumed session must start at the LIVE count. A re-arm whose command exits at once —
+    // the `nohup … &` shape, whose launcher backgrounds a grandchild and returns — would otherwise
+    // be armed and then counted for the rest of the session with nothing left to produce. The record
+    // carries no process group of its own (it is written before the fork), so liveness is judged on
+    // the groups the re-arms just created: every one that is already gone is swept here, before
+    // anything reads the store.
+    let _ = jack_tools::active_waits::sweep();
     let block = block(ctx.config_home, ctx.session_id, &watches, restored);
     mirror(ctx.config_home, ctx.session_id, &watches, restored);
     record_vitals(ctx.config_home, ctx.session_id, &outcome);

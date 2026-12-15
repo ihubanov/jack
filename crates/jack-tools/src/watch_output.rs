@@ -1497,7 +1497,7 @@ impl WatchOutputTool {
         // the push that makes it live, so `vitals` names it and its age in every build — the row is
         // not a rendering concern and must not depend on a TUI being drawn.
         // Read from the record, not the local: `description` was moved into the `Watch` above.
-        crate::active_waits::armed("watch", &id, record.description().to_string());
+        crate::active_waits::armed("watch", &id, record.description().to_string(), None);
         let judge = self.judge.as_ref().and_then(JudgeSlot::get);
         spawn_supervisor(
             Arc::clone(&record),
@@ -2317,6 +2317,11 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
         .map_err(|err| format!("cannot start the watched command `{}`: {err}", watch.target))?;
     #[cfg(unix)]
     crate::bash::track_group(child.id());
+    // #330: the wait was armed before this fork, so it has no group of its own yet. Attaching one
+    // here makes the entry reapable by liveness — without it a watch whose command dies with no
+    // verdict keeps being counted for the session's life.
+    #[cfg(unix)]
+    crate::active_waits::attached(watch.id(), child.id());
     #[cfg(unix)]
     drop(gate);
     Ok(child)
