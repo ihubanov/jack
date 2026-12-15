@@ -734,8 +734,8 @@ mod tests {
         let claims = classify(reply, &[]);
         assert_eq!(
             mark(reply, &claims),
-            "обемът е 240 GB on disk",
-            "a figure with no contradicting pair keeps its text"
+            "обемът е ~240 GB on disk",
+            "the mark lands before the figure and the multibyte prefix is restored intact"
         );
 
         // And with a second figure the marks land on both, past the multibyte prefix.
@@ -756,7 +756,12 @@ mod tests {
             let claims = classify(reply, &[]);
             assert!(!claims.is_empty(), "{reply:?} must still find its figures");
             let marked = mark(reply, &claims);
-            assert!(marked.contains("GB") || marked.contains('%'), "{reply:?}");
+            assert!(marked.contains(CARRIED_MARK), "{reply:?} must carry the mark");
+            assert_eq!(
+                marked.replace(CARRIED_MARK, ""),
+                reply,
+                "{reply:?} must come back intact around the mark"
+            );
         }
     }
 }

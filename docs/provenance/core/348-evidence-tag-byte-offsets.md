@@ -55,6 +55,25 @@ Three, each failing before the fix rather than only passing after it:
   (`240 GB—`), and at end-of-text, where `chars.get(k)` is `None` and the `text.len()` arm runs.
   That `None` arm is the one the old `map_or` reached with a stale index.
 
+## What the first test run established
+
+The first run on the host was `1 passed; 2 failed` (`a_multibyte_char_before_a_figure_does_not_panic_and_tags_as_ascii`
+green — the row that carries the fix). Both failures were assertions I had written wrong, and the
+run is the observation that fixes them:
+
+- `mark` tags **every markable figure**, not only a contradicted one. `markable()` is
+  `!measured || WEAK_KINDS.contains(&kind)`, so an unmeasured `240 GB` with no second figure still
+  comes back `~240 GB`. A test expecting the untouched text was wrong about the product, not the
+  product wrong about the test.
+- `mark` re-emits the answer around the marks: with `~` stripped, the output must equal the input
+  byte for byte. That is the stronger invariant for the multibyte cases — an earlier assertion of
+  `contains("GB") || contains('%')` could never hold for `§224G` (it carries neither) and would have
+  passed vacuously for the others.
+
+The assertions now read: the multibyte prefix survives intact before the mark
+(`обемът е ~240 GB on disk`), and `marked.replace(CARRIED_MARK, "") == reply` for every one of
+`240 GB—`, `240 GB обем`, `§224G`, `240 GB, обемът е 5%`.
+
 ## Verification
 
 Run on the build host through `~/Documents/tmp/one-at-a-time` — only the touched module, with
