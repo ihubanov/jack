@@ -315,7 +315,7 @@ fn resolve_live(ctx: &ToolContext) -> LiveState {
 }
 
 /// The embedded artifact, parsed once.
-fn embedded_map() -> Result<&'static Value, String> {
+pub(crate) fn embedded_map() -> Result<&'static Value, String> {
     static MAP: OnceLock<Result<Value, String>> = OnceLock::new();
     MAP.get_or_init(|| {
         serde_json::from_str::<Value>(EMBEDDED)
