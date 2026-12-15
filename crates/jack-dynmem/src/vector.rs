@@ -916,12 +916,6 @@ const PARITY_K: usize = 5;
 /// How many hits each side ranks before `PARITY_K` is compared — see the window note in
 /// [`verify_parity_once`].
 const PARITY_WINDOW: usize = PARITY_K * 4;
-/// How many hits a scoring parity probe reads per side before it re-scores them.
-///
-/// The probe nominates [`PARITY_WINDOW`] per side and scores exactly those: whatever the two
-/// scorers disagree about, a hit one side nominated and the other did not is then a `missing` the
-/// probe names, rather than a ranking it silently ignores.
-const PARITY_SCORE_POOL: usize = PARITY_WINDOW;
 /// How many times a `parity mismatch` is re-probed before it is believed (see [`verify_parity`]).
 const PARITY_ATTEMPTS: usize = 3;
 
@@ -1066,7 +1060,11 @@ fn verify_parity_once(
         //   which is a different bug from a ranking one and must not be reported as it;
         // * a hit both stores hold but place differently is `misrank` — and only when it crossed
         //   the top-`k` line, since a swap at position 7 is not a parity break for `k = 5`.
-        let ranked: Vec<String> = search_index_bm25(&indexed, &query, PARITY_WINDOW)
+        // Both sides through the REAL recall path (#314): the probe used to call a gate-only
+        // variant of the index side, so a fix that lived only in the probe could make parity pass
+        // while live SQLite recall still ranked differently — the gate would then hide the very
+        // difference it exists to catch. Same entry point on both stores, same `None` query.
+        let ranked: Vec<String> = search(&indexed, None, &query, PARITY_WINDOW)
             .iter()
             .map(|h| h.id().to_string())
             .collect();
@@ -1965,57 +1963,6 @@ pub fn search<'a>(
     search_scoped(store, query, query_text, k, |_| true)
 }
 
-/// Sparse top-`k` scored by the store's own BM25 over the candidates the INDEX nominates (#314).
-///
-/// The parity probe spans two backends, and the index answers in FTS5's `bm25` — a different scorer
-/// from the JSONL scan's ([`Bm25Query`]). A hit the index nominated ranks last on the
-/// sparse side, so a doc one side found and the other did not surfaces as `missing` rather than
-/// vanishing from a window neither scorer agreed on.
-#[must_use]
-pub fn search_index_bm25<'a>(
-    store: &'a VectorStore,
-    query_text: &str,
-    k: usize,
-) -> Vec<SearchHit<'a>> {
-    let chunks = &store.chunks;
-    let Some(db) = store.db.as_ref() else {
-        return Vec::new();
-    };
-    let nominated = db.fts(query_text, PARITY_SCORE_POOL).unwrap_or_default();
-    if nominated.is_empty() {
-        return Vec::new();
-    }
-    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
-    // One file handle for the whole scoring pass, exactly as the scan path does (#574).
-    let mut handle = std::fs::File::open(&store.file).ok();
-    let scored: Vec<(usize, f64)> = nominated
-        .into_iter()
-        .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
-        .map(|i| {
-            let text = match &chunks[i].text {
-                ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
-                ChunkText::OnDisk { off, len } => {
-                    handle.as_mut().and_then(|h| read_at(h, *off, *len))
-                }
-                ChunkText::Rowid(rowid) => db.text(*rowid).ok().flatten(),
-            };
-            let score = text
-                .map(|text| bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)))
-                .unwrap_or(0.0);
-            (i, score)
-        })
-        .collect();
-    order_desc(&scored.iter().map(|(_, score)| *score).collect::<Vec<_>>())
-        .into_iter()
-        .filter_map(|j| scored.get(j).copied())
-        .take(k)
-        .map(|(i, _)| SearchHit {
-            chunk: &chunks[i],
-            text: Cow::Borrowed(""),
-        })
-        .collect()
-}
-
 /// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
 /// `true` are ranked and returned — the candidate pool a session-scoped recall draws from.
 ///
@@ -2079,15 +2026,21 @@ pub fn search_scoped<'a>(
     // #252: the index nominates candidates only once reads have actually been SWITCHED to it. While
     // the migration runs the resident index is the JSONL one and the scan below is the answer, so a
     // `by_rowid` map filled from a half-built index must not start deciding rankings early.
+    // #314: ONE scorer on both backends. Built here, outside either arm, so the index arm and the
+    // scan arm cannot drift apart. FTS answers in its own `bm25` — a built-in `k1 = 1.2` and an IDF
+    // clamped at `1e-6` — so a short keyword-heavy chunk outranked a dense one here and not on the
+    // store, and switching backends changed which memories came back. FTS still NOMINATES (its
+    // blocking is what makes a hit it never named read as `missing`), but the ORDER is now this
+    // scorer's, so the two backends return the same top-k.
+    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
     let ranked: Vec<usize> = match store
         .db
         .as_ref()
         .filter(|_| store.reads_from_index)
-        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible))
+        .and_then(|db| index_rank(store, db, query, query_text, k, &eligible, &bm25))
     {
         Some(ranked) => ranked,
         None => {
-            let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
             let sparse: Vec<f64> = candidates
                 .iter()
                 .map(|&i| match read(&mut handle, &chunks[i]) {
@@ -2142,11 +2095,12 @@ pub fn search_scoped<'a>(
 
 /// #861: the ranked chunk indices for one query, taken from the index rather than by scanning.
 ///
-/// The two signals are the index's own — FTS5's `bm25` ordering for the sparse half, a `vec0` KNN
-/// for the dense one. Both answer in rowids and are resolved through [`VectorStore::by_rowid`],
-/// then narrowed by exactly the rules the scan already applied (`eligible`, the caller's scope, and
-/// the #227 namespace rule), so the fusion sees the pool the scan would have seen without touching
-/// a row neither signal nominated.
+/// The two signals are the index's own **sources** — FTS5 nominates the sparse candidates and a
+/// `vec0` KNN the dense ones — but the sparse ORDER is the caller's scorer (`bm25`, #314), not
+/// FTS5's, exactly as the scan arm ranks. Both answer in rowids and are resolved through
+/// [`VectorStore::by_rowid`], then narrowed by exactly the rules the scan already applied
+/// (`eligible`, the caller's scope, and the #227 namespace rule), so the fusion sees the pool the
+/// scan would have seen without touching a row neither signal nominated.
 ///
 /// `None` when the index nominated nothing at all: the caller then falls back to the scan, which is
 /// how a query whose terms match no FTS token — or a store with no `vec0` table at this width — still
@@ -2159,6 +2113,7 @@ fn index_rank(
     query_text: &str,
     k: usize,
     eligible: &impl Fn(&Chunk) -> bool,
+    bm25: &Bm25Query,
 ) -> Option<Vec<usize>> {
     let chunks = &store.chunks;
     let pool = k.saturating_mul(INDEX_POOL_FACTOR).max(INDEX_POOL_MIN);
@@ -2167,12 +2122,45 @@ fn index_rank(
             .filter_map(|(rowid, _)| store.by_rowid.get(&rowid).copied())
             .collect()
     };
-    // The sparse half, kept in the index's own rank order. `in_namespace` is applied here rather
+    // The sparse half: FTS **nominates**, `bm25` **orders** that window (#314). FTS's own `bm25`
+    // is a different scorer — a built-in `k1` and an IDF clamped at `1e-6` — so its order put a
+    // short keyword-heavy chunk above a dense one here while the store put it below, and switching
+    // backends changed which memories came back. Nomination stays with FTS because its blocking is
+    // what makes a hit it never named read as `missing`. `in_namespace` is applied here rather
     // than in SQL because it admits the NULL-namespace wildcard, which the dense KNN excludes.
-    let sparse: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
+    let nominated: Vec<usize> = resolve(db.fts(query_text, pool).unwrap_or_default())
         .into_iter()
         .filter(|&i| eligible(&chunks[i]) && in_namespace(&chunks[i], query))
         .collect();
+    // One handle for the whole scoring pass, as the scan path takes (#574).
+    let mut handle = std::fs::File::open(&store.file).ok();
+    let sparse: Vec<usize> = if nominated.is_empty() {
+        Vec::new()
+    } else {
+        let scored: Vec<(usize, f64)> = nominated
+            .into_iter()
+            .map(|i| {
+                let text = match &chunks[i].text {
+                    ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
+                    ChunkText::OnDisk { off, len } => {
+                        handle.as_mut().and_then(|h| read_at(h, *off, *len))
+                    }
+                    // #861: the sqlite locator, one indexed lookup each.
+                    ChunkText::Rowid(rowid) => db.text(*rowid).ok().flatten(),
+                };
+                // Unreadable text scores 0.0 rather than dropping: it stays rankable, as the scan
+                // does, so the pool a fusion sees is the same set either way.
+                let score = text
+                    .map(|text| bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)))
+                    .unwrap_or(0.0);
+                (i, score)
+            })
+            .collect();
+        order_desc(&scored.iter().map(|(_, score)| *score).collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|j| scored.get(j).map(|(i, _)| *i))
+            .collect()
+    };
     // The dense half, restricted in SQL to the query's own space and re-checked here, because only
     // a same-space, same-width, non-empty vector may be compared (#227).
     let dense: Vec<(usize, f64)> = match query {
@@ -3759,14 +3747,19 @@ mod tests {
         };
         crate::sqlite::migrate_from_jsonl(&db, &jsonl).unwrap();
 
-        // The two scorers really do disagree here — otherwise this test would pass untouched.
-        // Both index-side stores are loaded from the index itself, so `by_rowid` is populated the
-        // way the probe's `indexed` store is.
+        // First, show the disagreement is REAL: FTS5's own `bm25` order differs from the store's on
+        // this corpus. Taken straight from `db.fts`, not from `search` — since the fix, `search`
+        // no longer returns FTS5's order, so asserting `search(indexed) != search(flat)` would now
+        // prove nothing. The store is loaded from the index so `by_rowid` resolves the rowids.
         let mut fts_store = open_indexed(&d, Vec::new());
         fts_store.load_from(&db).unwrap();
-        let index_order: Vec<String> = search(&fts_store, None, "the alpha", 5)
-            .iter()
-            .map(|h| h.id().to_string())
+        let fts_order: Vec<String> = db
+            .fts("the alpha", PARITY_WINDOW)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(rowid, _)| fts_store.by_rowid.get(&rowid).copied())
+            .map(|i| fts_store.chunks[i].id.clone())
+            .take(5)
             .collect();
         let store_order: Vec<String> = {
             let flat = open_flat(&d);
@@ -3776,18 +3769,19 @@ mod tests {
                 .collect()
         };
         assert_ne!(
-            index_order, store_order,
-            "FTS5's own scorer must disagree with Jack's on this corpus, or the test proves nothing"
+            fts_order, store_order,
+            "FTS5's own scorer must disagree with Jack's here, or the test proves nothing"
         );
 
-        // What the probe compares is the index's own scorer against the store's — and that agrees.
-        let index_bm25: Vec<String> = search_index_bm25(&fts_store, "the alpha", 5)
+        // Now the point: the LIVE index recall must give the store's order, because both sides run
+        // the store's own BM25 (#314). Not a gate-only variant — this is the path a session uses.
+        let index_order: Vec<String> = search(&fts_store, None, "the alpha", 5)
             .iter()
             .map(|h| h.id().to_string())
             .collect();
         assert_eq!(
-            index_bm25, store_order,
-            "the probe must hold the index to the store's scorer, not to FTS5's"
+            index_order, store_order,
+            "live index recall must rank exactly as the store does"
         );
         assert_eq!(verify_parity(&d, &db, &jsonl).unwrap(), docs.len());
     }
