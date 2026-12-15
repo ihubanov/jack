@@ -46,15 +46,28 @@ description: The full work loop for a claimed issue — implement in Rust from t
    the branch push and is the only CI that gates a lane PR — it is public GitHub Actions; jobs that
    need a self-hosted runner are picked up by the same workflow, so read the run it names rather
    than assuming anything about which machine ran it.
+
+   **Read CI through `-R ihubanov/jack`, never plain `gh run` / `gh pr checks` (#319).** A lane
+   worktree is a clone of **jack-internal**, so an unqualified `gh run list` or `gh pr checks`
+   answers about jack-internal's OWN Actions. Those are **billing-red by design** and are never the
+   verdict: on 2026-12-14/15 core and spec each read them, concluded "CI is dead / blocked on
+   billing", and stopped work on green code. jack-internal mirrors the branch as `pr-<N>` and the
+   public `pr-gate` run against that mirror is the only gate. Skipping CI is not a way around a red.
 6. In the PR description link the **issue**, its **spec page**, and its **fixture**.
    Reference the issue as **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`):
    GitHub auto-closes a linked issue on merge, which bypasses the Architect-only closure rule (§10)
    and can mark done a criterion that is unmet. The Architect closes the issue when the artifact
    proves it. `no-closing-keywords.sh` enforces this on `gh pr create`.
 7. Post a `review-request` on `jack.review` naming the owning role of the changed crate.
-   While CI runs, watch the `pr-gate` run with `gh run watch <run-id>` (or `gh pr checks`) and act
-   on the **first failing job**, not on the badge — a blocking job can be red for 15+ minutes
-   before the whole run terminalises.
+   While CI runs, find the public run and act on the **first failing job**, not on the badge — a
+   blocking job can be red for 15+ minutes before the whole run terminalises:
+
+   ```
+   gh run list  -R ihubanov/jack --branch pr-<N> --workflow pr-gate -L1   # the run id
+   gh run view  <id> -R ihubanov/jack --log-failed                        # the first red
+   ```
+
+   Both take `-R ihubanov/jack`; without it you get jack-internal's billing-red Actions.
 8. When CI is green and review is approved, the **Architect** merges and closes the issue.
 
 ## When a merge conflicts on the self-map (#123)
@@ -83,8 +96,8 @@ then commit and let CI run. Never hand-apply the diff. The provenance rollups an
 runner and queues every other lane behind it. The overnight fleet pushed three and four times in
 fifteen minutes, which is four full builds for one change.
 
-- Read the **first red** before pushing again: `gh run view <run-id> --log-failed` names the job
-  and its step, so you can fix everything it reports in one pass.
+- Read the **first red** before pushing again: `gh run view <id> -R ihubanov/jack --log-failed`
+  names the job and its step, so you can fix everything it reports in one pass.
 - Collect every fix you can see — the compile error, the fmt diff, the clippy lint — and push them
   **together**. A push to catch a red you have not read is a wasted build.
 - The `push-storm-guard.sh` PostToolUse hook warns from the second push to the same branch inside
