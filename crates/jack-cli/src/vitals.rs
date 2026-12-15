@@ -381,18 +381,6 @@ impl Expectation {
                  separated from the ones left for a judge (#298)"
             }
             Self::StopEvidenceArmed => {
-                "the stop-evidence store the refusal decides on has a writer, and its file is \
-                 where the run opens it (#318)"
-            }
-            Self::StopEvidenceArmed => {
-                "the stop-evidence store is wired end to end, and its file is where the run reads \
-                 (#318)"
-            }
-            Self::StopEvidenceArmed => {
-                "the stop-evidence store is written where the run reads it, and the counts it needs \
-                 reach the decision (#318)"
-            }
-            Self::StopEvidenceArmed => {
                 "the stop-evidence store is written beside the lessons it belongs to, and the rule \
                  reads counts back from it (#318)"
             }
@@ -507,17 +495,6 @@ impl Expectation {
                 "a resumed session left watches un-re-armed: read the restore block in that \
                  transcript to see each command and why it was held back — a build, deploy or push \
                  is never re-run on its own, so arm the ones still worth running",
-            ),
-            Self::StopEvidenceArmed => Some(
-                "confirm the run reaches `with_stop_evidence` at the reasoning seam: the switch \
-                 alone arms nothing, so a file that never appears means the wiring stopped short \
-                 of the store and every refusal will read \"no proof\"",
-            ),
-            Self::StopEvidenceArmed => Some(
-                "the store is not being written where the run reads it: check that `reasoning_window` \
-                 still calls `with_stop_evidence` on the resolved lessons dir, and that \
-                 `record_stop_fixable` / `record_stop_dead_if_stuck` still have their call sites — \
-                 a store armed by a test alone proves nothing at runtime",
             ),
             Self::StopEvidenceArmed => Some(
                 "check the run arms the store where it reads the lessons (`reasoning_window`) and \

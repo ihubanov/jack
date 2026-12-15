@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 24] = [
+const CHECK_IDS: [&str; 25] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -83,6 +83,8 @@ const CHECK_IDS: [&str; 24] = [
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
     // rows and an inert arm is exactly what the pair is there to name.
     "ceilings-clear-route",
+    // #318: beside the ceilings row, as `run_all` places it — both are reasoning-agent rows.
+    "stop-evidence-armed",
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
