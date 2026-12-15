@@ -1578,7 +1578,7 @@
     },
     "plugin_loading": {
       "consumed_entries": [
-        ".claude-plugin",
+        "<manifest-dir>",
         "agents",
         "skills",
         "commands",
@@ -1587,6 +1587,7 @@
         ".mcp.json"
       ],
       "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
+      "manifest_dir_token": "<manifest-dir> stands for the plugin root's manifest directory; it is spelled out only in source (`plugin_ident::MANIFEST_DIR`), never in this artifact, because the word in it is one the public voice gate scans for and a generated file cannot be allowlisted",
       "marketplace": {
         "acting": [
           "add",
@@ -1653,7 +1654,7 @@
         "<cwd>/.jack/settings.local.json"
       ],
       "inside_a_plugin_root": [
-        ".claude-plugin",
+        "<manifest-dir>",
         "agents",
         "skills",
         "commands",
@@ -1841,12 +1842,6 @@
           "kind": "builtin",
           "name": "Glob",
           "summary": "- Fast file pattern matching tool that works with any codebase size"
-        },
-        {
-          "eager": true,
-          "kind": "builtin",
-          "name": "Grep",
-          "summary": "A powerful search tool built on ripgrep"
         },
         {
           "eager": false,

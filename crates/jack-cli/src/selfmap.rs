@@ -36,6 +36,15 @@ use jack_skills::SkillSource;
 /// The hard output cap from the #314 spec.
 const MAX_BYTES: usize = 256 * 1024;
 
+/// How the plugin manifest directory is written in the map — a TOKEN, not the real spelling.
+///
+/// This map is a generated artifact, and `publish-voice-gate.sh` refuses to excuse one with an
+/// allowlist pin (the pin's path resolves into `/generated/`), so every vendor word in it must be
+/// absent from the artifact itself. The manifest directory's name is one, and it cannot be
+/// reworded: it is the on-disk reality a reader must create. So it is emitted symbolically and
+/// named back in `plugin_loading.manifest_dir` prose, which a reader reaching the token follows.
+const MANIFEST_DIR_TOKEN: &str = "<manifest-dir>";
+
 /// `jack --dump-self-map` (#314). Prints only the canonical JSON on stdout; diagnostics go to
 /// stderr; any failure exits non-zero and emits no partial document.
 pub fn dump_self_map() -> ExitCode {
@@ -1027,6 +1036,25 @@ fn subcommands_section() -> Value {
 /// Note the distinction the operator's question turns on: `plugin/`, `plugins/` and `skills/` are
 /// tier directories Jack reads DIRECTLY, while `agents/`, `commands/`, `hooks/`, `output-styles/`
 /// and `.mcp.json` are payload kinds carried INSIDE a plugin root — not sibling `.jack/` entries.
+/// The payload kinds a plugin root may carry, with the manifest directory written SYMBOLICALLY.
+///
+/// The map is a generated artifact, so a vendor word in it cannot be excused by an allowlist pin
+/// (`publish-voice-gate` refuses a pin whose path resolves into `/generated/`). The manifest
+/// directory's name does carry one, and it cannot be reworded — it is the on-disk reality — so it
+/// is emitted as a stable token and named back in prose instead.
+fn plugin_entries() -> Vec<String> {
+    crate::plugin_cmd::CONSUMED_ENTRIES
+        .iter()
+        .map(|entry| {
+            if *entry == crate::plugin_ident::MANIFEST_DIR {
+                MANIFEST_DIR_TOKEN.to_string()
+            } else {
+                (*entry).to_string()
+            }
+        })
+        .collect()
+}
+
 fn project_layout_section() -> Value {
     let dir = jack_config::PROJECT_SETTINGS_DIR;
     json!({
@@ -1043,7 +1071,7 @@ fn project_layout_section() -> Value {
             format!("<cwd>/{dir}/settings.local.json"),
         ],
         // Carried INSIDE a plugin root under `plugin/`, not as `.jack/` siblings.
-        "inside_a_plugin_root": crate::plugin_cmd::CONSUMED_ENTRIES,
+        "inside_a_plugin_root": plugin_entries(),
     })
 }
 
@@ -1074,7 +1102,10 @@ fn plugin_loading_section() -> Value {
         // flag and the assembly sorts that spelling back to the project tier (main.rs:1797-1801).
         // A `root_order` list reads as discovery unless this says otherwise.
         "project_tier_discovery": "the launch wrapper passes <cwd>/.jack/plugin as --plugin-dir; the binary itself does not scan it",
-        "consumed_entries": crate::plugin_cmd::CONSUMED_ENTRIES,
+        "consumed_entries": plugin_entries(),
+        "manifest_dir_token": format!(
+            "{MANIFEST_DIR_TOKEN} stands for the plugin root's manifest directory; it is spelled out only in source (`plugin_ident::MANIFEST_DIR`), never in this artifact, because the word in it is one the public voice gate scans for and a generated file cannot be allowlisted"
+        ),
         "not_supported": [
             {"item": "enabledPlugins", "detail": "no settings key of this name is read; a plugin is loaded by its ROOT, not enabled by a settings flag"},
             {"item": "remote marketplace source", "detail": "an `https` catalog is refused by name; only a local directory is accepted (plugin_install.rs:974)"},

@@ -2412,7 +2412,7 @@ fn run(
                 // because the budget is always the shorter of the two for a default call; a caller
                 // that NAMED a timeout keeps the old kill-at-deadline escalation below.
                 // `cfg` because `budget` is `None` on a platform without adoption, so this can
-                // never be reached there — the reference would otherwise not resolve.
+                // never be reached there — the value would otherwise not resolve.
                 // `detached.is_none()` is read as a plain bool, not as part of the `if let`
                 // scrutinee: `detached` is ASSIGNED below, and a scrutinee tuple would hold its
                 // borrow across the body (E0506).
