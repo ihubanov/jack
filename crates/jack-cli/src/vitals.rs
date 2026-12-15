@@ -3764,12 +3764,8 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool, force_on: b
     // run rather than being refused.
     let arms = match (swap_on, force_on) {
         (true, true) => "refusal, swap and force arms".to_string(),
-        (true, false) => {
-            "refusal and swap arms (JACK_REASONING_STOPS_FORCE is off)".to_string()
-        }
-        (false, true) => {
-            "refusal and force arms (JACK_REASONING_STOPS_SWAP is off)".to_string()
-        }
+        (true, false) => "refusal and swap arms (JACK_REASONING_STOPS_FORCE is off)".to_string(),
+        (false, true) => "refusal and force arms (JACK_REASONING_STOPS_SWAP is off)".to_string(),
         (false, false) => {
             "refusal arm only (JACK_REASONING_STOPS_SWAP is off, JACK_REASONING_STOPS_FORCE is off)"
                 .to_string()
