@@ -3,9 +3,7 @@
 //! The measurement on #680 put the fixed per-request prefix at **34.5%** of a median request, and
 //! the tool block at **19,508 tokens** of that prefix. Split by field, the schemas are cheap and the
 //! *prose* is not: on this launch surface the advertised tools carry **60,173 bytes** of
-//! description — `Bash` alone 10,244, `TodoWrite` 9,114 (both since: `TodoWrite` is trimmed at
-//! source to ~1.6 kB by #9, and the ratio assertions below are scoped to what each still owes) —
-//! and 73–77% of the whole block is
+//! description — `Bash` alone 10,244, `TodoWrite` 9,114 — and 73–77% of the whole block is
 //! description. Every one of those bytes is re-sent on every request of every turn, and a cached
 //! prefix is only free while it stays a prefix, so trimming it helps whether or not it is cached.
 //!
@@ -166,31 +164,12 @@ fn with_the_switch_set_descriptions_are_capped_and_the_surface_shrinks() {
         before - after
     );
     // The measured fat must actually have been cut, not merely some small tools.
-    //
-    // `Bash` is the fat one and must more than halve. `TodoWrite` was 9,114 bytes when this test
-    // was written but is now trimmed at source to ~1.6 kB (#9), so the ratio is the wrong contract
-    // for it: at that size the kept text plus marker is already most of the original, and holding
-    // it to a halving would push the shipped description longer again for the sake of a ratio.
-    // What the cap still owes an over-budget tool is compliance — kept text inside the budget,
-    // under the marker that says it was cut — and this asserts that rather than a ratio.
-    assert!(
-        capped["Bash"].len() < control["Bash"].len() / 2,
-        "Bash was not materially shortened: {} -> {} bytes",
-        control["Bash"].len(),
-        capped["Bash"].len()
-    );
-    let todo = &control["TodoWrite"];
-    assert!(
-        todo.trim_end().len() > CAP,
-        "TodoWrite is already under the {CAP}-byte budget, so the cap cannot be what shortens it"
-    );
-    let todo_kept = capped["TodoWrite"]
-        .split(MARKER)
-        .next()
-        .unwrap_or_default()
-        .len();
-    assert!(
-        todo_kept <= CAP + 2,
-        "TodoWrite kept {todo_kept} bytes, over the {CAP}-byte budget (+2 for the blank_line)"
-    );
+    for name in ["Bash", "TodoWrite"] {
+        assert!(
+            capped[name].len() < control[name].len() / 2,
+            "{name} was not materially shortened: {} -> {} bytes",
+            control[name].len(),
+            capped[name].len()
+        );
+    }
 }

@@ -1459,11 +1459,6 @@ pub(crate) mod tests {
 
     #[test]
     fn an_unqualified_install_with_no_source_refuses_naming_the_fix() {
-        // `install` treats a bare name that happens to be a DIRECTORY as a local-dir install, so
-        // this test depends on the process cwd: `plugin_cmd`'s `--scope` tests `set_current_dir`
-        // into a scratch holding a `widget/`, and without the shared lock this test flakily took
-        // the local branch ("installed widget@local …") instead of refusing.
-        let _cwd = crate::plugin_cmd::tests::cwd_lock();
         let home = Scratch::new("home-none");
         let store = Store::at(home.path());
         let err = install(&store, "widget").expect_err("must refuse");

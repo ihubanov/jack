@@ -242,22 +242,6 @@ fn ensure_vec_table(conn: &Connection, dim: usize) -> rusqlite::Result<()> {
     ))
 }
 
-/// Whether a `vec0` width table of `dim` exists in `conn`'s file — the probe a later write or a test
-/// makes before naming one.
-///
-/// `conn` must be a connection on the index, and must have the `vec0` module registered if it is to
-/// be used for anything but this lookup.
-#[must_use]
-pub fn vec_table_exists(conn: &Connection, dim: usize) -> bool {
-    conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        params![vec_table(dim)],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|n| n > 0)
-    .unwrap_or(false)
-}
-
 /// What one `reindex` did — the report an operator acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReindexReport {
@@ -446,20 +430,6 @@ impl Database {
             })?;
         Ok(value.and_then(|v| v.parse().ok()))
     }
-}
-
-/// Open the index for READING ALONE: no directory created, no schema applied, no pragma written.
-///
-/// [`open`] is the right call when a session is about to use the index and may need it created or
-/// migrated. A diagnostic wants the file exactly as it lies — `dynmem migrate --status` must not
-/// create an index, bump a schema, or repair anything, because a checker that changes what it
-/// measures cannot be run to find out what state the store is in (#314).
-///
-/// `None` when there is no index file at all, which is a fact worth reporting rather than an error.
-#[must_use]
-pub fn open_read_only(dir: impl AsRef<Path>) -> Option<Database> {
-    let path = index_path(dir.as_ref());
-    path.is_file().then_some(Database { path })
 }
 
 /// Open (creating or migrating as needed) the index under `dir`.
@@ -676,84 +646,6 @@ impl Database {
     pub fn is_empty(&self) -> std::io::Result<bool> {
         Ok(self.len()? == 0)
     }
-
-    /// Drop every `vec0` width table that no row in the index can be placed in, returning the widths
-    /// dropped — the stale-table half of #314.
-    ///
-    /// A width table is stale when the store has no row of that width: nothing will ever rank in it,
-    /// and worse, an insert that picks it by name fails on a dimension mismatch instead of the write
-    /// landing somewhere real. That is the `chunks_vec_6144` case — the table an older build created
-    /// by passing the BLOB's byte length (6144) where the float width (1536) belonged.
-    ///
-    /// The width a table actually holds is measured from the rows, never assumed from its name: a row
-    /// counts for a width when its recorded `vec_dim` is that width, or (when `vec_dim` is absent) its
-    /// BLOB is that many floats long.
-    ///
-    /// Only the parent is dropped first, and the shadows are swept AFTER it. `vec0`'s `xDestroy`
-    /// takes its `_chunks` / `_rowids` / `_vector_chunksNN` / `_info` shadows with it, so dropping
-    /// them first left the parent's own teardown looking for tables already gone — the `SQL logic
-    /// error` the first cut hit and the read polluted every row of (#314). Sweeping afterwards is the
-    /// belt to that brace: `IF EXISTS` means it costs nothing where `xDestroy` did its job, and still
-    /// clears a shadow if some `vec0` build leaves one behind.
-    ///
-    /// # Errors
-    /// Propagates a database failure.
-    pub fn prune_stale_vec_tables(&self) -> std::io::Result<Vec<usize>> {
-        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
-        let mut dropped = Vec::new();
-        for table in vec_tables(&conn).map_err(|e| bad(&self.path, e))? {
-            let Some(width) = vec_table_width(&table) else {
-                continue;
-            };
-            let held: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM chunks WHERE vec_dim = ?1 \
-                     OR (vec_dim IS NULL AND length(vec) = ?2)",
-                    params![width as i64, (width * 4) as i64],
-                    |r| r.get(0),
-                )
-                .map_err(|e| bad(&self.path, e))?;
-            if held > 0 {
-                continue;
-            }
-            // Read the shadow names first — once the parent is gone they can no longer be found.
-            let shadows = self.shadow_tables(&conn, &table)?;
-            conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
-                .map_err(|e| bad(&self.path, e))?;
-            for shadow in shadows {
-                conn.execute(&format!("DROP TABLE IF EXISTS {shadow}"), [])
-                    .map_err(|e| bad(&self.path, e))?;
-            }
-            jack_provider::diag::emit(&format!(
-                "jack: dropped stale dynmem vector table {table} — no row in the index is {width}-dim"
-            ));
-            dropped.push(width);
-        }
-        Ok(dropped)
-    }
-
-    /// Create the `vec0` width table for `dim` if it is absent, through a registered connection.
-    ///
-    /// The test-side door onto [`ensure_vec_table`], so a fixture can plant a table at a width the
-    /// build does not produce (a stale one) without hand-registering the module (#314).
-    ///
-    /// # Errors
-    /// Propagates a database failure.
-    pub fn create_vec_table(&self, dim: usize) -> std::io::Result<()> {
-        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
-        ensure_vec_table(&conn, dim).map_err(|e| bad(&self.path, e))
-    }
-
-    /// The `vec0` shadow tables belonging to `parent`, which a plain `DROP` of the parent leaves.
-    fn shadow_tables(&self, conn: &Connection, parent: &str) -> std::io::Result<Vec<String>> {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?1")
-            .map_err(|e| bad(&self.path, e))?;
-        let rows = stmt
-            .query_map(params![format!("{parent}_%")], |r| r.get::<_, String>(0))
-            .map_err(|e| bad(&self.path, e))?;
-        Ok(rows.filter_map(Result::ok).collect())
-    }
 }
 
 /// One row as stored — the durable shape, independent of the resident [`crate::vector::Chunk`].
@@ -802,20 +694,6 @@ pub fn decode_vec(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
-}
-
-/// The embedding WIDTH of a stored vector BLOB: its float count, **not** its byte count.
-///
-/// The two differ by four, and confusing them is what created a stale `chunks_vec_6144` table
-/// beside every real `chunks_vec_1536` one (#314): 1536 floats are 6144 bytes, so a `vec0` built
-/// from `bytes.len()` is four times too wide and then rejects every real vector with "Expected
-/// 6144 dimensions but received 1536" — the index stops being writable while the store is fine.
-///
-/// A width path that already holds `&[f32]` should use `vec.len()`; this is for the paths holding
-/// the [`encode_vec`] BLOB, where `len()` is the wrong quantity.
-#[must_use]
-pub fn vec_width(bytes: &[u8]) -> usize {
-    bytes.len() / 4
 }
 
 impl Database {
@@ -1180,15 +1058,11 @@ impl Database {
             );
         }
         if !row.vec.is_empty() {
-            // #314: `row.vec` is the stored BLOB, so its `len()` is BYTES — `vec_width` gives the
-            // float count the `vec0` table is named by. Using `len()` here created the stale
-            // `chunks_vec_6144` and made every 1536-dim insert fail on a dimension mismatch.
-            let width = vec_width(&row.vec);
-            ensure_vec_table(&conn, width).map_err(|e| bad(&self.path, e))?;
+            ensure_vec_table(&conn, row.vec.len()).map_err(|e| bad(&self.path, e))?;
             conn.execute(
                 &format!(
                     "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
-                    vec_table(width)
+                    vec_table(row.vec.len())
                 ),
                 params![rowid, &row.vec],
             )

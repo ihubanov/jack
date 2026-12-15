@@ -209,17 +209,12 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
                 // #74: a background child sends `SendMessage` too, so the class reaches its hook
                 // exactly as it does on the lead's turn — this is the same seam, not a second one.
-                // #310: named for this child, so its payloads carry the `agent_id`/`agent_type`
-                // its `SubagentStart` fired with.
                 Arc::new(
-                    jack_core::hooks::HookTurnObserver::new(
-                        seam.clone()
-                            .with_agent(job.handle.id.clone(), job.agent_type.clone()),
-                        None,
-                    )
-                    .with_clearance(crate::peer_locations::clearance_resolver(
-                        crate::peer_locations::peer_locations(),
-                    )),
+                    jack_core::hooks::HookTurnObserver::new(seam.clone(), None).with_clearance(
+                        crate::peer_locations::clearance_resolver(
+                            crate::peer_locations::peer_locations(),
+                        ),
+                    ),
                 ) as Arc<dyn jack_core::TurnObserver>
             });
             let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
@@ -1006,16 +1001,12 @@ impl ChildAgentFactory for ChildFactory {
         // project rules the lead runs under are restated to it rather than left behind with the
         // lead (ask 1). Both come from what the factory already holds — the resolved posture and
         // the same `Facts` the lead's own P-12 section renders from — rather than a second channel.
-        // #301: the layout fence's `<manifest-dir>` is filled here too, so a spawned builder is
-        // told the real directory — the same fill `--dump-agents` applies.
-        config.system = Some(crate::plugin_ident::fill_manifest_dir(
-            jack_core::agents::subagent_system_prompt_resolved_for(
-                spec.subagent_type.as_deref(),
-                &self.plugin_agents,
-                &environment_block,
-                self.local_build_forbidden,
-                &facts.memory_files,
-            ),
+        config.system = Some(jack_core::agents::subagent_system_prompt_resolved_for(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+            &environment_block,
+            self.local_build_forbidden,
+            &facts.memory_files,
         ));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
             .with_tools(definitions, runner)

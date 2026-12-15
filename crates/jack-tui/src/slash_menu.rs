@@ -230,17 +230,6 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: Some("/brain"),
     },
-    // #301: the plugin builder is an AGENT, so this row is a DOOR rather than a handler — the
-    // dispatcher rewrites the submitted line into an agent invocation and lets the turn run
-    // (`slash::plugin_builder_prompt`). It is registered rather than left a bare skill so the ask
-    // is discovered in the menu and `/help`, which is the half the issue's "offered when the user
-    // says 'make a plugin for X'" depends on.
-    Command {
-        name: "/plugin-builder",
-        description: "build a complete Jack plugin with the plugin-builder agent",
-        usage: Some("/plugin-builder [what the plugin should do]"),
-        alias_of: None,
-    },
 ];
 
 /// The command names in registry order, leading `/` included.
@@ -414,7 +403,6 @@ mod tests {
             "/rename",
             "/topic",
             "/schedules",
-            "/plugin-builder",
         ];
         for command in COMMANDS {
             assert!(
@@ -575,11 +563,7 @@ mod tests {
                 // obliges the matcher to offer. Ten characters, so it sorts after
                 // `/takeover` (9) and before `/review-queue` (13).
                 "/schedules",
-                "/review-queue",
-                // #301 added `/plugin-builder` (p-l-u-g-`i`-n-b-u-i-l-d-`e`-r`), which the same
-                // #512 rule obliges the matcher to offer. Fifteen characters — longer than every
-                // other row — so it sorts last.
-                "/plugin-builder"
+                "/review-queue"
             ]
         );
         assert_eq!(complete("/e"), None);
@@ -595,12 +579,8 @@ mod tests {
         let ranked = matches("/e");
         assert_eq!(ranked.first().copied(), Some("/exit"));
         // Among the non-prefix fuzzy matches, shorter still sorts first: `/help` (5) before
-        // `/model` (6) before `/rewind` (7) before `/review-queue` (13). `/plugin-builder` (15,
-        // #301) is longer than all of them, so it is the tail — the row above it is still the
-        // shorter one, which is the length property, not just the identity of a single row.
-        assert_eq!(ranked.last().copied(), Some("/plugin-builder"));
-        let n = ranked.len();
-        assert_eq!(ranked[n - 2], "/review-queue");
+        // `/model` (6) before `/rewind` (7) before `/review-queue` (13).
+        assert_eq!(ranked.last().copied(), Some("/review-queue"));
         // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
         // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
         // used to head. Both are prefix hits, which is the property this case is about.

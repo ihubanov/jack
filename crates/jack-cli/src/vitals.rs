@@ -1731,11 +1731,6 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
     if dense < with_vectors {
         // The rows are all here and only their `vec0` entries are missing, which is exactly what
         // `ensure_indexed` inserts — so this lag the catch-up CAN close.
-        //
-        // #289: a dense lag is written by a PATH, not by the store growing on its own. The idle
-        // sweep, `jack transcript backfill` and a late embed all reach the index through
-        // `set_vector`, so naming them is what tells an operator whether the drift is a backfill
-        // mid-flight (expected, and the next pass closes it) or a writer that bypassed the API.
         return lag_check(
             expectation,
             &dir,
@@ -1743,10 +1738,8 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
             &jack_dynmem::vector::catch_up_verdict(&dir),
             format!(
                 "{dense} vector(s) indexed against {with_vectors} in the store — the dense index is \
-                 {} short, so those rows rank on text alone; {}; the writers that reach it are the \
-                 idle backfill sweep, `jack transcript backfill` and a late embed",
-                with_vectors - dense,
-                reindex_line(db.last_reindex().ok().flatten())
+                 {} short, so those rows rank on text alone",
+                with_vectors - dense
             ),
             last,
             Some(with_vectors - dense),
@@ -2027,17 +2020,11 @@ fn migration_state_row(
         // `failed` is terminal for THIS run only: the marker is not cleared, so the next start
         // retries. A parity failure is the common one and it is the safe direction — the index was
         // built but not trusted, so guidance is a rebuild, not a manual edit of the marker.
-        //
-        // #314: the retry is the ANSWER, not a footnote, so the row leads with it. A Jack-side cause
-        // (a stale `vec0` width, a dimension mismatch) is fixed by the build that retries, and the
-        // operator should not be sent to `dynmem reindex` for it — that command is only the way out
-        // if a retry on the same build leaves the marker failed again.
         MigrationState::Failed => Check::warn(
             expectation,
             format!(
-                "migration failed: {}; recall stays on the flat store and the next start retries \
-                 automatically once the cause is fixed — run `jack dynmem reindex` only if a retry \
-                 on the same build fails the same way",
+                "migration failed: {}; recall stays on the flat store, the next start retries, and \
+                 `jack dynmem reindex` clears the marker and rebuilds",
                 reason_or(&migration)
             ),
         ),
@@ -4991,23 +4978,14 @@ mod tests {
             "it must say reads stayed on the flat store: {}",
             check.evidence
         );
-        // `failed` is terminal for the run, not the store: the next start retries, and that retry is
-        // the ANSWER rather than a footnote (#314) — a Jack-side cause is fixed by the build that
-        // retries, so the row leads with it. `dynmem reindex` is still named, but as the way out only
-        // for a retry that fails the same way on the same build.
+        // `failed` is terminal for the run, not the store: the next start retries, and the verb that
+        // clears the marker is named so a parity failure does not send an operator editing JSON.
         assert!(
-            check
-                .evidence
-                .contains("the next start retries automatically"),
-            "a failure must lead with the automatic retry: {}",
-            check.evidence
-        );
-        assert!(
-            check.evidence.contains("dynmem reindex")
+            check.evidence.contains("the next start retries")
                 && check
                     .evidence
-                    .contains("only if a retry on the same build fails the same way"),
-            "the rebuild is offered only for a retry that fails again: {}",
+                    .contains("dynmem reindex` clears the marker and rebuilds"),
+            "a failure must name the automatic retry and the rebuild: {}",
             check.evidence
         );
     }
