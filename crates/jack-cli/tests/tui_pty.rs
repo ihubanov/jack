@@ -10795,6 +10795,119 @@ fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
 }
 
 // ---------------------------------------------------------------------------
+// #306 (a) — a prompt typed while a turn runs SURVIVES the turn being cancelled.
+//
+// The reported shape: a brief submitted mid-turn, then `Esc`. The brief was never queued, so it
+// was silently lost and the operator believed the agent had seen the correction. The queue is
+// supposed to make that impossible: cancelling CLEARS THE MARKS and leaves the prompt queued, so
+// the outer loop gives it its own turn. This gate holds that end to end — after the cancel, a
+// follow-up turn must start BY ITSELF and carry the text to the model.
+#[test]
+fn a_prompt_queued_at_cancel_time_is_delivered_at_the_next_turn() {
+    let _serial = pty_lock();
+    const KEPT: &str = "KEPT_306_SURVIVES_THE_CANCEL";
+    // Long enough that the operator can type the whole line and cancel while it still runs; if
+    // the tool retired first the "queued while running" premise would be gone.
+    let (base, captured) = serve_slow_tool_capturing("sleep 8");
+    let home = temp_home();
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("$ sleep 8")),
+        "the tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    // Mid-turn: queue the line the way the #332/#891 gates type it.
+    for ch in KEPT.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("(queued)")),
+        "the mid-turn submit was not taken as queued:\n{}",
+        sess.grid_text()
+    );
+    // Cancel the turn while the queued prompt is still only queued.
+    sess.send(&[0x1b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[turn cancelled by the user]")),
+        "`Esc` did not cancel the turn:\n{}",
+        sess.grid_text()
+    );
+    // THE GATE: the queued line must still reach a request after the cancel — with no further
+    // keystrokes, because the cancel is what the operator did instead of typing again.
+    await_or_block!(
+        sess.wait_until(|s| captured.lock().unwrap().iter().any(|b| b.contains(KEPT))),
+        "the prompt queued when the turn was cancelled never reached a later request (#306a):\n{}",
+        sess.grid_text()
+    );
+    let bodies = captured.lock().unwrap().clone();
+    assert!(
+        bodies.iter().skip(1).any(|b| b.contains(KEPT)),
+        "the text only ever reached the FIRST (cancelled) request, so it was folded in rather \
+         than queued and lost with the turn; requests: {bodies:#?}"
+    );
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// #306 (b) — a background Bash job that exits WAKES an idle session.
+//
+// Spec hit this live: a background test run finished under an idle lane, the footer dropped its
+// `run: 1 sh` indicator, and nothing started — no turn, no transcript line, no debug line. The
+// result sat unread until a human nudged the session. A finished job is exactly the "something
+// outside this process has a result for you" case the idle loop must wake on.
+#[test]
+fn a_background_job_that_finishes_wakes_an_idle_session() {
+    let _serial = pty_lock();
+    // Turn 1 spawns the job and answers; the job then exits with nobody typing. The third scripted
+    // body is served to a request that ONLY an unprompted wake can cause, so its appearance on the
+    // grid is the proof — it is not a string the lead could have produced on its own.
+    let call = serde_json::json!({
+        "command": "sleep 2; echo JOB_DONE_306",
+        "run_in_background": true,
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c306", "Bash", &call),
+        text_turn_body("SPAWNED_306"),
+        text_turn_body("WOKEN_306"),
+    ]);
+    let home = temp_home();
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("start it");
+    // The lead's own turn ends here, so the session is idle while the job is still alive.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SPAWNED_306")),
+        "the lead's turn never ended, so the session was never idle:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("WOKEN_306"),
+        "the second turn answered before the job could have finished:\n{}",
+        sess.grid_text()
+    );
+    // THE GATE: the job exits ~2 s in and the session must wake by itself.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("WOKEN_306")),
+        "a background job finished and the idle session was never woken (#306b):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
 // #396 — ^D returns the terminal while a background agent's shell command is still alive.
 //
 // The operator's session hung after ^D: a background agent's shell command was still running 13
