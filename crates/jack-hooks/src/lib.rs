@@ -251,23 +251,26 @@ impl HooksConfig {
                 continue;
             }
             for hook in &matcher.hooks {
-                out.push(if hook.kind == http::KIND {
-                    http::run_http_hook(hook, payload, transport, None)
-                } else if hook.kind == prompt::KIND {
-                    // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
-                    // contract is a fire-and-forget side effect, but this kind exists to produce a
-                    // **verdict**, which `emit` cannot return — running it here would spend a model
-                    // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
-                    // skip says so rather than silently dropping the hook.
-                    prompt::skipped_in_emit()
-                } else if hook.kind == agent::KIND {
-                    // Same ruling for `agent`, and a stronger version of the same waste: this kind
-                    // spends a whole tool-using sub-run. `emit` has nowhere to put its verdict, so
-                    // it is dispatched by [`Self::decide_with`] and skipped here by name.
-                    agent::skipped_in_emit()
-                } else {
-                    run_one(hook, payload, cwd)
-                });
+                out.push(
+                    (if hook.kind == http::KIND {
+                        http::run_http_hook(hook, payload, transport, None)
+                    } else if hook.kind == prompt::KIND {
+                        // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
+                        // contract is a fire-and-forget side effect, but this kind exists to produce a
+                        // **verdict**, which `emit` cannot return — running it here would spend a model
+                        // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
+                        // skip says so rather than silently dropping the hook.
+                        prompt::skipped_in_emit()
+                    } else if hook.kind == agent::KIND {
+                        // Same ruling for `agent`, and a stronger version of the same waste: this kind
+                        // spends a whole tool-using sub-run. `emit` has nowhere to put its verdict, so
+                        // it is dispatched by [`Self::decide_with`] and skipped here by name.
+                        agent::skipped_in_emit()
+                    } else {
+                        run_one(hook, payload, cwd)
+                    })
+                    .qualified(hook),
+                );
             }
         }
         out
@@ -304,27 +307,32 @@ impl HooksConfig {
                 continue;
             }
             for hook in &matcher.hooks {
-                out.push(if hook.kind == http::KIND {
-                    http::run_http_hook(hook, payload, http_transport, None)
-                } else if hook.kind == prompt::KIND {
-                    prompt::run_prompt_hook(hook, payload, prompt_transport, None)
-                } else if hook.kind == agent::KIND {
-                    // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
-                    // the agent loop is supplied by the caller (it holds the provider and the tool
-                    // set); this crate only adapts it to the borrowed `Fn` shape the kind's
-                    // contract is written against. A caller with no agent loop passes
-                    // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
-                    // rather than judging the entry with a mechanism that is not what it asked
-                    // for.
-                    agent::run_agent_hook(
-                        hook,
-                        payload,
-                        &|hook, payload, timeout| agent_transport.sub_run(hook, payload, timeout),
-                        None,
-                    )
-                } else {
-                    run_one(hook, payload, cwd)
-                });
+                out.push(
+                    (if hook.kind == http::KIND {
+                        http::run_http_hook(hook, payload, http_transport, None)
+                    } else if hook.kind == prompt::KIND {
+                        prompt::run_prompt_hook(hook, payload, prompt_transport, None)
+                    } else if hook.kind == agent::KIND {
+                        // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
+                        // the agent loop is supplied by the caller (it holds the provider and the tool
+                        // set); this crate only adapts it to the borrowed `Fn` shape the kind's
+                        // contract is written against. A caller with no agent loop passes
+                        // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
+                        // rather than judging the entry with a mechanism that is not what it asked
+                        // for.
+                        agent::run_agent_hook(
+                            hook,
+                            payload,
+                            &|hook, payload, timeout| {
+                                agent_transport.sub_run(hook, payload, timeout)
+                            },
+                            None,
+                        )
+                    } else {
+                        run_one(hook, payload, cwd)
+                    })
+                    .qualified(hook),
+                );
             }
         }
         out
