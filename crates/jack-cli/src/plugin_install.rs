@@ -1740,6 +1740,14 @@ pub(crate) mod tests {
         let dir = local_plugin(plugin.path(), "widget");
         std::fs::write(dir.join("package-lock.json"), "{}").expect("lockfile");
         std::fs::create_dir_all(dir.join("node_modules").join("left-pad")).expect("modules");
+        // A FILE inside, not just the directory: `copy_payload` copies files and creates
+        // directories only as their parents, so an empty tree would vanish from the cache and the
+        // check would (correctly) still call it unmet.
+        std::fs::write(
+            dir.join("node_modules/left-pad/index.js"),
+            "module.exports=1",
+        )
+        .expect("module");
         let store = Store::at(home.path());
         install(&store, &dir.to_string_lossy()).expect("install");
         enable(&store, "widget").expect("enable with deps present");
