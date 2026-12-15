@@ -749,10 +749,12 @@ pub struct SubagentHookSeam {
     /// an `Arc` because the seam is cloned into the background-completion path, and it is drained
     /// (never peeked) so one delivery cannot re-inject the same context on every round.
     pending_context: Arc<Mutex<Vec<String>>>,
-    /// #124: reasons already warned about, so a broken hook that fires on **every** tool call is
-    /// reported once per session instead of once per call. Keyed by the reason string, which names
-    /// the command and the missing path, so two different broken hooks still each warn.
-    warned_unrunnable: Arc<Mutex<HashSet<String>>>,
+    /// #124/#329: reasons already warned about, so a broken or failing hook that fires on **every**
+    /// tool call is reported once per session instead of once per call. Keyed by the reason string,
+    /// which names the command and — for a plugin hook — the plugin, so two different broken hooks
+    /// still each warn. Shared by the `Unrunnable` (#124) and `Failed` (#329) notices: the incident
+    /// was the `Failed` case, 11,730 identical lines.
+    warned_notices: Arc<Mutex<HashSet<String>>>,
     /// #310: the subagent this seam belongs to, as `(agent_id, agent_type)` — `None` on the lead's
     /// own seam. Carried here rather than passed per call because it is fixed for the seam's whole
     /// life: the child's id is minted once at spawn and its `SubagentStart` already used it, so the
@@ -776,7 +778,7 @@ impl SubagentHookSeam {
             transcript_path: transcript_path.into(),
             cwd: cwd.into(),
             pending_context: Arc::new(Mutex::new(Vec::new())),
-            warned_unrunnable: Arc::new(Mutex::new(HashSet::new())),
+            warned_notices: Arc::new(Mutex::new(HashSet::new())),
             agent: None,
         }
     }
@@ -1017,14 +1019,22 @@ impl SubagentHookSeam {
                     // session that never uses ARTeX. Only an explicit deny blocks now. Warned once
                     // per reason per session: the hook fires on every call, and an identical line
                     // before each one is noise the operator stops reading.
-                    if self.warned_unrunnable.lock_ok().insert(reason.clone()) {
+                    if self.warned_notices.lock_ok().insert(reason.clone()) {
                         gate.notices
                             .push(format!("PreToolUse hook could not run (skipped): {reason}"));
                     }
                 }
-                HookOutcome::Failed { reason } => gate
-                    .notices
-                    .push(format!("PreToolUse hook failed: {reason}")),
+                HookOutcome::Failed { reason } => {
+                    // #329: the same once-per-reason ruler as an unrunnable hook, for the same
+                    // reason — the incident's plugin failed on EVERY tool call, so a notice before
+                    // each one is a wall the operator scrolls past. The reason now carries the
+                    // plugin name, so the first occurrence is the actionable one and the rest say
+                    // nothing new.
+                    if self.warned_notices.lock_ok().insert(reason.clone()) {
+                        gate.notices
+                            .push(format!("PreToolUse hook failed: {reason}"));
+                    }
+                }
                 // Ok / Approved / ContextAdded / Skipped are not verdicts here.
                 _ => {}
             }
@@ -3676,5 +3686,76 @@ mod tests {
         assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
         assert!(gate.notices[0].contains("failed"), "{:?}", gate.notices);
+    }
+
+    /// `#329`: a hook that RAN and failed names its plugin, and says so once.
+    ///
+    /// This is the incident's exact shape — a plugin hook exiting non-zero on every tool call. Two
+    /// things were missing and both are asserted: the line names the plugin (an event name alone
+    /// told nobody which plugin to disable), and it appears on the first call only, not 11,730
+    /// times. The plugin here has a real manifest, so the name comes from the file the operator
+    /// reads, not the directory.
+    #[test]
+    fn a_failing_plugin_hook_names_the_plugin_and_warns_once() {
+        let home = temp_dir("329-failed-home");
+        let cwd = temp_dir("329-failed-cwd");
+        let plugin = temp_dir("329-failed-plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::create_dir_all(plugin.join(PLUGIN_MANIFEST_DIR)).unwrap();
+        std::fs::write(
+            plugin.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE),
+            r#"{"name":"memory-kit","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("boom.sh"),
+            "#!/bin/sh\ncat >/dev/null\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            plugin_pre_tool_hooks_json("boom.sh"),
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-329f", None, None);
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-329f-1");
+        assert_eq!(gate.deny, None, "exit 1 is fail-open: {:?}", gate.notices);
+        assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        assert!(
+            gate.notices[0].contains("plugin `memory-kit`"),
+            "the line names the plugin to disable: {:?}",
+            gate.notices
+        );
+
+        for call in ["call-329f-2", "call-329f-3"] {
+            let again = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), call);
+            assert!(again.notices.is_empty(), "{call}: {:?}", again.notices);
+        }
+    }
+
+    /// A settings-layer hook cannot name a plugin, and its line stays as it was.
+    #[test]
+    fn a_failing_settings_layer_hook_names_no_plugin() {
+        let home = temp_dir("329-layer-home");
+        let cwd = temp_dir("329-layer-cwd");
+        let project = jack_config::SettingsLayers::resolve(&cwd, &home).project;
+        if let Some(parent) = project.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &project,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"exit 1"}]}]}}"#,
+        )
+        .unwrap();
+
+        let seam = open_session_seam(&home, &cwd, &[], "session-329l", None, None);
+        let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-329l");
+        assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);
+        assert!(
+            !gate.notices[0].contains("plugin `"),
+            "no plugin to name: {:?}",
+            gate.notices
+        );
     }
 }
