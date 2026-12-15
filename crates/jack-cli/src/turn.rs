@@ -3384,7 +3384,7 @@ fn task_end_summary(
         // are ONE reading of one counter, which is the whole claim the seeded arm makes.
         "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
          consulted={} declined={} abandoned={} store_failed={} steers={} stop_refused={} \
-         stop_swapped={} {} \
+         stop_swapped={} stop_force={} {} \
          lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
          scope={} role={}",
         kind.as_str(),
@@ -3403,6 +3403,7 @@ fn task_end_summary(
         // rather than a field the reader has to know is missing.
         tally.stop_refused,
         tally.stop_swapped,
+        tally.stop_forced,
         // #721: the four directive counts, rendered by their own type so the field set and the
         // counters cannot drift apart.
         tally.directives.to_fields(),
@@ -9830,6 +9831,8 @@ mod task_end_summary_tests {
             // #318: the refusal is a subset of steers, and the swap stays 0 without its sub-arm.
             stop_refused: 1,
             stop_swapped: 0,
+            // #318 rule (1): the force arm ends the task, so it stays 0 on a refusal arm.
+            stop_forced: 0,
             // #721: asked is one MORE than the three reply buckets, because a fourth reply was a
             // call that never answered — the partition the summary must keep readable.
             directives: DirectiveCounts {
@@ -9872,6 +9875,11 @@ mod task_end_summary_tests {
             "abandoned=0",
             "store_failed=0",
             "steers=1",
+            // #318: the stop rule's three counters are always on the line, so an OFF arm's zero is
+            // readable as the A/B baseline rather than a field the reader has to know is missing.
+            "stop_refused=1",
+            "stop_swapped=0",
+            "stop_force=0",
             "choices=7",
             "inert=unreadable",
             "scope=recovery",
@@ -9916,6 +9924,9 @@ mod task_end_summary_tests {
             "consults=0",
             "consulted=0",
             "steers=0",
+            "stop_refused=0",
+            "stop_swapped=0",
+            "stop_force=0",
             // #721: the four directive counts are present at zero too, and the model field renders
             // `-` rather than an empty value a parser would read as a model named nothing.
             "directives_asked=0",

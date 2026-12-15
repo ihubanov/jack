@@ -316,6 +316,15 @@ impl StopCondition {
                  attached; nothing else was ready, so the turn ended instead of planning over \
                  them a third time"
             }
+            // #318 item 5: the forced stop, reached only when the evidence has proven this
+            // signature dead — several runs ended stuck on it and not one ever cleared it — and
+            // the model picked a real action on it anyway. Names both halves (what was known and
+            // what the loop did) and does not spell the threshold as a number: it lives in
+            // `reasoning_stops::MIN_DEAD_PROOFS`.
+            StopCondition::ForcedStop => {
+                "this failure is a proven dead end — earlier runs ended stuck on it and none \
+                 ever cleared it — so the run was stopped instead of trying another action on it"
+            }
         }
     }
 }
@@ -351,6 +360,19 @@ pub enum StopCondition {
     /// the judgement: that one counts the main thread's own dead rounds, this one is the pool
     /// saying the graph itself has nothing left.
     SubtaskExhausted,
+    /// #318 item 5, rule (1): the **forced stop**. The stop-evidence store holds enough dead
+    /// proofs for this signature ([`crate::reasoning_stops::MIN_DEAD_PROOFS`]) with no fixable
+    /// proof at all, and the model picked a real action on it, so the run was ended as a give-up
+    /// rather than spent retrying a failure the evidence already proves unsolvable.
+    ///
+    /// A stop **condition** rather than a new [`TurnOutcome`] variant for the same reason
+    /// [`Self::NoProgress`] gives: the UI footer, the `stream-json` reason and the memory label all
+    /// already carry any condition, so the forced stop inherits the whole vocabulary instead of
+    /// teaching four more match sites a new word. Its caller is gated on its own switch
+    /// ([`crate::reasoning_stops::ENV_REASONING_STOPS_FORCE`], default OFF), which is where the
+    /// job can actually be ended; the decision itself only returns a
+    /// [`crate::reasoning_stops::StopVerdict::ForceStop`].
+    ForcedStop,
 }
 
 #[cfg(test)]
@@ -387,16 +409,26 @@ mod tests {
             "the prevented turn says which gate ended it: {prevented}"
         );
 
+        let forced = TurnOutcome::StopCondition(StopCondition::ForcedStop)
+            .failure_detail(1)
+            .expect("a stop-gate names its cause");
+        assert!(
+            forced.contains("dead end"),
+            "the forced stop says the failure was proven dead: {forced}"
+        );
+
         assert_eq!(TurnOutcome::EndTurn.failure_detail(1), None);
         assert_eq!(TurnOutcome::Aborted.failure_detail(1), None);
 
         // The #145 rule: no enum/debug/wire spelling may leak into displayed text.
-        for detail in [lost, narrated, capped, prevented] {
+        for detail in [lost, narrated, capped, prevented, forced] {
             for wire in [
                 "streamed_tool_call_lost",
                 "narrated_tool_call",
+                "forced_stop",
                 "StreamedToolCallLost",
                 "NarratedToolCall",
+                "ForcedStop",
                 "MaxTurns",
                 "StopGatePrevented",
                 "end_turn",
