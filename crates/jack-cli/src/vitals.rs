@@ -3761,7 +3761,6 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
 /// without an environment or a process handle.
-#[cfg(feature = "live-transport")]
 fn stop_evidence_row_at(dir: &Path, switch_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
