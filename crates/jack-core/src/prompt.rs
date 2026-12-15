@@ -144,6 +144,7 @@ mod proportional_answers;
 mod roster_first;
 mod scratchpad;
 mod self_location;
+mod self_truth;
 mod summarize_reminder;
 
 /// A named, ordered section of the assembled prompt.
@@ -227,6 +228,14 @@ pub fn registry() -> Vec<Section> {
             name: "roster_first",
             side: Side::Static,
             render: |_facts| roster_first::render().to_string(),
+        },
+        // #332 phase 2: the self-truth rule — answer from the generated self-map and `--help`, never
+        // from another command-line agent's behaviour. Static, and beside `roster_first`, which is
+        // the same instruction about a different roster.
+        Section {
+            name: "self_truth",
+            side: Side::Static,
+            render: |_facts| self_truth::render().to_string(),
         },
         // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
         // Order follows the spec's assembly (§1): # Session-specific guidance, then MEMORY, then
@@ -913,6 +922,14 @@ mod tests {
         // #744: the roster-first rule is Jack's own static section, registered immediately after
         // the overlay — the last of the always-on half, still above the dynamic boundary.
         statics.push(apply_voice(roster_first::SPEC_ROSTER_FIRST));
+
+        // #332 phase 2: the self-truth rule rides immediately after `roster_first` — the last of
+        // the always-on half, and still above the dynamic boundary.
+        statics.push(self_truth::SPEC_SELF_TRUTH.to_string());
+
+        // #332 phase 2: the self-truth rule, registered immediately after `roster_first` — the last
+        // of the always-on half, still above the dynamic boundary. Jack's own text, voiced.
+        statics.push(apply_voice(self_truth::SPEC_SELF_TRUTH));
 
         // P-14 (#515): the language anchor is ALWAYS on. It is Jack's own one-line prose, not a
         // doc fence, so the golden expectation pins its exact bytes rather than reading them back.

@@ -45,6 +45,13 @@ mod selfmap;
 // registers at the CLI layer for the same reason `Config` and `Schedule` do — it is capture-less,
 // so it cannot live in `jack_tools::default_set`, whose names are pinned to the tool capture.
 mod self_map_tool;
+// #332 phase 2: the prompt-gated self-knowledge rows. Reads the same embedded artifact as
+// `self_map_tool`, so it must sit beside it.
+//
+// Gated exactly like its two consumers — `turn` (live-transport) and `interactive` (tui). Ungated,
+// every item in it is dead code under default features and clippy's `-D warnings` reds.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+mod self_knowledge;
 mod surface;
 // #315: the built-in MCP servers — shipped, pinned, started on first use. Gated with `turn`: both
 // consumers (the one-shot turn and the interactive launch, which implies `live-transport`) reach a
