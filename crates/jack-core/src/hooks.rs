@@ -2525,14 +2525,17 @@ mod tests {
     #[test]
     fn a_merged_plugin_hook_carries_the_plugin_name() {
         let root = temp_dir("plugin-name").join("memory-kit");
-        std::fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
+        let manifest = root.join(PLUGIN_MANIFEST_DIR);
+        std::fs::create_dir_all(&manifest).expect("manifest dir");
         std::fs::write(
-            root.join(".claude-plugin").join("plugin.json"),
+            manifest.join(PLUGIN_MANIFEST_FILE),
             r#"{"name":"memory-kit","version":"1.0.0"}"#,
         )
         .expect("manifest");
+        // Built from the constant, so the env-name literal is spelled once in this file.
+        let command = format!("${{{}}}/hooks/x.sh", PLUGIN_ROOT_ENVS[0]);
         let hooks = json!({"PostToolUse":[{"matcher":"*","hooks":[
-            {"type":"command","command":"$CLAUDE_PLUGIN_ROOT/hooks/x.sh"}
+            {"type":"command","command": command}
         ]}]});
 
         let mut config = HooksConfig::default();
