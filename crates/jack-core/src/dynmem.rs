@@ -3461,12 +3461,18 @@ mod tests {
     #[test]
     fn the_sweep_embeds_rows_whose_text_is_on_disk() {
         let dir = scratch("ondisk");
-        let store = seed(
+        // Pinned: `OnDisk` is a locator into `chunks.jsonl`, and only the FLAT writer produces one
+        // — the sqlite arm stores a `ChunkText::Rowid` instead (`add_chunk`). The premise was read
+        // through `seed`, which takes `Backend::from_env()`, so on the default backend this
+        // fixture depended on a PROCESS-GLOBAL the test does not own: it passed alone and redded
+        // under `cargo test --all` (#343).
+        let store = seed_on(
             &dir,
             &[
                 ("a", "a chunk long enough to be real"),
                 ("b", "another chunk long enough"),
             ],
+            jack_dynmem::sqlite::Backend::Jsonl,
         )
         .with_dense(dense());
         assert!(

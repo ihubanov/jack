@@ -384,7 +384,18 @@ mod tests {
     use std::sync::Arc;
 
     use jack_core::dynmem::DynmemStore;
-    use jack_dynmem::{add_chunk, open_vector_store, Chunk};
+    use jack_dynmem::{add_chunk, open_vector_store_with, Chunk};
+
+    /// The store backend every fixture here is seeded and opened on: the FLAT one, stated.
+    ///
+    /// `DynmemStore::open` and `open_vector_store` take `Backend::from_env()`, which defaults to
+    /// sqlite. These cases are written against the flat store — they unlink `dynmem/chunks.jsonl`
+    /// to break a write, and the sqlite arm may not even have that file (`open_vector_store_with`
+    /// removes it once the index is verified) while its writes go to `index.sqlite` as `UPDATE`s.
+    /// Read through the environment, the premise was a process-global the fixtures did not own, so
+    /// a run that set `JACK_DYNMEM_STORE` flipped them; `a_failed_batch_prints_its_cause_and_exits_one`
+    /// came back exit 0 where 1 was expected for exactly that reason (#343).
+    const PINNED: jack_dynmem::sqlite::Backend = jack_dynmem::sqlite::Backend::Jsonl;
 
     /// A transport that embeds every input and counts the INPUTS it was sent.
     ///
@@ -513,7 +524,8 @@ mod tests {
     }
 
     /// A scratch config home with a store of `rows` sparse chunks, and the store opened over it
-    /// with a stub tier. Never the network, never the process environment.
+    /// with a stub tier. Never the network, never the process environment — and never the
+    /// environment's STORE BACKEND either; see [`PINNED`].
     fn seeded(
         tag: &str,
         rows: usize,
@@ -523,7 +535,7 @@ mod tests {
             std::env::temp_dir().join(format!("jack-transcript-801-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).expect("scratch home");
-        let mut raw = open_vector_store(home.join("dynmem"));
+        let mut raw = open_vector_store_with(home.join("dynmem"), PINNED);
         for i in 0..rows {
             let chunk = Chunk::new(
                 format!("c{i}"),
@@ -536,7 +548,7 @@ mod tests {
             add_chunk(&mut raw, chunk).expect("seed row");
         }
         drop(raw);
-        let store = DynmemStore::open(&home).with_dense(stub_dense(counter));
+        let store = DynmemStore::open_with(&home, PINNED).with_dense(stub_dense(counter));
         (home, store)
     }
 
@@ -550,7 +562,7 @@ mod tests {
             std::env::temp_dir().join(format!("jack-transcript-801-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).expect("scratch home");
-        let mut raw = open_vector_store(home.join("dynmem"));
+        let mut raw = open_vector_store_with(home.join("dynmem"), PINNED);
         for (i, text) in texts.iter().enumerate() {
             add_chunk(
                 &mut raw,
@@ -567,7 +579,7 @@ mod tests {
         home: &std::path::Path,
         dense: Arc<jack_core::transcript_dense::TranscriptDense>,
     ) -> DynmemStore {
-        DynmemStore::open(home).with_dense(dense)
+        DynmemStore::open_with(home, PINNED).with_dense(dense)
     }
 
     /// `rows` distinguishable texts.
