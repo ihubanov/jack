@@ -1217,8 +1217,10 @@ pub(crate) mod tests {
     }
 
     /// `scoped_store("project")` reads `current_dir()`, which is process-global, so a test that
-    /// moves the cwd must hold this. Poisoning is ignored: a panicking sibling leaves the cwd
-    /// wherever it died and the next test re-sets it anyway.
+    /// moves the cwd must hold this. So must any test that READS the cwd implicitly: `install`
+    /// treats an argument naming an existing directory as a local install, so a bare name resolves
+    /// against whatever the cwd happens to be. Poisoning is ignored: a panicking sibling leaves the
+    /// cwd wherever it died and the next test re-sets it anyway.
     pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
