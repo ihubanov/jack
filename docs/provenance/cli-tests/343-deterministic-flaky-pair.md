@@ -29,7 +29,17 @@ collide with each other either (a plain scan from a common base would). The stub
 for 20 s and prints to stderr: stderr was `/dev/null`, so a failed bind killed the node silently and
 the harness saw only that the address file never appeared, 30 s later, with no cause recorded.
 
+**3. `transcript_cmd::tests::a_failed_batch_prints_its_cause_and_exits_one`
+(`transcript_cmd.rs:805`, exit 0 where 1 was expected).** Same cause as (1), reached from the other
+side: the case unlinks `dynmem/chunks.jsonl` to break the write, but every fixture in that module
+seeded through `open_vector_store` and opened through `DynmemStore::open` — both `from_env()`,
+defaulting to sqlite. On the sqlite arm that file need not exist at all (`open_vector_store_with`
+removes it once the index is verified) and the writes are `UPDATE`s against `index.sqlite`, so the
+batch landed, `backfill` returned `Poisoned` rather than `Failed`, and the run exited 0. Pinned once
+as a module `PINNED` constant and used by both seeding helpers and both open sites, so every case in
+the module is decided by the test rather than by whatever `JACK_DYNMEM_STORE` the runner carries.
+
 | Date | Behavior | Established by | Spec page | Fixture |
 |---|---|---|---|---|
-| 2026-12-15 | **A test whose premise is one backend's own file states that backend** rather than reading the process environment. | `add_chunk`'s arms: the `Some(db)`/rowid arm vs the `None`/`write_row` arm, and `Backend::from_config` defaulting to `Sqlite` | — | `the_sweep_embeds_rows_whose_text_is_on_disk` |
+| 2026-12-15 | **A test whose premise is one backend's own file states that backend** rather than reading the process environment. Same rule covers a fixture that BREAKS that file to provoke a write failure. | `add_chunk`'s arms: the `Some(db)`/rowid arm vs the `None`/`write_row` arm; `Backend::from_config` defaulting to `Sqlite`; `maybe_remove_flat_store` called on the sqlite arm of `open_vector_store_with` | — | `the_sweep_embeds_rows_whose_text_is_on_disk`, `a_failed_batch_prints_its_cause_and_exits_one` |
 | 2026-12-15 | **A test that must rebind a fixed address takes its port below the ephemeral range, through a shared cursor**, so neither a stranger's ephemeral listener nor a sibling test can collide; the stub waits out a taken port and names it on stderr rather than dying silently. | the reported flake, and `STAND_IN_NODE`'s former bare `s.bind` with `stderr(Stdio::null())` in `start_node_mode` | — | `a_foreign_node_answering_on_the_old_port_is_never_re_attached` |
