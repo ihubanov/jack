@@ -197,16 +197,21 @@ mod tests {
 
     /// A `SIGKILL`ed holder is released at once, with no window to wait out. The holder here is a
     /// real killed child, so the kernel's death-release is what is being exercised, not a rule.
+    ///
+    /// The child `exec`s the sleeper rather than running it: a shell that FORKS `sleep` leaves the
+    /// sleeper holding the inherited description, so SIGKILLing the shell releases nothing and the
+    /// test fails on the runner even though the kernel behaves. With the `exec` the pid we kill is
+    /// the only holder, so the lock is genuinely the killed holder's.
     #[test]
     fn a_killed_holders_lock_is_free_at_once() {
         let scratch = Scratch::new("dead");
         let lock = scratch.lock();
         std::fs::write(&lock, "").expect("plant");
-        // The child inherits the description only across `fork`; `sh` opens and flocks it itself.
+        // fd 9 is opened here and deliberately has no `O_CLOEXEC` in `sh`, so it survives the exec.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "exec 9<>{} && flock -x 9 && echo held && sleep 60",
+                "exec 9<>{} && flock -x 9 && echo held && exec sleep 60",
                 lock.display()
             ))
             .stdout(std::process::Stdio::piped())
@@ -228,6 +233,8 @@ mod tests {
             "the child holds it"
         );
         child.kill().expect("SIGKILL");
+        // Reap FIRST: `wait` returns once the child is gone and its descriptors are closed, so the
+        // single try below is a real assertion rather than a poll.
         child.wait().expect("reap");
         assert!(
             try_lock(&lock).expect("free").is_some(),

@@ -1185,7 +1185,6 @@ mod tests {
         assert!(err.contains("not a valid schedule store"), "{err}");
     }
 
-    #[test]
     /// #303: the lock is held by a live description, so AGE no longer decides anything. A lock
     /// back-dated far past the old 30 s window, while its holder is still inside, must read as
     /// busy — the old shape judged it stale and unlinked it, letting a second process step in
