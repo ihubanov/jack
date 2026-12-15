@@ -804,7 +804,14 @@ mod tests {
             "retry",
             &[("retry", 4, 0), ("narrow", 3, 3), ("change-approach", 2, 2)],
         );
-        let StopVerdict::Swap { from, to, tries, clears, .. } = verdict else {
+        let StopVerdict::Swap {
+            from,
+            to,
+            tries,
+            clears,
+            ..
+        } = verdict
+        else {
             panic!("a dead action with a proven alternative must swap");
         };
         assert_eq!(from, "retry");

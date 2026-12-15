@@ -3766,17 +3766,15 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
     };
     let records = match std::fs::read_to_string(path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
-        Err(_) => {
-            return Check::warn(
-                expectation,
-                format!(
-                    "the rule is on ({arms}) but {} does not exist yet — it is created by the first \
+        Err(_) => return Check::warn(
+            expectation,
+            format!(
+                "the rule is on ({arms}) but {} does not exist yet — it is created by the first \
                      failed call that the rule decides, so this is expected on a fresh arm and a \
                      miss if the install has been failing since it was turned on",
-                    path.display()
-                ),
-            )
-        }
+                path.display()
+            ),
+        ),
     };
     // Records present is the pass: the store has written at least one line the reader replays, so
     // the half-wired shape (decision runs, nothing accumulates) is ruled out at this path.
@@ -6407,7 +6405,9 @@ mod tests {
         let refusal_only = stop_evidence_row_at(&path, true, false);
         assert_eq!(refusal_only.level, Level::Pass, "{}", refusal_only.evidence);
         assert!(
-            refusal_only.evidence.contains("JACK_REASONING_STOPS_SWAP is off"),
+            refusal_only
+                .evidence
+                .contains("JACK_REASONING_STOPS_SWAP is off"),
             "{}",
             refusal_only.evidence
         );
