@@ -100,7 +100,7 @@ const SIGNATURE_SEP: &str = " :: ";
 /// 1. **Hashes** — hex runs of 7+ *holding at least one digit* are stripped. A commit sha, a short
 ///    object id or a checksum changes on every run and carries no class; the digit requirement keeps
 ///    an all-letter word like `address` from being eaten.
-/// 2. **Paths** — a path token keeps only its basename, so `/home/a/src/x.rs` and `/home/b/src/x.rs`
+/// 2. **Paths** — a path token keeps only its basename, so `/work/a/src/x.rs` and `/work/b/src/x.rs`
 ///    are the same failure while `x.rs` and `y.rs` stay different. A trailing `:line:col` is dropped
 ///    with it by step 3.
 /// 3. **Numbers** — trailing `:line:col` groups, then every remaining digit run, are replaced by one
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn paths_keep_only_the_basename() {
-        let a = situation_signature("Read", "cannot open /home/alice/proj/src/main.rs");
+        let a = situation_signature("Read", "cannot open /work/alice/proj/src/main.rs");
         let b = situation_signature("Read", "cannot open /srv/other/lib/main.rs");
         assert_eq!(a, b);
         assert!(a.contains("main.rs"), "the basename is the signal: {a}");
