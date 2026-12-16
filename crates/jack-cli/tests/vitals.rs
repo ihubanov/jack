@@ -1338,6 +1338,133 @@ fn an_unreachable_judge_fails_naming_the_judge() {
     );
 }
 
+/// #366: on the main route the judge rides the session's gateway, which serves `/v1/messages` and
+/// NOT `/v1/judge`. Probing `/v1/judge` there reported a healthy gateway as a FAIL and told the
+/// operator to set JACK_JUDGE_URL — advice that would turn off the main-route judge they chose.
+///
+/// The stub serves the gateway's `/v1/messages` and 404s `/v1/judge`, exactly as the live gateway
+/// does. The check must PASS, name the model it rides, and must not offer the JACK_JUDGE_URL fix.
+#[test]
+fn a_main_route_judge_passes_on_messages_and_never_probes_v1_judge() {
+    let scratch = Scratch::new("judge-main-route");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let message_body = json!({
+        "type": "message",
+        "content": [{
+            "type": "tool_use",
+            "id": "judge",
+            "name": "answer_checks",
+            "input": { "vitals-canary": 0.9 },
+        }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.starts_with("/v1/messages") {
+            (200, message_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            // No `/v1/judge` route at all — the gateway shape the issue reported.
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_BASE_URL", stub.url.as_str()),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a main-route judge must not FAIL the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "PASS");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("judge rides the main route"),
+        "the PASS must say the judge rides the main route: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        "the PASS must name the model the judge rides: {judge_evidence}"
+    );
+    assert!(
+        !judge_evidence.contains("/v1/judge"),
+        "the main route must never be probed at /v1/judge: {judge_evidence}"
+    );
+    // The wrong advice must not survive on the row: JACK_JUDGE_URL would abandon the main route.
+    let fix = row(&report, "judge-off-host")["fix"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !fix.contains("JACK_JUDGE_URL"),
+        "a main-route PASS must not advise JACK_JUDGE_URL: {fix}"
+    );
+}
+
+/// #366: a NAMED JACK_JUDGE_URL still probes `/v1/judge`, and a 404 there is still a FAIL.
+///
+/// The fix must not have loosened the named-judge arm: that is a separate service with its own
+/// route, and a 404 on it is the real "judge is mis-addressed" fault.
+#[test]
+fn a_named_judge_url_that_404s_still_fails() {
+    let scratch = Scratch::new("judge-named-404");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            // No `/v1/judge`: a named judge service that does not serve the route.
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a 404 named judge must gate: {report}");
+    assert_eq!(level(&report, "judge-off-host"), "FAIL");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains(&format!("{}/v1/judge", stub.url)),
+        "the FAIL must name the /v1/judge probe URL: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("404"),
+        "the FAIL must name the HTTP status: {judge_evidence}"
+    );
+}
+
 // ---- 4b. the held backlog (#607) --------------------------------------------------------------
 
 /// A held backlog past the expectation is a **WARN** that names both numbers — the surface #607

@@ -3542,6 +3542,9 @@ pub async fn run_interactive(
         Arc::from(crate::subagents::shared_provider(provider.clone())),
         agent_config.model.clone(),
         &config_home,
+        // #397: the session's live SAGE surface, so the lesson store is node-backed when a node
+        // is reached.
+        Some(&sage_surface),
     );
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Same announcement as the `-p` driver, at the same moment, for the same reason.
