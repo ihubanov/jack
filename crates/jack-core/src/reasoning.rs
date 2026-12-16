@@ -306,6 +306,31 @@ pub const ENV_REASONING_REWRITE_COUNT_FILL: &str = "JACK_REASONING_REWRITE_COUNT
 ///   this exists for.
 pub const ENV_REASONING_EXPLORE: &str = "JACK_REASONING_EXPLORE";
 
+/// #371: the reasoning agent's side-call thinking override.
+///
+/// The directive and decision calls state thinking **off** (§9.1/§9.2 — a <=32/<=4-token reply
+/// cannot carry hidden reasoning without returning empty content), and that stays the default on
+/// every model, DeepSeek V4.x included. This is the arm's override: an A/B that wants those calls
+/// thinking **on** sets it to `enabled`. Unset (or unrecognised) leaves the default.
+pub const ENV_REASONING_SIDE_THINKING: &str = "JACK_REASONING_SIDE_THINKING";
+
+/// The thinking modes [`ENV_REASONING_SIDE_THINKING`] accepts.
+pub const SIDE_THINKING_MODES: &[&str] = &["disabled", "enabled", "adaptive"];
+
+/// The side-call thinking default (#371): OFF, the shipped behaviour.
+pub const SIDE_THINKING_DEFAULT: &str = "disabled";
+
+/// Resolve [`ENV_REASONING_SIDE_THINKING`] to the `&'static str` a [`CallOptions`] carries;
+/// anything unrecognised falls back to [`SIDE_THINKING_DEFAULT`].
+fn side_thinking_or_default(value: &str) -> &'static str {
+    let value = value.trim();
+    SIDE_THINKING_MODES
+        .iter()
+        .copied()
+        .find(|mode| *mode == value)
+        .unwrap_or(SIDE_THINKING_DEFAULT)
+}
+
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
 ///
@@ -424,6 +449,14 @@ pub struct ReasoningSettings {
     /// arguing with a give-up, so it ships and is measured separately from the refusal and the
     /// swap.
     pub stops_force: bool,
+    /// #371: the reasoning agent's **side-call thinking mode**
+    /// ([`ENV_REASONING_SIDE_THINKING`]): `"disabled"` (the default), `"enabled"` or `"adaptive"`.
+    ///
+    /// The directive and decision calls state this per call. The shipped default is OFF on every
+    /// model — DeepSeek V4.x included — so the behaviour is unchanged; the knob exists for the A/B
+    /// arms that compare those calls thinking off against on. The rewrite ladder is NOT affected:
+    /// its per-rung modes stay as the ladder declares them.
+    pub side_thinking: &'static str,
 }
 
 impl Default for ReasoningSettings {
@@ -445,6 +478,7 @@ impl Default for ReasoningSettings {
             stops: false,
             stops_swap: false,
             stops_force: false,
+            side_thinking: SIDE_THINKING_DEFAULT,
         }
     }
 }
@@ -496,6 +530,9 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_EXPLORE) {
             settings.explore = truthy(&value);
+        }
+        if let Some(value) = get(ENV_REASONING_SIDE_THINKING) {
+            settings.side_thinking = side_thinking_or_default(&value);
         }
         // #318: the stop refusal and its swap sub-arm. The same `truthy` parser as their siblings,
         // so `0` is off and `1` is on rather than a third spelling of "off" existing here alone.
@@ -9935,6 +9972,8 @@ pub fn consult(
     if !settings.is_on() {
         return None;
     }
+    // #371: read before `settings` can be moved into `exploration_pick` below.
+    let side_thinking = settings.side_thinking;
     let domain = &choice.domain;
     let started = Instant::now();
 
@@ -10088,7 +10127,7 @@ pub fn consult(
             let lesson_id = lesson.id.clone();
             // Kept for the spawn-failure arm: `lesson_id` itself is moved into the worker.
             let report_id = lesson_id.clone();
-            let options = CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS);
+            let options = CallOptions::side(side_thinking, DIRECTIVE_TEMPERATURE_TENTHS);
             let worker = std::thread::Builder::new()
                 .name("jack-reasoning-directive".to_string())
                 .spawn(move || {
@@ -10394,7 +10433,7 @@ pub fn consult(
                 &domain.prompts.decision,
                 &user,
                 domain.bounds.tokens.decision,
-                CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS),
+                CallOptions::side(side_thinking, DECISION_TEMPERATURE_TENTHS),
                 deadline,
             );
             // #640 note 36649: the measured latency, and whether the ceiling is what ended the
