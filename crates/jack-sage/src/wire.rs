@@ -5070,6 +5070,10 @@ mod egress_tests {
 
                 let payload = if path.contains("/memory/submit") {
                     r#"{"accepted":true,"memory_id":"mem-1","status":"committed"}"#
+                } else if path.contains("/embed") {
+                    r#"{"embedding":[0.1,0.2,0.3],"len":3}"#
+                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
+                    r#"{"results":[{"memory_id":"mem-1","content":"{\"record\":\"lesson\"}","memory_type":"fact","status":"committed","confidence_score":0.9}],"total_count":1,"filtered":{}}"#
                 } else {
                     r#"{"ok":true}"#
                 };
