@@ -606,6 +606,60 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// unterminated line cannot hand the renderer a 64 KiB row.
 const TAIL_LINES: usize = 400;
 
+/// #460: make one line of untrusted job output safe to put in a span.
+///
+/// A background shell or monitor writes arbitrary bytes to its output file. `String::from_utf8_lossy`
+/// and `str::lines` preserve ESC (0x1b), BEL, CR and the rest of an OSC/CSI sequence, and ratatui
+/// paints a cell's symbol verbatim — so a raw sequence in the file reaches the operator's tty and
+/// can write the clipboard (OSC 52), clear the screen, or tear the alternate screen down. Drop
+/// every C0/C1 control character (keeping `\t`, which the renderer lays out) and consume the whole
+/// escape sequence so none of its payload survives as printable text either.
+fn sanitize_output_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // Consume the escape sequence's introducer and body, so no payload left behind reads
+            // as innocent text.
+            match chars.next() {
+                Some('[') => {
+                    // CSI: parameter/intermediate bytes 0x20-0x3f, then one final byte 0x40-0x7e.
+                    while let Some(&c) = chars.peek() {
+                        chars.next();
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
+                    // String-control sequence (OSC/DCS/APC/PM/SOS): ends at BEL or ST (`ESC \`).
+                    while let Some(c) = chars.next() {
+                        if c == '\u{07}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // A two-character escape consumes its second character with the `next` above.
+                Some(_) | None => {}
+            }
+            continue;
+        }
+        if ch == '\t' {
+            out.push('\t');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Which conversation the transcript pane shows (#387). An **agent id, not an index**: the agent
 /// list is append-only and a row may vanish, so toggling on an index would silently retarget the
 /// view. A vanished id degrades to main.
@@ -6369,13 +6423,13 @@ impl<B: Backend> TuiUi<B> {
                 (row.kind != crate::KIND_WATCH && !activity.is_empty()).then_some(activity)
             });
         let lead = match command {
-            Some(command) => format!("command: {command}"),
+            Some(command) => format!("command: {}", sanitize_output_line(command)),
             None => "output".to_string(),
         };
         let last_look = (row.kind == crate::KIND_WATCH)
             .then(|| row.activity.trim())
             .filter(|a| !a.is_empty())
-            .map(|activity| format!("last look: {activity}"));
+            .map(|activity| format!("last look: {}", sanitize_output_line(activity)));
         // How long since the file last grew: a print-on-change watch looks silent between looks,
         // and this is the clock that says it is still alive (mtime of the file it writes).
         let age_secs = row.output_path.as_deref().and_then(|path| {
@@ -6435,7 +6489,7 @@ impl<B: Backend> TuiUi<B> {
         } else {
             lines.extend(
                 tail.into_iter()
-                    .map(|line| Line::from(Span::styled(line.to_string(), body_style))),
+                    .map(|line| Line::from(Span::styled(sanitize_output_line(line), body_style))),
             );
         }
         lines
@@ -6754,7 +6808,7 @@ impl<B: Backend> TuiUi<B> {
         (
             lines
                 .into_iter()
-                .map(|line| Line::from(Span::styled(line.to_string(), body)))
+                .map(|line| Line::from(Span::styled(sanitize_output_line(line), body)))
                 .collect(),
             version,
         )
@@ -20839,6 +20893,100 @@ mod tests {
         assert!(
             !narrow_frame.contains("enter: view \n") && !narrow_frame.contains("enter: view  "),
             "the enter hint was clipped mid-word (#432):\n{narrow_frame}"
+        );
+    }
+
+    /// #460: the preview and the tail must never paint raw ESC/OSC bytes from job output.
+    ///
+    /// A background shell or monitor writes arbitrary bytes to its output file; `from_utf8_lossy`
+    /// and `lines()` keep ESC and the sequence body intact, and ratatui writes a cell's symbol
+    /// verbatim — so a job could write the operator's clipboard (OSC 52), clear the screen (CSI
+    /// 2J), or tear the alternate screen down. Every control sequence must be gone before the
+    /// preview or the tail builds a span, and the printable text around it must survive.
+    #[tokio::test]
+    async fn the_preview_and_tail_strip_control_sequences_from_job_output_460() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+
+        // OSC 52 clipboard write, then a CSI clear/home, then OSC 0 title, with plain text around
+        // them so the line is not dropped as a whole.
+        let payload = concat!(
+            "BEFORE_460 ",
+            "\x1b]52;c;Q0xJUFBPUkQ=\x07",
+            "MID_460 ",
+            "\x1b]0;pwned\x07",
+            "\x1b[2J\x1b[H",
+            "AFTER_460\n",
+        );
+        let path = tmp_output("460-escape", payload.as_bytes());
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "sh460",
+                "BG_SHELL_460",
+                crate::KIND_SHELL,
+                Some(path.clone()),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        assert!(ui.background_list_open(), "ctrl+b did not open the list");
+
+        let preview = frame(&ui);
+        for forbidden in ["\u{1b}", "\u{07}", "Q0xJUFBPUkQ=", "[2J", "pwned"] {
+            assert!(
+                !preview.contains(forbidden),
+                "the preview leaked control bytes {forbidden:?} (#460):\n{preview:?}"
+            );
+        }
+        assert!(
+            preview.contains("BEFORE_460") && preview.contains("AFTER_460"),
+            "the printable text around the sequences must survive (#460):\n{preview}"
+        );
+
+        // The tail view is the same bytes behind Enter — it must sanitise too.
+        ui.open_background_row();
+        assert!(ui.tail_view_open(), "enter did not open the shell's tail");
+        let tail = frame(&ui);
+        for forbidden in ["\u{1b}", "\u{07}", "Q0xJUFBPUkQ=", "[2J", "pwned"] {
+            assert!(
+                !tail.contains(forbidden),
+                "the tail view leaked control bytes {forbidden:?} (#460):\n{tail:?}"
+            );
+        }
+        assert!(
+            tail.contains("BEFORE_460") && tail.contains("AFTER_460"),
+            "the printable text around the sequences must survive in the tail (#460):\n{tail}"
+        );
+
+        // And the heading carries the row's command — a command containing an escape must be
+        // sanitised there too.
+        let mut with_escape = tail_row(
+            "sh461",
+            "BG_SHELL_461",
+            crate::KIND_SHELL,
+            Some(tmp_output("460-head", b"HEAD_BODY_460\n")),
+        );
+        with_escape.command = Some("echo \x1b]0;head\x07 HEAD_CMD_460".into());
+        let heading_ui = TuiUi::new(TestBackend::new(120, 24));
+        heading_ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        heading_ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        heading_ui
+            .emit(UiEvent::BackgroundTasksChanged {
+                count: 1,
+                rows: vec![with_escape],
+            })
+            .await;
+        heading_ui.toggle_background_tasks();
+        let heading_frame = frame(&heading_ui);
+        assert!(
+            !heading_frame.contains("\u{1b}") && !heading_frame.contains("\u{07}"),
+            "the heading leaked control bytes (#460):\n{heading_frame:?}"
+        );
+        assert!(
+            heading_frame.contains("HEAD_CMD_460"),
+            "the heading's printable text must survive (#460):\n{heading_frame}"
         );
     }
 
