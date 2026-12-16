@@ -60,19 +60,6 @@ impl ReportVerdict {
         matches!(self, Self::Accepted)
     }
 
-    /// Read a word written by [`Self::as_str`] back.
-    #[must_use]
-    pub fn parse(word: &str) -> Option<Self> {
-        match word {
-            "accepted" => Some(Self::Accepted),
-            "rate-limited" => Some(Self::RateLimited),
-            "federated" => Some(Self::Federated),
-            "rejected" => Some(Self::Rejected),
-            "transport-error" => Some(Self::TransportError),
-            _ => None,
-        }
-    }
-
     /// Classify the `Debug` rendering `SageSurface::report_outcome` carries out of jack-sage.
     ///
     /// `jack_sage::wire` is a private module, so the surface carries the answer out as its own
@@ -110,6 +97,7 @@ pub struct OutcomeTally {
 
 impl OutcomeTally {
     /// A tally from a list of verdicts — the pure form the unit tests drive.
+    #[cfg(test)]
     #[must_use]
     pub fn with_verdicts(verdicts: impl IntoIterator<Item = ReportVerdict>) -> Self {
         let mut tally = Self::default();
@@ -151,6 +139,7 @@ impl OutcomeTally {
     }
 
     /// Whether the node has accepted at least one report and refused none.
+    #[cfg(test)]
     #[must_use]
     pub fn all_accepted(&self) -> bool {
         self.accepted > 0 && self.refused == 0
