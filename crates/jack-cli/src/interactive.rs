@@ -990,6 +990,9 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
         // comes back. Written from `TERMINAL_MODES_ON`, the one sequence launch writes.
         let modes_were_lost = !SCREEN_TAKEN.load(std::sync::atomic::Ordering::SeqCst);
         write_stdout(TERMINAL_MODES_ON);
+        // #363: the alt-screen enter inside this sequence clears the surface under a
+        // stale ratatui buffer, so the next frame must clear and repaint every cell.
+        jack_tui::tui::request_full_repaint();
         // A terminal reset that dropped the modes also dropped the keyboard-enhancement level, so
         // push it back when launch pushed one (the same fact `reassert_terminal_modes` reads).
         if KBD_PUSHED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1195,6 +1198,9 @@ fn reassert_terminal_modes() -> bool {
         return false;
     }
     write_stdout(TERMINAL_MODES_ON);
+    // #363: the alt-screen enter inside this sequence clears the surface under a
+    // stale ratatui buffer, so the next frame must clear and repaint every cell.
+    jack_tui::tui::request_full_repaint();
     if KBD_PUSHED.load(Ordering::SeqCst) {
         write_stdout(KBD_PUSH);
     }

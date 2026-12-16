@@ -5962,7 +5962,12 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"!m=jay440; printf \"%s\" \"${m}MARK\" > /dev/tty");
+    // #363: `run_shell` now starts the `!` child in its own session (`setsid`), so it has no
+    // controlling terminal and `/dev/tty` fails to open. The harness pid's own fd 1 is the pty
+    // master's slave, so the stray write still reaches the grid out of band.
+    let pid = sess.pid;
+    let cmd = format!("!m=jay440; printf \"%s\" \"${{m}}MARK\" > /proc/{pid}/fd/1");
+    sess.send(cmd.as_bytes());
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit — runs the command, which writes the marker to the tty
                       // The command's captured stdout is empty (the marker went to /dev/tty), so the renderer
