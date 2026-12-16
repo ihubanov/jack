@@ -306,34 +306,98 @@ pub enum Migrated {
     NothingToDo,
 }
 
-/// Every prefix entry a version has to carry: the sibling payload in `bin/` and the judge's
-/// `lib/jack`. Anything else in the prefix (`etc/`, `share/`, a user's own files) is not
-/// version-scoped and stays where it is; `etc/jack` is per-install state that
-/// [`shape_version_tree`] copies forward on each update instead.
+/// Every entry under Jack's OWN root (`<prefix>/opt/jack`) that a flat version has to carry:
+/// the sibling payload in `bin/` and the judge's `lib/jack`. The shared `<prefix>/bin` is the
+/// user's XDG bin directory, not Jack's, so nothing there is ever moved or renamed (#427).
+/// Anything else in the prefix (`etc/`, `share/`, a user's own files) is not version-scoped and
+/// stays where it is; `etc/jack` is per-install state that [`shape_version_tree`] copies forward
+/// on each update instead.
 const MOVED_ENTRIES: [&str; 2] = ["bin", "lib/jack"];
+
+/// The relative target `bin/jack` must have for the launcher to follow `current`.
+fn expected_launcher_target() -> PathBuf {
+    Path::new("..")
+        .join("opt")
+        .join("jack")
+        .join("current")
+        .join("bin")
+        .join("jack")
+}
+
+/// Whether a regular file is a Jack ELF — never execute it to find out, because a user-owned
+/// file at `bin/jack` may be a wrapper script and running it would run arbitrary code.
+///
+/// The check is static: ELF magic plus Jack's own embedded strings (`jack ` and either the
+/// running version or the updater's `jack update` prefix), which every Jack binary carries and a
+/// shell wrapper, a random tool, or a copy of another program does not. This identifies a Jack
+/// ELF across versions, so an older flat launcher is still adopted by a newer build (#427).
+fn is_jack_elf(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if !bytes.starts_with(b"\x7fELF") || !bytes.windows(5).any(|w| w == b"jack ") {
+        return false;
+    }
+    let version = running_version();
+    let has_version = !version.is_empty()
+        && bytes
+            .windows(version.len())
+            .any(|w| w == version.as_bytes());
+    let has_updater_marker = bytes.windows(11).any(|w| w == b"jack update");
+    has_version || has_updater_marker
+}
+
+/// Whether `<prefix>/bin/jack` may be replaced or linked by Jack.
+///
+/// Absent is fine (a fresh prefix), an already-correct symlink is fine, and a regular file is
+/// fine only when it is a Jack ELF. Anything else — notably a user's shell-script wrapper — is
+/// left completely untouched (#427).
+fn launcher_is_safe(layout: &Layout) -> bool {
+    let launcher = layout.launcher();
+    match fs::symlink_metadata(&launcher) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::read_link(&launcher).is_ok_and(|t| t == expected_launcher_target())
+        }
+        Ok(meta) if meta.file_type().is_file() => is_jack_elf(&launcher),
+        Ok(_) => false,
+    }
+}
 
 /// Migrate a flat install to the versioned layout ONCE, then repoint the launcher through
 /// `current`.
 ///
 /// The move is a RENAME within one prefix, so it is atomic per entry and preserves modes, symlinks
 /// and the payload's identity; a copy would double a ~100 MB Python runtime and silently diverge
-/// from the flat tree the user has been running. `bin/` is moved wholesale — `sage-gui` and the
-/// `jack-hunch` shim included — because a version torn down to the launcher alone loses the node
-/// and the judge.
+/// from the flat tree the user has been running. Only Jack's OWN root (`<prefix>/opt/jack/bin`
+/// and `<prefix>/opt/jack/lib/jack`) is adopted: the shared `<prefix>/bin` holds unrelated user
+/// tools and is never touched (#427).
 ///
-/// Ordering is the whole safety argument. `bin/jack` is LINKED into the version first — same
+/// Ordering is the whole safety argument. The binary first is hard links into the version — same
 /// inode, no copy of the binary — so the version is complete before anything points at it, and the
 /// two steps that follow (`current`, then the launcher) are each a single rename over a name that
 /// still resolves. The prefix therefore never has a moment without a working `bin/jack`.
 ///
 /// A prefix that already carries `current` is left alone: the migration is one-shot, and re-running
-/// it against a half-converted tree would move `bin/` out from under a live launcher.
+/// it against a half-converted tree would move `bin/` out from under a live launcher. A launcher
+/// that is not a Jack ELF (e.g. the operator's wrapper script) also stops the migration before
+/// anything moves, leaving the whole prefix untouched.
 pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
     layout.ensure()?;
     if layout.current().exists() {
         return Ok(Migrated::AlreadyVersioned);
     }
-    let flat = layout.launcher();
+    if !launcher_is_safe(layout) {
+        eprintln!(
+            "jack update: {} was not created by Jack (not a Jack ELF); leaving the flat install untouched",
+            layout.launcher().display()
+        );
+        return Ok(Migrated::NothingToDo);
+    }
+    // The payload lives under Jack's own root, never in the shared `<prefix>/bin`.
+    let flat_root = layout.root();
+    let flat = flat_root.join("bin").join("jack");
     // A symlink here means a previous migration already ran; `current` is the authority and it
     // exists by this point only if that migration completed, so nothing is owed.
     if !flat.is_file() || flat.is_symlink() {
@@ -344,7 +408,7 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
     let dest_bin = dest.join("bin");
     fs::create_dir_all(&dest_bin)?;
 
-    let lock = FlipLock::acquire(&layout.root());
+    let lock = FlipLock::acquire(&flat_root);
     if lock.is_none() {
         eprintln!("jack update: the flip lock is held during the migration; continuing without it");
     }
@@ -355,9 +419,9 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
         fs::copy(&flat, dest_bin.join("jack"))?;
     }
 
-    // The payload, `bin/jack` excluded: it is already in place.
+    // The payload, `bin/jack` excluded: it is already in place. Only Jack's OWN root is read.
     for entry in MOVED_ENTRIES {
-        let from = layout.prefix.join(entry);
+        let from = flat_root.join(entry);
         if !from.exists() {
             continue;
         }
@@ -381,6 +445,8 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
             fs::rename(&from, &to)?;
         }
     }
+    let _ = fs::remove_file(&flat);
+    let _ = fs::remove_dir(flat_root.join("bin"));
 
     // The version resolves the judge's managed config relative to ITSELF (`<exe_dir>/../etc`), so
     // the migrated tree needs the same snapshot `shape_version_tree` writes for a downloaded one.
@@ -396,17 +462,32 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
 }
 
 /// Repoint `bin/jack` at the `current` symlink, so the launcher follows every flip.
+///
+/// Only a launcher Jack may own is replaced: absent, already the expected symlink, or a Jack ELF.
+/// A user's wrapper script (or any other non-Jack file) is refused and left exactly as it was
+/// (#427) — overwriting it would destroy the user's own configuration.
 pub fn link_launcher(layout: &Layout) -> Result<()> {
     let launcher = layout.launcher();
-    let target = Path::new("..")
-        .join("opt")
-        .join("jack")
-        .join("current")
-        .join("bin")
-        .join("jack");
+    let target = expected_launcher_target();
     // Already correct: rewriting it would only risk a window with no launcher.
     if fs::read_link(&launcher).is_ok_and(|t| t == target) {
         return Ok(());
+    }
+    if !launcher_is_safe(layout) {
+        eprintln!(
+            "jack update: refusing to replace {} because Jack did not create it",
+            launcher.display()
+        );
+        return Err(UpdateError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to replace {} because Jack did not create it",
+                launcher.display()
+            ),
+        )));
+    }
+    if let Some(parent) = launcher.parent() {
+        fs::create_dir_all(parent)?;
     }
     let tmp = launcher.parent().map_or_else(
         || launcher.with_file_name("jack.new"),
@@ -943,6 +1024,17 @@ pub fn install_and_flip(
     }
 
     layout.ensure()?;
+    // Never update over a launcher Jack did not create (#427): an explicit `jack update` must
+    // leave a user's wrapper script (and everything around it) untouched, not half-flip.
+    if !launcher_is_safe(layout) {
+        return Err(UpdateError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to update: {} was not created by Jack",
+                layout.launcher().display()
+            ),
+        )));
+    }
 
     // Everything below up to the flip runs OUTSIDE the lock, so TWO launches of the same version
     // can be here at once: every scratch path is therefore per-process. A shared `.tmp` would let
@@ -1261,6 +1353,15 @@ pub fn flip_staged_on_launch(layout: &Layout) -> Result<Option<Applied>> {
             Err(e) => unattended_line(&format!("could not adopt the flat install first: {e}")),
         }
     }
+    // A launcher Jack did not create (e.g. the operator's wrapper script) is never replaced or
+    // adopted from (#427): refuse, leave it untouched, and leave the flip to the user.
+    if !launcher_is_safe(layout) {
+        unattended_line(&format!(
+            "flip skipped: {} was not created by Jack; leaving the flip to the user",
+            layout.launcher().display()
+        ));
+        return Ok(None);
+    }
 
     let lock = FlipLock::acquire(&layout.root());
     if lock.is_none() {
@@ -1275,9 +1376,6 @@ pub fn flip_staged_on_launch(layout: &Layout) -> Result<Option<Applied>> {
     };
     let previous = layout.current_version();
     let final_dir = layout.version_dir(&version);
-    // A fresh prefix may not have the launcher's directory yet; `link_launcher` creates the link
-    // itself but not its parent, so make sure the parent exists before the flip chain can fail on it.
-    let _ = fs::create_dir_all(layout.root().join("bin"));
     // Every step that can fail BEFORE the smoke test is guarded the same way the smoke failure is:
     // a half-done flip must never leave `current` moved without its rollback target recorded and
     // the launcher linked. Without this, an error from `record_previous`/`point_current`/
@@ -1482,9 +1580,15 @@ fn report(layout: &Layout) -> std::process::ExitCode {
         None => println!("jack: no versioned install yet (fresh prefix)"),
     }
     // A flat install is only worth naming while an update would actually convert it: it is the one
-    // state `--check` reports that the next run will change.
-    let flat = layout.launcher();
-    if flat.is_file() && !flat.is_symlink() && layout.current_version().is_none() {
+    // state `--check` reports that the next run will change. It has to live under Jack's OWN root
+    // (`<prefix>/opt/jack/bin`) with a launcher Jack may adopt (#427); a wrapper script in the
+    // shared `<prefix>/bin` is not a flat install `jack update` would migrate.
+    let flat = layout.root().join("bin/jack");
+    if flat.is_file()
+        && !flat.is_symlink()
+        && layout.current_version().is_none()
+        && launcher_is_safe(layout)
+    {
         println!("jack: a flat install is in place; the next update migrates it under versions/");
     }
     println!("jack: running {}", running_version());
@@ -1994,17 +2098,30 @@ mod tests {
         }
     }
 
+    fn fake_jack_elf() -> Vec<u8> {
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(b"fake jack update binary");
+        bytes
+    }
+
     #[test]
     fn migration_carries_the_whole_payload_and_empties_the_flat_tree() {
         let (d, _layout) = layout();
         let layout = Layout::new(d.path());
         layout.ensure().unwrap();
-        fs::write(layout.launcher(), b"binary").unwrap();
+        // A flat Jack install lives under Jack's OWN root, not in the shared `<prefix>/bin`.
+        let flat_root = layout.root();
+        fs::create_dir_all(flat_root.join("bin")).unwrap();
+        fs::create_dir_all(flat_root.join("lib/jack")).unwrap();
+        fs::write(flat_root.join("bin/jack"), b"binary").unwrap();
         // The rest of a real install: the sibling node, the judge shim and its payload.
-        fs::write(layout.prefix.join("bin/sage-gui"), b"node").unwrap();
-        fs::write(layout.prefix.join("bin/jack-hunch"), b"shim").unwrap();
-        fs::create_dir_all(layout.prefix.join("lib/jack")).unwrap();
-        fs::write(layout.prefix.join("lib/jack/hunch.pyz"), b"judge").unwrap();
+        fs::write(flat_root.join("bin/sage-gui"), b"node").unwrap();
+        fs::write(flat_root.join("bin/jack-hunch"), b"shim").unwrap();
+        fs::write(flat_root.join("lib/jack/hunch.pyz"), b"judge").unwrap();
+        // The launcher is a Jack ELF, so Jack may replace it with the `current` symlink.
+        fs::write(layout.launcher(), fake_jack_elf()).unwrap();
+        // An unrelated user file in the shared `<prefix>/bin` must never be adopted.
+        fs::write(layout.prefix.join("bin/user-tool"), b"user").unwrap();
 
         let did = migrate_flat(&layout, "0.2.0").unwrap();
         assert_eq!(
@@ -2014,7 +2131,8 @@ mod tests {
             }
         );
 
-        // The payload is now the version's and is reachable through `current`.
+        // The launcher is now the `current` symlink and resolves to the version's binary.
+        assert!(layout.launcher().is_symlink());
         assert_eq!(fs::read_to_string(layout.launcher()).unwrap(), "binary");
         let v = layout.version_dir("0.2.0");
         assert_eq!(fs::read(v.join("bin/jack")).unwrap(), b"binary");
@@ -2022,23 +2140,76 @@ mod tests {
         assert_eq!(fs::read(v.join("bin/jack-hunch")).unwrap(), b"shim");
         assert_eq!(fs::read(v.join("lib/jack/hunch.pyz")).unwrap(), b"judge");
         assert_eq!(layout.current_version().as_deref(), Some("0.2.0"));
-        // Nothing but the launcher symlink is left in the prefix's `bin`, and the now-empty payload
-        // dirs are gone: the flat tree is consumed, not copied.
-        let left: Vec<String> = fs::read_dir(layout.prefix.join("bin"))
+        // The shared `<prefix>/bin` keeps its unrelated files; only Jack's launcher is touched.
+        let mut left: Vec<String> = fs::read_dir(layout.prefix.join("bin"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        left.sort();
         assert_eq!(
             left,
-            vec!["jack".to_owned()],
-            "only the launcher may remain"
+            vec!["jack".to_owned(), "user-tool".to_owned()],
+            "unrelated files in the shared bin must stay put"
         );
-        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/user-tool")).unwrap(),
+            b"user"
+        );
+        // The flat payload under Jack's own root is consumed, not copied.
+        assert!(!flat_root.join("bin").exists());
+        assert!(!flat_root.join("lib/jack/hunch.pyz").exists());
         // A second call is a no-op rather than a second migration.
         assert_eq!(
             migrate_flat(&layout, "0.2.0").unwrap(),
             Migrated::AlreadyVersioned
+        );
+    }
+
+    #[test]
+    fn a_shared_prefix_bin_with_a_wrapper_survives_migration_untouched() {
+        let (d, _layout) = layout();
+        let layout = Layout::new(d.path());
+        layout.ensure().unwrap();
+        let wrapper = b"#!/bin/sh\nexport JACK_MODEL=operator\nexec /opt/jack/bin/jack \"$@\"\n";
+        fs::write(layout.launcher(), wrapper).unwrap();
+        fs::write(layout.prefix.join("bin/herdr"), b"herdr-binary").unwrap();
+        fs::write(layout.prefix.join("bin/jack-lane"), b"lane-script").unwrap();
+        // A flat payload exists, but the launcher is not Jack's, so NONE of it may be adopted.
+        fs::create_dir_all(layout.root().join("bin")).unwrap();
+        fs::write(layout.root().join("bin/jack"), b"payload").unwrap();
+
+        assert_eq!(
+            migrate_flat(&layout, "0.2.0").unwrap(),
+            Migrated::NothingToDo
+        );
+        assert_eq!(fs::read(layout.launcher()).unwrap(), wrapper);
+        assert!(!layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/herdr")).unwrap(),
+            b"herdr-binary"
+        );
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/jack-lane")).unwrap(),
+            b"lane-script"
+        );
+        assert!(layout.root().join("bin/jack").is_file());
+        assert!(!layout.current().exists());
+        assert!(link_launcher(&layout).is_err());
+        assert_eq!(fs::read(layout.launcher()).unwrap(), wrapper);
+        assert!(!layout.launcher().is_symlink());
+    }
+
+    #[test]
+    fn a_jack_elf_launcher_is_still_linked_to_current() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        fs::write(layout.launcher(), fake_jack_elf()).unwrap();
+        link_launcher(&layout).unwrap();
+        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read_link(layout.launcher()).unwrap(),
+            expected_launcher_target()
         );
     }
 
