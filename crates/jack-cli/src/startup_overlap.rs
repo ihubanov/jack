@@ -16,6 +16,31 @@
 //! silently dropped one; the wait lands where the value is consumed (the end of setup, not the
 //! first request), so the slow tier is cheap up to the point it is actually read.
 
+/// #428: one startup-step debug line — a START or an END with the elapsed milliseconds.
+///
+/// The interactive startup path is a serial chain of blocking calls (vitals, the SAGE surface,
+/// MCP connects, the hunch smoke, the skills/agents catalogs, the vector-store open, the
+/// reasoning window). Their cost was previously visible only as gaps between other subsystems'
+/// lines. Emitting `phase=start` before a step and `phase=end elapsed_ms=…` after it makes every
+/// step's wall time attributable from the `--debug` log alone. The `jack-startup-step: ` prefix
+/// matches the existing `jack-startup: ` vocabulary and the `key=value` fields match the rest of
+/// the debug log.
+#[must_use]
+pub(crate) fn step_line(step: &str, phase: &str, elapsed: Option<std::time::Duration>) -> String {
+    match elapsed {
+        Some(d) => format!(
+            "jack-startup-step: step={step} phase={phase} elapsed_ms={}",
+            d.as_millis()
+        ),
+        None => format!("jack-startup-step: step={step} phase={phase}"),
+    }
+}
+
+/// Emit [`step_line`] through the debug sink. A no-op without `--debug`.
+pub(crate) fn log_step(step: &str, phase: &str, elapsed: Option<std::time::Duration>) {
+    jack_provider::debug::log(&step_line(step, phase, elapsed));
+}
+
 /// A startup-notice collection that may be running on its own thread.
 ///
 /// Constructed by [`DeferredNotices::start`]; the lines are taken back by [`Self::finish`]. While it
@@ -191,6 +216,37 @@ mod tests {
     fn a_panicking_collector_is_empty_not_fatal() {
         let notices = DeferredNotices::start(true, || panic!("collector failed"));
         assert!(notices.finish().is_empty());
+    }
+
+    /// #428: the start line carries step and phase only; the end line adds elapsed_ms.
+    #[test]
+    fn startup_step_lines_mark_the_start_and_end_of_a_step() {
+        let start = step_line("hunch-smoke", "start", None);
+        assert_eq!(start, "jack-startup-step: step=hunch-smoke phase=start");
+        let end = step_line(
+            "hunch-smoke",
+            "end",
+            Some(std::time::Duration::from_millis(19340)),
+        );
+        assert_eq!(
+            end,
+            "jack-startup-step: step=hunch-smoke phase=end elapsed_ms=19340"
+        );
+        // The two unlogged gaps from #428 are named steps, so a resume log can be grepped for them.
+        for step in [
+            "hunch-smoke",
+            "vector-store-open",
+            "skills-catalog",
+            "agents-catalog",
+        ] {
+            assert!(step_line(step, "start", None).contains(&format!("step={step}")));
+            assert!(step_line(
+                step,
+                "end",
+                Some(std::time::Duration::from_millis(1))
+            )
+            .starts_with(&format!("jack-startup-step: step={step} phase=end elapsed_ms=")));
+        }
     }
 
     /// #798 item 3: `after` runs AFTER the lines, on BOTH paths. This is the whole point of the
