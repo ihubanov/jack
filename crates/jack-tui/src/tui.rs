@@ -2812,6 +2812,11 @@ impl<B: Backend> TuiUi<B> {
     fn go_live(&self) {
         *self.unseen.lock().unwrap() = false;
         *self.selection.lock().unwrap() = None;
+        // #409: back at the live tail — a page-in request raised on the way up must not be
+        // answered after the operator has already returned to live, or history would be hoisted
+        // under a view that is no longer looking at it.
+        self.want_older
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// #409: whether the transcript view is currently pinned away from the live tail.
