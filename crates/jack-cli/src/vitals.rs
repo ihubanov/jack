@@ -188,6 +188,9 @@ pub enum Expectation {
     /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
     /// has a row that explains why.
     MemoryMode,
+    /// #372: which slot the system prompt goes into for the configured model — an explicit
+    /// `JACK_SYSTEM_PLACEMENT` or the per-model default from the #826 harness results.
+    SystemPlacement,
     /// On the sqlite backend, an index that exists holds the store and is not stale — #861, as
     /// re-levelled by #252/#258.
     ///
@@ -313,6 +316,7 @@ impl Expectation {
             Self::EmptyStream => "empty-stream",
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
+            Self::SystemPlacement => "system-placement",
             Self::IndexFresh => "dynmem-index",
             Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
@@ -393,6 +397,9 @@ impl Expectation {
             Self::SettingsProfile => {
                 "the installed settings profile is the one in effect, and no switch differs from \
                  it (#88)"
+            }
+            Self::SystemPlacement => {
+                "the system prompt placement for the configured model is resolved and stated (#372)"
             }
             Self::ActiveWaits => {
                 "the session's waits are counted and aged, so a long one is visible (#91)"
@@ -514,6 +521,10 @@ impl Expectation {
             Self::SettingsProfile => Some(
                 "a switch in the environment disagrees with the installed profile — either unset \
                  it to take the profile's value, or edit the profile so it states what you meant",
+            ),
+            Self::SystemPlacement => Some(
+                "set JACK_SYSTEM_PLACEMENT=system|user explicitly, or use a model the #826 harness \
+                 covered (Qwen4 / DeepSeek V4.x → user, Qwen3.6 → system)",
             ),
             Self::ActiveWaits => Some(
                 "a wait old enough to be a stall: read the row's own names to see which watch, \
@@ -715,6 +726,7 @@ pub fn run_all() -> Vec<Check> {
         check_forward_intent_consent(),
         check_situation_withheld(),
         check_memory_mode(),
+        check_system_placement(),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
@@ -952,6 +964,7 @@ pub fn run_fast() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
+        check_system_placement(),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1663,6 +1676,26 @@ pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
 /// silently looks applied. A switch present in the profile and ABSENT from the environment is the
 /// common and expected case right after install (the login profile has not re-sourced yet), so it is
 /// reported as a warn with the one-line fix and never as a fault.
+/// #372: the resolved system-prompt placement for the configured model, stated so an A/B arm (or
+/// a puzzled operator) can read which slot the prompt goes into without a wire capture.
+#[must_use]
+fn check_system_placement() -> Check {
+    let expectation = Expectation::SystemPlacement;
+    let model = jack_config::env_first_set(jack_config::MODEL_KEYS);
+    let model = model.unwrap_or_default();
+    let placement = jack_config::system_placement_for(&model);
+    let explicit = jack_config::env_first_set(jack_config::SYSTEM_PLACEMENT_KEYS).is_some();
+    Check::pass(
+        expectation,
+        format!(
+            "system prompt placement is `{}` for model `{}` ({})",
+            placement.as_str(),
+            if model.trim().is_empty() { "(unset)" } else { &model },
+            if explicit { "explicit JACK_SYSTEM_PLACEMENT" } else { "per-model default (#826 harness)" }
+        ),
+    )
+}
+
 pub(crate) fn check_settings_profile() -> Check {
     let expectation = Expectation::SettingsProfile;
     let Some(active) = crate::config::active() else {
