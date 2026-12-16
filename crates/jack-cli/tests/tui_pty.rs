@@ -18704,8 +18704,18 @@ fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
         &[],
         &["--debug-file", debug_s.as_str()],
     );
-    let rule_row = sess
-        .composer_row_index()
+    // Every row this gate measures comes from a SETTLED frame (#442): a repaint reaches the pty as
+    // several writes (the alt-screen clear, then the frame), so a sample taken between them is a
+    // torn grid whose composer row is momentarily absent. `wait_until` would return on the first
+    // passing sample and the very next read could land inside the next write.
+    let boot_frame = match sess.wait_settled(|grid| composer_row_in(grid).is_some()) {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "the composer row never settled on screen after boot (#428); grid:\n{}",
+            sess.grid_text()
+        )),
+    };
+    let rule_row = composer_row_in(&boot_frame)
         .expect("the composer row")
         .checked_sub(1)
         .expect("a rule row above the composer");
@@ -18719,21 +18729,23 @@ fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
     );
     sess.send(b"\x1b[I");
     // The re-assert writes `ESC[?1049h`, which CLEARS the test grid, so the stray token vanishing
-    // alone would pass even with no repaint at all. The frame itself is the proof: the composer
-    // row must be redrawn.
-    await_or_block!(
-        sess.wait_until(
-            |s| s.composer_row_index().is_some() && !s.grid_text().contains("GARBLE428FOCUS")
-        ),
-        "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
-         until Ctrl-L:\n{}",
-        sess.grid_text()
-    );
+    // alone would pass even with no repaint at all. The frame itself is the proof: a settled frame
+    // must carry the composer row AND be free of the stray.
+    let focus_frame = match sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428FOCUS"))
+    {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
+             until Ctrl-L:\n{}",
+            sess.grid_text()
+        )),
+    };
 
     // SIGWINCH: the pane was re-attached and its pty signalled, with no Resize event reaching the
-    // event source (the size is unchanged).
-    let rule_row = sess
-        .composer_row_index()
+    // event source (the size is unchanged). The second rule row comes from the settled focus
+    // frame, so it cannot be measured mid-repaint either.
+    let rule_row = composer_row_in(&focus_frame)
         .expect("the composer row")
         .checked_sub(1)
         .expect("a rule row above the composer");
@@ -18748,14 +18760,16 @@ fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
         0,
         "could not signal the session with SIGWINCH"
     );
-    await_or_block!(
-        sess.wait_until(
-            |s| s.composer_row_index().is_some() && !s.grid_text().contains("GARBLE428WINCH")
-        ),
-        "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
-         for a frame:\n{}",
-        sess.grid_text()
-    );
+    if sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428WINCH"))
+        .is_none()
+    {
+        fail_blocked(&format!(
+            "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
+             for a frame:\n{}",
+            sess.grid_text()
+        ));
+    }
 
     // Both triggers leave a line in the debug log; the issue measured the log with neither.
     // crossterm's own SIGWINCH pipe may surface the signal as `Event::Resize` before the key
