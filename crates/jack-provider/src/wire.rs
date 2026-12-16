@@ -218,14 +218,7 @@ fn encode_request_with_knobs(
     // #826: `JACK_SYSTEM_PLACEMENT=user` moves the same text out of the top-level `system` field
     // into a delimited prefix of the FIRST user message. It must move here too, or the switch would
     // silently do nothing on this wire. The prefix is `take`n by that one message.
-    let placement = jack_config::system_placement_for(&request.model);
-    // #372: the resolved placement, on the debug log the operator reads, so an A/B arm can say
-    // which slot the prompt actually went into without inferring it from a wire capture.
-    crate::debug::log(&format!(
-        "system-placement={} model={}",
-        placement.as_str(),
-        request.model
-    ));
+    let placement = jack_config::system_placement();
     let mut prefix = match (placement, &request.system) {
         (jack_config::SystemPlacement::User, Some(system)) => {
             Some(crate::openai::system_prefix(system))
@@ -1785,10 +1778,8 @@ mod tests {
 
     #[test]
     fn encode_matches_the_pinned_endpoint_and_body_shape() {
-        // #372: a model whose per-model default is still `system`, so this test pins the neutral
-        // Messages body shape. The DeepSeek V4.x default (`user`) is pinned separately below.
         let request = Request {
-            model: "m".into(),
+            model: "org/DeepSeek-V4.1-Flash".into(),
             system: Some("be brief".into()),
             messages: vec![Message {
                 role: Role::User,
@@ -1822,7 +1813,7 @@ mod tests {
             body["system"],
             json!([{ "type": "text", "text": "be brief" }])
         );
-        assert_eq!(body["model"], "m");
+        assert_eq!(body["model"], "org/DeepSeek-V4.1-Flash");
         assert_eq!(body["max_tokens"], 32000);
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "user");
@@ -1831,46 +1822,6 @@ mod tests {
             json!({ "type": "text", "text": "hi" })
         );
         assert_eq!(body["tools"][0]["name"], "Bash");
-    }
-
-    /// #372: DeepSeek V4.x resolves to `user` placement by default (provenance
-    /// `docs/provenance/core/372-placement-defaults.md`), so the system text leaves the top-level
-    /// `system` field and rides as a delimited prefix of the first user message.
-    #[test]
-    fn deepseek_v4_defaults_to_user_placement_on_the_messages_wire() {
-        let request = Request {
-            model: "org/DeepSeek-V4.1-Flash".into(),
-            system: Some("be brief".into()),
-            messages: vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: "hi".into() }],
-                is_meta: false,
-            }],
-            tools: vec![],
-            max_tokens: 32000,
-            stream: true,
-            effort: None,
-            logprobs: false,
-            top_logprobs: None,
-            output_format: None,
-        };
-        let wire = encode_request("http://127.0.0.1:8789", &request);
-        let body: Value = serde_json::from_str(&wire.body).unwrap();
-        assert!(
-            body.get("system").is_none(),
-            "user placement must emit no top-level `system` field: {body}"
-        );
-        assert_eq!(
-            body["messages"][0]["content"][0],
-            json!({
-                "type": "text",
-                "text": crate::openai::system_prefix("be brief"),
-            })
-        );
-        assert_eq!(
-            body["messages"][0]["content"][1],
-            json!({ "type": "text", "text": "hi" })
-        );
     }
 
     #[test]

@@ -298,44 +298,6 @@ pub fn resolve_system_placement(raw: Option<&str>) -> SystemPlacement {
     }
 }
 
-/// The per-model default placement from the #826 harness results (#372).
-///
-/// `user` wins on Qwen4 and DeepSeek V4.x; `system` on Qwen3.6; a model the harness did not name
-/// keeps today's placement (`system`). Pure, so the mapping is a test rather than a launch.
-#[must_use]
-pub fn default_system_placement_for_model(model: &str) -> SystemPlacement {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("qwen4")
-        || lower.contains("qwen-4")
-        || lower.contains("qwen_4")
-        || lower.contains("qwen 4")
-        || (lower.contains("deepseek") && lower.contains("v4"))
-    {
-        SystemPlacement::User
-    } else {
-        SystemPlacement::System
-    }
-}
-
-/// Resolve the placement for a model: an explicit env value wins, else the per-model default.
-///
-/// `raw` is `JACK_SYSTEM_PLACEMENT` as [`env_first_set`] read it. An explicit `user`/`system`
-/// is honoured verbatim; absent, blank or unparsable falls through to
-/// [`default_system_placement_for_model`].
-#[must_use]
-pub fn resolve_system_placement_for_model(raw: Option<&str>, model: &str) -> SystemPlacement {
-    if let Some(value) = raw {
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("user") {
-            return SystemPlacement::User;
-        }
-        if value.eq_ignore_ascii_case("system") {
-            return SystemPlacement::System;
-        }
-    }
-    default_system_placement_for_model(model)
-}
-
 /// The placement as the current process resolves it (`JACK_SYSTEM_PLACEMENT`).
 ///
 /// Read at request-build time rather than once per session: the request builder is a pure function
@@ -344,13 +306,6 @@ pub fn resolve_system_placement_for_model(raw: Option<&str>, model: &str) -> Sys
 #[must_use]
 pub fn system_placement() -> SystemPlacement {
     resolve_system_placement(env_first_set(SYSTEM_PLACEMENT_KEYS).as_deref())
-}
-
-/// The placement for a **named model** as the current process resolves it (#372): an explicit
-/// `JACK_SYSTEM_PLACEMENT` wins, else the per-model default from the harness results.
-#[must_use]
-pub fn system_placement_for(model: &str) -> SystemPlacement {
-    resolve_system_placement_for_model(env_first_set(SYSTEM_PLACEMENT_KEYS).as_deref(), model)
 }
 
 /// The env name for the **embedding endpoint** used by the dynamic-memory transcript tier
@@ -2091,59 +2046,6 @@ mod tests {
             "an exported-but-empty switch is skipped, never read as a value"
         );
         assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
-    }
-
-    /// #372: the per-model defaults from the #826 harness results — user on Qwen4 and DeepSeek
-    /// V4.x, system on Qwen3.6 and on any model the harness did not name; an explicit env value
-    /// still wins over the default in both directions.
-    #[test]
-    fn the_system_placement_default_follows_the_model() {
-        use super::SystemPlacement::{System, User};
-        for model in [
-            "Qwen4",
-            "qwen4-flash",
-            "Qwen-4-32B",
-            "DeepSeek-V4.1-Flash",
-            "deepseek/DeepSeek-V4.1",
-        ] {
-            assert_eq!(default_system_placement_for_model(model), User, "{model}");
-            assert_eq!(
-                resolve_system_placement_for_model(None, model),
-                User,
-                "{model}"
-            );
-        }
-        for model in [
-            "Qwen3.6",
-            "qwen3.6-plus",
-            "some-other-model",
-            "",
-            "unknown-model",
-        ] {
-            assert_eq!(default_system_placement_for_model(model), System, "{model}");
-            assert_eq!(
-                resolve_system_placement_for_model(None, model),
-                System,
-                "{model}"
-            );
-        }
-        // Explicit env wins in both directions, and a blank/unparsable value falls to the default.
-        assert_eq!(
-            resolve_system_placement_for_model(Some("system"), "DeepSeek-V4.1-Flash"),
-            System
-        );
-        assert_eq!(
-            resolve_system_placement_for_model(Some("user"), "Qwen3.6"),
-            User
-        );
-        assert_eq!(
-            resolve_system_placement_for_model(Some("  "), "DeepSeek-V4.1-Flash"),
-            User
-        );
-        assert_eq!(
-            resolve_system_placement_for_model(Some("bogus"), "Qwen3.6"),
-            System
-        );
     }
 
     /// #826: the placement rule, pinned as a value. The DEFAULT must be today's `system` for every

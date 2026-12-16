@@ -26,12 +26,10 @@
 //! ## Offline fallback
 //!
 //! The node is authoritative; a [`LessonFileStore`] beside it is the offline fallback and mirror.
-//! [`open_lesson_store`] returns the file store alone when there is no live node (including the
-//! memory-off switch), so the no-node path is byte-identical to before. The reasoning gate is
-//! passed in as `gate_on`: when it is false the node store is NOT built and the one-time migration
-//! is NOT attempted, so the "no store call when the gate is off" contract holds by construction —
-//! the window's store is the same file store it always had, and a gate-off session performs no
-//! node reads or uploads.
+//! `open_lesson_store` returns the file store alone when there is no live node (including the
+//! memory-off switch), so the no-node path is byte-identical to before and the "no store call
+//! when the gate is off" contract holds by construction — the window's store is the same file
+//! store it always had.
 //!
 //! ## One-time migration
 //!
@@ -569,15 +567,8 @@ pub(crate) fn open_lesson_store(
     dir: std::path::PathBuf,
     node: Option<Arc<dyn LessonNode>>,
     scope: &LessonScope,
-    gate_on: bool,
 ) -> Arc<dyn LessonStorage> {
     let fallback = Arc::new(LessonFileStore::open(dir));
-    // #433: the reasoning gate is answered BEFORE the node is touched. A gate-off session must
-    // perform zero node reads and upload nothing, so the node store (and the one-time migration
-    // that would read and upload every local lesson) is not built at all.
-    if !gate_on {
-        return fallback;
-    }
     match node {
         None => fallback,
         Some(node) => {
@@ -792,112 +783,10 @@ mod tests {
     fn open_lesson_store_without_a_node_is_the_file_store() {
         let dir = tempdir::TempDir::new("lessons-node-offline").unwrap();
         let scope = scope();
-        let store = open_lesson_store(dir.path().to_path_buf(), None, &scope, true);
+        let store = open_lesson_store(dir.path().to_path_buf(), None, &scope);
         let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
         store.put_generation(&scope, &generation).unwrap();
         assert_eq!(store.generations(&scope).unwrap(), vec![generation]);
-    }
-
-    /// A node that RECORDS every request it is handed, so "no lesson request" is measured rather
-    /// than assumed (the #433 contract).
-    #[derive(Default)]
-    struct RecordingNode {
-        requests: Mutex<Vec<(&'static str, String)>>,
-    }
-
-    impl RecordingNode {
-        fn requests(&self) -> Vec<(&'static str, String)> {
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        }
-    }
-
-    impl LessonNode for RecordingNode {
-        fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(("write", format!("{domain} {content}")));
-            Ok("mem-1".to_string())
-        }
-
-        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(("list", domain.to_string()));
-            Ok(Vec::new())
-        }
-    }
-
-    /// #433: with the reasoning gate OFF a local file store that has generations AND a pointer
-    /// (the exact shape `migrate_from_file` uploads) must open as the file store alone and make
-    /// ZERO node requests — no pointer read, no generation write, no upload.
-    #[test]
-    fn a_gate_off_open_makes_no_node_request() {
-        let dir = tempdir::TempDir::new("lessons-node-gate-off").unwrap();
-        let scope = scope();
-        let file_only = LessonFileStore::open(dir.path().to_path_buf());
-        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
-        file_only.put_generation(&scope, &generation).unwrap();
-        file_only
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-
-        let node = Arc::new(RecordingNode::default());
-        let store = open_lesson_store(dir.path().to_path_buf(), Some(node.clone()), &scope, false);
-        assert!(
-            node.requests().is_empty(),
-            "a gate-off open must make no node request, got {:?}",
-            node.requests()
-        );
-        assert_eq!(
-            store.generations(&scope).unwrap(),
-            vec![generation],
-            "the file store is still the store a gate-off session reads"
-        );
-        assert!(
-            node.requests().is_empty(),
-            "reading lessons through the gate-off store touches the file store only, got {:?}",
-            node.requests()
-        );
-    }
-
-    /// #433 non-vacuity: the SAME shape with the gate ON does upload (the migration runs), so the
-    /// zero-request assertion above is proven able to fail.
-    #[test]
-    fn a_gate_on_open_migrates_and_requests_the_node() {
-        let dir = tempdir::TempDir::new("lessons-node-gate-on").unwrap();
-        let scope = scope();
-        let file_only = LessonFileStore::open(dir.path().to_path_buf());
-        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
-        file_only.put_generation(&scope, &generation).unwrap();
-        file_only
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-
-        let node = Arc::new(RecordingNode::default());
-        let _store = open_lesson_store(dir.path().to_path_buf(), Some(node.clone()), &scope, true);
-        assert!(
-            !node.requests().is_empty(),
-            "a gate-on open must migrate and request the node — otherwise the gate-off test is \
-             vacuous"
-        );
-        assert!(
-            node.requests().iter().any(|(kind, _)| *kind == "write"),
-            "the gate-on migration writes the local lessons to the node, got {:?}",
-            node.requests()
-        );
     }
 
     /// #397: the node id a lesson carries is the id an outcome report can name — the node accepts

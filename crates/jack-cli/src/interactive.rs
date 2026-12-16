@@ -893,86 +893,6 @@ static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// terminating paths answer it.
 static SESSION_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// #428: set by the SIGWINCH handler. A pane hidden and shown again (a herdr pane switch), or a
-/// terminal that changes size, drops the surface the renderer painted; the key reader's tick
-/// consumes this and asks for a full repaint. Deliberately an atomic store: a signal handler may
-/// touch no other state.
-static REPAINT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// #428: the last pty geometry the key reader sampled, packed as `cols << 16 | rows` (`0` = not yet
-/// sampled). herdr re-attaching a hidden pane does not always deliver a `Resize` event through
-/// crossterm's source, so the tick compares the pty's real size against this and treats a change as
-/// a repaint trigger. An atomic because the key reader reads it without a lock.
-static LAST_PANE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// #428: pack a `(cols, rows)` pair for [`LAST_PANE_SIZE`]; zero means "not a usable size".
-fn pack_pane_size(cols: u16, rows: u16) -> u32 {
-    if cols == 0 || rows == 0 {
-        return 0;
-    }
-    (u32::from(cols) << 16) | u32::from(rows)
-}
-
-/// #428: record `now` as the pane's geometry and answer whether it CHANGED from a previously
-/// sampled size. The first sample only seeds the slot, so a launch never reports a phantom resize.
-fn note_pane_size(now: u32) -> bool {
-    use std::sync::atomic::Ordering;
-    if now == 0 {
-        return false;
-    }
-    let prev = LAST_PANE_SIZE.swap(now, Ordering::SeqCst);
-    prev != 0 && prev != now
-}
-
-#[cfg(test)]
-mod repaint_size_tests {
-    use super::{note_pane_size, pack_pane_size};
-
-    #[test]
-    fn pack_pane_size_rejects_zero_and_round_trips() {
-        assert_eq!(pack_pane_size(0, 40), 0);
-        assert_eq!(pack_pane_size(80, 0), 0);
-        let packed = pack_pane_size(120, 40);
-        assert_ne!(packed, 0);
-        assert_eq!(packed >> 16, 120);
-        assert_eq!(packed & 0xffff, 40);
-    }
-
-    #[test]
-    fn note_pane_size_ignores_the_first_sample_and_reports_later_changes() {
-        let a = pack_pane_size(177, 43);
-        let b = pack_pane_size(177, 44);
-        let c = pack_pane_size(178, 44);
-        assert!(!note_pane_size(a), "the first sample only seeds the slot");
-        assert!(!note_pane_size(a), "the same geometry is not a change");
-        assert!(note_pane_size(b), "a new geometry is a change");
-        assert!(note_pane_size(c), "another new geometry is a change");
-        assert!(!note_pane_size(0), "an unusable size is never a change");
-    }
-
-    /// #428: the SIGWINCH handler must leave the request where the key reader's tick consumes it.
-    #[cfg(unix)]
-    #[test]
-    fn sigwinch_handler_requests_a_repaint() {
-        use super::{request_repaint_on_signal, REPAINT_REQUESTED};
-        use std::sync::atomic::Ordering;
-        REPAINT_REQUESTED.store(false, Ordering::SeqCst);
-        request_repaint_on_signal(libc::SIGWINCH);
-        assert!(
-            REPAINT_REQUESTED.swap(false, Ordering::SeqCst),
-            "the SIGWINCH handler did not request a repaint"
-        );
-    }
-}
-
-/// #428: SIGWINCH handler. Its default disposition is ignore, so replacing it changes no exit
-/// behaviour; it only records that the surface must be repainted. On glibc `libc::signal` installs
-/// with `SA_RESTART`, so a resize never turns the reader's `poll` into an `EINTR` failure.
-#[cfg(unix)]
-extern "C" fn request_repaint_on_signal(_sig: libc::c_int) {
-    REPAINT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// #745 (2): the id of the tool call the turn thread announced most recently, so the key reader's
 /// raw-mode self-heal can NAME the command that knocked the pane out of raw mode.
 ///
@@ -1344,13 +1264,6 @@ impl Screen {
             for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
                 libc::signal(sig, restore_on_signal as *const () as libc::sighandler_t);
             }
-            // #428: a SIGWINCH is the classic "the painted surface was dropped" signal — a
-            // terminal resize, or herdr re-attaching a hidden pane to its pty. Record it for the
-            // key reader (crossterm may also surface it as `Event::Resize`; both are handled).
-            libc::signal(
-                libc::SIGWINCH,
-                request_repaint_on_signal as *const () as libc::sighandler_t,
-            );
         }
         // #557: mark the terminal as TAKEN before anything is switched on, so every exit path from
         // here on (panic hook, signal, `Drop`) knows a restore is owed. Set on BOTH platforms —
@@ -1736,6 +1649,16 @@ pub async fn run_interactive(
     //     runs, depending on which one raced the start. Nothing here is needed to PAINT the first
     //     frame, so it now runs below, once the frame is up (step 3b).
 
+    // #708 layer 2: the startup vitals pass. It runs HERE — before the screen is taken, so the
+    // line lands on the real stderr an operator and a bench gate both read, and after the
+    // slow tier notices above were moved off this path (#442). The subset is local-only, so
+    // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
+    //
+    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
+    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
+    // reports: it lands above the TUI on the primary screen and is discarded with it.
+    let startup_vital = crate::vitals::startup_line_once();
+
     // #765: the two things the operator has to be able to read AFTER this process gives the
     // terminal back — the refusal that keeps them out of a held session, and the way back in.
     //
@@ -2111,9 +2034,6 @@ pub async fn run_interactive(
                     // The command line is the operator's second identifier for a watch whose
                     // label repeats — `Monitor` accepts two pollers differing only in command.
                     activity: watch.command.clone(),
-                    // #432: the preview names the command; a monitor's `activity` already is it,
-                    // so the command column carries the same line for the lead heading.
-                    command: Some(watch.command.clone()),
                     status: "running".to_string(),
                     kind: jack_tui::KIND_MONITOR.to_string(),
                     elapsed_secs: Some(watch.age_secs),
@@ -2170,9 +2090,6 @@ pub async fn run_interactive(
                         label: watch.description().to_string(),
                         agent_type: None,
                         activity: watch.status_line(),
-                        // #432: a watch row's `activity` is its last verdict line (`status_line`),
-                        // not its command — the preview needs both, so the command rides here.
-                        command: Some(watch.target().to_string()),
                         status: if watch.is_finished() {
                             "finished".to_string()
                         } else {
@@ -2553,15 +2470,6 @@ pub async fn run_interactive(
     let animate = plan.resume_from.is_none()
         && matches!(ui.rendition(), jack_tui::splash::Rendition::Primary)
         && ui.splash_mode() == jack_tui::SplashMode::Full;
-    // #428: a RESUMED session must paint its first frame here too. The resume exception was
-    // about not flashing the art — `begin_replay` already collapses it to the one-row mark — and
-    // skipping the frame left the alternate screen blank for the whole history load, which is the
-    // black screen #428 measured. `first_frame` is idempotent, so the later replay site is
-    // unchanged.
-    if plan.resume_from.is_some() {
-        ui.begin_replay();
-        ui.first_frame();
-    }
     if plan.resume_from.is_none() {
         ui.first_frame();
         if animate {
@@ -3013,10 +2921,7 @@ pub async fn run_interactive(
     });
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
-    let sage_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("sage-surface", "start", None);
     let sage_surface = crate::sage::session_surface();
-    crate::startup_overlap::log_step("sage-surface", "end", Some(sage_step.elapsed()));
     crate::sage::register_with(&mut set, sage_surface.clone());
     // #680: same withholding as the `--print` launcher, from the same session surface.
     //
@@ -3136,15 +3041,12 @@ pub async fn run_interactive(
     // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
     // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
     // Hunch child instead of one per site.
-    let hunch_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("hunch-smoke", "start", None);
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
         Some(model.as_str()),
         jack_dynmem::sink(),
     );
-    crate::startup_overlap::log_step("hunch-smoke", "end", Some(hunch_step.elapsed()));
     // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
     // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
     if let Some(reason) = judges.unavailable_reason() {
@@ -3263,8 +3165,6 @@ pub async fn run_interactive(
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
-    let skills_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("skills-catalog", "start", None);
     let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
         cwd: cwd.clone(),
         config_home: config_home.clone(),
@@ -3284,7 +3184,6 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
-    crate::startup_overlap::log_step("skills-catalog", "end", Some(skills_step.elapsed()));
     // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
     // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
     agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
@@ -3321,14 +3220,6 @@ pub async fn run_interactive(
                         label: entry.label().to_string(),
                         agent_type: entry.agent_type.clone(),
                         activity: entry.activity.clone(),
-                        // #432: a background shell keeps its command in the task's `brief` (the
-                        // registry row sets `brief: job.command`); `activity` deliberately stays
-                        // empty (`progressed` does not overwrite it), so without this the preview
-                        // fell back to a bare `output` heading. An agent's `brief` is its prompt,
-                        // not a command, so only a shell row carries one.
-                        command: (background_row_kind(entry) == jack_tui::KIND_SHELL)
-                            .then(|| entry.brief.trim().to_string())
-                            .filter(|c| !c.is_empty()),
                         status: entry.status.as_str().to_string(),
                         // #772: name the kind, so the panel can open the right view — a shell
                         // row is a stdout/stderr tail, an agent row the #387 agent view. The
@@ -3385,11 +3276,8 @@ pub async fn run_interactive(
     // #431: created above the toolset, because the worktree tools' announcement rides it too.
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
-    let dynmem_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("vector-store-open", "start", None);
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
-    crate::startup_overlap::log_step("vector-store-open", "end", Some(dynmem_step.elapsed()));
     // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
     // here because `dynmem` itself is moved into the agent's builder far below
     // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
@@ -3647,8 +3535,6 @@ pub async fn run_interactive(
     // must arm it identically — a window built in one and not the other is how the switch came to
     // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
     // the session's own.
-    let reasoning_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("reasoning-window", "start", None);
     let reasoning = crate::turn::reasoning_window(
         // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
         // shares its provider across consults and so takes an `Arc`. Converting here keeps the
@@ -3660,7 +3546,6 @@ pub async fn run_interactive(
         // is reached.
         Some(&sage_surface),
     );
-    crate::startup_overlap::log_step("reasoning-window", "end", Some(reasoning_step.elapsed()));
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Same announcement as the `-p` driver, at the same moment, for the same reason.
     //
@@ -3857,8 +3742,6 @@ pub async fn run_interactive(
     } else {
         None
     };
-    let transcript_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("resume-transcript-load", "start", None);
     let mut history = match session.as_ref() {
         Some(session) => match session.lock_ok().history() {
             Ok(history) => history,
@@ -3869,11 +3752,6 @@ pub async fn run_interactive(
         },
         None => Vec::new(),
     };
-    crate::startup_overlap::log_step(
-        "resume-transcript-load",
-        "end",
-        Some(transcript_step.elapsed()),
-    );
     // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
     // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
     // agent inline, so it keeps its own copies of the same two things and calls the bare
@@ -3897,10 +3775,6 @@ pub async fn run_interactive(
     if plan.resume_from.is_some() || !history.is_empty() {
         if !history.is_empty() {
             ui.begin_replay();
-        } else {
-            // #428: the early first frame began replay for a resumed session; with no history
-            // there is nothing to replay, so end it rather than leaving the mark stuck.
-            ui.end_replay();
         }
         ui.first_frame();
     }
@@ -3972,10 +3846,7 @@ pub async fn run_interactive(
         &cwd,
         &config_home,
     ));
-    let agents_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("agents-catalog", "start", None);
     jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
-    crate::startup_overlap::log_step("agents-catalog", "end", Some(agents_step.elapsed()));
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the interactive start is byte-identical to the pre-#680 path.
@@ -4160,25 +4031,8 @@ pub async fn run_interactive(
     // as separate rows is noise the operator cannot act on. `dedupe` drops a repeat of a line
     // already shown — the embedding-tier sentence is emitted from more than one path and used to
     // appear twice verbatim (#870). Dedupe is per launch: the set lives only for this call.
-    // The layer-2 vital is first: it is the line most likely to be a fault, so it must not wait
-    // behind a node that may be slow to answer.
-    //
-    // #428: the startup vitals pass is taken HERE, after the first frame is up (a fresh session
-    // painted at the top, a resumed session on reading its history), not before the screen is
-    // taken. Over a 17k-chunk transcript the pass spent 12.7 s before anything was painted
-    // (`vitals: transcript-vectors 17472 of 17479` in the #428 log), so the operator stared at a
-    // black pane for the whole pass. The value is still the same single line and still joins the
-    // startup notices as a transcript row, delivered first — it is computed just before the row
-    // is sent, so nothing may capture it earlier. Its step line brackets the pass at this site.
-    //
-    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
-    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
-    // reports: it lands above the TUI on the primary screen and is discarded with it.
-    let vitals_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("vitals", "start", None);
-    let startup_vital = crate::vitals::startup_line_once();
-    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
-
+    // The layer-2 vital is first: it is computed already, and it is the line most likely to be a
+    // fault, so it must not wait behind a node that may be slow to answer.
     // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
     // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
     // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
@@ -6359,9 +6213,8 @@ pub async fn run_interactive(
                                         text,
                                     })
                                     .await;
-                                    ui.emit(jack_tui::UiEvent::QueuedNotice {
-                                        turn,
-                                        seq,
+                                    ui.emit(jack_tui::UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
                                         message: "queued — the model sees it at the next tool \
                                                   call"
                                             .to_string(),
@@ -9066,24 +8919,6 @@ fn spawn_key_reader<
             // `tcgetattr` on the ordinary path and writes nothing; see [`ensure_raw_mode`] for the
             // guard that keeps it from fighting an exit path's restore.
             ensure_raw_mode(&mut raw_heal_reported);
-            // #428: a repaint is owed when the SIGWINCH handler fired (a terminal resize, or herdr
-            // re-attaching a hidden pane to its pty), or when the pty's real geometry differs from
-            // the last one sampled — herdr does not always deliver a `Resize` event through
-            // crossterm's source on a pane switch. The signal handler cannot call the renderer, so
-            // the tick is where the repaint goes out.
-            let winch = REPAINT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
-            let resized = crossterm::terminal::size()
-                .ok()
-                .is_some_and(|(cols, rows)| note_pane_size(pack_pane_size(cols, rows)));
-            if winch || resized {
-                jack_provider::debug::log(if resized {
-                    "jack-tui: pane geometry changed — repainting"
-                } else {
-                    "jack-tui: SIGWINCH — terminal surface may have been cleared; repainting"
-                });
-                let _ = reassert_terminal_modes();
-                on_redraw();
-            }
             // #718: POLL, then read — never block on `read()` alone. See `INPUT_TICK`: a literal
             // burst can leave the terminal holding unread bytes while the blocking read sleeps, and
             // the operator's Enter is the last of them. Re-testing the descriptor every tick means
@@ -9758,39 +9593,11 @@ fn spawn_key_reader<
                 // while the operator was in another window may have left the session on the
                 // primary screen, so take the whole terminal back (alternate screen, mouse
                 // modes, bracketed paste, cursor) as soon as focus comes back.
-                //
-                // #428: re-asserting alone is not enough. `TERMINAL_MODES_ON` enters the alternate
-                // screen (`ESC[?1049h`), which CLEARS the surface, and the renderer only diffs
-                // against its cached buffer — so without a draw the pane went black after a pane
-                // switch and stayed black until Ctrl+L. Log the event and repaint immediately.
                 Ok(crossterm::event::Event::FocusGained) => {
                     let _ = reassert_terminal_modes();
-                    jack_provider::debug::log(
-                        "jack-tui: focus-in — re-asserted terminal modes, repainting",
-                    );
-                    on_redraw();
                 }
-                // #428: a resize — a terminal resize, or herdr re-attaching the pane's pty after
-                // it was hidden and shown again — leaves the cached buffer stale against the real
-                // surface. Redraw with the new geometry instead of dropping the event.
-                Ok(crossterm::event::Event::Resize(cols, rows)) => {
-                    // Seed the sampled geometry so the next tick does not report the same change a
-                    // second time and paint two frames for one resize.
-                    let _ = note_pane_size(pack_pane_size(cols, rows));
-                    REPAINT_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
-                    jack_provider::debug::log(&format!(
-                        "jack-tui: resize to {cols}x{rows} — repainting"
-                    ));
-                    let _ = reassert_terminal_modes();
-                    on_redraw();
-                }
-                // #428: a focus-out is recorded for the debug log so a pane switch can be told
-                // from an idle session, but it needs no repaint — the frame is still on screen.
-                Ok(crossterm::event::Event::FocusLost) => {
-                    jack_provider::debug::log("jack-tui: focus-out");
-                }
-                // Every `Event` variant is matched above, so there is no catch-all arm here: one
-                // would be an unreachable pattern, and clippy runs with `-D warnings`.
+                // Other non-key events (resize, focus-lost) do not affect the composer.
+                Ok(_) => {}
                 // #329: a read failure is NOT the human quitting. Send `Fatal` (which carries the
                 // cause) so the driver ends the session with a failure status; `Quit` here was a
                 // silent success for a terminal that had died under the session.

@@ -97,10 +97,6 @@ struct QueuedRow {
     /// queue (#332), so its row must then survive the cancel unmarked — re-promoted in place by
     /// the next turn instead of being left marked `(dropped)` beside a duplicate.
     delivered: bool,
-    /// #413: the `queued — …` notice row this prompt drew, and the exact text on it, so delivery
-    /// can rewrite that row in place instead of leaving it claiming the prompt is still waiting.
-    notice_row: Option<usize>,
-    notice_written: Option<String>,
 }
 /// Jack's turn opens with its own header line (`[jack] HH:MM:SSZ`), replacing the old
 /// prose label (#319). The clock is pinned by the capture harness through
@@ -2965,17 +2961,7 @@ impl<B: Backend> TuiUi<B> {
             note.start += n;
         }
         *self.notice_group.lock().unwrap() = None;
-        // #413: a live queued prompt's rows move down with everything else; keeping the binding
-        // (rather than clearing it) lets delivery still rewrite the real rows afterwards.
-        {
-            let mut queued = self.queued_rows.lock().unwrap();
-            for entry in queued.values_mut() {
-                entry.row += n;
-                if let Some(row) = entry.notice_row.as_mut() {
-                    *row += n;
-                }
-            }
-        }
+        self.queued_rows.lock().unwrap().clear();
         *self.selection.lock().unwrap() = None;
         self.bump_transcript();
         n
@@ -5094,51 +5080,6 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript_from(row);
     }
 
-    /// #413: rewrite the queued acknowledgement notice in place once its prompt reaches the model.
-    ///
-    /// The guard is the same one `push_notice` uses for its group: the row must still carry the
-    /// exact text we wrote there, so a splice or a stranger's row can never be overwritten. A row
-    /// that no longer matches is left alone — the operator still keeps whatever is on screen.
-    fn mark_queued_notice(&self, seq: u64) {
-        let Some((notice_row, written)) = self
-            .queued_rows
-            .lock()
-            .unwrap()
-            .get(&seq)
-            .and_then(|entry| Some((entry.notice_row?, entry.notice_written.clone()?)))
-        else {
-            return;
-        };
-        let theme = self.theme.lock().unwrap().clone();
-        let color = theme.resolve(Token::DimDetail);
-        let clock = header_clock(
-            std::env::var(CLOCK_ENV).ok().as_deref(),
-            *self.clock_zone.lock().unwrap(),
-        );
-        let message = format!("delivered at {clock}");
-        let short = crate::notice::shorten(&message);
-        let shown = note_text(theme.is_irc(), &short);
-        let mut t = self.transcript.lock().unwrap();
-        let ours = t.get(notice_row).is_some_and(|row| {
-            row.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-                == written
-        });
-        if !ours {
-            return;
-        }
-        t[notice_row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
-        drop(t);
-        // The full-detail view is keyed by the same row and must carry what the row now says.
-        self.record_notice_detail(notice_row, 1, &message);
-        if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
-            entry.notice_written = Some(shown);
-        }
-        self.bump_transcript_from(notice_row);
-    }
-
     /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
     /// truncated back to `row` and re-extended from there, so the heights before `row` still hold.
     fn bump_transcript_from(&self, row: usize) {
@@ -5609,21 +5550,6 @@ impl<B: Backend> TuiUi<B> {
             for block in thoughts.iter_mut() {
                 if block.start >= end {
                     block.start = (block.start as isize + delta) as usize;
-                }
-            }
-            // #413: a queued prompt's notice row and pending row are keyed by transcript index
-            // too, so they move with the rows around them.
-            {
-                let mut queued = self.queued_rows.lock().unwrap();
-                for entry in queued.values_mut() {
-                    if entry.row >= end {
-                        entry.row = (entry.row as isize + delta) as usize;
-                    }
-                    if let Some(row) = entry.notice_row.as_mut() {
-                        if *row >= end {
-                            *row = (*row as isize + delta) as usize;
-                        }
-                    }
                 }
             }
             for run in runs.iter_mut() {
@@ -6331,114 +6257,6 @@ impl<B: Backend> TuiUi<B> {
         let mut rows = self.background_rows.lock().unwrap().clone();
         rows.extend(self.monitor_rows.lock().unwrap().iter().cloned());
         rows
-    }
-
-    /// #432: the live preview under the background-task list — the selected row's command and
-    /// its newest output lines, read from the same file its `Enter` view tails.
-    ///
-    /// The list is a snapshot of rows the producers sent, and before this the panel ended at the
-    /// row line: a running job showed `running` and 28 lines of empty box, so the operator
-    /// reported it as "silent until you press Enter". The bytes were already on disk (the file
-    /// the producer writes), so the fix is to read them at draw time — bounded [`TAIL_BYTES`]
-    /// from the END, never the whole file — and show the last lines that fit. A row with no file
-    /// yet, an unwritten one, or an empty one says `(no output yet)` rather than leaving the box
-    /// blank. Lossy UTF-8 for the same reason the tail view is lossy: a shell writes arbitrary
-    /// bytes and one bad byte must not blank the preview.
-    fn background_preview_lines(
-        &self,
-        row: &crate::BackgroundTaskRow,
-        max_lines: usize,
-    ) -> Vec<Line<'static>> {
-        let theme = self.theme.lock().unwrap().clone();
-        let dim = Style::default().fg(theme.resolve(Token::DimDetail));
-        let body_style = Style::default().fg(theme.resolve(Token::StatusText));
-        // #432: the selected row's command leads the preview, so the panel says WHAT is running
-        // before it prints any of the bytes. `row.command` is the producer's command line (a
-        // shell's `brief`, a monitor's command, a watch's target); falling back to `activity`
-        // covers a producer that only had the activity line. A watch row's `activity` is its last
-        // look's verdict (`Watch::status_line`), shown as its own `last look:` line below, so a
-        // print-on-change watch says when it last looked and what it concluded instead of reading
-        // as dead.
-        let command = row
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .or_else(|| {
-                let activity = row.activity.trim();
-                (row.kind != crate::KIND_WATCH && !activity.is_empty()).then_some(activity)
-            });
-        let lead = match command {
-            Some(command) => format!("command: {command}"),
-            None => "output".to_string(),
-        };
-        let last_look = (row.kind == crate::KIND_WATCH)
-            .then(|| row.activity.trim())
-            .filter(|a| !a.is_empty())
-            .map(|activity| format!("last look: {activity}"));
-        // How long since the file last grew: a print-on-change watch looks silent between looks,
-        // and this is the clock that says it is still alive (mtime of the file it writes).
-        let age_secs = row.output_path.as_deref().and_then(|path| {
-            std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .map(|age| age.as_secs())
-        });
-        let age_note = age_secs
-            .map(|secs| format!(" \u{b7} last output {secs}s ago"))
-            .unwrap_or_default();
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::from(Span::styled(
-            format!("\u{2500}\u{2500} {lead}{age_note} \u{2500}\u{2500}"),
-            dim,
-        )));
-        if let Some(last_look) = last_look {
-            lines.push(Line::from(Span::styled(last_look, dim)));
-        }
-        let Some(path) = row.output_path.as_ref() else {
-            lines.push(Line::from(Span::styled("(no output yet)", dim)));
-            return lines;
-        };
-        let read = (|| -> std::io::Result<Vec<u8>> {
-            let mut file = std::fs::File::open(path)?;
-            let len = file.metadata()?.len();
-            if len > TAIL_BYTES {
-                file.seek(std::io::SeekFrom::End(-(TAIL_BYTES as i64)))?;
-            }
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        let bytes = match read {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                lines.push(Line::from(Span::styled("(no output yet)", dim)));
-                return lines;
-            }
-            Err(err) => {
-                lines.push(Line::from(Span::styled(
-                    format!("(cannot read output: {err})"),
-                    dim,
-                )));
-                return lines;
-            }
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut tail: Vec<&str> = text.lines().collect();
-        let keep = max_lines.min(TAIL_LINES);
-        if tail.len() > keep {
-            tail.drain(..tail.len() - keep);
-        }
-        if tail.is_empty() {
-            lines.push(Line::from(Span::styled("(no output yet)", dim)));
-        } else {
-            lines.extend(
-                tail.into_iter()
-                    .map(|line| Line::from(Span::styled(line.to_string(), body_style))),
-            );
-        }
-        lines
     }
 
     /// `background_panel_rows().len()`, read without cloning the rows — the toggle and the count
@@ -7769,39 +7587,10 @@ impl<B: Backend> TuiUi<B> {
                         (moves, stops)
                     };
                     let selected = (*self.background_selected.lock().unwrap()).min(rows.len() - 1);
-                    // #432: `enter` opens the selected row's live view (the tail of its output
-                    // file, or an agent's transcript). Sourced from the live keymap like the
-                    // other chords, so a rebind is named under its real key (T-50).
-                    let opens = {
-                        let keymap = self.keymap.lock().unwrap();
-                        keymap
-                            .composer_binding(ComposerKey::Submit)
-                            .map(|key| key.label())
-                            .filter(|label| !label.is_empty())
-                            .unwrap_or_else(|| "enter".to_string())
-                    };
-                    let opens = format!(" \u{b7} {opens}: view output");
-                    // #432: the full header is 84 columns, so on an 80-column terminal the new
-                    // `enter: view output` hint was the part the border clipped away — the same
-                    // dead-key class the earlier chips fixed (#295 U4). Drop WHOLE hints from the
-                    // least to the most load-bearing (`moves`, then `stops`, then `close`) until
-                    // the title fits, so what remains is always an honest, whole hint and the one
-                    // the issue asks for survives.
-                    let head = format!("background tasks \u{b7} {}", rows.len());
-                    let budget = f.area().width.saturating_sub(2) as usize;
-                    let title = [
-                        format!("{head}{moves}{stops}{close}{opens}"),
-                        format!("{head}{stops}{close}{opens}"),
-                        format!("{head}{close}{opens}"),
-                        format!("{head}{opens}"),
-                    ]
-                    .into_iter()
-                    .find(|candidate| candidate.chars().count() <= budget)
-                    .unwrap_or_else(|| {
-                        let tail = format!("{head}{opens}");
-                        fit_hints(&tail, budget)
-                    });
-                    let block = Block::default().borders(Borders::ALL).title(title);
+                    let block = Block::default().borders(Borders::ALL).title(format!(
+                        "background tasks \u{b7} {}{moves}{stops}{close}",
+                        rows.len()
+                    ));
                     let body = Paragraph::new(
                         rows.iter()
                             .enumerate()
@@ -7842,39 +7631,6 @@ impl<B: Backend> TuiUi<B> {
                     )
                     .block(block);
                     f.render_widget(body, f.area());
-                    // #432: the list is only the top of the surface — the selected row's live
-                    // preview fills the rest of the box, so a running job shows its newest output
-                    // instead of ~28 empty lines. Drawn as its own paragraph over the remaining
-                    // inner area, so the list keeps its own top rows and the preview never pushes
-                    // them out.
-                    let area = f.area();
-                    let inner = Rect {
-                        x: area.x.saturating_add(1),
-                        y: area.y.saturating_add(1),
-                        width: area.width.saturating_sub(2),
-                        height: area.height.saturating_sub(2),
-                    };
-                    let preview_top = inner.y.saturating_add(rows.len() as u16 + 1);
-                    let preview_h = inner
-                        .y
-                        .saturating_add(inner.height)
-                        .saturating_sub(preview_top);
-                    if preview_h > 0 {
-                        if let Some(row) = rows.get(selected) {
-                            let preview = Paragraph::new(
-                                self.background_preview_lines(row, preview_h as usize),
-                            );
-                            f.render_widget(
-                                preview,
-                                Rect {
-                                    x: inner.x,
-                                    y: preview_top,
-                                    width: inner.width,
-                                    height: preview_h,
-                                },
-                            );
-                        }
-                    }
                     // Like the pager and the task list: the frame holds no agent rows now, so a
                     // stale click target from the previous frame must not steal a press.
                     *self.agent_hit_rows.lock().unwrap() = Vec::new();
@@ -11738,32 +11494,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         row,
                         written: rendered,
                         delivered: false,
-                        notice_row: None,
-                        notice_written: None,
                     },
                 );
                 self.seal_assistant_block();
-            }
-            // #413: the acknowledgement notice for this queued prompt. It is recorded against the
-            // prompt's row so the delivery below can rewrite it in place — without that the row
-            // kept saying the prompt was still waiting after the model had already answered it.
-            UiEvent::QueuedNotice { seq, message, .. } => {
-                self.seal_thinking_block();
-                self.push_notice(&message);
-                self.seal_assistant_block();
-                // The notice just pushed (or rewrote its group) is this prompt's notice row.
-                let bound = self
-                    .notice_group
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|g| (g.row, g.shown.clone()));
-                if let Some((notice_row, shown)) = bound {
-                    if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
-                        entry.notice_row = Some(notice_row);
-                        entry.notice_written = Some(shown);
-                    }
-                }
             }
             // #891: the model received it. Rewrite the pending row in place as the ordinary user
             // row — same position, now solid and without the marker — so the steer shows on the
@@ -11775,21 +11508,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 if !self.promote_queued_row(seq, &text) {
                     self.push_user_turn(&text);
                 }
-                // #413: the prompt reached the model, so its queued notice must stop claiming it is
-                // still waiting. Rewrite that row in place (or leave it when its text no longer
-                // matches what we wrote, so a stranger's row is never overwritten).
-                self.mark_queued_notice(seq);
             }
             // #891: the queue was dropped. Keep the row and say so, rather than letting the text
             // vanish and leaving the operator to wonder whether it went.
             UiEvent::QueuedDropped { seq, merged, .. } => {
                 self.drop_queued_row(seq, if merged { USER_MERGED } else { USER_DROPPED });
-                // #413: a `merged` row DID reach the model (folded into the burst above it), so its
-                // notice is rewritten as delivered; a plain drop is a failed delivery and keeps
-                // its waiting notice, per the issue.
-                if merged {
-                    self.mark_queued_notice(seq);
-                }
             }
             // #846: a replayed harness nudge. Live these are notices, so a restored screen must
             // draw the same `-!-` row rather than a `<nick>` line with words the operator never
@@ -19220,7 +18943,6 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "cargo clippy".into(),
-            command: None,
             status: "running".into(),
             kind: crate::KIND_SHELL.into(),
             elapsed_secs: Some(3),
@@ -20445,7 +20167,6 @@ mod tests {
             label: label.into(),
             agent_type: Some("general-purpose".into()),
             activity: activity.into(),
-            command: None,
             status: "running".into(),
             // #617: a child row, which is what this helper has always built — the monitor variant
             // is `monitor_row` below.
@@ -20463,7 +20184,6 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "sleep 300".into(),
-            command: None,
             status: "running".into(),
             kind: crate::KIND_MONITOR.into(),
             elapsed_secs: Some(age_secs),
@@ -20484,7 +20204,6 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "cargo test".into(),
-            command: None,
             status: "running".into(),
             kind: kind.into(),
             elapsed_secs: Some(4),
@@ -20724,121 +20443,6 @@ mod tests {
         assert!(
             !shrunk.contains("BG_MONITOR_WATCH_617"),
             "the ended watch must leave the panel:\n{shrunk}"
-        );
-    }
-
-    /// #432: the `^B` panel cannot be a list of labels over an empty box — the operator reported
-    /// it as "silent until you press Enter", because it never read the output file the row already
-    /// carries. This pins the four things the issue names:
-    ///
-    /// (i) the selected row's newest output lines are drawn in the panel, read from its REAL
-    ///     `output_path` (a temp file a shell would have written), not a second buffer;
-    /// (ii) the selected row's command is named before the bytes;
-    /// (iii) the header advertises that Enter opens the output;
-    /// (iv) a watch row, whose `activity` is its last look's `status_line()`, shows that verdict
-    ///      — and a row with no file or an empty one says `(no output yet)` instead of drawing
-    ///      nothing at all (which the issue's empty box looked like).
-    #[tokio::test]
-    async fn the_background_list_previews_the_selected_rows_output_432() {
-        let ui = TuiUi::new(TestBackend::new(120, 24));
-        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
-
-        let path = tmp_output(
-            "432-preview",
-            b"PROOF432 tick 1\nPROOF432 tick 2\nPROOF432 tick 3\n",
-        );
-        // #432: a production shell row keeps its command in `command` (`brief`), not `activity`
-        // (which stays empty — `progressed` does not overwrite it), so the preview names it from
-        // the `command` column.
-        let mut shell = tail_row("sh1", "BG_SHELL_432", crate::KIND_SHELL, Some(path));
-        shell.activity = String::new();
-        shell.command = Some("while true; do echo tick; /bin/sleep 2; done".into());
-        ui.emit(UiEvent::BackgroundTasksChanged {
-            count: 1,
-            rows: vec![shell],
-        })
-        .await;
-        ui.toggle_background_tasks();
-        assert!(ui.background_list_open(), "ctrl+b did not open the list");
-        let text = frame(&ui);
-        for marker in [
-            "BG_SHELL_432",
-            "enter: view output",
-            "command: while true; do echo tick; /bin/sleep 2; done",
-            "PROOF432 tick 3",
-        ] {
-            assert!(
-                text.contains(marker),
-                "the ^B panel is missing {marker} (#432):\n{text}"
-            );
-        }
-        assert!(
-            !text.contains("(no output yet)"),
-            "a row whose file holds bytes must not claim there is no output yet (#432):\n{text}"
-        );
-
-        // A watch row's `activity` is `Watch::status_line()` — the last look's verdict, which is
-        // what tells a print-on-change watch apart from a dead one. Its file does not exist yet,
-        // so the preview says `(no output yet)` while still naming the last look. Its command is
-        // the watch's target, in the separate `command` column.
-        let watch = crate::BackgroundTaskRow {
-            id: "w1".into(),
-            label: "BG_WATCH_432".into(),
-            agent_type: None,
-            activity: "no new output for 180s".into(),
-            command: Some("tail -f /tmp/watch-432.log".into()),
-            status: "running".into(),
-            kind: crate::KIND_WATCH.into(),
-            elapsed_secs: Some(180),
-            output_path: Some(std::env::temp_dir().join("jack-tui-432-missing-watch.log")),
-        };
-        ui.emit(UiEvent::MonitorsChanged {
-            count: 1,
-            rows: vec![watch],
-        })
-        .await;
-        ui.background_move_selection(1);
-        let watch_frame = frame(&ui);
-        assert!(
-            watch_frame.contains("last look: no new output for 180s"),
-            "a watch row must show when it last ran / what it last printed (#432):\n{watch_frame}"
-        );
-        assert!(
-            watch_frame.contains("command: tail -f /tmp/watch-432.log"),
-            "a watch row's command must be named beside its last look (#432):\n{watch_frame}"
-        );
-        assert!(
-            watch_frame.contains("(no output yet)"),
-            "a watch with no file yet must say so, not leave the box blank (#432):\n{watch_frame}"
-        );
-
-        // #432: the full header is 84 columns at the default bindings — 4 over an 80-column
-        // terminal, which used to clip `enter: view output` mid-word. The header must fit by
-        // dropping WHOLE hints, always keeping the enter hint the issue asks for.
-        let narrow = TuiUi::new(TestBackend::new(80, 24));
-        narrow.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        narrow.emit(UiEvent::TurnSettled { turn: 1 }).await;
-        narrow
-            .emit(UiEvent::BackgroundTasksChanged {
-                count: 1,
-                rows: vec![tail_row(
-                    "sh2",
-                    "BG_SHELL_80",
-                    crate::KIND_SHELL,
-                    Some(tmp_output("432-80", b"line one\n")),
-                )],
-            })
-            .await;
-        narrow.toggle_background_tasks();
-        let narrow_frame = frame(&narrow);
-        assert!(
-            narrow_frame.contains("enter: view output"),
-            "at 80 columns the header must still advertise enter: view output whole (#432):\n{narrow_frame}"
-        );
-        assert!(
-            !narrow_frame.contains("enter: view \n") && !narrow_frame.contains("enter: view  "),
-            "the enter hint was clipped mid-word (#432):\n{narrow_frame}"
         );
     }
 

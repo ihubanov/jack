@@ -548,14 +548,61 @@ pub fn link_launcher(layout: &Layout) -> Result<()> {
     if let Some(parent) = launcher.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = launcher.parent().map_or_else(
-        || launcher.with_file_name("jack.new"),
-        |p| p.join("jack.new"),
-    );
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(&target, &tmp)?;
-    fs::rename(&tmp, &launcher)?;
+    let parent = launcher.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = create_unique_symlink(parent, "jack", &target)?;
+    if let Err(err) = fs::rename(&tmp, &launcher) {
+        // Only the temp path THIS call created is removed — a pre-existing `jack.new` belongs to
+        // whoever wrote it and is never named here (#440).
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+/// Create a symlink to `target` at a **unique** temp name beside the target file, returning the
+/// path it was created at.
+///
+/// The name is claimed exclusively (`create_new` / `O_EXCL`) under a fresh pid+seq suffix, and the
+/// symlink is created only after that claim, so two writers never share one temp path and this
+/// process never removes a file it did not itself create. A pre-existing fixed name such as
+/// `jack.new` or `current.new` is simply not a candidate: it is left exactly as it was (#440).
+///
+/// A racing claim on the same generated name retries with the next sequence number; the loop is
+/// bounded so a hostile directory cannot spin forever.
+fn create_unique_symlink(parent: &Path, stem: &str, target: &Path) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                // `symlink` refuses an existing path (`EEXIST`), so the empty placeholder this
+                // call just claimed is removed first; a race for this exact name retries.
+                let created = fs::remove_file(&candidate)
+                    .and_then(|()| std::os::unix::fs::symlink(target, &candidate));
+                match created {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create a unique temp link for {}",
+            parent.join(stem).display()
+        ),
+    ))
 }
 
 /// Atomically point `current` at `version`.
@@ -564,10 +611,13 @@ pub fn link_launcher(layout: &Layout) -> Result<()> {
 /// either the old target or the new one and never a missing link. The caller holds the flip lock.
 fn point_current(layout: &Layout, version: &str) -> Result<()> {
     let version = checked_version(version)?;
-    let tmp = layout.root().join("current.new");
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(Path::new("versions").join(&version), &tmp)?;
-    fs::rename(&tmp, layout.current())?;
+    let root = layout.root();
+    let tmp = create_unique_symlink(&root, "current", &Path::new("versions").join(&version))?;
+    if let Err(err) = fs::rename(&tmp, layout.current()) {
+        // Only the temp path THIS call created is removed (#440).
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -2328,6 +2378,62 @@ mod tests {
         let mut bytes = b"\x7fELF".to_vec();
         bytes.extend_from_slice(b"fake jack update binary");
         bytes
+    }
+
+    #[test]
+    fn a_preexisting_jack_new_and_current_new_survive_the_launcher_and_flip() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        // Someone else's files at the fixed temp names the old code used to delete (#440).
+        let old_jack_new = layout.launcher().with_file_name("jack.new");
+        let old_current_new = layout.root().join("current.new");
+        fs::write(&old_jack_new, b"operator-owned jack.new").unwrap();
+        fs::write(&old_current_new, b"operator-owned current.new").unwrap();
+
+        let v = layout.version_dir("0.2.1");
+        fs::create_dir_all(v.join("bin")).unwrap();
+        fs::write(v.join("bin/jack"), b"x").unwrap();
+        point_current(&layout, "0.2.1").unwrap();
+        link_launcher(&layout).unwrap();
+
+        assert_eq!(layout.current_version().as_deref(), Some("0.2.1"));
+        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(&old_jack_new).unwrap(),
+            b"operator-owned jack.new",
+            "a pre-existing jack.new must not be removed or overwritten"
+        );
+        assert_eq!(
+            fs::read(&old_current_new).unwrap(),
+            b"operator-owned current.new",
+            "a pre-existing current.new must not be removed or overwritten"
+        );
+    }
+
+    #[test]
+    fn no_fixed_temp_name_is_left_behind_after_a_successful_link() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        let v = layout.version_dir("0.2.1");
+        fs::create_dir_all(v.join("bin")).unwrap();
+        fs::write(v.join("bin/jack"), b"x").unwrap();
+        point_current(&layout, "0.2.1").unwrap();
+        link_launcher(&layout).unwrap();
+        // The unique temp path was renamed into place or removed; no `.jack.tmp.*`/`.current.tmp.*`
+        // litter remains beside the target.
+        for dir in [
+            layout.root(),
+            layout.launcher().parent().unwrap().to_path_buf(),
+        ] {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "temp file {name} was left behind in {}",
+                    dir.display()
+                );
+            }
+        }
     }
 
     #[test]

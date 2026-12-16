@@ -80,22 +80,7 @@ fn the_debug_line_prints_the_effective_sampling() {
 
     // An unset arm logs NOTHING: the line is evidence of overrides, not a per-turn decoration, so
     // its absence is what tells a trial "this run used the gateway defaults".
-    //
-    // #372: the pin is on the SAMPLING line, not on the recorder's total length. The wire path
-    // also emits the resolved `system-placement=` diagnostic, which #372 requires on the debug log
-    // for every request (independent of sampling) — so a whole-recorder count would red on a line
-    // that has nothing to say about sampling overrides.
-    let sampling_lines = |recorder: &Arc<Recorder>| -> Vec<String> {
-        recorder
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line.starts_with("sampling:"))
-            .cloned()
-            .collect()
-    };
-    let before = sampling_lines(&recorder);
+    let before = recorder.0.lock().unwrap().len();
     let _ = jack_provider::encode_request_knobs_pinned(
         "http://localhost",
         &probe_request(),
@@ -103,18 +88,9 @@ fn the_debug_line_prints_the_effective_sampling() {
         &Sampling::NONE,
     );
     assert_eq!(
-        sampling_lines(&recorder),
+        recorder.0.lock().unwrap().len(),
         before,
-        "Sampling::NONE must log no sampling line"
-    );
-    // The one line the unset arm DOES log is the #372 placement diagnostic — named here so the
-    // narrowed pin cannot hide a sampling line behind an unrelated one.
-    let lines = recorder.0.lock().unwrap();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("system-placement=")),
-        "the wire path must still log the resolved placement: {lines:?}"
+        "Sampling::NONE must log nothing"
     );
 }
 

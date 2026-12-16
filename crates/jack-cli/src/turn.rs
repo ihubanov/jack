@@ -492,24 +492,15 @@ pub(crate) fn reasoning_window(
     // #397: the SAGE-backed store when this session has a live wire, the file store alone
     // otherwise. The file store stays the fallback and the offline mirror inside the node store,
     // so a session with no node (or a node that stops answering) reads exactly what it did before.
-    //
-    // #433: the reasoning gate is answered BEFORE the node is resolved or opened. A gate-off
-    // session must make zero SAGE lesson requests — no pointer/generation reads and no
-    // migrate_from_file upload — so the node is not even built when `settings.is_on()` is false.
-    let node: Option<Arc<dyn crate::lesson_store::LessonNode>> = if settings.is_on() {
-        match surface {
-            Some(surface) => crate::lesson_store::lesson_node_for(surface),
-            None => crate::lesson_store::live_session_lesson_node(),
-        }
-    } else {
-        None
+    let node: Option<Arc<dyn crate::lesson_store::LessonNode>> = match surface {
+        Some(surface) => crate::lesson_store::lesson_node_for(surface),
+        None => crate::lesson_store::live_session_lesson_node(),
     };
     let store: Arc<dyn jack_core::reasoning::LessonStorage> =
         crate::lesson_store::open_lesson_store(
             lessons.dir.clone(),
             node,
             &reasoning_scope(&cwd, config_home),
-            settings.is_on(),
         );
     let mut window = jack_core::reasoning::ReasoningWindow::new(
         provider,
