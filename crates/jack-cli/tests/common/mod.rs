@@ -880,6 +880,14 @@ fn a_group_child_stop_reaps_a_descendant_that_escaped_into_its_own_session_900()
 /// never carries `answer_checks`. The `/v1/judge` arm is kept because an explicitly configured
 /// judge URL still lands there.
 ///
+/// **#364**: the bare `answer_checks` substring is no longer enough. The phase-4 `hunch`
+/// self-knowledge row carries `"main_route_tool": "answer_checks"`, and `inject` inlines that row
+/// into any prompt matching a subject word (`plan` among them), so a model turn for
+/// `"record the plan for #610"` contains the literal and was answered as a judge `{}` — the
+/// scripted `TodoWrite` never ran. The judge is the request that *forces* the tool through
+/// `tool_choice`; a lead turn never does. Parse the body and require that, falling back to the
+/// substring pair only when the body was cut short before it parsed.
+///
 /// `text` is the whole raw request; the check covers the request line and the body.
 ///
 /// Generic over the argument because the stubs disagree: most hold the request as `&str`, but some
@@ -887,8 +895,20 @@ fn a_group_child_stop_reaps_a_descendant_that_escaped_into_its_own_session_900()
 /// those a deref at the call site.
 pub fn is_judge_request(text: impl AsRef<str>) -> bool {
     let text = text.as_ref();
-    let head = text.split("\r\n\r\n").next().unwrap_or_default();
-    head.lines().any(|l| l.contains("/v1/judge")) || text.contains("answer_checks")
+    let request_line = text.lines().next().unwrap_or_default();
+    if request_line.contains("/v1/judge") {
+        return true;
+    }
+    let body = text.find("\r\n\r\n").map_or(text, |i| &text[i + 4..]);
+    let json = body.find('{').map_or(body, |i| &body[i..]);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+        return value
+            .get("tool_choice")
+            .and_then(|choice| choice.get("name"))
+            .and_then(serde_json::Value::as_str)
+            == Some("answer_checks");
+    }
+    body.contains("\"tool_choice\"") && body.contains("answer_checks")
 }
 
 /// The JSON reply the judge reads its verdict out of, or `None` when `text` is not a judge

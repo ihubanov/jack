@@ -835,6 +835,10 @@
           "path": "crates/jack-core/src/reasoning_stops.rs"
         },
         {
+          "name": "JACK_REASONING_STOPS_FORCE",
+          "path": "crates/jack-core/src/reasoning_stops.rs"
+        },
+        {
           "name": "JACK_REASONING_STOPS_SWAP",
           "path": "crates/jack-core/src/reasoning_stops.rs"
         },
@@ -1439,6 +1443,74 @@
       ],
       "workspace_version": "0.2.0"
     },
+    "dynmem": {
+      "commands": [
+        "jack dynmem reindex",
+        "jack vitals"
+      ],
+      "crate": "jack-dynmem",
+      "fail_open": "an embed or judge miss degrades recall quality, it does not break the session",
+      "role": "the dynamic-memory transcript tier: verbatim transcript chunks, the derived index, and the judge-backed folds",
+      "scope_switch": {
+        "default": "session",
+        "keys": [
+          "JACK_DYNMEM_SCOPE"
+        ],
+        "opt_in": "project"
+      },
+      "store_switch": {
+        "arms": [
+          "jsonl",
+          "sqlite"
+        ],
+        "default": "jsonl",
+        "keys": [
+          "JACK_DYNMEM_STORE"
+        ],
+        "note": "only the backend is switched; the JSONL transcripts stay the source of truth and the index is rebuildable with `jack dynmem reindex`"
+      },
+      "stores": {
+        "catch_up": "catch-up.json",
+        "chunks": "<config_home>/dynmem/chunks.jsonl",
+        "done_log": "done.jsonl",
+        "open_log": "open.jsonl",
+        "sqlite_index": "index.sqlite"
+      },
+      "switches": {
+        "cueless_bound": [
+          "JACK_DYN_MEM_CUELESS_BOUND"
+        ],
+        "debug": [
+          "JACK_DYN_MEM_DEBUG"
+        ],
+        "debug_file": [
+          "JACK_DYN_MEM_DEBUG_FILE"
+        ],
+        "qexpand": [
+          "JACK_DYN_MEM_QEXPAND"
+        ],
+        "reportback": [
+          "JACK_DYN_MEM_REPORTBACK"
+        ],
+        "sufficiency_gate": [
+          "JACK_DYN_MEM_SUFFICIENCY_GATE"
+        ],
+        "thread": [
+          "JACK_DYN_MEM_THREAD"
+        ],
+        "thread_groups": [
+          "JACK_DYN_MEM_THREAD_GROUPS"
+        ]
+      },
+      "toggle_defaults": {
+        "cueless_bound": "on",
+        "qexpand": "on",
+        "reportback": "on",
+        "sufficiency_gate": "off",
+        "thread": "on",
+        "thread_groups": "on"
+      }
+    },
     "hooks": {
       "common_fields": [
         "session_id",
@@ -1549,6 +1621,80 @@
       "unsupported_events": [
         "PreCompact"
       ]
+    },
+    "hunch": {
+      "bundle_pin": {
+        "licence": "MIT",
+        "required": "1",
+        "sha": "30c0b9245f32888c53937c6dc5d657cf9ad846f8",
+        "tag": "v2.3.0"
+      },
+      "commands": [
+        "jack judge verify",
+        "jack vitals"
+      ],
+      "defaults": {
+        "main_route_path": "/v1/messages",
+        "main_route_tool": "answer_checks",
+        "timeout_ms": 20000,
+        "unsure_high": 0.85,
+        "unsure_low": 0.15,
+        "url": "http://127.0.0.1:8791"
+      },
+      "fail_open": "an unreachable judge is a quiet no-op, never an error on the turn path",
+      "probe": {
+        "command": "python -m hunch probe [model] --json",
+        "modes": [
+          "one_token",
+          "deliberate",
+          "sample",
+          "unsupported"
+        ],
+        "schema": "hunch.probe/1"
+      },
+      "python_runtime": {
+        "licence": "PSF-2.0",
+        "pin": "the version and release come from `bundle.lock`; the bundle's judge is invoked as `python3 <path>`",
+        "release": "20261026",
+        "triple": "x86_64-unknown-linux-gnu",
+        "version": "3.12.16"
+      },
+      "role": "the dynmem judge: a bundled Python zipapp invoked as `python3 <path>`, fail-open on every path",
+      "switches": {
+        "api_key": [
+          "JACK_JUDGE_API_KEY"
+        ],
+        "capture": [
+          "JACK_JUDGE_CAPTURE"
+        ],
+        "child": [
+          "JACK_JUDGE_CHILD"
+        ],
+        "cold_timeout_ms": [
+          "JACK_JUDGE_COLD_TIMEOUT_MS"
+        ],
+        "deadline_ms": [
+          "JACK_JUDGE_DEADLINE_MS"
+        ],
+        "managed_config": [
+          "JACK_JUDGE_MANAGED_CONFIG"
+        ],
+        "manifest": [
+          "JACK_JUDGE_MANIFEST"
+        ],
+        "mode": [
+          "JACK_JUDGE_MODE"
+        ],
+        "model": [
+          "JACK_JUDGE_MODEL"
+        ],
+        "provider_auto": [
+          "JACK_JUDGE_PROVIDER_AUTO"
+        ],
+        "url": [
+          "JACK_JUDGE_URL"
+        ]
+      }
     },
     "mcp_servers": {
       "schema": 1,
@@ -1677,6 +1823,85 @@
       "quirks": {
         "narrates_instead_of_calling": false,
         "no_stream_toolcalls": false
+      }
+    },
+    "sage": {
+      "commands": [
+        "jack sage",
+        "jack vitals"
+      ],
+      "crate": "jack-sage",
+      "fail_open": "a recall that cannot be made is reported as broken, never as an empty store",
+      "memory_mode": {
+        "arms": [
+          "managed",
+          "remote",
+          "off"
+        ],
+        "arms_note": "managed attaches to or starts Jack's own node; remote uses JACK_SAGE_URL and starts nothing locally; off disables the node, the judge, recall and write",
+        "default": "managed",
+        "keys": [
+          "JACK_MEMORY"
+        ]
+      },
+      "recall_outcome": {
+        "arms": [
+          "records",
+          "withheld",
+          "empty"
+        ],
+        "error": "Err(SageError) is BROKEN/unreachable; Ok(Empty) means the node answered and no data exists — never collapsed"
+      },
+      "role": "long-term memory: the SAGE client, its node, and the recall/remember/reflect/kanban surface",
+      "switches": {
+        "embed_api_key": [
+          "JACK_EMBED_API_KEY"
+        ],
+        "embed_max_tokens": [
+          "JACK_EMBED_MAX_TOKENS"
+        ],
+        "embed_model": [
+          "JACK_EMBED_MODEL"
+        ],
+        "embed_url": [
+          "JACK_EMBED_URL"
+        ],
+        "memory": [
+          "JACK_MEMORY"
+        ],
+        "memory_hotset": [
+          "JACK_MEMORY_HOTSET"
+        ],
+        "memory_prefetch": [
+          "JACK_MEMORY_PREFETCH"
+        ],
+        "node_url": [
+          "JACK_SAGE_URL"
+        ],
+        "rerank_api_key": [
+          "JACK_RERANK_API_KEY"
+        ],
+        "rerank_kind": [
+          "JACK_RERANK_KIND"
+        ],
+        "rerank_model": [
+          "JACK_RERANK_MODEL"
+        ],
+        "rerank_url": [
+          "JACK_RERANK_URL"
+        ]
+      },
+      "tools": [
+        "sage_recall",
+        "sage_remember",
+        "sage_reflect",
+        "sage_turn",
+        "sage_backlog",
+        "sage_task"
+      ],
+      "wire": {
+        "call": "POST /v1/memory/hybrid by default, falling open to /v1/memory/query or the text lane",
+        "embed": "POST /v1/embed"
       }
     },
     "settings_layers": {

@@ -21,6 +21,8 @@
 //!      arm A's assertion mean something.
 #![cfg(feature = "live-transport")]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -163,13 +165,11 @@ fn serve_gateway(
                 // `rows[0]` (what the resume arm asserts on) as the consult rather than the model's
                 // first request.
                 //
-                // A judge body is JSON with a `checks` payload and no `model`; a model turn is SSE
-                // carrying `messages`. That shape test alone is not enough since #278: the judge
-                // rides the main route as an ordinary `POST /v1/messages` carrying its own
-                // `messages`, so it passed as a model turn and took a row. The forced
-                // `answer_checks` tool in the whole request is the discriminator; the `/v1/judge`
-                // arm keeps an explicitly configured judge URL.
-                if text.contains("answer_checks") || text.contains("/v1/judge") {
+                // #364: the bare `answer_checks` substring is not enough — the phase-4 `hunch`
+                // self-knowledge row carries `"main_route_tool": "answer_checks"` and is inlined
+                // into any prompt with a subject word, so a lead turn now contains the literal.
+                // The judge is the request that FORCES the tool through `tool_choice`.
+                if common::is_judge_request(&text) {
                     let verdict = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",

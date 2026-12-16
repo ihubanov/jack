@@ -344,6 +344,9 @@ jobs:
           echo "=== gated-coverage (#578) ==="
           python3 ops/gated-test-coverage.py --self-test
           python3 ops/gated-test-coverage.py
+          echo "=== switch-coverage ==="
+          python3 ops/switch-coverage-gate.py --self-test
+          python3 ops/switch-coverage-gate.py
           echo "=== launcher-arms (#533) ==="
           bash --version
           bash ./run-jack-session.sh --self-test

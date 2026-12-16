@@ -101,8 +101,16 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
         "workspace members with features and in-tree path edges, plus the workspace version",
     ),
     (
+        "dynmem",
+        "the dynamic-memory transcript tier: stores, the backend and scope switches, and the toggle defaults",
+    ),
+    (
         "hooks",
         "hook events, their firing order, the payload fields, and the accepted-but-unsupported event",
+    ),
+    (
+        "hunch",
+        "the dynmem judge: bundle pin, probe modes, judge defaults, and its switches",
     ),
     (
         "mcp_servers",
@@ -123,6 +131,10 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
     (
         "providers",
         "the provider quirks; adapter names stay in code by policy",
+    ),
+    (
+        "sage",
+        "the SAGE memory client: memory-mode arms, recall outcomes, wire, and its switches",
     ),
     (
         "settings_layers",

@@ -269,6 +269,14 @@ pub enum Expectation {
     /// resolved directory the wiring would use. It SKIPs when the switch is off, because an install
     /// not running the rule has not asked (#217).
     StopEvidenceArmed,
+    /// Outcome feedback reports actually landed at the node rather than bouncing off it (#369).
+    ///
+    /// The miss this exists for is the inert arm: `JACK_SAGE_OUTCOME_RANKING` was on and 20
+    /// reports were sent, but every one answered 404 because Jack sent its local file-store lesson
+    /// label (`l0`, `l3`, ...) as the SAGE memory id. The CLI counted `Some(Err)` as `sent += 1`,
+    /// so the run reported success and ranking had nothing to rank on. This row reads the tally the
+    /// reporting path writes and separates accepted, refused and skipped-for-want-of-an-id.
+    OutcomeFeedback,
 }
 
 impl Expectation {
@@ -301,6 +309,7 @@ impl Expectation {
             Self::ActiveWaits => "active-waits",
             Self::WatchesRestored => "watches",
             Self::StopEvidenceArmed => "stop-evidence-armed",
+            Self::OutcomeFeedback => "outcome-feedback",
         }
     }
 
@@ -383,6 +392,10 @@ impl Expectation {
             Self::StopEvidenceArmed => {
                 "the stop-evidence store is written beside the lessons it belongs to, and the rule \
                  reads counts back from it (#318)"
+            }
+            Self::OutcomeFeedback => {
+                "recall-outcome reports the node was sent were accepted, not refused or skipped \
+                 for want of a node memory id (#369)"
             }
         }
     }
@@ -500,6 +513,11 @@ impl Expectation {
                 "check the run arms the store where it reads the lessons (`reasoning_window`) and \
                  that the decisions read the counters back; with the switch on and no file here, \
                  the rule is deciding on zeroes",
+            ),
+            Self::OutcomeFeedback => Some(
+                "read which lessons the last run reported and what the node answered: skipped \
+                 counts local-only ids (`l0`, ...) that are not SAGE memories; refused counts \
+                 reports the node rejected, so ranking got nothing to rank on",
             ),
         }
     }
@@ -668,6 +686,7 @@ pub fn run_all() -> Vec<Check> {
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
+        check_outcome_feedback(config_home.as_deref()),
         check_dense_tier_engaged(config_home.as_deref()),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
@@ -915,6 +934,7 @@ pub fn run_fast() -> Vec<Check> {
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
+        check_outcome_feedback(config_home.as_deref()),
         check_hooks(config_home.as_deref()),
     ]
 }
@@ -2548,6 +2568,32 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
             "the managed node reports its judge is off (the memory gate is not enabled)",
         );
     }
+    // #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
+    // must FAIL rather than fall through to the "no recorded endpoint" SKIP or a debug line. The
+    // sentinel's `judge.runtime` carries `judge unavailable: <reason>` when the reconcile pass
+    // found the engine down (and `judge.report` carries the same notice as a sentence).
+    if let Some(reason) = judge
+        .and_then(|j| {
+            j.get("unavailable")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    j.get("runtime")
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.strip_prefix("judge unavailable: "))
+                        .map(str::to_string)
+                })
+        })
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        return Check::fail(
+            expectation,
+            format!(
+                "the node's memory gate is configured but its judge is UNAVAILABLE ({reason}) — \
+                 memory writes are HELD for review and none becomes recallable until it loads"
+            ),
+        );
+    }
     // The address the sentinel was written for: the override is consulted only for that node, so a
     // restarted engine can never be reported as proof about a different node's judge.
     let node_addr = sentinel
@@ -3479,6 +3525,15 @@ fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     )
 }
 
+/// #369: without `live-transport` no report can leave the process, so there is no tally to read.
+#[cfg(not(feature = "live-transport"))]
+fn check_outcome_feedback(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::OutcomeFeedback,
+        "built without `live-transport`, so no outcome report can be sent",
+    )
+}
+
 /// The reasoning agent's ceilings clear the route they are measured against (#825).
 ///
 /// The defect: both ceilings were fitted to a container answering in 565–600 ms, while the route
@@ -3737,7 +3792,59 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
         &dir.join(crate::turn::STOP_EVIDENCE_FILE),
         true,
         settings.stops_swap,
+        settings.stops_force,
     )
+}
+
+/// #369: outcome-feedback tally row.
+///
+/// Reads the tally `outcome_wiring::report_resolved_choices` persists beside the config home.
+#[cfg(feature = "live-transport")]
+fn check_outcome_feedback(config_home: Option<&Path>) -> Check {
+    let Some(home) = config_home else {
+        return Check::skip(
+            Expectation::OutcomeFeedback,
+            "no config home could be resolved",
+        );
+    };
+    let path = crate::outcome_tally::vitals_path(home);
+    outcome_feedback_row_at(&path)
+}
+
+/// Pure core of [`check_outcome_feedback`]: one tally file in, one `Check` out.
+///
+/// Gated on `live-transport` or `test` so the shipped binary keeps it and tests can drive both
+/// arms without a node.
+#[cfg(any(feature = "live-transport", test))]
+fn outcome_feedback_row_at(path: &Path) -> Check {
+    let expectation = Expectation::OutcomeFeedback;
+    let Some(tally) = crate::outcome_tally::OutcomeTally::read_from(path) else {
+        return Check::skip(
+            expectation,
+            format!(
+                "no outcome-report tally at {} — no turn has reported yet or the outcome ranking \
+                 arm is off",
+                path.display()
+            ),
+        );
+    };
+    let evidence = format!("{}; tally at {}", tally.summary_line(), path.display());
+    if tally.refused() > 0 || tally.rejected > 0 {
+        return Check::fail(expectation, evidence);
+    }
+    if tally.skipped_no_memory_id > 0 && tally.accepted() == 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{evidence} — every recalled lesson was a local-only id, so the node received no \
+                 outcome report"
+            ),
+        );
+    }
+    if tally.accepted() > 0 {
+        return Check::pass(expectation, evidence);
+    }
+    Check::skip(expectation, evidence)
 }
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
@@ -3748,7 +3855,7 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 /// `-D warnings` declared it dead; a bare `#[cfg(test)]` would be just as wrong, because the gated
 /// caller needs it in the shipped binary too.
 #[cfg(any(feature = "live-transport", test))]
-fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
+fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool, force_on: bool) -> Check {
     let expectation = Expectation::StopEvidenceArmed;
     if !switch_on {
         return Check::skip(
@@ -3756,13 +3863,19 @@ fn stop_evidence_row_at(path: &Path, switch_on: bool, swap_on: bool) -> Check {
             "JACK_REASONING_STOPS is off, so no evidence is written",
         );
     }
-    // #318 item 6: which of the two arms is armed is part of what this row reports. With the swap
-    // sub-flag off the store still fills from the refusal arm, so a bare record count would call two
-    // very different configurations the same thing — and the A/B is read off exactly that pair.
-    let arms = if swap_on {
-        "refusal and swap arms"
-    } else {
-        "refusal arm only (JACK_REASONING_STOPS_SWAP is off)"
+    // #318 item 6: which arms are armed is part of what this row reports. With the swap sub-flag off
+    // the store still fills from the refusal arm, so a bare record count would call two very
+    // different configurations the same thing — and the A/B is read off exactly that pair. The
+    // forced-stop flag is named the same way, because it decides whether a dead signature ENDS a
+    // run rather than being refused.
+    let arms = match (swap_on, force_on) {
+        (true, true) => "refusal, swap and force arms".to_string(),
+        (true, false) => "refusal and swap arms (JACK_REASONING_STOPS_FORCE is off)".to_string(),
+        (false, true) => "refusal and force arms (JACK_REASONING_STOPS_SWAP is off)".to_string(),
+        (false, false) => {
+            "refusal arm only (JACK_REASONING_STOPS_SWAP is off, JACK_REASONING_STOPS_FORCE is off)"
+                .to_string()
+        }
     };
     let records = match std::fs::read_to_string(path) {
         Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
@@ -4511,6 +4624,66 @@ mod tests {
             "{}",
             on.evidence
         );
+    }
+
+    /// #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
+    /// must FAIL rather than fall through to the "a start never happened" SKIP. Driven from the
+    /// sentinel alone: both shapes the reconcile pass records (`judge.unavailable` and the
+    /// `judge.runtime` `judge unavailable: <reason>` prefix) must trip the same FAIL, and a
+    /// configured judge with a healthy runtime must still reach the endpoint arm (SKIP here,
+    /// because no endpoint was recorded) so the FAIL is not a catch-all.
+    #[test]
+    fn a_configured_gate_with_an_unavailable_judge_fails_the_row() {
+        let home = std::env::temp_dir().join(format!("jack-vitals-368-{}", std::process::id()));
+        let sage = home.join("sage");
+        std::fs::create_dir_all(&sage).expect("sage dir");
+        let sentinel = sage.join("jack-node.json");
+
+        for body in [
+            serde_json::json!({
+                "judge": {
+                    "enabled": true,
+                    "unavailable": "connect 127.0.0.1:11434 refused"
+                }
+            }),
+            serde_json::json!({
+                "judge": {
+                    "enabled": true,
+                    "runtime": "judge unavailable: connect 127.0.0.1:11434 refused"
+                }
+            }),
+        ] {
+            std::fs::write(&sentinel, body.to_string()).expect("sentinel");
+            let check = check_managed_judge(Some(&home));
+            assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+            assert!(
+                check.evidence.contains("UNAVAILABLE") && check.evidence.contains("HELD"),
+                "{}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains("connect 127.0.0.1:11434 refused"),
+                "the reason is carried: {}",
+                check.evidence
+            );
+        }
+
+        // Control: a healthy runtime with no recorded endpoint still takes the not-yet-started
+        // SKIP, so the FAIL above is keyed on the unavailable state and not on every gate-ON row.
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({"judge": {"enabled": true, "runtime": "prepare failed: x"}})
+                .to_string(),
+        )
+        .expect("sentinel");
+        let control = check_managed_judge(Some(&home));
+        assert_eq!(control.level, Level::Skip, "{}", control.evidence);
+        assert!(
+            control.evidence.contains("no judge endpoint"),
+            "{}",
+            control.evidence
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -6344,7 +6517,8 @@ mod tests {
     #[test]
     fn the_stop_evidence_row_names_the_file_and_never_passes_without_records() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             check.evidence.contains("stop-evidence.jsonl"),
@@ -6353,7 +6527,8 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("stop-evidence.jsonl"), "").expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
         assert!(
             !check.evidence.contains("does not exist"),
@@ -6366,7 +6541,8 @@ mod tests {
             "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
         )
         .expect("write");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), true, false, false);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
         assert!(
             check.evidence.contains("1 evidence record"),
@@ -6379,7 +6555,8 @@ mod tests {
     #[test]
     fn an_off_stop_switch_skips_the_evidence_row() {
         let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
-        let check = stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false, false);
+        let check =
+            stop_evidence_row_at(&dir.path().join("stop-evidence.jsonl"), false, false, false);
         assert_eq!(check.level, Level::Skip);
         assert_eq!(check.expectation, Expectation::StopEvidenceArmed);
     }
@@ -6397,7 +6574,7 @@ mod tests {
         .expect("write");
         let path = dir.path().join("stop-evidence.jsonl");
 
-        let swapped = stop_evidence_row_at(&path, true, true);
+        let swapped = stop_evidence_row_at(&path, true, true, false);
         assert_eq!(swapped.level, Level::Pass, "{}", swapped.evidence);
         assert!(
             swapped.evidence.contains("refusal and swap arms"),
@@ -6405,7 +6582,7 @@ mod tests {
             swapped.evidence
         );
 
-        let refusal_only = stop_evidence_row_at(&path, true, false);
+        let refusal_only = stop_evidence_row_at(&path, true, false, false);
         assert_eq!(refusal_only.level, Level::Pass, "{}", refusal_only.evidence);
         assert!(
             refusal_only
@@ -6419,6 +6596,92 @@ mod tests {
             "{}",
             refusal_only.evidence
         );
+    }
+
+    /// #318 rule (1): the forced stop has its own sub-flag, so the row must name it too — the same
+    /// reason the swap arm is named: a force-on install ends dead tasks, and a force-off install
+    /// only refuses, and the two must not read the same in vitals.
+    #[test]
+    fn the_stop_evidence_row_names_the_arm_the_force_flag_arms() {
+        let dir = tempdir::TempDir::new("jack-stopev").expect("temp dir");
+        std::fs::write(
+            dir.path().join("stop-evidence.jsonl"),
+            "{\"sig\":\"s\",\"action\":\"a\",\"ok\":true}\n",
+        )
+        .expect("write");
+        let path = dir.path().join("stop-evidence.jsonl");
+
+        let forced = stop_evidence_row_at(&path, true, false, true);
+        assert_eq!(forced.level, Level::Pass, "{}", forced.evidence);
+        assert!(
+            forced.evidence.contains("refusal and force arms"),
+            "{}",
+            forced.evidence
+        );
+
+        let both = stop_evidence_row_at(&path, true, true, true);
+        assert_eq!(both.level, Level::Pass, "{}", both.evidence);
+        assert!(
+            both.evidence.contains("refusal, swap and force arms"),
+            "{}",
+            both.evidence
+        );
+
+        let force_off = stop_evidence_row_at(&path, true, true, false);
+        assert!(
+            force_off
+                .evidence
+                .contains("JACK_REASONING_STOPS_FORCE is off"),
+            "{}",
+            force_off.evidence
+        );
+    }
+
+    /// #369: the outcome-feedback row must never PASS without a tally, must WARN when every
+    /// recalled lesson was a local-only id, PASS when the node accepted reports, and FAIL when the
+    /// node refused any.
+    #[test]
+    fn the_outcome_feedback_row_separates_accepted_refused_and_skipped() {
+        let dir = tempdir::TempDir::new("jack-outcome-tally").expect("temp dir");
+        let path = crate::outcome_tally::vitals_path(dir.path());
+
+        // No tally file => SKIP, never PASS: nothing was proved.
+        let missing = outcome_feedback_row_at(&path);
+        assert_eq!(missing.level, Level::Skip);
+        assert_eq!(missing.expectation, Expectation::OutcomeFeedback);
+
+        // Only local-only ids skipped => WARN naming the local-only reason.
+        let skipped_only = crate::outcome_tally::OutcomeTally {
+            skipped_no_memory_id: 2,
+            ..Default::default()
+        };
+        skipped_only.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(check.evidence.contains("local-only"), "{}", check.evidence);
+
+        // Any refusal (including a 404 rejection) => FAIL, even with acceptances beside it.
+        let refused = crate::outcome_tally::OutcomeTally {
+            accepted: 1,
+            refused: 1,
+            rejected: 1,
+            last: Some("rejected".to_string()),
+            ..Default::default()
+        };
+        refused.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+
+        // Accepted reports and no refusals => PASS.
+        let accepted = crate::outcome_tally::OutcomeTally {
+            accepted: 2,
+            last: Some("accepted".to_string()),
+            ..Default::default()
+        };
+        accepted.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(check.evidence.contains("2 accepted"), "{}", check.evidence);
     }
 
     /// #796: the report is a TABLE. The golden rows below are the whole contract: a named
