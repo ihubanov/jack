@@ -37,6 +37,10 @@
 //! the node already has a pointer (idempotent), and a partial failure leaves generation memories
 //! written but inert (no pointer yet) so the next session resumes from the missing numbers.
 
+// The node half's only production caller is the `live-transport`-gated driver (`turn::prepare`),
+// so without the feature the module compiles with no production user; its tests still exercise it.
+#![cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -306,10 +310,7 @@ impl LessonStorage for NodeLessonStore {
             Err(StoreError::Io(_)) => return self.fallback.put_pointer(pointer),
             other => other?,
         };
-        if !generations
-            .iter()
-            .any(|stored| stored.gen == pointer.live)
-        {
+        if !generations.iter().any(|stored| stored.gen == pointer.live) {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen: pointer.live,
@@ -515,9 +516,7 @@ impl LessonNode for SageLessonNode {
         match self.surface.write_domain_memory(domain, content) {
             Some(Ok(id)) => Ok(id),
             Some(Err(err)) => Err(StoreError::Io(err.to_string())),
-            None => Err(StoreError::Io(
-                "this session has no live SAGE node".into(),
-            )),
+            None => Err(StoreError::Io("this session has no live SAGE node".into())),
         }
     }
 
@@ -525,9 +524,7 @@ impl LessonNode for SageLessonNode {
         match self.surface.list_domain_memories(domain) {
             Some(Ok(rows)) => Ok(rows),
             Some(Err(err)) => Err(StoreError::Io(err.to_string())),
-            None => Err(StoreError::Io(
-                "this session has no live SAGE node".into(),
-            )),
+            None => Err(StoreError::Io("this session has no live SAGE node".into())),
         }
     }
 }
@@ -537,9 +534,11 @@ impl LessonNode for SageLessonNode {
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub(crate) fn lesson_node_for(surface: &crate::sage::SageSurface) -> Option<Arc<dyn LessonNode>> {
-    surface
-        .is_live()
-        .then(|| Arc::new(SageLessonNode { surface: surface.clone() }) as Arc<dyn LessonNode>)
+    surface.is_live().then(|| {
+        Arc::new(SageLessonNode {
+            surface: surface.clone(),
+        }) as Arc<dyn LessonNode>
+    })
 }
 
 /// #397: without the live transport feature there is no wire to adapt, so the caller keeps the

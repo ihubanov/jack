@@ -5063,7 +5063,10 @@ mod egress_tests {
                 let path = parts.next().unwrap_or_default().to_string();
                 let sep = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
                 let body = text.get(sep..).unwrap_or_default().to_string();
-                seen_writer.lock().unwrap().push((method, path.clone(), body));
+                seen_writer
+                    .lock()
+                    .unwrap()
+                    .push((method, path.clone(), body));
 
                 let payload = if path.contains("/memory/submit") {
                     r#"{"accepted":true,"memory_id":"mem-1","status":"committed"}"#
@@ -5105,7 +5108,10 @@ mod egress_tests {
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
 
         let id = transport
-            .write_domain_memory("jack.lessons.project.dev.recovery", r#"{"record":"lesson"}"#)
+            .write_domain_memory(
+                "jack.lessons.project.dev.recovery",
+                r#"{"record":"lesson"}"#,
+            )
             .expect("the node mints a lesson memory id");
         assert_eq!(id, "mem-1", "the lesson must carry the node's memory_id");
 
@@ -5117,7 +5123,8 @@ mod egress_tests {
 
         let seen = seen.lock().unwrap();
         assert!(
-            seen.iter().any(|(m, p, _)| m == "POST" && p.contains("/memory/submit")),
+            seen.iter()
+                .any(|(m, p, _)| m == "POST" && p.contains("/memory/submit")),
             "the lesson write must reach the node's submit route, saw {seen:?}"
         );
         assert!(
