@@ -10577,6 +10577,13 @@ pub fn consult(
 /// * nothing in the product sets [`ENV_REASONING_TRAINING`] — only the `conformance/ab` harness
 ///   does, so in shipped code the training class is never selected and exploration stays
 ///   harness-only.
+///
+/// The exploration gate itself stays in one place (`exploration_pick`): `!settings.explore ||
+/// !settings.run_kind.may_explore() || verdict.pick.is_some()` returns early, so a real session
+/// that somehow has the switch armed still makes no forced pick. The end-to-end integration test
+/// `reasoning_count_fill_752::an_interactive_session_with_explore_armed_never_forces` pins that
+/// over a real binary run, and `exploration_tests::an_interactive_run_is_real_work_even_with_explore_armed`
+/// pins the resolution itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RunKind {
     /// An ordinary session: the agent may rewrite, trial and adopt, so lessons still learn.
@@ -23127,6 +23134,10 @@ mod exploration_tests {
         let explore_armed = |key: &str| (key == ENV_REASONING_EXPLORE).then(|| "1".to_string());
         let settings = ReasoningSettings::from_get(explore_armed);
         assert!(settings.explore, "the explore switch is armed by the lookup");
+        assert!(
+            settings.count_fill_rewrite,
+            "count-fill stays on for a real-mode run, so its counts keep recording"
+        );
         assert_eq!(
             settings.run_kind,
             RunKind::Interactive,
