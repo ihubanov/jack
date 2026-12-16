@@ -5133,7 +5133,7 @@ mod egress_tests {
         );
         assert!(
             seen.iter()
-                .any(|(m, p, b)| m == "POST" && p.contains("/outcome") && b.contains("mem-1")),
+                .any(|(m, p, _)| m == "POST" && p.contains("/memory/mem-1/outcome")),
             "the outcome report must name the node id, saw {seen:?}"
         );
         drop(seen);
