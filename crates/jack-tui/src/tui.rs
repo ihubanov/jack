@@ -19124,8 +19124,8 @@ mod tests {
         // back to the one-cell `@`, and the prompt width is the MEASURED cell count, not a char
         // count: the primary `〄` is double-width, which is why the cursor and wrap agree.
         let mono = Theme::mono();
-        let home = std::path::Path::new("/home/sniffski");
-        let cwd = std::path::Path::new("/home/sniffski/projects/jack");
+        let home = std::path::Path::new("/work/user");
+        let cwd = std::path::Path::new("/work/user/projects/jack");
         for rendition in [
             crate::splash::Rendition::Mono,
             crate::splash::Rendition::Fallback16,
