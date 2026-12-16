@@ -10598,9 +10598,31 @@ pub fn consult(
 /// is [`Self::Interactive`]: it still LEARNS, but a run has to say [`Self::Training`] out loud before
 /// exploration may steer its real task.
 ///
+/// That default is also the operator's ruling of 2026-12-15 (#370): an interactive session — and a
+/// lane session, which resolves through this same function — is real work, never training, so no
+/// exploration may act on it. No product path sets [`ENV_REASONING_TRAINING`]; the training class is
+/// harness-only, armed explicitly by a runner that wants exploration.
+///
 /// The three-way rule, in the one place it is resolved ([`run_kind_from_get`]): truthy
 /// [`ENV_REASONING_EVAL`] is [`Self::Evaluation`], truthy [`ENV_REASONING_TRAINING`] is
 /// [`Self::Training`], and otherwise [`Self::Interactive`].
+///
+/// Audit for #370 — every behaviour keyed on [`Self::Training`] in the product:
+/// * exploration (`#788`) is gated by [`Self::may_explore`] alone, so it is training-only;
+/// * count-fill, the rewrite trigger and lesson writes go through [`Self::may_write`], which is
+///   true for [`Self::Interactive`], so they keep learning from a real session;
+/// * #318 stop evidence and the stop-force counter are written under [`Self::may_write`] too, so a
+///   real session still records them;
+/// * nothing in the product sets [`ENV_REASONING_TRAINING`] — only the `conformance/ab` harness
+///   does, so in shipped code the training class is never selected and exploration stays
+///   harness-only.
+///
+/// The exploration gate itself stays in one place (`exploration_pick`): `!settings.explore ||
+/// !settings.run_kind.may_explore() || verdict.pick.is_some()` returns early, so a real session
+/// that somehow has the switch armed still makes no forced pick. The end-to-end integration test
+/// `reasoning_count_fill_752::an_interactive_session_with_explore_armed_never_forces` pins that
+/// over a real binary run, and `exploration_tests::an_interactive_run_is_real_work_even_with_explore_armed`
+/// pins the resolution itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RunKind {
     /// An ordinary session: the agent may rewrite, trial and adopt, so lessons still learn.
@@ -23189,6 +23211,73 @@ mod exploration_tests {
             ReasoningSettings::from_get(|_| None).run_kind,
             ReasoningSettings::default().run_kind,
             "from_get and Default must agree, or the two readings diverge"
+        );
+    }
+
+    /// #370: an interactive run — the product default — is real work, never training. The most an
+    /// operator can arm in a real session is `JACK_REASONING_EXPLORE=1`, and even then the run kind
+    /// stays interactive, so exploration cannot fire while count-fill and stop evidence still
+    /// record (may_write stays true).
+    #[test]
+    fn an_interactive_run_is_real_work_even_with_explore_armed() {
+        let explore_armed = |key: &str| (key == ENV_REASONING_EXPLORE).then(|| "1".to_string());
+        let settings = ReasoningSettings::from_get(explore_armed);
+        assert!(
+            settings.explore,
+            "the explore switch is armed by the lookup"
+        );
+        assert!(
+            settings.count_fill_rewrite,
+            "count-fill stays on for a real-mode run, so its counts keep recording"
+        );
+        assert_eq!(
+            settings.run_kind,
+            RunKind::Interactive,
+            "arming explore must not make a real session training"
+        );
+        assert!(
+            !settings.run_kind.may_explore(),
+            "so exploration cannot fire"
+        );
+        assert!(
+            settings.run_kind.may_write(),
+            "but count-fill and stop evidence still record from a real-mode run"
+        );
+        // The two learners keyed on may_write keep working in a real-mode run: a lesson write is
+        // permitted and the rewrite trigger still fires, so #370 does not silence what #788 kept.
+        let real = ReasoningSettings {
+            gate: true,
+            explore: true,
+            run_kind: settings.run_kind,
+            ..Default::default()
+        };
+        let trigger = RewriteTrigger::new(Outcome::Stuck, 0, true);
+        assert!(
+            lesson_write_permission(real, real.run_kind, trigger).is_ok(),
+            "a real-mode run still writes its lesson set"
+        );
+        assert!(
+            rewrite_permitted(real, real.run_kind, trigger),
+            "and the rewrite trigger still fires from a real-mode run"
+        );
+        assert_eq!(settings.run_kind.as_str(), "interactive");
+        // The same lookup reaches the forcing gate armed, and the gate still refuses: the kind is
+        // what stops exploration on a real session, not the switch being quietly off.
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], settings, &ledger),
+            None,
+            "explore armed in a real session must never force an untried kind"
+        );
+        let training = ReasoningSettings::from_get(|key| {
+            (key == ENV_REASONING_TRAINING || key == ENV_REASONING_EXPLORE).then(|| "1".to_string())
+        });
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], training, &ledger),
+            Some("A".to_string()),
+            "the same table under explicit training still explores, so the kind is the difference"
         );
     }
 

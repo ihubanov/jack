@@ -479,6 +479,7 @@ pub(crate) fn reasoning_window(
     provider: Arc<dyn Provider>,
     model: impl Into<String>,
     config_home: &std::path::Path,
+    surface: Option<&crate::sage::SageSurface>,
 ) -> Option<jack_core::reasoning::ReasoningWindow> {
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -488,13 +489,24 @@ pub(crate) fn reasoning_window(
     // every driver reaches — and only when the debug sink is installed, so the line reports the
     // same value the store is opened with and an ordinary launch stays silent.
     log_lessons_root(&lessons);
+    // #397: the SAGE-backed store when this session has a live wire, the file store alone
+    // otherwise. The file store stays the fallback and the offline mirror inside the node store,
+    // so a session with no node (or a node that stops answering) reads exactly what it did before.
+    let node: Option<Arc<dyn crate::lesson_store::LessonNode>> = match surface {
+        Some(surface) => crate::lesson_store::lesson_node_for(surface),
+        None => crate::lesson_store::live_session_lesson_node(),
+    };
+    let store: Arc<dyn jack_core::reasoning::LessonStorage> =
+        crate::lesson_store::open_lesson_store(
+            lessons.dir.clone(),
+            node,
+            &reasoning_scope(&cwd, config_home),
+        );
     let mut window = jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
         Box::new(jack_core::reasoning::TokenOverlap),
-        Arc::new(jack_core::reasoning::LessonFileStore::open(
-            lessons.dir.clone(),
-        )),
+        store,
         scope,
         settings,
     );
@@ -4672,6 +4684,8 @@ async fn prepare(
         Arc::from(crate::subagents::shared_provider(provider.clone())),
         agent_config.model.clone(),
         &config_home,
+        // #397: the session's SAGE surface, so the -p driver's lesson store is node-backed too.
+        Some(&crate::sage::session_surface()),
     );
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Announced once, at launch, because by the time the choice fires the run cannot tell the two
