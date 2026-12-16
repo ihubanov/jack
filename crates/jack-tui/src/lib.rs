@@ -416,6 +416,14 @@ pub struct BackgroundTaskRow {
     /// The most recent activity the child reported, rendered for the live view.
     #[serde(default)]
     pub activity: String,
+    /// The command line this row runs, when the producer knows it (#432).
+    ///
+    /// A background shell keeps its command in the task's `brief`, not in `activity` (which stays
+    /// empty — `progressed` deliberately does not overwrite it), and a watch keeps it in `target`.
+    /// The `^B` preview names the command before the output bytes, so the row carries it rather
+    /// than letting the renderer show a bare `output` heading.
+    #[serde(default)]
+    pub command: Option<String>,
     /// The lifecycle state, in the wire spelling (`running`, `stalled`, `settled`).
     pub status: String,
     /// What kind of background work this row is: [`KIND_AGENT`] for a sub-agent, [`KIND_SHELL`]
@@ -1401,6 +1409,7 @@ mod tests {
             label: "a label".into(),
             agent_type: None,
             activity: String::new(),
+            command: None,
             status: "running".into(),
             kind: kind.into(),
             elapsed_secs: None,

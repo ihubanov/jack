@@ -1085,27 +1085,54 @@ pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 ///
 /// It used to search the failure text for a situation phrase by substring, which was inert in
 /// production and could only ever mislabel: the two closed vocabularies share no names. The
-/// failure tags name *how a call failed* (`timeout`, `permission`, `file-not-found` — thirteen of
-/// them, `tool_failure.rs:87-104`), while the situations name *what went wrong with a reply* (the
-/// six degenerate classes) or *which verification axis failed* (four). Measured against each other
-/// the overlap is **one** entry, not thirteen. A substring rule therefore answered `""` for every
-/// real tag, so `SituationRule::On` never had a situation to match and the switch changed nothing
-/// either way — inert and invisible, which is the one failure mode §5.5 exists to prevent.
+/// failure tags name *how a call failed* (`timeout`, `permission`, `file-not-found` — the
+/// [`crate::tool_failure::FailureClass`] variants), while the situations name *what went wrong with
+/// a reply* (the six degenerate classes) or *which verification axis failed* (four). Measured
+/// against each other the overlap is **one** entry (`invalid-arguments` / `invalid tool call`), not
+/// every tag. A substring rule therefore answered `""` for every real tag, so `SituationRule::On`
+/// never had a situation to match and the switch changed nothing either way — inert and invisible,
+/// which is the one failure mode §5.5 exists to prevent.
 ///
-/// ## The mapping, including the tags that have none
+/// ## The mapping, including the tag that has none
 ///
-/// Two tags are the same event under two vocabularies and are mapped:
+/// The closed list is a **reply-level** vocabulary (the six degenerate classes) plus the four
+/// verification axes, and the failure tags are **call-level** facts. No tag is literally the same
+/// word as a situation, so each tag is placed by the event it denotes in the closed list's terms
+/// (#351). Two families cover the live failures, and every other tag answers `""`:
 ///
-/// * `invalid-arguments` → [`SITUATION_INVALID_TOOL_CALL`]. Both mean the call could not start
-///   because its arguments were missing or did not parse.
-/// * `timeout` → [`SITUATION_CUT_OFF`]. Both mean the attempt ended **incomplete for lack of
-///   time**: a call killed at its deadline is the call-shaped form of a reply truncated by a spent
-///   stream, and the lesson a cut-off teaches ("retry with more room") is the one a timeout wants.
-/// * `nonzero-exit:<n>` → [`SITUATION_CUT_OFF`], on its **stem**, not the whole tag: the code
-///   never changes which situation a failure is. A command that ran and exited non-zero stopped
-///   short of finishing its job, so it is the task-shaped form of the same event as `timeout` and
-///   wants the same lesson. This is also the commonest live failure, so leaving it unmapped would
-///   withhold on most real decisions — the inertness §5.5 exists to prevent.
+/// **An invalid call** → [`SITUATION_INVALID_TOOL_CALL`]. The call could not do its work because
+/// of what was IN THE CALL — its arguments, its path, its tool, the sequence it assumed, or the
+/// fence it crossed. Every tag here says "the call itself was wrong", which is the situation the
+/// phrase names:
+///
+/// * `invalid-arguments` — the arguments were missing or did not parse.
+/// * `file-not-found` — the path argument names a file that is not there.
+/// * `file-not-read` / `file-stale` / `edit-no-match` — `Edit` (or `Write`) refused the call
+///   because the file had not been read, had changed on disk, or did not contain the `old_string`:
+///   the call's assumption about the file was wrong (#41, #887). Before #351 these fell through to
+///   `other` — the largest live `current=""` source, because `Edit` refusals were unclassified —
+///   and are now recognised by [`crate::tool_failure::classify`] so they can be placed at all.
+/// * `file-out-of-scope` — the path is outside the session's readable scope (#895): the call was
+///   refused before it ran.
+/// * `permission` / `confinement` / `hook-blocked` / `dispatch-refused` — a fence refused the call
+///   before it ran. The call never got to be judged on its result; what it got wrong is the call
+///   itself, so it is the same situation — the model's call was invalid here.
+/// * `unavailable` — the model named a tool that is not advertised.
+///
+/// **A cut-off attempt** → [`SITUATION_CUT_OFF`]. The call ran (or was stopped) and ended
+/// **incomplete** — the attempt did not finish its job. The lesson a cut-off teaches ("retry with
+/// more room") is the one these want:
+///
+/// * `timeout` — killed at its deadline: the call-shaped form of a reply truncated by a spent
+///   stream.
+/// * `nonzero-exit:<n>` — on its **stem**, not the whole tag: the code never changes which
+///   situation a failure is. A command that ran and exited non-zero stopped short of finishing
+///   its job, so it is the task-shaped form of the same event as `timeout`.
+/// * `read-budget` / `child-bound` / `verification-budget` — a spent allowance stopped the
+///   attempt (reads, child calls, verification calls). The attempt ended incomplete for lack of
+///   room, the same shape as a reply truncated by a spent stream.
+/// * `cancelled` — stopped on purpose (the user or the runner ended it). The attempt ended
+///   incomplete without saying anything about the call's own result.
 ///
 /// ## What `""` means now
 ///
@@ -1113,21 +1140,17 @@ pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 /// "cannot engage" signal**: with the switch armed, a candidate whose cue names a situation and a
 /// decision code could not place is **withheld** rather than applied (see [`SituationRule::vote`]).
 /// So mapping a tag has a cost — a wrong mapping applies a lesson in the wrong situation instead of
-/// withholding it — and the bar is therefore *the same event*, not "roughly similar".
+/// withholding it — and the bar is therefore *the same event*, not "roughly similar": a refusal
+/// before run is the model's call being invalid, and an allowance, bound or cancellation is the
+/// attempt being cut off. The two mappings above are chosen on that bar; a tag that is neither
+/// stays `""` and withholds rather than being forced into the list.
 ///
-/// Eleven tags stay unmapped on that bar:
-///
-/// * `cancelled`, `permission`, `confinement`, `hook-blocked`, `dispatch-refused`, `unavailable`,
-///   `file-not-found` — the call was refused, named away, or never assigned. Something *else* was
-///   wrong (an operator decision, a fence, a missing tool, a missing path), and none of the ten
-///   situations names it. `cancelled` in particular looks like a cut-off but is not: the run was
-///   stopped deliberately, so "retry with more room" is only half right and a withhold is safer.
-/// * `child-bound`, `read-budget`, `verification-budget` — the call ran and stopped against an
-///   allowance. No situation describes a budget; a budget is not a cut-off, since retrying with
-///   more room does not lift it.
 /// * `other` — the classifier recognised nothing **and carries no text by design**
 ///   (`tool_failure.rs`, `FailureClass::Other`). That is the failure vocabulary's own "cannot
-///   engage", so it maps to `""` for the same reason `""` exists.
+///   engage", so it maps to `""` for the same reason `""` exists. The `Edit` refusals that used to
+///   fall through to `other` — `STALE`, `NOT_READ`, `OUT_OF_SCOPE`, and the no-match/no-unique
+///   replies — are now classified explicitly (see above), so `other` is the genuinely unknown
+///   remainder rather than the commoner's bin.
 ///
 /// `unavailable` is worth naming: it reads like [`SITUATION_VERIFY_UNAVAILABLE`] and is not it —
 /// that one means the judge could not be reached (a harness fault, excluded from teaching by §5.4),
@@ -1136,12 +1159,26 @@ pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
     let tag = failure_tag.trim();
     match tag {
-        crate::tool_failure::TAG_INVALID_ARGUMENTS => SITUATION_INVALID_TOOL_CALL,
-        crate::tool_failure::TAG_TIMEOUT => SITUATION_CUT_OFF,
+        crate::tool_failure::TAG_INVALID_ARGUMENTS
+        | crate::tool_failure::TAG_FILE_NOT_FOUND
+        | crate::tool_failure::TAG_FILE_NOT_READ
+        | crate::tool_failure::TAG_FILE_STALE
+        | crate::tool_failure::TAG_FILE_OUT_OF_SCOPE
+        | crate::tool_failure::TAG_EDIT_NO_MATCH
+        | crate::tool_failure::TAG_PERMISSION
+        | crate::tool_failure::TAG_CONFINEMENT
+        | crate::tool_failure::TAG_HOOK_BLOCKED
+        | crate::tool_failure::TAG_DISPATCH_REFUSED
+        | crate::tool_failure::TAG_UNAVAILABLE => SITUATION_INVALID_TOOL_CALL,
+        crate::tool_failure::TAG_TIMEOUT
+        | crate::tool_failure::TAG_CANCELLED
+        | crate::tool_failure::TAG_READ_BUDGET
+        | crate::tool_failure::TAG_CHILD_BOUND
+        | crate::tool_failure::TAG_VERIFICATION_BUDGET => SITUATION_CUT_OFF,
         // The stem, not the tag: `nonzero-exit:2` and `nonzero-exit:127` are the same event.
         t if t.starts_with(crate::tool_failure::TAG_NONZERO_EXIT_PREFIX) => SITUATION_CUT_OFF,
-        // The other eleven tags have no situation — see the table above. Listed as a catch-all so
-        // a FOURTEENTH tag added later also answers `""` rather than panicking or guessing.
+        // `other` has no situation, and a tag added later also answers `""` rather than panicking
+        // or guessing — see the table above.
         _ => "",
     }
 }
@@ -1517,6 +1554,88 @@ impl SituationTally {
     pub fn live(self) -> bool {
         (self.fired + self.overridden > 0) && !self.inert
     }
+
+    /// Every situation-named candidate the rule voted on here — the denominator of the
+    /// withheld/total ratio the `situation-withheld` vitals row shows (#351).
+    ///
+    /// Unscoped candidates are NOT included: they make no claim, so they are neither withheld nor a
+    /// comparison, and counting them would dilute the number the row exists to drive down.
+    #[must_use]
+    pub fn voted(self) -> u32 {
+        self.fired + self.overridden + self.withheld
+    }
+}
+
+/// The live situation-rule counters the `situation-withheld` vitals row reads (#351).
+///
+/// The miss: the #825 rule withholds a situation-scoped lesson whenever code cannot place the
+/// decision (`current=""`), and nothing outside the `--debug` directive lines said how often that
+/// was. On the lanes it was 262 of 362 directives (67%) at the issue comment, and the operator had
+/// no surface to see the ratio move. This is that number.
+///
+/// Two atomics rather than a registered handle: every armed reasoning window bumps the SAME pair,
+/// so a session that rebuilds its window keeps one running ratio (a last-writer-wins registry, the
+/// sibling modules' shape, would drop one window's counts), and a fresh `jack vitals` process reads
+/// zero and SKIPs rather than claiming a healthy 0% (#217).
+static SITUATION_WITHHELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SITUATION_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A snapshot of the situation rule's live counters for the in-session `vitals` watch (#351).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SituationStats {
+    /// Candidates withheld because the rule was armed and code could not place the decision.
+    pub withheld: u64,
+    /// Every candidate the rule voted on: withheld, overridden or fired.
+    pub total: u64,
+}
+
+impl SituationStats {
+    /// The withheld share of every candidate voted on, or `None` when nothing was voted on yet.
+    #[must_use]
+    pub fn withheld_share(self) -> Option<f64> {
+        (self.total > 0).then(|| self.withheld as f64 / self.total as f64)
+    }
+
+    /// The counters in one greppable `key=value` run, the same shape the sibling live rows publish.
+    #[must_use]
+    pub fn debug_line(self) -> String {
+        format!(
+            "situation-withheld withheld={} total={}",
+            self.withheld, self.total
+        )
+    }
+}
+
+/// Take a snapshot of the live situation counters, or `None` when nothing has voted yet (#351).
+#[must_use]
+pub fn live_situation_stats() -> Option<SituationStats> {
+    let total = SITUATION_TOTAL.load(AtomicOrdering::Relaxed);
+    if total == 0 {
+        return None;
+    }
+    Some(SituationStats {
+        withheld: SITUATION_WITHHELD.load(AtomicOrdering::Relaxed),
+        total,
+    })
+}
+
+/// Fold one decision's tally into the live counters (#351).
+fn note_situation_live(tally: SituationTally) {
+    let voted = u64::from(tally.voted());
+    if voted == 0 {
+        return;
+    }
+    SITUATION_TOTAL.fetch_add(voted, AtomicOrdering::Relaxed);
+    if tally.withheld > 0 {
+        SITUATION_WITHHELD.fetch_add(u64::from(tally.withheld), AtomicOrdering::Relaxed);
+    }
+}
+
+/// Zero the live counters. Test-only: one process runs several cases (#351).
+#[cfg(test)]
+pub fn reset_situation_live_stats() {
+    SITUATION_TOTAL.store(0, AtomicOrdering::Relaxed);
+    SITUATION_WITHHELD.store(0, AtomicOrdering::Relaxed);
 }
 
 /// What the rule says about ONE candidate (§5.1, §5.5) — the three-way answer the removal loop and
@@ -2883,6 +3002,11 @@ impl ReasoningWindow {
             // calls did, so the summary's four counts come from the loop that made the calls and
             // not from a reader re-parsing anything.
             self.counters.bump_directives(consultation.directives);
+            // #351: the situation rule's own vote is folded into the process-wide counters the
+            // `situation-withheld` vitals row reads, at the same seam as the decision it belongs
+            // to. Counting only here (the recovery seam, the one domain that arms the rule) keeps
+            // the row's denominator equal to the votes the rule actually cast.
+            note_situation_live(consultation.situation);
             jack_provider::debug::log(&decision_line(
                 kind.as_str(),
                 &reason,
@@ -21705,13 +21829,11 @@ mod tests {
         );
     }
 
-    /// §5.4/§5.5: a failure is placed in the list or answers `""`. The two mappings are asserted by
+    /// §5.4/§5.5: a failure is placed in the list or answers `""`. The mappings are asserted by
     /// name because each one is a claim about the two vocabularies, and the `""` set is asserted by
     /// list so a later tag cannot be mapped by accident without a decision being recorded here.
     #[test]
     fn a_failure_is_placed_in_the_closed_list_or_answers_empty() {
-        // The two tags that map: the same event under two vocabularies.
-        //
         // `invalid-arguments` / `invalid tool call` were both already in the tree — the failure side
         // spelled it one way, the situation side the other — and until #640 nothing joined them.
         assert_eq!(
@@ -21727,30 +21849,54 @@ mod tests {
             SITUATION_CUT_OFF,
         );
 
-        // The eleven tags that stay `""`. Every one names a CAUSE the ten situations do not describe:
-        // a refusal, a fence, a missing tool or path, an allowance, or nothing at all. `""` is no
-        // longer a quiet fall-back — under an armed rule it withholds the directive — so each of
-        // these is a decision, not a leftover.
+        // #351: the closed list is a reply-level vocabulary and no failure tag is literally the same
+        // word as a situation, so the live failures are placed by the event they denote. Each one
+        // is asserted by name: this is the decision, not a leftover.
+        //
+        // An invalid call — the call could not do its work because of what was IN the call (its
+        // arguments, its path, its tool, the fence it crossed) — is `invalid tool call`. The three
+        // Edit refusal classes are the ones that used to fall through to `other`; they are now
+        // classified from the real `edit.rs` sentences (see `tool_failure::classify`).
         for tag in [
-            "cancelled",
-            "permission",
-            "confinement",
-            "file-not-found",
-            "dispatch-refused",
-            "hook-blocked",
-            "unavailable",
-            "child-bound",
-            "read-budget",
-            "verification-budget",
-            "other",
+            crate::tool_failure::TAG_FILE_NOT_FOUND,
+            crate::tool_failure::TAG_FILE_NOT_READ,
+            crate::tool_failure::TAG_FILE_STALE,
+            crate::tool_failure::TAG_FILE_OUT_OF_SCOPE,
+            crate::tool_failure::TAG_EDIT_NO_MATCH,
+            crate::tool_failure::TAG_PERMISSION,
+            crate::tool_failure::TAG_CONFINEMENT,
+            crate::tool_failure::TAG_HOOK_BLOCKED,
+            crate::tool_failure::TAG_DISPATCH_REFUSED,
+            crate::tool_failure::TAG_UNAVAILABLE,
         ] {
             assert_eq!(
                 recovery_situation_for(tag),
-                "",
-                "`{tag}` names a cause none of the ten situations describes, so it must withhold \
-                 rather than be forced into the list"
+                SITUATION_INVALID_TOOL_CALL,
+                "`{tag}` is a refusal of or a fault in the CALL, so it is the invalid-tool-call \
+                 situation"
             );
         }
+
+        // A cut-off attempt — the call ran (or was stopped) and ended incomplete — is `cut off`:
+        // a spent allowance or a deliberate stop is the task-shaped form of a reply cut off by a
+        // spent stream.
+        for tag in [
+            crate::tool_failure::TAG_CANCELLED,
+            crate::tool_failure::TAG_CHILD_BOUND,
+            crate::tool_failure::TAG_READ_BUDGET,
+            crate::tool_failure::TAG_VERIFICATION_BUDGET,
+        ] {
+            assert_eq!(
+                recovery_situation_for(tag),
+                SITUATION_CUT_OFF,
+                "`{tag}` stopped the attempt incomplete, so it is the cut-off situation"
+            );
+        }
+
+        // `other` is the catalogue's own "cannot engage" and stays `""` for the same reason `""`
+        // exists: the classifier recognised nothing, and `FailureClass::Other` carries no text by
+        // design, so there is no event to place. Under an armed rule `""` withholds the directive.
+        assert_eq!(recovery_situation_for("other"), "");
 
         // A nonzero exit carries its code; the stem is what decides, so the code never changes the
         // answer. It maps to the cut-off: the command ran and stopped short of finishing, which is
@@ -21773,6 +21919,20 @@ mod tests {
         for tag in [
             crate::tool_failure::TAG_INVALID_ARGUMENTS,
             crate::tool_failure::TAG_TIMEOUT,
+            crate::tool_failure::TAG_CANCELLED,
+            crate::tool_failure::TAG_PERMISSION,
+            crate::tool_failure::TAG_CONFINEMENT,
+            crate::tool_failure::TAG_FILE_NOT_FOUND,
+            crate::tool_failure::TAG_DISPATCH_REFUSED,
+            crate::tool_failure::TAG_HOOK_BLOCKED,
+            crate::tool_failure::TAG_UNAVAILABLE,
+            crate::tool_failure::TAG_CHILD_BOUND,
+            crate::tool_failure::TAG_READ_BUDGET,
+            crate::tool_failure::TAG_VERIFICATION_BUDGET,
+            crate::tool_failure::TAG_FILE_NOT_READ,
+            crate::tool_failure::TAG_FILE_STALE,
+            crate::tool_failure::TAG_FILE_OUT_OF_SCOPE,
+            crate::tool_failure::TAG_EDIT_NO_MATCH,
             "",
         ] {
             let situation = recovery_situation_for(tag);
@@ -21781,6 +21941,144 @@ mod tests {
                 "`{tag}` mapped to {situation:?}, which is not in the closed list"
             );
         }
+    }
+
+    /// #351: the REAL live failure shapes are classified AND placed — the whole chain from the
+    /// model-facing result text through `tool_failure::classify` and `FailureClass::tag` to
+    /// `recovery_situation_for`. These are the exact sentences `edit.rs` emits for the common Edit
+    /// refusals (which used to classify as `other`, the largest live `current=""` source), plus the
+    /// Bash-side failures seen beside them. A regression in any link (a reworded sentence, a dropped
+    /// tag constant) breaks this test rather than silently turning the situation back to `""`.
+    #[test]
+    fn the_live_edit_and_bash_failure_shapes_are_placed_in_the_closed_list() {
+        use crate::tool_failure::{
+            classify, TAG_CANCELLED, TAG_CONFINEMENT, TAG_EDIT_NO_MATCH, TAG_FILE_NOT_READ,
+            TAG_FILE_OUT_OF_SCOPE, TAG_FILE_STALE, TAG_READ_BUDGET, TAG_TIMEOUT,
+        };
+        let placed = |message: &str| {
+            let tag = classify(message).tag();
+            let situation = recovery_situation_for(&tag);
+            assert!(
+                recovery_situations().contains(&situation) && !situation.is_empty(),
+                "`{message}` classified as `{tag}` and placed as `{situation:?}`, which is not in \
+                 the closed list"
+            );
+            (tag, situation)
+        };
+
+        // `edit.rs` STALE, NOT_READ, OUT_OF_SCOPE — the three refusals that used to be `other`.
+        let (tag, situation) = placed(
+            "<tool_use_error>File has changed on disk since it was read (an external edit or \
+             append). Read it again before editing.</tool_use_error>",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_FILE_STALE, SITUATION_INVALID_TOOL_CALL)
+        );
+        let (tag, situation) = placed(
+            "<tool_use_error>File has not been read yet. Read it first before writing to \
+             it.</tool_use_error>",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_FILE_NOT_READ, SITUATION_INVALID_TOOL_CALL)
+        );
+        let (tag, situation) = placed(
+            "<tool_use_error>File has not been read yet, and it is outside the session's readable \
+             scope. Read-only.</tool_use_error>",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_FILE_OUT_OF_SCOPE, SITUATION_INVALID_TOOL_CALL)
+        );
+
+        // The two Edit no-match replies (`edit.rs` §4): not found, and ambiguous without
+        // `replace_all`.
+        let (tag, situation) = placed(
+            "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_EDIT_NO_MATCH, SITUATION_INVALID_TOOL_CALL)
+        );
+        let (tag, situation) = placed(
+            "<tool_use_error>Found 3 matches of the string to replace, but replace_all is false. \
+             To replace all occurrences, set replace_all to true. To replace only one occurrence, \
+             please provide more context to uniquely identify the intended match.</tool_use_error>",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_EDIT_NO_MATCH, SITUATION_INVALID_TOOL_CALL)
+        );
+
+        // The Bash-side live failures: a refusal before run, and the budget/bound/cancel stops.
+        let (tag, situation) = placed(
+            "Permission to use Bash is limited to read-only sub-agents, and this command writes.",
+        );
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_CONFINEMENT, SITUATION_INVALID_TOOL_CALL)
+        );
+        let (tag, situation) =
+            placed("<read-budget>4 reads left; one more is refused</read-budget>");
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_READ_BUDGET, SITUATION_CUT_OFF)
+        );
+        let (tag, situation) = placed("Bash: command cancelled by the user");
+        assert_eq!(
+            (tag.as_str(), situation),
+            (TAG_CANCELLED, SITUATION_CUT_OFF)
+        );
+        let (tag, situation) =
+            placed("Bash: command timed out after 30s; the process group was killed.");
+        assert_eq!((tag.as_str(), situation), (TAG_TIMEOUT, SITUATION_CUT_OFF));
+
+        // `other` is still the genuine remainder — an unrecognised message places as `""` rather
+        // than being forced into the list.
+        let unrecognised = classify("some wholly new tool failure sentence");
+        assert_eq!(unrecognised.tag(), "other");
+        assert_eq!(recovery_situation_for(&unrecognised.tag()), "");
+    }
+
+    /// #351: the live counters the `situation-withheld` vitals row reads. The ratio is
+    /// withheld / (fired + overridden + withheld) — a withheld vote is the classifier failing to
+    /// place the failure, the number the row exists to drive down. The counters are process-wide,
+    /// so the test builds the stats directly rather than racing another test's `adjudicate_with`.
+    #[test]
+    fn the_situation_stats_ratio_is_withheld_over_every_voted_candidate() {
+        // Nothing voted ⇒ no ratio: `live_situation_stats` answers `None`, and the vitals row SKIPs
+        // rather than reporting a healthy 0% (#217).
+        let none = SituationStats {
+            withheld: 0,
+            total: 0,
+        };
+        assert_eq!(none.withheld_share(), None);
+
+        // A tally's denominator is the three voted counts, never the unscoped candidates.
+        let tally = SituationTally {
+            fired: 2,
+            overridden: 3,
+            withheld: 5,
+            inert: false,
+        };
+        assert_eq!(
+            tally.voted(),
+            10,
+            "fired + overridden + withheld, nothing else"
+        );
+
+        // The issue's own measured ratio: 262 of 362 directives withheld.
+        let measured = SituationStats {
+            withheld: 262,
+            total: 362,
+        };
+        let share = measured.withheld_share().expect("362 votes is a ratio");
+        assert!((0.70..0.73).contains(&share), "262/362 is ~72%: {share}");
+        assert_eq!(
+            measured.debug_line(),
+            "situation-withheld withheld=262 total=362"
+        );
     }
 
     /// §13.1: the recovery domain is off by default and off raises **no choice** — so nothing is
