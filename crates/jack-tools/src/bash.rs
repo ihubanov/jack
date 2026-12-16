@@ -1649,7 +1649,11 @@ pub fn stop_shell_group(_group: u32) {}
 fn next_shell_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!("shell-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "shell-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// #431: how many lines of a background job's output its completion carries. The full text stays
