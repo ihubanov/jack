@@ -2820,6 +2820,141 @@ impl<B: Backend> TuiUi<B> {
         self.scroll_offset.lock().unwrap().is_some()
     }
 
+    /// #409: whether the on-disk conversation holds pages older than what is loaded, so a scroll
+    /// past the top is worth answering with a page read.
+    pub fn set_has_older(&self, older: bool) {
+        self.has_older
+            .store(older, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// #409: consume the "page one more chunk in" request `scroll_up` raised at the top.
+    pub fn take_want_older(&self) -> bool {
+        self.want_older
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// #409: how many logical lines the transcript holds, so the driver can mark where a page
+    /// batch starts before emitting it.
+    #[must_use]
+    pub fn transcript_len(&self) -> usize {
+        self.transcript.lock().unwrap().len()
+    }
+
+    /// #409: hoist the rows appended after `mark` to the FRONT of the transcript — the page that
+    /// was just emitted is OLDER than everything already loaded, so it belongs above it. The
+    /// view keeps the operator's place: the scroll offset moves down by the height of what landed
+    /// above, so the rows they were reading do not jump under them.
+    pub fn hoist_paged(&self, mark: usize) {
+        let width = self.heights_valid.lock().unwrap().0.max(1);
+        let mut thoughts = self.thinking_blocks.lock().unwrap();
+        let mut runs = self.tool_runs.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        let mut assistant_start = self.assistant_start.lock().unwrap();
+        let mut thinking_start = self.thinking_start.lock().unwrap();
+        let len = t.len();
+        if mark == 0 || mark >= len {
+            return;
+        }
+        let moved = len - mark;
+        let added_rows: usize = t[mark..].iter().map(|l| wrapped_height(l, width)).sum();
+        // Rotate: the freshly emitted batch moves from the tail to the head. Anchors are
+        // index-based, so each one is translated by the same rotation (`splice_block`'s rule).
+        let suffix: Vec<Line<'static>> = t.split_off(mark);
+        let suffix_folds: Vec<FoldKind> = fr.split_off(mark);
+        let mut next: Vec<Line<'static>> = suffix;
+        next.extend(t.drain(..));
+        *t = next;
+        let mut next_folds: Vec<FoldKind> = suffix_folds;
+        next_folds.extend(fr.drain(..));
+        *fr = next_folds;
+        let shift = |i: usize| -> usize {
+            if i >= mark {
+                i - mark
+            } else {
+                i + moved
+            }
+        };
+        for block in thoughts.iter_mut() {
+            block.start = shift(block.start);
+        }
+        for run in runs.iter_mut() {
+            run.start = shift(run.start);
+        }
+        *assistant_start = shift(*assistant_start);
+        *thinking_start = shift(*thinking_start);
+        for note in self.notice_blocks.lock().unwrap().iter_mut() {
+            note.start = shift(note.start);
+        }
+        // A pending queued prompt's row is keyed by a row index too; it cannot be pending across
+        // a resume in practice, and dropping the key only loses an in-place rewrite.
+        self.queued_rows.lock().unwrap().clear();
+        *self.notice_group.lock().unwrap() = None;
+        *self.selection.lock().unwrap() = None;
+        if let Some(o) = *self.scroll_offset.lock().unwrap() {
+            *self.scroll_offset.lock().unwrap() = Some(o.saturating_add(added_rows));
+        }
+        drop(thinking_start);
+        drop(assistant_start);
+        drop(fr);
+        drop(t);
+        drop(runs);
+        drop(thoughts);
+        self.bump_transcript();
+        self.draw();
+    }
+
+    /// #409: tell the renderer whether older history exists on disk. `scroll_up` only asks for a
+    /// page while this is true, so a session whose every message is already loaded never asks.
+    pub fn set_has_older(&self, has: bool) {
+        self.has_older
+            .store(has, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// #409: take (and clear) a pending page request raised by scrolling past the top of what is
+    /// loaded. The driver calls this and answers it by loading one page from the session `.jsonl`
+    /// and handing it back through [`TuiUi::hoist`].
+    pub fn take_want_older(&self) -> bool {
+        self.want_older
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// #409: prepend one page of older history above what is already loaded. The rows were read
+    /// from the on-disk transcript, so they are display-only: nothing here reaches the model, the
+    /// session record, or the fold. Every row anchor (thinking blocks, tool runs, the live
+    /// assistant/thinking starts, notice details) moves down by the inserted count so an
+    /// expansion still lands on the rows it was recorded against.
+    pub fn hoist(&self, rows: Vec<Line<'static>>) -> usize {
+        let n = rows.len();
+        if n == 0 {
+            return 0;
+        }
+        {
+            let mut t = self.transcript.lock().unwrap();
+            t.splice(0..0, rows);
+        }
+        {
+            let mut fr = self.fold_rows.lock().unwrap();
+            fr.splice(0..0, vec![FoldKind::Line; n]);
+        }
+        for block in self.thinking_blocks.lock().unwrap().iter_mut() {
+            block.start += n;
+        }
+        for run in self.tool_runs.lock().unwrap().iter_mut() {
+            run.start += n;
+        }
+        *self.assistant_start.lock().unwrap() += n;
+        *self.thinking_start.lock().unwrap() += n;
+        for note in self.notice_blocks.lock().unwrap().iter_mut() {
+            note.start += n;
+        }
+        *self.notice_group.lock().unwrap() = None;
+        self.queued_rows.lock().unwrap().clear();
+        *self.selection.lock().unwrap() = None;
+        self.bump_transcript();
+        n
+    }
+
     /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
     /// tail. The only difference between the arrows and PgUp/PgDn is one line vs a page.
     pub fn scroll(&self, cmd: ScrollCmd) {
