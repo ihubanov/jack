@@ -1630,6 +1630,28 @@ pub fn stop_shell_group(group: u32) {
 #[cfg(not(unix))]
 pub fn stop_shell_group(_group: u32) {}
 
+/// The next background shell job id for this process (#454).
+///
+/// Both unix spawn sites — `run_in_background` ([`spawn_background`]) and the #916 budget
+/// handover ([`adopt_running`]) — mint their ids from this ONE counter. They used to carry a
+/// `static NEXT` each, both starting at 1, so the first handed-over foreground shell and the first
+/// background shell were both `shell-1`. The collision then lost the second completion twice over:
+/// the durable `ReportLog` keys its consumed sidecar by spawn id (`NotificationChannel::notify`
+/// drops a terminal report whose id is already consumed), and the registry's `finish`/lookup
+/// by id closes the FIRST matching entry, leaving the duplicate row armed in the footer forever —
+/// exactly the #454 report.
+///
+/// The id also carries the process id: the report log and its consumed sidecar outlive the process
+/// (a resumed session reuses the same session id), while `NEXT` restarts at 1 in the new process.
+/// Without the pid, a resumed session minted `shell-1` again and the new completion was dropped by
+/// the consumed check written for a previous process's `shell-1`.
+#[cfg(unix)]
+fn next_shell_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("shell-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// #431: how many lines of a background job's output its completion carries. The full text stays
 /// in the job's output file; the lead folds the notification again, so this is a bound on the
 /// evidence, not on what the user can read.
@@ -1681,8 +1703,6 @@ fn adopt_running(
     err_rx: mpsc::Receiver<Vec<u8>>,
     mut child: std::process::Child,
 ) -> Result<crate::ShellJob, AdoptHandback> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     // Every fallible step hands the caller's pieces back, so it can take the deadline path instead.
     macro_rules! step {
         ($fallible:expr) => {
@@ -1694,7 +1714,7 @@ fn adopt_running(
     }
     step!(std::fs::create_dir_all(shells.output_dir()));
     let job = crate::ShellJob {
-        id: format!("shell-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        id: next_shell_id(),
         description: description.to_string(),
         command: command.to_string(),
         output_path: shells
@@ -1792,9 +1812,7 @@ fn spawn_background(
     spec: Option<&SandboxSpec>,
     background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = format!("shell-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let id = next_shell_id();
 
     let dir = background.output_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
@@ -3747,6 +3765,55 @@ mod tests {
         assert!(
             status.success(),
             "the detached command was killed, not left running"
+        );
+    }
+
+    /// #454: a detached foreground shell and a `run_in_background` shell in the SAME session never
+    /// share an id, and every minted id is scoped to its process.
+    ///
+    /// The two unix spawn paths used to carry a `static NEXT` each, both starting at 1: the first
+    /// background job and the first #916 handover were both `shell-1`. Two entries with one id
+    /// break the delivery chain twice — the durable `ReportLog` drops a terminal report whose id is
+    /// already consumed, and `TaskRegistry::finish` closes only the FIRST matching entry, leaving
+    /// the duplicate row armed in the footer. Because the report log is keyed by session id and
+    /// outlives the process while `NEXT` restarts at 1, the id carries the process id too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_detached_foreground_job_and_a_background_job_never_share_an_id() {
+        let (sinks, ctx) = recording_shells("454-distinct-ids");
+        let detached = Bash::new()
+            .with_foreground_budget(Duration::from_millis(100))
+            .call(json!({ "command": "sleep 2" }), &ctx)
+            .await;
+        assert!(
+            matches!(detached, Outcome::Ok { .. }),
+            "the foreground call must detach: {detached:?}"
+        );
+        let background = Bash::new()
+            .call(
+                json!({
+                    "command": "sleep 2",
+                    "description": "background pair",
+                    "run_in_background": true,
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(background, Outcome::Ok { .. }),
+            "the background call must dispatch: {background:?}"
+        );
+        let jobs = sinks.started.lock().unwrap().clone();
+        assert_eq!(jobs.len(), 2, "both shells were registered: {jobs:?}");
+        assert_ne!(
+            jobs[0].id, jobs[1].id,
+            "a detached foreground shell and a background shell shared an id: {:?}",
+            jobs[0].id
+        );
+        let prefix = format!("shell-{}-", std::process::id());
+        assert!(
+            jobs.iter().all(|job| job.id.starts_with(&prefix)),
+            "job ids are not scoped to this process and collide across a resumed session: {jobs:?}"
         );
     }
 
