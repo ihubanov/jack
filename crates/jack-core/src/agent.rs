@@ -13302,24 +13302,6 @@ impl Agent {
                     |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
                 )
         });
-        // **#402** — an ask the model has already ANSWERED stops being re-seated. The #894 frame
-        // only changed the wording; on the BB84-core lane (8c5a2fc5) the answered 06:58 brief was
-        // still re-seated 889 times (of 974) and the lane spent an hour re-satisfying it. The
-        // real-transcript reproduction showed `live_ask_index` advances to each new brief
-        // correctly, so what was never stopped is this re-seat.
-        //
-        // "answered" is true iff an assistant text row exists after the ask (above). A bare
-        // `tool_use` is not an answer — the model has not said anything yet (see the #894 note
-        // above and the #360 gate). Once there IS an answer, there is nothing left to carry: the
-        // ask is presented again on every later request of the turn only because a fold re-seats
-        // it, and re-showing a finished instruction is what made the lane loop (#402). The next
-        // run's request starts from a fresh brief; an unanswered ask is unaffected and stays live.
-        if answered {
-            jack_provider::debug::log(&format!(
-                "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
-            ));
-            return;
-        }
         // The turn is *opening* exactly when the transcript's newest row is the user's own text.
         // Only the log tag differs: both shapes end on the ask.
         let opening = transcript.last().is_some_and(|newest| {
@@ -13405,11 +13387,11 @@ impl Agent {
                     // A folded round after a tool call: this is a RE-SHOW of the instruction the
                     // model already received. The frame rides directly above the verbatim ask so
                     // the model never reads it as a new delivery (#470).
-                    out.push(reseat_already_delivered_frame());
+                    out.push(reseat_frame(answered));
                     out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
-                         already_delivered=true dropped=false blocks_above={}",
+                         already_delivered=true answered={answered} dropped=false blocks_above={}",
                         out.len() - 1
                     ));
                 }
@@ -13420,7 +13402,7 @@ impl Agent {
                 // instruction the turn already carried (a re-show, never a new delivery) — mark it
                 // when this is not the opening request (#470).
                 if !opening {
-                    out.push(reseat_already_delivered_frame());
+                    out.push(reseat_frame(answered));
                 }
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
@@ -18847,6 +18829,29 @@ user has not repeated it, and nothing below is asking again. Do not count how ma
 instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
 Keep carrying the instruction out, and report only what has actually changed.";
 
+/// **#894 cause 1** — the frame for an ask the model has **already answered** in this turn.
+///
+/// The delivered frame above was not enough on its own. It says "not a new message" and "keep
+/// carrying the instruction out", which is right while the instruction is still outstanding — but
+/// once the model has replied, the ask sitting at the newest user-role seat is the *question again*,
+/// and `keep carrying it out` reads as `answer it again`. The measured turn produced six
+/// near-identical replies for ONE message, each one a fresh answer to an ask it had already
+/// answered, because the verbatim ask reappeared under it after every tool round.
+///
+/// So this frame states the two facts that differ, and nothing else:
+///
+/// * the ask is **answered** — answering it again is the bug, not the task;
+/// * what is wanted now is confined to what the round in flight returned — the model still has to
+///   use the tool result, it just must not restate the whole answer around it.
+///
+/// Deliberately short. It rides on every round of a long turn, so a paragraph here is a paragraph
+/// the model reads forty times.
+const RESEAT_ANSWERED_FRAME: &str = "[harness] The message directly below is this turn's \
+instruction. It is not a new message: the user has not repeated it, and — important — you have \
+ALREADY ANSWERED it in this turn. The ask sits last only so the conversation keeps its shape. Do \
+not answer it again and do not restate the answer you gave: continue the work of the tool round in \
+flight and say only what that round changed.";
+
 /// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
 /// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
 /// encoding sends it to the model exactly like any other message, which is the point.
@@ -18858,6 +18863,23 @@ fn reseat_already_delivered_frame() -> Message {
         }],
         is_meta: true,
     }
+}
+
+/// #894 cause 1: the frame that fits the ask — answered, or still outstanding.
+///
+/// One function so the two re-delivery arms (the folded round and the evicted restore) can never
+/// disagree about which shape they are in.
+fn reseat_frame(answered: bool) -> Message {
+    if answered {
+        return Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: RESEAT_ANSWERED_FRAME.to_string(),
+            }],
+            is_meta: true,
+        };
+    }
+    reseat_already_delivered_frame()
 }
 
 /// #574: one `--debug` line naming the resident size at one step of the post-tool path.
@@ -22547,18 +22569,22 @@ mod tests {
         witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
     }
 
-    /// **#402 — an answered ask is not re-seated on later rounds.** One user message, one answer,
-    /// then tool rounds whose results do not change it: once the model has answered, later folded
-    /// requests must not re-seat the ask as the live ask (the #894 frame swap only changed the
-    /// wording and left the re-seat in place, measured 889/974 re-seats on the BB84-core lane).
+    /// **#894 cause 1 — THE ACCEPTANCE GATE.** One user message, one answer, then tool rounds whose
+    /// results do not change it: the ask is still re-seated last (because #434 needs the request to
+    /// end on the user's own text), but it is now marked **already answered** instead of merely
+    /// "already delivered", so the model keeps working the round in flight instead of answering the
+    /// question a second, third and sixth time.
     ///
     /// Driven through `request_messages` and asserted on the built request, because that is the
-    /// exact seat the measured turn read.
+    /// exact seat the measured turn read: six near-identical replies for one message, each
+    /// preceded by `ask-reseated … already_delivered=true` and followed by the verbatim original
+    /// ask as the newest user text.
     ///
-    /// **What makes this red before the fix:** `reseat_live_ask` swapped the frame and still
-    /// pushed the ask last, so a folded round after the answer ended on the ask.
+    /// **What makes this red before the fix:** the frame above the ask is the delivered one on every
+    /// round, answered or not, so the model is told "keep carrying out the instruction" with the
+    /// question sitting last — which is a fresh prompt.
     #[test]
-    fn an_answered_ask_is_not_re_seated_on_later_rounds() {
+    fn an_answered_ask_is_marked_answered_not_re_delivered() {
         let mut agent = Agent::new(
             Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
             AgentConfig {
@@ -22606,9 +22632,8 @@ mod tests {
         );
         let opening_frame = opening.get(opening.len().saturating_sub(2));
         assert!(
-            opening_frame
-                .is_none_or(|m| !m.is_meta || text_of(m) != RESEAT_ALREADY_DELIVERED_FRAME),
-            "nothing was re-seated on the opening request, so no reseat frame sits above the ask"
+            opening_frame.is_none_or(|m| text_of(m) != RESEAT_ANSWERED_FRAME),
+            "nothing is answered yet, so the opening request must not claim it is"
         );
 
         // The model answers, once.
@@ -22654,18 +22679,26 @@ mod tests {
             }
             folded_rounds += 1;
 
-            // #402 is the FIX: once the model has answered, the ask is NOT re-seated.
+            // #434 is KEPT: still one verbatim copy of the ask, still last.
             let last = out.last().expect("the folded request is never empty");
             assert!(
-                !(last.is_user_turn() && !last.is_meta && text_of(last) == live),
-                "round {i}: an answered ask must not be re-seated as the live ask (#402) — \
-                 got {out:#?}"
+                last.is_user_turn() && !last.is_meta && text_of(last) == live,
+                "round {i}: the folded request still ends on the live ask (#434 kept)"
             );
+            let copies = out
+                .iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == live)
+                .count();
+            assert_eq!(copies, 1, "round {i}: exactly one copy of the live ask");
+
+            // #894 is the FIX: the frame above it says the ask is already ANSWERED.
+            let marker = out
+                .get(out.len() - 2)
+                .expect("the frame must sit above the ask on a folded round");
             assert!(
-                !out.iter()
-                    .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
-                "round {i}: an answered ask must not be framed as a re-delivery (#402) — \
-                 got {out:#?}"
+                marker.is_meta && text_of(marker) == RESEAT_ANSWERED_FRAME,
+                "round {i}: the ask was answered, so its re-seat must say so or the model answers \
+                 it again (#894) — got {marker:#?}"
             );
         }
 
@@ -22674,19 +22707,23 @@ mod tests {
             "the gate needs 3+ folded rounds to be non-vacuous (got {folded_rounds})"
         );
         witness(&format!(
-            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_not_reseated"
+            "WITNESS #894 arm=answered folded_rounds={folded_rounds} ask=last frame=answered"
         ));
     }
 
-    /// #402 — the same decision on the **restore** arm (the fold dropped the ask). An unanswered
-    /// ask is still restored (#434/#470); an answered ask is not re-seated at all, dropped or not.
+    /// #894 — the same decision on the **restore** arm (the fold dropped the ask). The ask must
+    /// still be restored, because #434 outranks the frame, and it is restored marked answered once
+    /// the model has already replied.
+    ///
+    /// The contrast is deliberate: with no answer in the transcript the restore still uses the
+    /// delivered frame, so #470's wording is unchanged for a turn that has said nothing yet.
     #[test]
-    fn a_restored_ask_is_not_reseated_once_the_model_has_replied() {
+    fn a_restored_ask_is_marked_answered_only_once_the_model_has_replied() {
         let agent = Agent::new(
             Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
             AgentConfig {
                 model: "stub-model".into(),
-                session_id: Some("sess-402-restore".into()),
+                session_id: Some("sess-894-restore".into()),
                 ..Default::default()
             },
         );
@@ -22740,7 +22777,7 @@ mod tests {
             }
             transcript.extend(shaped());
             let mut out = shaped();
-            agent.reseat_live_ask(&transcript, "sess-402-restore", true, &mut out);
+            agent.reseat_live_ask(&transcript, "sess-894-restore", true, &mut out);
             out
         };
 
@@ -22757,156 +22794,19 @@ mod tests {
             "with nothing answered the restore keeps #470's delivered wording"
         );
 
-        // Answered: not restored and not framed — the finished ask is not carried again (#402).
+        // Answered: restored all the same, but marked answered.
         let answered = round(Some("Done reading; here is what main shows."));
-        assert!(
-            !answered
-                .iter()
-                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
-            "an answered ask is not restored even when the fold dropped it (#402) — got {answered:#?}"
-        );
-        assert!(
-            !answered
-                .iter()
-                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
-            "an answered ask carries no re-delivery frame (#402) — got {answered:#?}"
-        );
-        witness("WITNESS #402 arm=restore answered=true ask_not_reseated");
-    }
-
-    /// **#402 — THE ACCEPTANCE GATE.** An answered ask must stop being re-seated as the live ask
-    /// once the turn that answered it has ended. The BB84-core lane (8c5a2fc5) re-satisfied one
-    /// finished order for an hour because the old brief was re-seated on every tool round
-    /// (`answered=true` on 889/974 re-seats). The reproduction on the real transcripts proved
-    /// `live_ask_index` advances correctly to each new brief; what never stopped was the re-seat
-    /// itself once the brief had been answered.
-    ///
-    /// Three arms, from the issue's acceptance test:
-    /// 1. no new ask — A answered, the answering turn ended (a later turn's user-side input
-    ///    arrives), A is not re-seated;
-    /// 2. a newer brief arrives after A was answered — A is never re-seated;
-    /// 3. #360's case — an unanswered brief with a live tool round is still the live ask.
-    ///
-    /// **What makes this red before the fix:** `reseat_live_ask` computed `answered` and only
-    /// swapped the frame, then pushed/restored the ask anyway, so arm 1 found the old ask re-seated
-    /// at the tail.
-    #[test]
-    fn an_answered_ask_stops_being_reseated_once_its_turn_ends() {
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-402-answered".into()),
-                ..Default::default()
-            },
-        );
-        let live = "Your NEXT tool call must be an edit to askonce/session.py";
-        let shaped = || {
-            vec![
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "<recalled-memory>older context</recalled-memory>".into(),
-                    }],
-                    is_meta: true,
-                },
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "[report-back] a background report arrived".into(),
-                    }],
-                    is_meta: true,
-                },
-            ]
-        };
-
-        // ---- arm 1: ask A answered, the answering turn ended, no new ask ----
-        let mut transcript = vec![
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: live.into() }],
-                is_meta: false,
-            },
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "Done: the edit is in place.".into(),
-                }],
-                is_meta: false,
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "[report-back] a background report arrived".into(),
-                }],
-                is_meta: true,
-            },
-        ];
-        let mut out = shaped();
-        agent.reseat_live_ask(&transcript, "sess-402-answered", true, &mut out);
-        assert!(
-            !out.iter()
-                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
-            "arm 1: A was answered and its turn ended with no new ask — it must not be re-seated \
-             (got {out:#?})"
-        );
-        assert!(
-            !out.iter()
-                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
-            "arm 1: no re-delivery frame either — nothing was re-seated"
-        );
-
-        // ---- arm 2: a newer peer brief arrives after A was answered ----
-        let peer = "[peer inbox] \n[peer message] MR !178 review: changes requested";
-        transcript.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: peer.into() }],
-            is_meta: true,
-        });
-        let mut out = shaped();
-        agent.reseat_live_ask(&transcript, "sess-402-answered", true, &mut out);
-        assert!(
-            !out.iter()
-                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
-            "arm 2: A is never re-seated after a newer brief arrives (got {out:#?})"
-        );
-
-        // ---- arm 3 (#360): an unanswered brief with a tool round in flight is still live ----
-        let pending = vec![
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: live.into() }],
-                is_meta: false,
-            },
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: "read-1".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({ "file_path": "session.py" }),
-                }],
-                is_meta: false,
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "read-1".into(),
-                    content: Value::String("a read result".into()),
-                    tool_use_result: None,
-                    is_error: false,
-                }],
-                is_meta: false,
-            },
-        ];
-        let mut out = shaped();
-        agent.reseat_live_ask(&pending, "sess-402-answered", true, &mut out);
-        let last = out.last().expect("the request is never empty");
+        let last = answered.last().expect("the request is never empty");
         assert!(
             last.is_user_turn() && !last.is_meta && text_of(last) == live,
-            "#360: an unanswered brief with a tool round in flight stays the live ask (got {out:#?})"
+            "the ask is restored whether or not it was answered"
         );
-
-        witness("WITNESS #402 arm=answered_turn_ended ask_not_reseated #360=still_live");
+        assert_eq!(
+            text_of(answered.get(answered.len() - 2).expect("marked")),
+            RESEAT_ANSWERED_FRAME,
+            "an answered ask that the fold dropped is restored marked answered (#894)"
+        );
+        witness("WITNESS #894 arm=restore answered=true frame=answered");
     }
 
     /// #470 follow-up (note 25399) — the **frequency + observability** gate. A shaped request that
