@@ -1463,6 +1463,11 @@ pub struct TuiUi<B: Backend> {
     /// #354: the machine hostname for the shell-form composer prompt (`user〄host:~/path$ `).
     /// Resolved once at construction, like [`Self::home`].
     hostname: String,
+    /// #354: the OS username for the shell-form prompt, kept apart from [`Self::nick`] (the
+    /// `irc` theme's display name, which `ui.nick` may override). The operator asked for the
+    /// shell prompt to name the SYSTEM user, so this is always the login name from `USER` /
+    /// `LOGNAME`, never the configured chat nick.
+    shell_user: String,
     /// #738: the session's own label for the `irc` status bar — `<name>·<short id>`, else the
     /// short id alone. Pushed by the runner, which is the only code that knows the plan id.
     session_label: Mutex<String>,
@@ -1851,6 +1856,7 @@ impl<B: Backend> TuiUi<B> {
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             home: os_home(),
             hostname: os_hostname(),
+            shell_user: os_username().unwrap_or_else(|| "user".to_string()),
             session_label: Mutex::new(String::new()),
             session_display: Mutex::new(String::new()),
             model: Mutex::new(String::new()),
@@ -2148,11 +2154,10 @@ impl<B: Backend> TuiUi<B> {
     /// 16-colour/mono rendition), with its measured display width. The draw, the click hit test
     /// and the transcript echo all ask here, so the painted glyphs and the cursor column agree.
     fn shell_prompt(&self, theme: &Theme) -> (Vec<Span<'static>>, u16) {
-        let user = self.nick.lock().unwrap().clone();
         let cwd = self.cwd.lock().unwrap().clone();
         let rendition = *self.rendition.lock().unwrap();
         shell_prompt_spans(
-            &user,
+            &self.shell_user,
             &self.hostname,
             &cwd,
             self.home.as_deref(),
@@ -4801,7 +4806,33 @@ impl<B: Backend> TuiUi<B> {
         // #738: the `irc` theme speaks in the classic client's shape — one
         // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
         // `operator@jack \u{276f} ` command shape it has always drawn.
-        if theme.is_irc() {
+        if let Some(body) = shell_echo_body(text) {
+            // #354: a `!` command reads like a terminal line under the same shell-form prompt the
+            // composer showed, with the mode-switching `!` dropped and the command bold like an
+            // ordinary user turn. Checked BEFORE the `irc` shape: `toxic` is the shipped default,
+            // and a shell command must keep the shell form there too.
+            let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
+            let (lead, lead_w) = self.shell_prompt(&theme);
+            let mut lines = body.split('\n');
+            if let Some(first) = lines.next() {
+                let mut spans = lead;
+                spans.push(Span::styled(
+                    first.to_string(),
+                    style.add_modifier(Modifier::BOLD),
+                ));
+                self.push_styled(spans);
+            }
+            for cont in lines {
+                self.push_styled(vec![Span::styled(
+                    format!("{}{cont}", " ".repeat(lead_w as usize)),
+                    style,
+                )]);
+            }
+            self.seal_assistant_block();
+        } else if theme.is_irc() {
+            // #738: the `irc` theme speaks in the classic client's shape — one
+            // `[hh:mm] <nick> text` row per physical line. Every other theme keeps the
+            // `operator@jack \u{276f} ` command shape it has always drawn.
             let clock = header_clock(
                 std::env::var(CLOCK_ENV).ok().as_deref(),
                 *self.clock_zone.lock().unwrap(),
@@ -4826,27 +4857,6 @@ impl<B: Backend> TuiUi<B> {
                 self.push_styled(spans);
             }
             self.seal_assistant_block();
-        } else if let Some(body) = shell_echo_body(text) {
-            // #354: a `!` command reads like a terminal line under the same shell-form prompt the
-            // composer showed, with the mode-switching `!` dropped and the command bold like an
-            // ordinary user turn.
-            let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
-            let (lead, lead_w) = self.shell_prompt(&theme);
-            let mut lines = body.split('\n');
-            if let Some(first) = lines.next() {
-                let mut spans = lead;
-                spans.push(Span::styled(
-                    first.to_string(),
-                    style.add_modifier(Modifier::BOLD),
-                ));
-                self.push_styled(spans);
-            }
-            for cont in lines {
-                self.push_styled(vec![Span::styled(
-                    format!("{}{cont}", " ".repeat(lead_w as usize)),
-                    style,
-                )]);
-            }
         } else {
             let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
             let mut lines = text.split('\n');
@@ -9194,16 +9204,9 @@ fn cut_mark(spans: &mut Vec<Span<'static>>) {
     }
 }
 
-/// The composer prompt's colour, by **input mode** (spec §9.2, T-42).
-///
-/// A leading `!` makes the line a **shell command** run in-session rather than a prompt sent to
-/// the Assistant, and the prompt signals the switch by changing colour — `Yellow` in shell mode,
-/// `Green` (the ordinary prompt) otherwise. The test is the same one the key reader uses to route
-/// the submission (`text.trim_start().strip_prefix('!')`), so the colour can never advertise a
-/// mode the dispatcher did not take: leading whitespace is ignored on both sides.
 /// #354: whether the composer's text puts it in shell mode — the same test the dispatcher uses
-/// (`text.trim_start().strip_prefix('!')`), so the prompt cannot advertise a mode the key reader
-/// would not take.
+/// (`text.trim_start().strip_prefix('!')`), so the shell-form prompt cannot advertise a mode the
+/// key reader would not take: leading whitespace is ignored on both sides (spec §9.2, T-42).
 fn shell_mode(composer: &str) -> bool {
     composer.trim_start().starts_with('!')
 }
@@ -9244,7 +9247,7 @@ fn shell_prompt_spans(
     rendition: crate::splash::Rendition,
     theme: &Theme,
 ) -> (Vec<Span<'static>>, u16) {
-    let sep = if rendition == crate::splash::Rendition::Primary {
+    let sep = if rendition == crate::splash::Rendition::Primary && !theme.is_mono() {
         SHELL_SEP_PRIMARY
     } else {
         SHELL_SEP_FALLBACK
@@ -9290,7 +9293,8 @@ fn shell_composer_display(composer: &str) -> Option<(String, usize)> {
 /// prompt. `None` for an ordinary turn.
 fn shell_echo_body(text: &str) -> Option<String> {
     let body = text.trim_start().strip_prefix('!')?;
-    Some(body.trim_start().to_string())
+    // The dispatcher trims BOTH ends before running the command, so echo exactly what ran.
+    Some(body.trim().to_string())
 }
 
 /// Map a composer caret (a **char** index) to its `(line, column)` — both char counts — for a
@@ -9679,6 +9683,17 @@ fn is_nick_user_row(line: &Line<'static>, theme: &Theme) -> bool {
     line.spans.iter().any(|s| s.style.fg == Some(user))
 }
 
+/// #354: whether a stored transcript row is the echo of a `!` shell command — its lead is the
+/// shell-form prompt (`user〄host:~/cwd$ `), not `USER_PROMPT`. Recognised by the four spans that
+/// lead is built from, so the operator's shell line keeps the same speaker band (#319) an
+/// ordinary turn gets instead of painting bare on every theme but `toxic`.
+fn is_shell_prompt_row(line: &Line<'static>) -> bool {
+    line.spans.len() >= 4
+        && line.spans[1].content == ":"
+        && line.spans[3].content == "$ "
+        && (line.spans[0].content.contains('\u{3004}') || line.spans[0].content.contains('@'))
+}
+
 /// #319: expand a stored transcript row into its drawn form.
 ///
 /// Two shapes are width-dependent and are therefore stored as markers: the exchange rule (one
@@ -9699,14 +9714,18 @@ fn decorate_row(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static>
     }
     let is_user = first.content.starts_with(USER_PROMPT)
         || first.content == USER_CONT
-        || is_nick_user_row(&line, theme);
+        || is_nick_user_row(&line, theme)
+        || is_shell_prompt_row(&line);
     // NO_COLOR: the glyphs alone already separate the speakers (the prompt wordmark for the user,
     // the gutter bar for Jack); a reverse-video wash would fight the terminal's own palette.
     if !is_user || theme.is_mono() {
         return line;
     }
     let band = theme.resolve(Token::UserBand);
-    let used: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    // #354: measure with the renderer's unicode-width, not a char count: the shell-form prompt's
+    // `〄` separator is double-width, so counting chars would pad the speaker band one cell too
+    // wide and push the row past the pane edge.
+    let used: usize = line.spans.iter().map(|s| s.width()).sum();
     let mut spans: Vec<Span<'static>> = line
         .spans
         .into_iter()
@@ -19015,7 +19034,13 @@ mod tests {
     #[test]
     fn shell_mode_shows_the_shell_form_prompt_and_clears_on_backspace() {
         let ui = TuiUi::new(TestBackend::new(140, 10));
+        // Pin both the theme and the rendition: `NO_COLOR` makes the default theme mono (whose
+        // prompt falls back to `@`), while `TERM` selects the rendition — a test process's
+        // environment must not decide which prompt this asserts.
+        ui.set_theme(Theme::dark());
+        ui.set_rendition(crate::splash::Rendition::Primary);
         ui.set_nick("sniffski");
+        let shell_user = ui.shell_user.clone();
         let home = ui.home.clone().unwrap_or_else(std::env::temp_dir);
         let cwd = home.join("projects").join("jack");
         ui.set_cwd(cwd.clone());
@@ -19024,16 +19049,25 @@ mod tests {
         } else {
             cwd.display().to_string()
         };
-        let shell_lead = format!("sniffski\u{3004}{}:{}$ ", ui.hostname, home_display);
+        let shell_lead = format!("{shell_user}\u{3004}{}:{}$ ", ui.hostname, home_display);
         let composer_text = |ui: &TuiUi<TestBackend>| {
             ui.draw();
             let term = ui.terminal.lock().unwrap();
             let buf = term.backend().buffer();
             (0..buf.area.height)
                 .map(|y| {
-                    (0..buf.area.width)
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect::<String>()
+                    // #354: read the row width-aware. `〄` (U+3004) is double-width, so ratatui
+                    // stores it in one cell and resets the next to a blank continuation cell;
+                    // joining every cell's symbol would insert a phantom space after the glyph.
+                    let mut row = String::new();
+                    let mut x = 0;
+                    while x < buf.area.width {
+                        let symbol = buf[(x, y)].symbol();
+                        row.push_str(symbol);
+                        let w = Span::raw(symbol).width().max(1) as u16;
+                        x += w;
+                    }
+                    row
                 })
                 .find(|line| line.contains('\u{276f}') || line.contains('\u{3004}'))
                 .unwrap_or_default()
@@ -19084,6 +19118,49 @@ mod tests {
         assert!(
             back.contains('\u{276f}') && !back.contains('\u{3004}'),
             "removing the `!` must switch back to the normal prompt:\n{back:?}"
+        );
+
+        // #354: the 16-colour and mono renditions (and a mono theme under ANY rendition) fall
+        // back to the one-cell `@`, and the prompt width is the MEASURED cell count, not a char
+        // count: the primary `〄` is double-width, which is why the cursor and wrap agree.
+        let mono = Theme::mono();
+        let home = std::path::Path::new("/home/sniffski");
+        let cwd = std::path::Path::new("/home/sniffski/projects/jack");
+        for rendition in [
+            crate::splash::Rendition::Mono,
+            crate::splash::Rendition::Fallback16,
+            crate::splash::Rendition::Primary,
+        ] {
+            let (spans, width) =
+                shell_prompt_spans("sniffski", "host", cwd, Some(home), rendition, &mono);
+            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                text.contains("sniffski@host:~/projects/jack$ "),
+                "mono theme / {rendition:?} must fall back to `@`: {text:?}"
+            );
+            assert!(
+                !text.contains('\u{3004}'),
+                "mono theme / {rendition:?} must not draw the double-width separator: {text:?}"
+            );
+            assert_eq!(
+                width as usize,
+                text.chars().count(),
+                "the one-cell fallback measures one cell per char: {text:?}"
+            );
+        }
+        let (primary, primary_w) = shell_prompt_spans(
+            "sniffski",
+            "host",
+            cwd,
+            Some(home),
+            crate::splash::Rendition::Primary,
+            &Theme::dark(),
+        );
+        let primary_text: String = primary.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            primary_w as usize,
+            primary_text.chars().count() + 1,
+            "`〄` is two cells, so the measured width is one past the char count: {primary_text:?}"
         );
     }
 

@@ -104,6 +104,17 @@ fn is_composer_row(line: &str) -> bool {
     if rest.starts_with('\u{276f}') {
         return true;
     }
+    // #354: shell mode replaces the chevron with a `user〄host:~/cwd$ ` (or `user@host:~/cwd$ `
+    // under the fallback) prompt, so the live composer row must still be recognised while the
+    // operator is typing a `!` command.
+    if rest.contains('\u{3004}') && rest.contains("$ ") {
+        return true;
+    }
+    if let Some(colon) = rest.find(':') {
+        if rest[..colon].contains('@') && rest[colon..].contains("$ ") {
+            return true;
+        }
+    }
     let Some(close) = rest.find(']') else {
         return false;
     };
@@ -908,6 +919,28 @@ fn serve_streaming_reply(parts: [String; 3]) -> String {
     format!("http://{addr}")
 }
 
+/// The number of terminal cells a glyph occupies. `〄` (U+3004) is double-width (#354), and every
+/// wide-CJK/emoji range below behaves the same; everything the TUI draws otherwise is one cell.
+fn cell_width(ch: char) -> usize {
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
 /// A minimal ANSI grid: enough to render ratatui's output — absolute cursor positioning (CUP),
 /// SGR (only the REVERSE attribute is tracked, #363), line/display erase, and the alternate-screen
 /// switch. It emulates a terminal, so "residue in the rendered grid" is a property of this grid,
@@ -958,12 +991,22 @@ impl Grid {
     }
 
     fn put(&mut self, ch: char) {
+        let w = cell_width(ch);
         if self.row < self.h && self.col < self.w {
             let at = self.row * self.w + self.col;
             self.cells[at] = ch;
             self.attrs[at] = u8::from(self.rev);
+            // #365/#354: a wide glyph (`〄` U+3004) occupies TWO terminal cells. Mark its
+            // continuation cell `\0` so `text()` reads `user〄host` instead of inserting a
+            // phantom space, and advance the cursor by the real cell width.
+            for k in 1..w {
+                if self.col + k < self.w {
+                    self.cells[at + k] = '\0';
+                    self.attrs[at + k] = u8::from(self.rev);
+                }
+            }
         }
-        self.col += 1;
+        self.col += w;
     }
 
     /// The 0-based rows that hold at least one reverse-video cell (#363) — where the selection's
@@ -977,7 +1020,12 @@ impl Grid {
 
     fn text(&self) -> String {
         (0..self.h)
-            .map(|y| (0..self.w).map(|x| self.cells[y * self.w + x]).collect())
+            .map(|y| {
+                (0..self.w)
+                    .map(|x| self.cells[y * self.w + x])
+                    .filter(|c| *c != '\0')
+                    .collect()
+            })
             .collect::<Vec<String>>()
             .join("\n")
     }
@@ -5943,6 +5991,128 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
         "the model ran for a `!` shell command (T-42):\n{}",
         sess.grid_text()
     );
+}
+
+/// Parse the first CUP (`ESC[<row>;<col>H`) in `bytes` into 1-based `(row, col)`.
+fn parse_cup_pos(bytes: &[u8]) -> Option<(usize, usize)> {
+    if !bytes.starts_with(b"\x1b[") {
+        return None;
+    }
+    let mut i = 2;
+    let mut row = 0usize;
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        row = row * 10 + usize::from(bytes[i] - b'0');
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 || bytes.get(i) != Some(&b';') {
+        return None;
+    }
+    i += 1;
+    let mut col = 0usize;
+    let mut col_digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        col = col * 10 + usize::from(bytes[i] - b'0');
+        col_digits += 1;
+        i += 1;
+    }
+    if col_digits == 0 || bytes.get(i) != Some(&b'H') {
+        return None;
+    }
+    Some((row, col))
+}
+
+/// The parked cursor position from the LAST `ESC[?25h` + CUP in `raw` (#354).
+fn last_parked_cursor(raw: &[u8]) -> Option<(usize, usize)> {
+    let marker = b"\x1b[?25h";
+    let at = raw.windows(marker.len()).rposition(|w| w == marker)?;
+    parse_cup_pos(&raw[at + marker.len()..])
+}
+
+/// GATE 354-SHELL (#354) — typing `!` flips the composer prompt to the shell form
+/// (`user〄host:~/cwd$ `) and deleting it flips it back, and the parked cursor column after the
+/// prompt uses the MEASURED lead width: `〄` (U+3004) is double-width, so a char count would park
+/// the caret one cell off.
+#[test]
+fn gate924_shell_prompt_form_and_cursor_column() {
+    let _serial = pty_lock();
+    let base = serve_hang();
+    let home = temp_home();
+    // Pin the user and host the shell prompt reads, disarm any inherited NO_COLOR, and pin the
+    // dark theme so the prompt is not the `toxic` one. Run in a SHORT directory under the pinned
+    // home so the prompt both exercises the `~` shortening and fits the composer row without
+    // wrapping — a full checkout path could push the caret off the row and flake the column check.
+    let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.to_path_buf());
+    let work = home_canon.join("proj");
+    std::fs::create_dir_all(&work).expect("work dir under the pinned home");
+    let sess = Session::start_full(
+        &base,
+        &home_canon,
+        &[],
+        true,
+        &[
+            ("USER", "sniffski"),
+            ("LOGNAME", "sniffski"),
+            ("HOSTNAME", "host"),
+            ("JACK_THEME", "dark"),
+            ("NO_COLOR", ""),
+        ],
+        true,
+        Some(&work),
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // Typing `!` flips the prompt to the shell form.
+    sess.send(b"!");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("sniffski\u{3004}host:")),
+        "typing `!` did not show the shell-form prompt:\n{}",
+        sess.grid_text()
+    );
+    let shell_row = sess.composer_row();
+    assert!(
+        shell_row.contains("sniffski\u{3004}host:"),
+        "the shell-form prompt is not on the composer row: {shell_row:?}\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !shell_row.starts_with('\u{276f}'),
+        "the ordinary chevron stayed on the composer row in shell mode: {shell_row:?}"
+    );
+
+    // The parked cursor column after the prompt is the measured lead width. Compute the expected
+    // prompt text and width the same way the screen does: `〄` is two cells, everything else one.
+    let shown_cwd = "~/proj";
+    let lead = format!("sniffski\u{3004}host:{shown_cwd}$ ");
+    let lead_w: usize = lead
+        .chars()
+        .map(|c| if c == '\u{3004}' { 2 } else { 1 })
+        .sum();
+    let want_row = sess.composer_row_index().expect("a composer row") + 1;
+    let want_col = lead_w + 1; // CUP is 1-based
+    await_or_block!(
+        sess.wait_until(|s| last_parked_cursor(&s.raw_bytes()) == Some((want_row, want_col))),
+        "the cursor was not parked after the shell prompt (expected row {want_row}, col {want_col}, \
+         lead width {lead_w}): parked={:?}\n{}",
+        last_parked_cursor(&sess.raw_bytes()),
+        sess.grid_text()
+    );
+
+    // Backspace over the `!` returns to the ordinary prompt immediately.
+    sess.send(&[0x7f]);
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.composer_row().starts_with('\u{276f}') && !s.grid_text().contains('\u{3004}')
+        }),
+        "backspacing the `!` did not restore the ordinary prompt:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }
 
 /// GATE 82 (#440) — a stray tty write from outside the render does not survive a redraw.
