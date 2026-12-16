@@ -13100,97 +13100,43 @@ impl Agent {
         fit_request_to_window(out, window, self.config.max_tokens, sess)
     }
 
-    /// #434 cause 2 (note 23337): move the run of synthesized blocks above the live ask.
+    /// #431: the synthesized run stays **appended at the tail**, after the newest user content.
     ///
-    /// The shaped request carries the transcript; the memory block, the mid-turn memo, the two
-    /// ledgers and the read nudge are pushed onto its end. In a tool loop that left the memo (and
-    /// anything after it) as the newest user text — the 23:11Z J3 request ended on
-    /// `<mid-turn-recall>` and the lane answered the previous task's question with "Nothing further
-    /// to run", dropping the brief it had just been given. Every one of these blocks is context,
-    /// so the user's own ask must read above them, not below.
+    /// It used to be lifted back up to the live ask's seat (`anchor = ask_pos + 1`) so the ask would
+    /// read above it (#434). Measured with a loopback capture proxy on a real `jack -p` session
+    /// (`/tmp/431-capture/run1`): body-2 → body-3 differed first at byte 8026 of 182590, exactly
+    /// where the `<mid-turn-recall>` message was spliced in at index 3 — ahead of the in-flight
+    /// `tool_use`/`tool_result` history. Every later byte shifted, so the provider's prompt-cache
+    /// prefix matched only to ~8 KB and each request re-uploaded ~41k cache-creation tokens
+    /// (`cache_creation_tokens=41344`, `cached_tokens=5248` on the first call; the debug line was
+    /// `jack-fold: synthetic-lifted sid=… blocks=1 anchor=3`). Pairs with no recall injection first
+    /// differ only at the true appended tail (~byte 36998) — the normal growth path.
     ///
-    /// The ask is the newest text-bearing, non-meta user turn of the **transcript**, never the
-    /// cue (a cached cue can be a turn stale). When it is in the shaped request the block run is
-    /// inserted directly under it, so the ask leads and the memory follows. When it is not (the
-    /// fold kept only a prefix), the run goes above the newest tool round instead — never between
-    /// an assistant `tool_use` and the `tool_result` that answers it, and never at the expense of
-    /// the last transcript row. In both arms `shaped` bounds the drain, so a meta row that came
-    /// from the transcript is never moved: only blocks this function's caller synthesized are.
+    /// The #434 contract is not lost: [`Self::reseat_live_ask`] runs after this and re-seats the
+    /// turn's opening request and every folded request to END on the live ask, with the synthesized
+    /// run above it. Only the *unfolded mid-turn* shape keeps the blocks where the transcript left
+    /// them — and that is the shape whose request IS the verbatim transcript, where moving rows
+    /// would break #201's byte-for-byte pin as well as the cache.
     ///
-    /// Only a **mid-turn** request reaches the lift. When the transcript's newest row is the
-    /// user's own text, the turn is opening and [`Self::reseat_live_ask`] owns that shape instead:
-    /// it moves the ask to the end, below the appended run. Lifting there as well would insert the
-    /// run under the fold-pinned head ask and the reseat would then move that ask down, leaving the
-    /// whole run at the head of the request — still ending on the ask, but with every positional
-    /// #201/#416 arm seeing the blocks first.
-    ///
-    /// On a mid-turn request the lift puts the ask above the synthesized run and
-    /// [`Self::reseat_live_ask`] then moves it below them, so the run ends up between the ask's
-    /// old seat and the request end while the ask is last — the #434 shape. The lift is not
-    /// redundant: it is what keeps the run off the newest tool round when the ask is absent.
+    /// Kept as a function (not deleted) so the tail placement is logged and witnessed: `--debug`
+    /// now reads `synthetic-tailed … anchor=<end>` for the same run that used to print `anchor=3`.
     fn lift_synthetic_blocks(
         &self,
-        transcript: &[Message],
+        _transcript: &[Message],
         sess: &str,
         shaped: usize,
-        out: &mut Vec<Message>,
+        out: &mut [Message],
     ) {
-        let opening = transcript.last().is_some_and(|newest| {
-            newest.is_user_turn()
-                && !newest.is_meta()
-                && newest.tool_result_ids().is_empty()
-                && !newest.user_text().trim().is_empty()
-        });
-        if opening || shaped == 0 || shaped > out.len() {
+        if shaped == 0 || shaped > out.len() {
             return;
         }
-        let blocks: Vec<Message> = out.drain(shaped..).collect();
-        if blocks.is_empty() {
+        let blocks = out.len() - shaped;
+        if blocks == 0 {
             return;
         }
-        let ask = jack_dynmem::live_ask_index(transcript)
-            .map(|idx| transcript[idx].user_text().trim().to_string())
-            .filter(|text| !text.is_empty());
-        let anchor = ask
-            .and_then(|ask| {
-                out.iter()
-                    .position(|m| {
-                        // #417: a results-bearing ask (a queued prompt appended to the newest user
-                        // message) is left where the fold put it — a block between its results and
-                        // the `tool_use` that answers them would split the pair. The fallback
-                        // below places the run above that whole round instead.
-                        m.is_user_turn()
-                            && !m.is_meta
-                            && m.tool_result_ids().is_empty()
-                            && m.user_text().trim() == ask.as_str()
-                    })
-                    .map(|pos| pos + 1)
-            })
-            .unwrap_or_else(|| {
-                let mut anchor = out.len();
-                while anchor > 0 {
-                    let row = &out[anchor - 1];
-                    let answers_a_call = row.is_user_turn() && !row.tool_result_ids().is_empty();
-                    let issues_a_call = row.role == Role::Assistant
-                        && row
-                            .content
-                            .iter()
-                            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
-                    if !answers_a_call && !issues_a_call {
-                        break;
-                    }
-                    anchor -= 1;
-                }
-                if anchor == out.len() {
-                    out.len().saturating_sub(1)
-                } else {
-                    anchor
-                }
-            });
-        let moved = blocks.len();
-        out.splice(anchor..anchor, blocks);
         jack_provider::debug::log(&format!(
-            "jack-fold: synthetic-lifted sid={sess} blocks={moved} anchor={anchor}"
+            "jack-fold: synthetic-tailed sid={sess} blocks={blocks} anchor={}",
+            out.len()
         ));
     }
 
@@ -38299,15 +38245,15 @@ mod tests {
             "the objective is still visible — verbatim in the transcript"
         );
         // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
-        // a raw row, not an attachment. #434 (note 23337) fixes the positional requirement that
-        // matters here: a mid-turn request rides the memo directly under the live ask — the ask is
-        // the newest user text the model reads, a round or two above the end — and the newest tool
-        // round stays below both, never between a call and the result that answers it. This shape
-        // did NOT fold, so the reseat deliberately leaves it in transcript order (see
-        // `reseat_live_ask`'s `unfolded-midturn` arm): the request is short enough that the ask is
-        // in the model's view, and moving it would reorder rows #201 pins byte-for-byte. The live
-        // ask here is the transcript's own row (ALPHA); a request in this fixture never contains
-        // "move on to the next topic", which belongs to the turn-boundary witness below.
+        // a raw row, not an attachment. #431: the mid-turn recall block is **appended at the
+        // tail, after the newest user content** — never lifted above the tool round. The live ask
+        // stays where the transcript put it (this shape did NOT fold, so the reseat leaves it in
+        // transcript order: `reseat_live_ask`'s `unfolded-midturn` arm), the newest tool round
+        // keeps its place in the transcript, and the memo rides below both. The request is short
+        // enough that the ask is in the model's view, and moving rows would rewrite the early
+        // prompt-cache prefix. The live ask here is the transcript's own row (ALPHA); a request in
+        // this fixture never contains "move on to the next topic", which belongs to the
+        // turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
@@ -38333,14 +38279,14 @@ mod tests {
             })
             .expect("the tool result is still in the request");
         assert!(
-            memo_at < tool_result_at,
-            "the memo must ride ABOVE the newest tool round (memo at {memo_at}, tool result at \
-             {tool_result_at})"
+            tool_result_at < memo_at,
+            "the memo is appended AFTER the newest tool round (tool result at {tool_result_at}, \
+             memo at {memo_at})"
         );
         assert_eq!(
-            tool_result_at,
+            memo_at,
             second.len() - 1,
-            "the newest transcript row owns this unfolded request's end"
+            "the appended memo owns this unfolded request's tail"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
