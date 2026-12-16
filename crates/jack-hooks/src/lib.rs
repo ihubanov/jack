@@ -1083,15 +1083,33 @@ fn run_one_with_timeout(
 
     let stdin_json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
 
-    let mut child = match Command::new("/bin/sh")
+    // #363: a hook command must not keep Jack's controlling terminal. Even with piped stdio it
+    // could still `open("/dev/tty")` and take the alternate screen or the line discipline away
+    // from the TUI, so start it in its own session. `setsid` is async-signal-safe and touches
+    // only the child.
+    let mut builder = Command::new("/bin/sh");
+    builder
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe,
+        // which is what the between-fork-and-exec contract requires.
+        unsafe {
+            builder.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = match builder.spawn() {
         Ok(child) => child,
         Err(err) => {
             return HookOutcome::Unrunnable {
