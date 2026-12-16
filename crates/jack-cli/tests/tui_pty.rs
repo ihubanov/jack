@@ -18679,6 +18679,100 @@ fn gate127_ctrl_l_repaints_a_stray_write_away() {
     sess.quit();
 }
 
+/// GATE 428 — a focus regain and a SIGWINCH repaint a surface that was dropped (#428).
+///
+/// Reported from the operator's herdr session: switching away from the pane and back left it black
+/// until `Ctrl-L`. On focus-in the TUI re-asserted the terminal modes, and that sequence enters the
+/// alternate screen (`ESC[?1049h`), which CLEARS the surface — but nothing asked the renderer to
+/// paint a frame, and ratatui diffs against its cached buffer, so no later frame redrew the cells
+/// either. A herdr pane re-attach also does not always deliver a `Resize` event through crossterm's
+/// source, so a SIGWINCH handler records the request for the key reader's tick.
+///
+/// The gate injects a stray write OUTSIDE the renderer (the same shape gate127 uses), then proves
+/// each trigger repaints it away: first `ESC [ I` (focus-in, the report the `?1004` mode we enable
+/// asks the terminal for), then `SIGWINCH` delivered to the child. The debug log must carry a line
+/// for each event; before the fix the log had no resize or focus line at all.
+#[test]
+fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
+    let _serial = pty_lock();
+    let home = private_home("428-repaint");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &serve_sse("ok"),
+        &home,
+        &[],
+        &["--debug-file", debug_s.as_str()],
+    );
+    let rule_row = sess
+        .composer_row_index()
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+
+    // Focus-in: the operator switched back to this herdr pane.
+    let stray = stray_cup(rule_row, "GARBLE428FOCUS");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428FOCUS"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[I");
+    // The re-assert writes `ESC[?1049h`, which CLEARS the test grid, so the stray token vanishing
+    // alone would pass even with no repaint at all. The frame itself is the proof: the composer
+    // row must be redrawn.
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()
+            && !s.grid_text().contains("GARBLE428FOCUS")),
+        "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
+         until Ctrl-L:\n{}",
+        sess.grid_text()
+    );
+
+    // SIGWINCH: the pane was re-attached and its pty signalled, with no Resize event reaching the
+    // event source (the size is unchanged).
+    let rule_row = sess
+        .composer_row_index()
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    let stray = stray_cup(rule_row, "GARBLE428WINCH");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428WINCH"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        unsafe { libc::kill(sess.pid, libc::SIGWINCH) },
+        0,
+        "could not signal the session with SIGWINCH"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()
+            && !s.grid_text().contains("GARBLE428WINCH")),
+        "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
+         for a frame:\n{}",
+        sess.grid_text()
+    );
+
+    // Both triggers leave a line in the debug log; the issue measured the log with neither.
+    // crossterm's own SIGWINCH pipe may surface the signal as `Event::Resize` before the key
+    // reader's tick sees `REPAINT_REQUESTED`, and `terminal::size()` returns the unchanged size —
+    // either path logs a `jack-tui:` line, and either is a repaint the issue asked for.
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("jack-tui: focus-in"),
+        "focus-in left no line in the debug log (#428):\n{log_text}"
+    );
+    assert!(
+        log_text.contains("jack-tui: SIGWINCH")
+            || log_text.contains("jack-tui: pane geometry changed")
+            || log_text.contains("jack-tui: resize to"),
+        "SIGWINCH left no line in the debug log (#428):\n{log_text}"
+    );
+    sess.quit();
+}
+
 /// Write `body` as an executable script at `path` (the fake `node`/`npx` the Squire gate needs).
 fn write_executable(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
