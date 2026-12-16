@@ -17,6 +17,8 @@
 //! and #431 counterparts are (`background_relay_306.rs`, `background_shell_431.rs`).
 #![cfg(feature = "live-transport")]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -159,10 +161,11 @@ fn serve_gateway(script: &'static str, description: &'static str) -> (String, Le
                 // model's first real request — which then carries no tool_use, arms no monitor, and
                 // the whole hold-open contract silently has nothing to hold.
                 //
-                // A judge body is JSON (its payload is `{"checks":…}`); a model turn is SSE. That
-                // "JSON instead of messages" shape is NOT enough on its own — see the #278 note
-                // below — so the body's forced tool name is the discriminator.
-                if text.contains("answer_checks") || text.contains("/v1/judge") {
+                // #364: the bare `answer_checks` substring is not enough — the phase-4 `hunch`
+                // self-knowledge row carries `"main_route_tool": "answer_checks"` and is inlined
+                // into any prompt with a subject word, so a lead turn now contains the literal.
+                // The judge is the request that FORCES the tool through `tool_choice`.
+                if common::is_judge_request(&text) {
                     let verdict = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",
