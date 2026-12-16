@@ -1649,20 +1649,6 @@ pub async fn run_interactive(
     //     runs, depending on which one raced the start. Nothing here is needed to PAINT the first
     //     frame, so it now runs below, once the frame is up (step 3b).
 
-    // #708 layer 2: the startup vitals pass. It runs HERE — before the screen is taken, so the
-    // line lands on the real stderr an operator and a bench gate both read, and after the
-    // slow tier notices above were moved off this path (#442). The subset is local-only, so
-    // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
-    //
-    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
-    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
-    // reports: it lands above the TUI on the primary screen and is discarded with it.
-    // #428: start/end debug lines for every startup step, so a resume log attributes its wall time.
-    let vitals_step = std::time::Instant::now();
-    crate::startup_overlap::log_step("vitals", "start", None);
-    let startup_vital = crate::vitals::startup_line_once();
-    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
-
     // #765: the two things the operator has to be able to read AFTER this process gives the
     // terminal back — the refusal that keeps them out of a held session, and the way back in.
     //
@@ -4060,8 +4046,25 @@ pub async fn run_interactive(
     // as separate rows is noise the operator cannot act on. `dedupe` drops a repeat of a line
     // already shown — the embedding-tier sentence is emitted from more than one path and used to
     // appear twice verbatim (#870). Dedupe is per launch: the set lives only for this call.
-    // The layer-2 vital is first: it is computed already, and it is the line most likely to be a
-    // fault, so it must not wait behind a node that may be slow to answer.
+    // The layer-2 vital is first: it is the line most likely to be a fault, so it must not wait
+    // behind a node that may be slow to answer.
+    //
+    // #428: the startup vitals pass is taken HERE, after the first frame is up (a fresh session
+    // painted at the top, a resumed session on reading its history), not before the screen is
+    // taken. Over a 17k-chunk transcript the pass spent 12.7 s before anything was painted
+    // (`vitals: transcript-vectors 17472 of 17479` in the #428 log), so the operator stared at a
+    // black pane for the whole pass. The value is still the same single line and still joins the
+    // startup notices as a transcript row, delivered first — it is computed just before the row
+    // is sent, so nothing may capture it earlier. Its step line brackets the pass at this site.
+    //
+    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
+    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
+    // reports: it lands above the TUI on the primary screen and is discarded with it.
+    let vitals_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("vitals", "start", None);
+    let startup_vital = crate::vitals::startup_line_once();
+    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
+
     // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
     // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
     // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
