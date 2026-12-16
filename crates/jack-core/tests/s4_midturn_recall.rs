@@ -194,7 +194,7 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
     // Item 1, at the transcript seam: exactly one associative recall in the turn, ≤4 items, and
-    // (#434, note 23337) the memo rides above the newest tool result, never as the final user text.
+    // (#431) the memo is appended at the tail, after the newest user content.
     let newfile_queries = queries
         .lock()
         .unwrap()
@@ -268,25 +268,24 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
             <= 4,
         "the memo carries at most 4 items"
     );
-    // #434 (note 23337): a synthesized block must never own the request's final user text. The
-    // memo rides above the newest tool round, under the live ask.
-    assert!(
-        memo_at + 1 < memo_request.messages.len(),
-        "the memo must not be the request's final message"
-    );
+    // #431: the memo is appended at the TAIL, after the newest user content — never lifted above
+    // the tool round. It must not be the final message only when a later row (the re-seated live
+    // ask) follows it; on the unfolded mid-turn shape the appended memo IS the tail, and that is
+    // the point (#431: the early prompt-cache prefix stays byte-identical).
     let newest_tool = memo_request
         .messages
         .iter()
         .rposition(has_tool_result)
         .expect("the selected request carries a tool result");
     assert!(
-        memo_at < newest_tool,
-        "the memo rides above the newest tool result (memo at {memo_at}, tool at {newest_tool})"
+        newest_tool < memo_at,
+        "the memo is appended AFTER the newest tool result (tool at {newest_tool}, memo at \
+         {memo_at})"
     );
 
     // Universal arm: wherever a request carries both a tool result and the memo, the memo must sit
-    // ABOVE the last tool result. The existential arm above still finds a good request if a later
-    // one inverts the order, so this arm is what reds on an inversion anywhere in the transcript.
+    // AFTER the last tool result — the synthesized run is appended at the tail, never spliced back
+    // above the history (#431).
     for request in &requests {
         let messages = &request.messages;
         let memo_at = messages
@@ -295,8 +294,8 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         let tool_at = messages.iter().rposition(has_tool_result);
         if let (Some(memo_at), Some(tool_at)) = (memo_at, tool_at) {
             assert!(
-                memo_at < tool_at,
-                "request {memo_at}/{tool_at}: the mid-turn memo sits after a tool result"
+                tool_at < memo_at,
+                "request {memo_at}/{tool_at}: the mid-turn memo sits before a tool result"
             );
         }
     }
