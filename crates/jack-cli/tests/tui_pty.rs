@@ -24502,14 +24502,36 @@ fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The live-notice span of the footer row: the bracketed `[background shell <id> ("…") update]`
+/// report, with its starting column so "stays put" means the same place as well as the same words.
+///
+/// #405: the fitting-notice gate samples the row twice a second apart and asks whether the notice
+/// moved. Comparing the whole [`notice_part`] row also compares the row's own animation: the
+/// spinner is stripped, but the status verb beside it still changes between two reads of a still
+/// notice (`Running` while a tool call is in flight, `Thinking` while the model works), so the gate
+/// failed on `jack  . Running` against `jack   Thinking`. Only the notice itself is the subject.
+///
+/// The column is a CHARACTER count, not a byte offset: the spinner's ring glyphs are multi-byte
+/// and differ in width between frames, so a byte offset would move under the notice on its own.
+fn notice_span(row: &str) -> Option<(usize, String)> {
+    let start = row.find("[background shell")?;
+    let end = row[start..].find(']')?;
+    let span = row[start..=start + end].to_string();
+    Some((row[..start].chars().count(), span))
+}
+
 #[test]
 fn accept_835_a_fitting_notice_stays_put() {
     let _serial = pty_lock();
     let home = private_home("835-fits");
-    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    // A description that leaves the whole live notice inside the marquee slice, so nothing may
+    // move. Byte math against the 58-cell slice at 120 cols: the bracketed report is
+    // `[background shell monitor-<11 hex>-<seq> ("<desc>") update]` = 52 + desc, so a 4-char
+    // description is 56 and fits with 2 cells to spare. The old `short watch` was 63 — it scrolled,
+    // and the gate's wait matched the `1 monitor (short watch)` chip before the notice was up.
     let monitor_input = serde_json::json!({
         "command": "echo READY-835; sleep 300",
-        "description": "short watch",
+        "description": "wait",
         "timeoutSeconds": 600,
     })
     .to_string();
@@ -24524,15 +24546,15 @@ fn accept_835_a_fitting_notice_stays_put() {
     submit(&sess, "watch that deploy for me");
 
     await_or_block!(
-        sess.wait_until(|s| s.status_row().contains("short watch")),
+        sess.wait_until(|s| notice_span(&s.status_row()).is_some()),
         "the live notice never reached the footer row; row = {:?}",
         sess.status_row()
     );
-    let first = notice_part(&sess.status_row());
+    let first = notice_span(&sess.status_row());
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
         first,
-        notice_part(&sess.status_row()),
+        notice_span(&sess.status_row()),
         "a notice that FITS must not scroll, but the notice moved"
     );
 

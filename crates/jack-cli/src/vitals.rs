@@ -188,6 +188,9 @@ pub enum Expectation {
     /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
     /// has a row that explains why.
     MemoryMode,
+    /// #372: which slot the system prompt goes into for the configured model — an explicit
+    /// `JACK_SYSTEM_PLACEMENT` or the per-model default from the #826 harness results.
+    SystemPlacement,
     /// On the sqlite backend, an index that exists holds the store and is not stale — #861, as
     /// re-levelled by #252/#258.
     ///
@@ -313,6 +316,7 @@ impl Expectation {
             Self::EmptyStream => "empty-stream",
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
+            Self::SystemPlacement => "system-placement",
             Self::IndexFresh => "dynmem-index",
             Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
@@ -393,6 +397,9 @@ impl Expectation {
             Self::SettingsProfile => {
                 "the installed settings profile is the one in effect, and no switch differs from \
                  it (#88)"
+            }
+            Self::SystemPlacement => {
+                "the system prompt placement for the configured model is resolved and stated (#372)"
             }
             Self::ActiveWaits => {
                 "the session's waits are counted and aged, so a long one is visible (#91)"
@@ -514,6 +521,10 @@ impl Expectation {
             Self::SettingsProfile => Some(
                 "a switch in the environment disagrees with the installed profile — either unset \
                  it to take the profile's value, or edit the profile so it states what you meant",
+            ),
+            Self::SystemPlacement => Some(
+                "set JACK_SYSTEM_PLACEMENT=system|user explicitly, or use a model the #826 harness \
+                 covered (Qwen4 / DeepSeek V4.x → user, Qwen3.6 → system)",
             ),
             Self::ActiveWaits => Some(
                 "a wait old enough to be a stall: read the row's own names to see which watch, \
@@ -715,6 +726,7 @@ pub fn run_all() -> Vec<Check> {
         check_forward_intent_consent(),
         check_situation_withheld(),
         check_memory_mode(),
+        check_system_placement(),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
@@ -952,6 +964,7 @@ pub fn run_fast() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
+        check_system_placement(),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1663,6 +1676,34 @@ pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
 /// silently looks applied. A switch present in the profile and ABSENT from the environment is the
 /// common and expected case right after install (the login profile has not re-sourced yet), so it is
 /// reported as a warn with the one-line fix and never as a fault.
+/// #372: the resolved system-prompt placement for the configured model, stated so an A/B arm (or
+/// a puzzled operator) can read which slot the prompt goes into without a wire capture.
+#[must_use]
+fn check_system_placement() -> Check {
+    let expectation = Expectation::SystemPlacement;
+    let model = jack_config::env_first_set(jack_config::MODEL_KEYS);
+    let model = model.unwrap_or_default();
+    let placement = jack_config::system_placement_for(&model);
+    let explicit = jack_config::env_first_set(jack_config::SYSTEM_PLACEMENT_KEYS).is_some();
+    Check::pass(
+        expectation,
+        format!(
+            "system prompt placement is `{}` for model `{}` ({})",
+            placement.as_str(),
+            if model.trim().is_empty() {
+                "(unset)"
+            } else {
+                &model
+            },
+            if explicit {
+                "explicit JACK_SYSTEM_PLACEMENT"
+            } else {
+                "per-model default (#826 harness)"
+            }
+        ),
+    )
+}
+
 pub(crate) fn check_settings_profile() -> Check {
     let expectation = Expectation::SettingsProfile;
     let Some(active) = crate::config::active() else {
@@ -2304,8 +2345,13 @@ fn cursor_line(dir: Option<&Path>) -> String {
 /// "co-located with Jack" means). Claiming more would be the volunteered assurance the repo's #217
 /// rule forbids.
 fn check_judge() -> Check {
+    check_judge_with(&jack_dynmem::judge_config())
+}
+
+/// [`check_judge`] against an explicit config, so the main-route acceptance can be exercised
+/// without mutating the process-wide environment.
+fn check_judge_with(cfg: &jack_dynmem::JudgeConfig) -> Check {
     let expectation = Expectation::JudgeOffHost;
-    let cfg = jack_dynmem::judge_config();
     // #679: unlike the embedding tier there is ALWAYS a judge config — `url` falls back to
     // `DEFAULT_JUDGE_URL` (loopback). Without this gate a fresh install that configured no judge
     // probed that loopback default, got nothing, and reported FAIL — so `jack vitals` exited 1 on
@@ -2371,6 +2417,16 @@ fn check_judge() -> Check {
         ));
     }
     if cfg.main_route {
+        // #434: a 2xx is not an answer. The live judge path reads the verdict out of the forced
+        // `tool_use` block via `parse_tool_answers`; a gateway, proxy or captive portal that
+        // answers 200 with an HTML page or an empty body is a broken judge, never a healthy one.
+        // Validate the same shape the live path parses so the two cannot disagree.
+        if let Some(problem) = main_route_answer_problem(&response.body) {
+            return fail(format!(
+                "judge on the main route at {url} answered HTTP {} but {problem}",
+                response.status
+            ));
+        }
         // #366: on the main route the judge IS the session's own gateway, so sharing Jack's host is
         // not a fault — the co-location WARN below is about a separate judge service on the laptop.
         // The row still carries a fix line, because the static default (`point JACK_JUDGE_URL`) is
@@ -2396,6 +2452,48 @@ fn check_judge() -> Check {
         );
     }
     Check::pass(expectation, format!("judge answers at {}", cfg.url))
+}
+
+/// #434: why a main-route 2xx is NOT a healthy answer — `None` when the body carries a verdict.
+///
+/// The live judge path reads the forced `tool_use` block out of the reply with
+/// [`jack_dynmem::parse_tool_answers`]; anything it refuses (an HTML login page behind a proxy, a
+/// captive portal, a JSON error object, an empty body, a `tool_use` with no in-range number) is an
+/// unusable answer, never a PASS. The reason names what was actually seen so an operator can tell a
+/// proxy from a model that spent its budget on reasoning.
+fn main_route_answer_problem(body: &[u8]) -> Option<String> {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return Some(format!(
+            "its body is not a Messages JSON reply: {}",
+            first_line(body)
+        ));
+    };
+    if jack_dynmem::parse_tool_answers(&value).is_some() {
+        return None;
+    }
+    let first = value
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first());
+    // A JSON object that is a gateway/proxy refusal rather than a Messages reply: name it.
+    if first.is_none() && value.get("content").is_none() {
+        if let Some(err) = value
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+        {
+            return Some(format!("the gateway returned an error object: {err}"));
+        }
+        return Some(format!(
+            "its body has no `content` array: {}",
+            first_line(body)
+        ));
+    }
+    Some(format!(
+        "its reply carries no usable forced tool_use answer: {}",
+        first_line(body)
+    ))
 }
 
 /// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
@@ -7089,6 +7187,151 @@ mod tests {
             assert_ne!(check.level, Level::Skip, "{}", check.evidence);
         } else {
             assert_eq!(check.level, Level::Skip, "{}", check.evidence);
+        }
+    }
+
+    // ---- #434: the main-route judge check validates the answer, not just the status -----------
+
+    /// #434: one-loopback HTTP stub serving a fixed response for the main-route probe.
+    fn main_route_stub(status: &str, body: &'static str, content_type: &str) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub gateway");
+        let addr = listener.local_addr().expect("stub address");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            // Read the WHOLE request (headers + Content-Length body) before answering: closing
+            // with unread request bytes waiting resets the connection, which reaches the client as
+            // a transport error instead of the response under test.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut need = None::<usize>;
+            loop {
+                let Ok(n) = sock.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() {
+                    if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        need = Some(split + 4 + len);
+                    }
+                }
+                if need.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    fn main_route_cfg(url: String) -> jack_dynmem::JudgeConfig {
+        jack_dynmem::JudgeConfig {
+            url,
+            model: Some("session-model".to_string()),
+            api_key: None,
+            mode: jack_dynmem::JudgeMode::Http,
+            mode_explicit: false,
+            configured: true,
+            main_route: true,
+        }
+    }
+
+    /// #434: a main-route 2xx PASSes only when the body carries the forced `tool_use` answer the
+    /// live judge path parses. A well-formed Messages reply with an in-range verdict passes.
+    #[test]
+    fn a_main_route_2xx_with_a_well_formed_tool_answer_passes() {
+        let url = main_route_stub(
+            "200 OK",
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals-canary":0.9}}]}"#,
+            "application/json",
+        );
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("rides the main route"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// #434: an HTML page (proxy / captive portal), a gateway error object, an empty body, a
+    /// JSON object with no `content`, and a prose-only reply served as 200 are NOT healthy judges.
+    /// Each FAILs with a reason naming what was actually returned.
+    #[test]
+    fn a_main_route_2xx_without_a_parseable_answer_fails_and_says_why() {
+        let cases: [(&str, &'static str, &str, &str); 5] = [
+            (
+                "200 OK",
+                "<html><body>Please log in</body></html>",
+                "text/html",
+                "not a Messages JSON reply",
+            ),
+            (
+                "200 OK",
+                r#"{"error":{"message":"rate limited upstream"}}"#,
+                "application/json",
+                "error object",
+            ),
+            (
+                "200 OK",
+                "",
+                "application/json",
+                "not a Messages JSON reply",
+            ),
+            (
+                "200 OK",
+                r#"{"id":"msg_1","content":[]}"#,
+                "application/json",
+                "no usable forced tool_use answer",
+            ),
+            (
+                "200 OK",
+                r#"{"content":[{"type":"text","text":"yes"}]}"#,
+                "application/json",
+                "no usable forced tool_use answer",
+            ),
+        ];
+        for (status, body, content_type, expected) in cases {
+            let url = main_route_stub(status, body, content_type);
+            let check = check_judge_with(&main_route_cfg(url));
+            assert_eq!(
+                check.level,
+                Level::Fail,
+                "a 2xx with body {body:?} must not PASS: {}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains("HTTP 200"),
+                "the status is named: {}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains(expected),
+                "the reason names what was seen ({expected:?}): {}",
+                check.evidence
+            );
+            assert!(
+                check.fix_line().is_some(),
+                "a FAIL still carries a fix line"
+            );
         }
     }
 }
