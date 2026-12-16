@@ -140,6 +140,10 @@ mod interactive;
 mod keybindings;
 // The one-time status-bar tips the two-line bar (#771) shows each once — the ledger that
 // remembers which an operator has already read.
+// #369: the accepted-vs-refused tally for recall-outcome reports. `outcome_wiring.rs` writes it
+// (under `live-transport`); the `jack vitals` row reads it from any build that can render vitals.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+mod outcome_tally;
 #[cfg(feature = "live-transport")]
 mod outcome_wiring;
 #[cfg(feature = "live-transport")]
