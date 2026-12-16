@@ -6333,6 +6333,99 @@ impl<B: Backend> TuiUi<B> {
         rows
     }
 
+    /// #432: the live preview under the background-task list — the selected row's command and
+    /// its newest output lines, read from the same file its `Enter` view tails.
+    ///
+    /// The list is a snapshot of rows the producers sent, and before this the panel ended at the
+    /// row line: a running job showed `running` and 28 lines of empty box, so the operator
+    /// reported it as "silent until you press Enter". The bytes were already on disk (the file
+    /// the producer writes), so the fix is to read them at draw time — bounded [`TAIL_BYTES`]
+    /// from the END, never the whole file — and show the last lines that fit. A row with no file
+    /// yet, an unwritten one, or an empty one says `(no output yet)` rather than leaving the box
+    /// blank. Lossy UTF-8 for the same reason the tail view is lossy: a shell writes arbitrary
+    /// bytes and one bad byte must not blank the preview.
+    fn background_preview_lines(
+        &self,
+        row: &crate::BackgroundTaskRow,
+        max_lines: usize,
+    ) -> Vec<Line<'static>> {
+        let theme = self.theme.lock().unwrap().clone();
+        let dim = Style::default().fg(theme.resolve(Token::DimDetail));
+        let body_style = Style::default().fg(theme.resolve(Token::StatusText));
+        // #432: the selected row's command (or, for a watch, its last look's verdict) leads the
+        // preview, so the panel says WHAT is running before it prints any of the bytes. A watch
+        // row carries no command in the snapshot (`WatchRegistry` publishes `status_line()` as its
+        // activity), so it names the last look instead — that is what answers "waiting or dead?".
+        let activity = row.activity.trim();
+        let lead = if activity.is_empty() {
+            "output".to_string()
+        } else if row.kind == crate::KIND_WATCH {
+            format!("last look: {activity}")
+        } else {
+            format!("command: {activity}")
+        };
+        // How long since the file last grew: a print-on-change watch looks silent between looks,
+        // and this is the clock that says it is still alive (mtime of the file it writes).
+        let age_secs = row.output_path.as_deref().and_then(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .map(|age| age.as_secs())
+        });
+        let age_note = age_secs
+            .map(|secs| format!(" \u{b7} last output {secs}s ago"))
+            .unwrap_or_default();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!("\u{2500}\u{2500} {lead}{age_note} \u{2500}\u{2500}"),
+            dim,
+        )));
+        let Some(path) = row.output_path.as_ref() else {
+            lines.push(Line::from(Span::styled("(no output yet)", dim)));
+            return lines;
+        };
+        let read = (|| -> std::io::Result<Vec<u8>> {
+            let mut file = std::fs::File::open(path)?;
+            let len = file.metadata()?.len();
+            if len > TAIL_BYTES {
+                file.seek(std::io::SeekFrom::End(-(TAIL_BYTES as i64)))?;
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            Ok(buf)
+        })();
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                lines.push(Line::from(Span::styled("(no output yet)", dim)));
+                return lines;
+            }
+            Err(err) => {
+                lines.push(Line::from(Span::styled(
+                    format!("(cannot read output: {err})"),
+                    dim,
+                )));
+                return lines;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut tail: Vec<&str> = text.lines().collect();
+        let keep = max_lines.min(TAIL_LINES);
+        if tail.len() > keep {
+            tail.drain(..tail.len() - keep);
+        }
+        if tail.is_empty() {
+            lines.push(Line::from(Span::styled("(no output yet)", dim)));
+        } else {
+            lines.extend(
+                tail.into_iter()
+                    .map(|line| Line::from(Span::styled(line.to_string(), body_style))),
+            );
+        }
+        lines
+    }
+
     /// `background_panel_rows().len()`, read without cloning the rows — the toggle and the count
     /// only need the figure.
     fn background_row_total(&self) -> usize {
@@ -7661,8 +7754,20 @@ impl<B: Backend> TuiUi<B> {
                         (moves, stops)
                     };
                     let selected = (*self.background_selected.lock().unwrap()).min(rows.len() - 1);
+                    // #432: `enter` opens the selected row's live view (the tail of its output
+                    // file, or an agent's transcript). Sourced from the live keymap like the
+                    // other chords, so a rebind is named under its real key (T-50).
+                    let opens = self
+                        .keymap
+                        .lock()
+                        .unwrap()
+                        .composer_binding(ComposerKey::Submit)
+                        .map(|key| key.label())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| "enter".to_string());
+                    let opens = format!(" \u{b7} {opens}: view output");
                     let block = Block::default().borders(Borders::ALL).title(format!(
-                        "background tasks \u{b7} {}{moves}{stops}{close}",
+                        "background tasks \u{b7} {}{moves}{stops}{close}{opens}",
                         rows.len()
                     ));
                     let body = Paragraph::new(
@@ -7705,6 +7810,39 @@ impl<B: Backend> TuiUi<B> {
                     )
                     .block(block);
                     f.render_widget(body, f.area());
+                    // #432: the list is only the top of the surface — the selected row's live
+                    // preview fills the rest of the box, so a running job shows its newest output
+                    // instead of ~28 empty lines. Drawn as its own paragraph over the remaining
+                    // inner area, so the list keeps its own top rows and the preview never pushes
+                    // them out.
+                    let area = f.area();
+                    let inner = Rect {
+                        x: area.x.saturating_add(1),
+                        y: area.y.saturating_add(1),
+                        width: area.width.saturating_sub(2),
+                        height: area.height.saturating_sub(2),
+                    };
+                    let preview_top = inner.y.saturating_add(rows.len() as u16 + 1);
+                    let preview_h = inner
+                        .y
+                        .saturating_add(inner.height)
+                        .saturating_sub(preview_top);
+                    if preview_h > 0 {
+                        if let Some(row) = rows.get(selected) {
+                            let preview = Paragraph::new(
+                                self.background_preview_lines(row, preview_h as usize),
+                            );
+                            f.render_widget(
+                                preview,
+                                Rect {
+                                    x: inner.x,
+                                    y: preview_top,
+                                    width: inner.width,
+                                    height: preview_h,
+                                },
+                            );
+                        }
+                    }
                     // Like the pager and the task list: the frame holds no agent rows now, so a
                     // stale click target from the previous frame must not steal a press.
                     *self.agent_hit_rows.lock().unwrap() = Vec::new();
@@ -20550,6 +20688,86 @@ mod tests {
         assert!(
             !shrunk.contains("BG_MONITOR_WATCH_617"),
             "the ended watch must leave the panel:\n{shrunk}"
+        );
+    }
+
+    /// #432: the `^B` panel cannot be a list of labels over an empty box — the operator reported
+    /// it as "silent until you press Enter", because it never read the output file the row already
+    /// carries. This pins the four things the issue names:
+    ///
+    /// (i) the selected row's newest output lines are drawn in the panel, read from its REAL
+    ///     `output_path` (a temp file a shell would have written), not a second buffer;
+    /// (ii) the selected row's command is named before the bytes;
+    /// (iii) the header advertises that Enter opens the output;
+    /// (iv) a watch row, whose `activity` is its last look's `status_line()`, shows that verdict
+    ///      — and a row with no file or an empty one says `(no output yet)` instead of drawing
+    ///      nothing at all (which the issue's empty box looked like).
+    #[tokio::test]
+    async fn the_background_list_previews_the_selected_rows_output_432() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+
+        let path = tmp_output(
+            "432-preview",
+            b"PROOF432 tick 1\nPROOF432 tick 2\nPROOF432 tick 3\n",
+        );
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "sh1",
+                "BG_SHELL_432",
+                crate::KIND_SHELL,
+                Some(path),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        assert!(ui.background_list_open(), "ctrl+b did not open the list");
+        let text = frame(&ui);
+        for marker in [
+            "BG_SHELL_432",
+            "enter: view output",
+            "command: cargo test",
+            "PROOF432 tick 3",
+        ] {
+            assert!(
+                text.contains(marker),
+                "the ^B panel is missing {marker} (#432):\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("(no output yet)"),
+            "a row whose file holds bytes must not claim there is no output yet (#432):\n{text}"
+        );
+
+        // A watch row's `activity` is `Watch::status_line()` — the last look's verdict, which is
+        // what tells a print-on-change watch apart from a dead one. Its file does not exist yet,
+        // so the preview says `(no output yet)` while still naming the last look.
+        let watch = crate::BackgroundTaskRow {
+            id: "w1".into(),
+            label: "BG_WATCH_432".into(),
+            agent_type: None,
+            activity: "no new output for 180s".into(),
+            status: "running".into(),
+            kind: crate::KIND_WATCH.into(),
+            elapsed_secs: Some(180),
+            output_path: Some(std::env::temp_dir().join("jack-tui-432-missing-watch.log")),
+        };
+        ui.emit(UiEvent::MonitorsChanged {
+            count: 1,
+            rows: vec![watch],
+        })
+        .await;
+        ui.background_move_selection(1);
+        let watch_frame = frame(&ui);
+        assert!(
+            watch_frame.contains("last look: no new output for 180s"),
+            "a watch row must show when it last ran / what it last printed (#432):\n{watch_frame}"
+        );
+        assert!(
+            watch_frame.contains("(no output yet)"),
+            "a watch with no file yet must say so, not leave the box blank (#432):\n{watch_frame}"
         );
     }
 
