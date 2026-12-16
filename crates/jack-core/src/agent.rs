@@ -13125,7 +13125,7 @@ impl Agent {
         _transcript: &[Message],
         sess: &str,
         shaped: usize,
-        out: &mut Vec<Message>,
+        out: &mut [Message],
     ) {
         if shaped == 0 || shaped > out.len() {
             return;
