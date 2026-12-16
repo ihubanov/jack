@@ -18722,8 +18722,9 @@ fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
     // alone would pass even with no repaint at all. The frame itself is the proof: the composer
     // row must be redrawn.
     await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()
-            && !s.grid_text().contains("GARBLE428FOCUS")),
+        sess.wait_until(
+            |s| s.composer_row_index().is_some() && !s.grid_text().contains("GARBLE428FOCUS")
+        ),
         "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
          until Ctrl-L:\n{}",
         sess.grid_text()
@@ -18748,8 +18749,9 @@ fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
         "could not signal the session with SIGWINCH"
     );
     await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()
-            && !s.grid_text().contains("GARBLE428WINCH")),
+        sess.wait_until(
+            |s| s.composer_row_index().is_some() && !s.grid_text().contains("GARBLE428WINCH")
+        ),
         "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
          for a frame:\n{}",
         sess.grid_text()
