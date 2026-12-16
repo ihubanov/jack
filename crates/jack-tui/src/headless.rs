@@ -339,7 +339,6 @@ impl HeadlessUi {
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::QueuedPending { .. }
-            | UiEvent::QueuedNotice { .. }
             | UiEvent::QueuedDelivered { .. }
             | UiEvent::QueuedDropped { .. }
             | UiEvent::MetaTurn { .. }
