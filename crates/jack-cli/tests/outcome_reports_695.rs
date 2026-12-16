@@ -21,7 +21,7 @@
 //! ## The measurement, and why the seed carries TWO lessons
 //!
 //! The journal is seeded with one **resolved** choice in which two lessons were recalled and both
-//! issued a directive that STOOD — `l1` `PREFER`red `A`, `l2` `PREFER`red `B` — a decision call
+//! issued a directive that STOOD — `DECISIVE` `PREFER`red `A`, `OTHER` `PREFER`red `B` — a decision call
 //! picked `A`, and the witness folded `progressed: true`.
 //!
 //! A single-lesson seed would make the two credit modes agree, and a test where both arms produce
@@ -29,8 +29,8 @@
 //! ignored entirely. The second, obeyed-but-not-decisive lesson is what makes the modes observably
 //! different on the wire:
 //!
-//! | mode | `l1` (picked A) | `l2` (preferred B, not taken) |
-//! |------|-----------------|-------------------------------|
+//! | mode | `DECISIVE` (picked A) | `OTHER` (preferred B, not taken) |
+//! |------|-----------------------|---------------------------------|
 //! | `attempt` (default) | `helped` — obeyed in a progressing attempt | `helped` — also obeyed |
 //! | `choice` | `helped` — it picked the option taken | `unused` — it did not decide the path |
 //!
@@ -39,7 +39,8 @@
 //! The claims are then paired, because a count alone proves nothing:
 //!
 //! * ranking on, credit unset (default `attempt`) — exactly two reports: `helped` to BOTH lessons;
-//! * ranking on, credit `choice` — exactly two reports: `helped` to `l1` and `unused` to `l2`;
+//! * ranking on, credit `choice` — exactly two reports: `helped` to `DECISIVE` and `unused` to
+//!   `OTHER`;
 //! * ranking unset — **none**, whatever the credit switch says, so the shipped default stays
 //!   byte-identical;
 //! * a choice whose witness never resolved reports none either, in either mode, so "reported"
@@ -54,9 +55,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The two lessons the seeded choice recalled, and the options they argued for.
-const DECISIVE: &str = "l1";
+///
+/// The ids are SAGE-shaped, not Jack's local file-store labels (`l0`, `l1`, ...): #369 skips local
+/// labels before any POST, so a fixture using those would send nothing and prove nothing about the
+/// credit modes here.
+const DECISIVE: &str = "mem-695-decisive";
 const DECISIVE_LABEL: &str = "A";
-const OTHER: &str = "l2";
+const OTHER: &str = "mem-695-other";
 const OTHER_LABEL: &str = "B";
 
 /// A fixed session id, so the journal path is known BEFORE the run and can be seeded. The CLI
@@ -121,6 +126,9 @@ struct Request {
     method: String,
     path: String,
     body: String,
+    /// The HTTP status the stub answered — #369 asserts a local-only report is never sent, so no
+    /// request may carry the 404 the real node gave `l0`.
+    status: u16,
 }
 
 fn request_of(raw: &[u8]) -> Request {
@@ -134,6 +142,7 @@ fn request_of(raw: &[u8]) -> Request {
         method: parts.next().unwrap_or_default().to_string(),
         path: parts.next().unwrap_or_default().to_string(),
         body,
+        status: 0,
     }
 }
 
@@ -150,19 +159,46 @@ fn stub_node() -> (String, Arc<Mutex<Vec<Request>>>) {
             let log = Arc::clone(&log);
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
-                let request = request_of(&raw);
+                let mut request = request_of(&raw);
                 let is_outcome = request.path.contains("/outcome");
-                log.lock().unwrap().push(request);
-                let body = if is_outcome {
+                // The real node answered 404 for a local file-store label (`POST
+                // /v1/memory/l0/outcome`); answer the same way when a bug lets one through, so the
+                // #369 test can prove no such POST ever got made.
+                let memory_id = request
+                    .path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .nth(1)
+                    .unwrap_or_default();
+                let local_only = memory_id
+                    .strip_prefix('l')
+                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+                let (status, reason, body) = if is_outcome && local_only {
+                    (
+                        404,
+                        "Not Found",
+                        r#"{"detail":"memory not found"}"#.to_string(),
+                    )
+                } else if is_outcome {
                     // The node's own shape: the counts it now holds for this memory.
-                    r#"{"ok":true,"outcomes":{"helped":1,"hurt":0,"unused":0}}"#.to_string()
+                    (
+                        200,
+                        "OK",
+                        r#"{"ok":true,"outcomes":{"helped":1,"hurt":0,"unused":0}}"#.to_string(),
+                    )
                 } else {
                     // Everything else the surface may send at startup: an empty recall envelope is
                     // valid for every reader, so the run is never perturbed by the stub.
-                    r#"{"memories":[],"results":[],"returned":0,"total":0}"#.to_string()
+                    (
+                        200,
+                        "OK",
+                        r#"{"memories":[],"results":[],"returned":0,"total":0}"#.to_string(),
+                    )
                 };
+                request.status = status;
+                log.lock().unwrap().push(request);
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(response.as_bytes());
@@ -177,9 +213,19 @@ fn stub_node() -> (String, Arc<Mutex<Vec<Request>>>) {
 // The scratch config home, the sentinel that makes the node Jack's own, and the journal seed
 // --------------------------------------------------------------------------------------------
 
+/// The per-arm scratch config home path, before creation (and without deleting it again).
+fn scratch_home_path(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("jack-695b-{}-{label}", std::process::id()))
+}
+
+/// The canonical path of a scratch home a previous arm created.
+fn canonical_scratch_home(label: &str) -> PathBuf {
+    std::fs::canonicalize(scratch_home_path(label)).expect("scratch home exists")
+}
+
 /// A per-arm scratch config home, trusted once so the workspace gate does not refuse the run.
 fn scratch_home(label: &str) -> PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-695b-{}-{label}", std::process::id()));
+    let home = scratch_home_path(label);
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -252,14 +298,18 @@ fn journal_path(home: &Path) -> PathBuf {
 
 /// The one resolved choice the run must report, with a SECOND obeyed lesson that did not decide it.
 ///
-/// Two lessons are recalled and both issue a directive that stands: `l1` PREFERs `A`, `l2` PREFERs
-/// `B`. A decision call then picks `A`. That asymmetry is what makes the credit modes distinguishable
-/// on the wire — under `attempt` both weren't just recalled, both were OBEYED, so both are `helped`;
-/// under `choice` only `l1` picked the option taken, so `l2` is `unused`. See the module docs.
+/// Two lessons are recalled and both issue a directive that stands: `DECISIVE` PREFERs `A`,
+/// `OTHER` PREFERs `B`. A decision call then picks `A`. That asymmetry is what makes the credit
+/// modes distinguishable on the wire — under `attempt` both weren't just recalled, both were
+/// OBEYED, so both are `helped`; under `choice` only `DECISIVE` picked the option taken, so
+/// `OTHER` is `unused`. See the module docs.
 ///
 /// `with_witness: false` seeds the choice WITHOUT its outcome record — the run that never found out
 /// what happened to the steer, which must report nothing rather than charge a `hurt` nobody saw.
-fn write_journal(home: &Path, with_witness: bool) {
+///
+/// The ids are explicit so a test can drive a local-only label (`l0`) through the same real-binary
+/// path as a SAGE memory id (#369).
+fn write_journal_ids(home: &Path, with_witness: bool, decisive: &str, other: &str) {
     let path = journal_path(home);
     std::fs::create_dir_all(path.parent().expect("journal dir")).expect("journal dir");
     let choice = serde_json::json!({
@@ -276,8 +326,8 @@ fn write_journal(home: &Path, with_witness: bool) {
         "completing": null,
         "prefilter": {"passed": true, "survivors": 2},
         "matched": [
-            {"lesson_id": DECISIVE, "similarity": 0.91, "stored_rank": 0},
-            {"lesson_id": OTHER, "similarity": 0.74, "stored_rank": 1},
+            {"lesson_id": decisive, "similarity": 0.91, "stored_rank": 0},
+            {"lesson_id": other, "similarity": 0.74, "stored_rank": 1},
         ],
         "directives": [
             {
@@ -285,14 +335,14 @@ fn write_journal(home: &Path, with_witness: bool) {
                 "verb": "prefer",
                 "reason": "the retry is cheaper",
                 "raw": "PREFER A: retry once before changing approach",
-                "lesson_id": DECISIVE,
+                "lesson_id": decisive,
             },
             {
                 "label": OTHER_LABEL,
                 "verb": "prefer",
                 "reason": "the rewrite is safer",
                 "raw": "PREFER B: rewrite the call rather than retry it",
-                "lesson_id": OTHER,
+                "lesson_id": other,
             },
         ],
         "dropped": [],
@@ -336,12 +386,23 @@ fn drive(
     credit: Option<&str>,
     with_witness: bool,
 ) -> Vec<Request> {
+    drive_with_ids(label, ranking, credit, with_witness, DECISIVE, OTHER)
+}
+
+fn drive_with_ids(
+    label: &str,
+    ranking: Option<&str>,
+    credit: Option<&str>,
+    with_witness: bool,
+    decisive: &str,
+    other: &str,
+) -> Vec<Request> {
     let home = scratch_home(label);
     let (addr, seen) = stub_node();
     // The stand-in the sentinel names, so the teardown has something other than the harness to
     // signal. Reaped at the end of this arm either way.
     let mut stand_in = write_sentinel(&home, &addr);
-    write_journal(&home, with_witness);
+    write_journal_ids(&home, with_witness, decisive, other);
 
     // The model gateway: one plain text turn, so the run ends after a single round.
     let gateway = TcpListener::bind("127.0.0.1:0").expect("bind model gateway");
@@ -489,7 +550,7 @@ fn sorted_pairs(requests: &[Request]) -> Vec<(String, String)> {
 /// and it is the reading a launch that never heard of `JACK_SAGE_OUTCOME_CREDIT` must get.
 ///
 /// Both assertions can fail independently: an implementation that stayed on the merged choice rule
-/// sends `unused` for `l2` and fails the first; one that reports nobody fails both; one that reports
+/// sends `unused` for `OTHER` and fails the first; one that reports nobody fails both; one that reports
 /// some other lesson fails on the id.
 #[test]
 fn the_default_credit_mode_is_attempt_and_credits_both_obeyed_lessons() {
@@ -511,7 +572,7 @@ fn the_default_credit_mode_is_attempt_and_credits_both_obeyed_lessons() {
 /// credited, and the lesson that was obeyed but argued for another option is `unused`.
 ///
 /// This is the assertion that makes the arm above a measurement rather than a coincidence: the two
-/// arms feed identical journals and differ ONLY in the switch, and `l2`'s outcome flips from
+/// arms feed identical journals and differ ONLY in the switch, and `OTHER`'s outcome flips from
 /// `helped` to `unused` between them.
 #[test]
 fn choice_credit_mode_credits_only_the_lesson_that_picked() {
@@ -577,4 +638,40 @@ fn an_unresolved_choice_reports_nothing_in_either_credit_mode() {
              (credit={credit:?}); got {reports:?}"
         );
     }
+}
+
+/// #369: a recalled lesson whose id is Jack's own local file-store label (`l0`, `l3`, ...) is not a
+/// SAGE memory id. Sending one produced 20/20 404s (`POST /v1/memory/l0/outcome`). The shipped CLI
+/// must skip such labels: no POST leaves, no 404 comes back, and the tally records the skips for
+/// the `jack vitals` row.
+#[test]
+fn local_only_lesson_ids_are_skipped_with_zero_posts_and_no_404() {
+    let label = "local-only";
+    let requests = drive_with_ids(label, Some("1"), None, true, "l0", "l3");
+    let outcome_posts = outcome_reports(&requests);
+    assert!(
+        outcome_posts.is_empty(),
+        "local-only lesson ids must never be POSTed to the node: {outcome_posts:?}"
+    );
+    let not_found: Vec<_> = requests
+        .iter()
+        .filter(|r| r.status == 404)
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert!(
+        not_found.is_empty(),
+        "no local-only outcome report may provoke a 404: {not_found:?}"
+    );
+    let tally_path = canonical_scratch_home(label).join("outcome-tally.json");
+    let tally: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&tally_path).expect("the local-only arm must persist a tally"),
+    )
+    .expect("tally is JSON");
+    assert_eq!(tally["accepted"], serde_json::json!(0));
+    assert_eq!(tally["refused"], serde_json::json!(0));
+    assert_eq!(
+        tally["skipped_no_memory_id"],
+        serde_json::json!(2),
+        "two local-only lessons recalled means two skips, not two sends: {tally}"
+    );
 }

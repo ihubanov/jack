@@ -42,11 +42,26 @@
 
 use std::time::Instant;
 
+use crate::outcome_tally::{OutcomeTally, ReportVerdict};
 use jack_graph::choice::{ChoiceRecord, CodePick, DirectiveVerb, PickSource};
 use jack_sage::outcome::{
     attribute_in, ChoiceResolution, CreditMode, DirectiveEffect, ObeyedLesson, OutcomeLedger,
     PickedBy, Report,
 };
+
+/// Whether a recall label is Jack's own local lesson id rather than a SAGE memory id.
+///
+/// The reasoning agent's file-backed lesson store names its lessons `l0`, `l1`, ... (see
+/// `jack_core::reasoning`). Those are not memories the node can rank: POSTing one to
+/// `/v1/memory/l0/outcome` is what produced 20/20 404s in #369. A report for such a label is
+/// skipped rather than sent, and counted in the tally's `skipped_no_memory_id`.
+#[must_use]
+fn is_local_only_lesson_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('l') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
 
 /// What one lesson's directive DID at this choice, and the option it named.
 ///
@@ -133,6 +148,11 @@ pub(crate) fn resolution_from_record(record: &ChoiceRecord, progressed: bool) ->
     let mut seen: Vec<&str> = Vec::new();
     let mut lessons: Vec<ObeyedLesson> = Vec::new();
     for matched in &record.matched {
+        // #369: a local file-store label (`l0`, `l3`, ...) is not a memory the node can rank;
+        // sending it produced 20/20 404s. The tally counts the skip so the silence is visible.
+        if is_local_only_lesson_id(&matched.lesson_id) {
+            continue;
+        }
         if seen.contains(&matched.lesson_id.as_str()) {
             continue;
         }
@@ -169,18 +189,30 @@ pub(crate) fn resolution_from_record(record: &ChoiceRecord, progressed: bool) ->
 /// `mode` is a parameter rather than an environment read, so a unit test can prove both modes in one
 /// process without mutating it.
 #[must_use]
-pub(crate) fn reports_for(graph: &jack_graph::Graph, mode: CreditMode) -> Vec<Report> {
+pub(crate) fn reports_for(graph: &jack_graph::Graph, mode: CreditMode) -> (Vec<Report>, u64) {
     let mut reports = Vec::new();
+    let mut skipped_no_memory_id = 0u64;
     for record in graph.choices() {
         let Some(progressed) = graph.choice_outcome(record.seq) else {
             continue;
         };
+        // Count local-only matched lessons once per record, matching the de-duplication in
+        // `resolution_from_record`, so a lesson recalled for two options is one skip.
+        let mut skipped_seen: Vec<&str> = Vec::new();
+        for matched in &record.matched {
+            if is_local_only_lesson_id(&matched.lesson_id)
+                && !skipped_seen.contains(&matched.lesson_id.as_str())
+            {
+                skipped_seen.push(&matched.lesson_id);
+                skipped_no_memory_id += 1;
+            }
+        }
         reports.extend(attribute_in(
             mode,
             &resolution_from_record(record, progressed),
         ));
     }
-    reports
+    (reports, skipped_no_memory_id)
 }
 
 /// Send every report the node's budget allows, best-effort, after a run has finished.
@@ -189,13 +221,16 @@ pub(crate) fn reports_for(graph: &jack_graph::Graph, mode: CreditMode) -> Vec<Re
 /// are all values here, logged and moved past. The node's own limits are honoured through
 /// [`OutcomeLedger`] rather than re-implemented — the 10 s interval and the per-kind aggregation cap.
 ///
-/// Returns how many reports were actually sent, which is what the real-binary test counts.
+/// Returns the accepted/refused/skipped tally, which is what the real-binary test counts and the
+/// `jack vitals` row reads.
 pub(crate) fn report_resolved_choices(
     path: &std::path::Path,
     surface: &crate::sage::SageSurface,
-) -> usize {
+    config_home: &std::path::Path,
+) -> OutcomeTally {
+    let mut tally = OutcomeTally::default();
     if !jack_sage::outcome::outcome_ranking_enabled() {
-        return 0;
+        return tally;
     }
     // Resolved once, before any replay: the whole batch is judged by one rule (§695).
     let mode = jack_sage::outcome::credit_mode();
@@ -206,27 +241,30 @@ pub(crate) fn report_resolved_choices(
                 "#695: could not replay {} for outcome reports: {err}",
                 path.display()
             ));
-            return 0;
+            return tally;
         }
     };
+    let (reports, skipped_no_memory_id) = reports_for(&graph, mode);
+    tally.skipped_no_memory_id = skipped_no_memory_id;
     let mut ledger = OutcomeLedger::new();
-    let mut sent = 0usize;
-    for report in reports_for(&graph, mode) {
+    for report in reports {
         let Some(admitted) = ledger.admit(&report.memory_id, report.outcome, Instant::now()) else {
             continue;
         };
         match surface.report_outcome(&admitted.memory_id, admitted.outcome) {
             Some(Ok(answer)) => {
-                sent += 1;
+                let verdict = ReportVerdict::from_report_text(&answer);
+                tally.record(verdict);
                 jack_provider::debug::log(&format!(
-                    "#695: outcome ({} credit) {} for {} -> {answer:?}",
+                    "#695: outcome ({} credit) {} for {} -> {} ({answer})",
                     mode.as_str(),
                     admitted.outcome.as_str(),
-                    admitted.memory_id
+                    admitted.memory_id,
+                    verdict.as_str(),
                 ));
             }
             Some(Err(err)) => {
-                sent += 1;
+                tally.record(ReportVerdict::TransportError);
                 jack_provider::debug::log(&format!(
                     "#695: outcome ({} credit) {} for {} failed: {err}",
                     mode.as_str(),
@@ -238,5 +276,6 @@ pub(crate) fn report_resolved_choices(
             None => break,
         }
     }
-    sent
+    tally.write_to(&crate::outcome_tally::vitals_path(config_home));
+    tally
 }

@@ -269,6 +269,14 @@ pub enum Expectation {
     /// resolved directory the wiring would use. It SKIPs when the switch is off, because an install
     /// not running the rule has not asked (#217).
     StopEvidenceArmed,
+    /// Outcome feedback reports actually landed at the node rather than bouncing off it (#369).
+    ///
+    /// The miss this exists for is the inert arm: `JACK_SAGE_OUTCOME_RANKING` was on and 20
+    /// reports were sent, but every one answered 404 because Jack sent its local file-store lesson
+    /// label (`l0`, `l3`, ...) as the SAGE memory id. The CLI counted `Some(Err)` as `sent += 1`,
+    /// so the run reported success and ranking had nothing to rank on. This row reads the tally the
+    /// reporting path writes and separates accepted, refused and skipped-for-want-of-an-id.
+    OutcomeFeedback,
 }
 
 impl Expectation {
@@ -301,6 +309,7 @@ impl Expectation {
             Self::ActiveWaits => "active-waits",
             Self::WatchesRestored => "watches",
             Self::StopEvidenceArmed => "stop-evidence-armed",
+            Self::OutcomeFeedback => "outcome-feedback",
         }
     }
 
@@ -383,6 +392,10 @@ impl Expectation {
             Self::StopEvidenceArmed => {
                 "the stop-evidence store is written beside the lessons it belongs to, and the rule \
                  reads counts back from it (#318)"
+            }
+            Self::OutcomeFeedback => {
+                "recall-outcome reports the node was sent were accepted, not refused or skipped \
+                 for want of a node memory id (#369)"
             }
         }
     }
@@ -500,6 +513,11 @@ impl Expectation {
                 "check the run arms the store where it reads the lessons (`reasoning_window`) and \
                  that the decisions read the counters back; with the switch on and no file here, \
                  the rule is deciding on zeroes",
+            ),
+            Self::OutcomeFeedback => Some(
+                "read which lessons the last run reported and what the node answered: skipped \
+                 counts local-only ids (`l0`, ...) that are not SAGE memories; refused counts \
+                 reports the node rejected, so ranking got nothing to rank on",
             ),
         }
     }
@@ -668,6 +686,7 @@ pub fn run_all() -> Vec<Check> {
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
+        check_outcome_feedback(config_home.as_deref()),
         check_dense_tier_engaged(config_home.as_deref()),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
@@ -915,6 +934,7 @@ pub fn run_fast() -> Vec<Check> {
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
+        check_outcome_feedback(config_home.as_deref()),
         check_hooks(config_home.as_deref()),
     ]
 }
@@ -3479,6 +3499,15 @@ fn check_lesson_store(_config_home: Option<&Path>) -> Check {
     )
 }
 
+/// #369: without `live-transport` no report can leave the process, so there is no tally to read.
+#[cfg(not(feature = "live-transport"))]
+fn check_outcome_feedback(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::OutcomeFeedback,
+        "built without `live-transport`, so no outcome report can be sent",
+    )
+}
+
 /// The reasoning agent's ceilings clear the route they are measured against (#825).
 ///
 /// The defect: both ceilings were fitted to a container answering in 565–600 ms, while the route
@@ -3739,6 +3768,54 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
         settings.stops_swap,
         settings.stops_force,
     )
+}
+
+/// #369: outcome-feedback tally row.
+///
+/// Reads the tally `outcome_wiring::report_resolved_choices` persists beside the config home.
+#[cfg(feature = "live-transport")]
+fn check_outcome_feedback(config_home: Option<&Path>) -> Check {
+    let Some(home) = config_home else {
+        return Check::skip(Expectation::OutcomeFeedback, "no config home could be resolved");
+    };
+    let path = crate::outcome_tally::vitals_path(home);
+    outcome_feedback_row_at(&path)
+}
+
+/// Pure core of [`check_outcome_feedback`]: one tally file in, one `Check` out.
+///
+/// Gated on `live-transport` or `test` so the shipped binary keeps it and tests can drive both
+/// arms without a node.
+#[cfg(any(feature = "live-transport", test))]
+fn outcome_feedback_row_at(path: &Path) -> Check {
+    let expectation = Expectation::OutcomeFeedback;
+    let Some(tally) = crate::outcome_tally::OutcomeTally::read_from(path) else {
+        return Check::skip(
+            expectation,
+            format!(
+                "no outcome-report tally at {} — no turn has reported yet or the outcome ranking \
+                 arm is off",
+                path.display()
+            ),
+        );
+    };
+    let evidence = format!("{}; tally at {}", tally.summary_line(), path.display());
+    if tally.refused() > 0 || tally.rejected > 0 {
+        return Check::fail(expectation, evidence);
+    }
+    if tally.skipped_no_memory_id > 0 && tally.accepted() == 0 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{evidence} — every recalled lesson was a local-only id, so the node received no \
+                 outcome report"
+            ),
+        );
+    }
+    if tally.accepted() > 0 {
+        return Check::pass(expectation, evidence);
+    }
+    Check::skip(expectation, evidence)
 }
 
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
@@ -6468,6 +6545,61 @@ mod tests {
                 .contains("JACK_REASONING_STOPS_FORCE is off"),
             "{}",
             force_off.evidence
+        );
+    }
+
+    /// #369: the outcome-feedback row must never PASS without a tally, must WARN when every
+    /// recalled lesson was a local-only id, PASS when the node accepted reports, and FAIL when the
+    /// node refused any.
+    #[test]
+    fn the_outcome_feedback_row_separates_accepted_refused_and_skipped() {
+        let dir = tempdir::TempDir::new("jack-outcome-tally").expect("temp dir");
+        let path = crate::outcome_tally::vitals_path(dir.path());
+
+        // No tally file => SKIP, never PASS: nothing was proved.
+        let missing = outcome_feedback_row_at(&path);
+        assert_eq!(missing.level, Level::Skip);
+        assert_eq!(missing.expectation, Expectation::OutcomeFeedback);
+
+        // Only local-only ids skipped => WARN naming the local-only reason.
+        let skipped_only = crate::outcome_tally::OutcomeTally {
+            skipped_no_memory_id: 2,
+            ..Default::default()
+        };
+        skipped_only.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Warn, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("local-only"),
+            "{}",
+            check.evidence
+        );
+
+        // Any refusal (including a 404 rejection) => FAIL, even with acceptances beside it.
+        let refused = crate::outcome_tally::OutcomeTally {
+            accepted: 1,
+            refused: 1,
+            rejected: 1,
+            last: Some("rejected".to_string()),
+            ..Default::default()
+        };
+        refused.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+
+        // Accepted reports and no refusals => PASS.
+        let accepted = crate::outcome_tally::OutcomeTally {
+            accepted: 2,
+            last: Some("accepted".to_string()),
+            ..Default::default()
+        };
+        accepted.write_to(&path);
+        let check = outcome_feedback_row_at(&path);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("2 accepted"),
+            "{}",
+            check.evidence
         );
     }
 
