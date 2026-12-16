@@ -1,0 +1,10 @@
+# Provenance — core — #431 the mid-turn recall block stays at the tail
+
+**Provenance class: `own design` (no reference source).** The claim is about Jack's own request
+assembly and its own `--debug` output, so there is no reference capture to cite. The evidence is a
+loopback capture proxy in front of the real gateway during one real `jack -p --debug-file` session
+(10 requests captured); the measurement lives in the #431 issue comments.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-16 | **The synthesized run appended after the shaped request is never lifted back into the history — it stays at the tail, after the newest user content.** The measured failure: `lift_synthetic_blocks` moved the appended `<mid-turn-recall>` message back up to `anchor = 3` (the live ask's seat), so the request's prompt-cache prefix diverged at byte 8026 of 182590 — ahead of the in-flight `tool_use`/`tool_result` history — and each request re-uploaded ~41k cache-creation tokens (`cached_tokens=5248`, `cache_creation_tokens=41344` on the first call). Pairs with no recall injection differed first at byte 36998, the true appended tail. `reseat_live_ask` still re-seats the opening request (#416) and every folded request (#434) to end on the live ask; only the unfolded mid-turn shape keeps the synthesized run at the tail, where the transcript left it. | `mid_turn_recall_fires_once_and_rides_below_the_live_ask`, `a_short_session_does_not_reduplicate_a_verbatim_pin_and_reads_a_new_subject` (`crates/jack-core/src/agent.rs`), `the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold` (`crates/jack-core/tests/s4_midturn_recall.rs`), and `a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round` (`crates/jack-core/tests/fold_live_ask_after_tool_round_434.rs`) updated/kept green in the same commit; compiled and run on the Jetson tree only — this host never builds. | — | — (loopback capture of the gateway traffic is the observation; no reference fixture is owed) |
