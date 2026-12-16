@@ -13543,9 +13543,11 @@ impl Agent {
         out
     }
 
-    /// #385: the lead's soft budget. One reminder per streak — `lead_nudged_streak` holds the edit
-    /// count the reminder was fired at, so an edit (a new streak) makes it eligible again while a
-    /// streak already reminded stays silent. A lead is never refused; nothing here gates a call.
+    /// #385: the lead's soft budget. One reminder per reads milestone — `lead_nudged_streak` holds
+    /// the milestone (`reads_since_edit / LEAD_NUDGE_BUDGET`) the reminder was fired at, so the
+    /// next full budget of further reads makes it eligible again while the reads in between stay
+    /// silent. #407: it keyed on the edit streak, which a never-editing lead never moves, so it
+    /// fired once per process. A lead is never refused; nothing here gates a call.
     fn append_lead_read_nudge(
         &self,
         transcript: &[Message],
@@ -13570,15 +13572,29 @@ impl Agent {
             }
             return out;
         }
-        let streak = crate::read_budget::edit_streak(transcript);
-        if self.lead_nudged_streak.load(Ordering::Relaxed) == streak {
+        // #407: the latch keys on the reads MILESTONE (one per full LEAD_NUDGE_BUDGET of further
+        // reads), not on the edit streak. A lead that never edits never moves the streak, so the
+        // one-per-streak latch fired once per process and then stayed silent — measured 230 reads
+        // at 0 edits in 30 minutes. A fresh steer every further full budget; it is a steer, never
+        // a stop: nothing here gates a call.
+        let reads = crate::read_budget::reads_since_edit(transcript);
+        let milestone = reads / crate::read_budget::LEAD_NUDGE_BUDGET;
+        if milestone == 0 {
+            // An edit resets reads_since_edit to zero; forget the milestone so the next streak
+            // reminds from scratch.
+            self.lead_nudged_streak.store(0, Ordering::Relaxed);
+            return out;
+        }
+        if self.lead_nudged_streak.load(Ordering::Relaxed) == milestone {
             return out;
         }
         let Some(nudge) = crate::read_budget::lead_nudge_message(transcript) else {
             return out;
         };
-        self.lead_nudged_streak.store(streak, Ordering::Relaxed);
-        jack_provider::debug::log(&format!("jack-read-budget: nudged lead streak={streak}"));
+        self.lead_nudged_streak.store(milestone, Ordering::Relaxed);
+        jack_provider::debug::log(&format!(
+            "jack-read-budget: nudged lead reads={reads} milestone={milestone}"
+        ));
         out.push(nudge);
         out
     }
@@ -23877,6 +23893,43 @@ mod tests {
             second.matches("<read-budget>").count(),
             0,
             "the lead reminder must not ride every round:\n{second}"
+        );
+    }
+
+    /// #407: a lead that never edits gets the steer again after another full budget of reads. The
+    /// #385 latch keyed on the edit streak, which a never-editing lead never moves — so it fired
+    /// once per process and then stayed silent for 230 reads. The steer repeats at each milestone;
+    /// it is still a steer, never a stop.
+    #[test]
+    fn a_never_editing_lead_is_steered_again_after_another_full_budget() {
+        let lead = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
+        let mut history = read_only_history(budget);
+        let first = request_text(&lead.request_messages(&history));
+        assert!(
+            first.contains("<read-budget>"),
+            "no lead reminder at the first milestone:\n{first}"
+        );
+        // Below the next milestone: still latched, no second steer.
+        history.extend(read_only_history(budget - 1));
+        let between = request_text(&lead.request_messages(&history));
+        assert!(
+            !between.contains("<read-budget>"),
+            "the steer must not ride every round between milestones:\n{between}"
+        );
+        // The next milestone fires a fresh steer with no edit in between.
+        history.extend(read_only_history(1));
+        let second = request_text(&lead.request_messages(&history));
+        assert!(
+            second.contains("<read-budget>"),
+            "a never-editing lead must be steered again at the next milestone:\n{second}"
+        );
+        assert!(
+            second.contains("hand the work to a sub-agent"),
+            "the repeat steer is the same soft steer, not a stop:\n{second}"
         );
     }
 
@@ -42246,7 +42299,8 @@ mod tests {
 ///    reports are still in flight. So the note is resume-only by design, emitted once on the
 ///    process's first run.
 /// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). A `#385` reminder is latched per
-///    **process**, against the edit streak it fired at. Kept as an exclusion because that latch is
+///    **process**, against the reads milestone it fired at (#407: the edit streak before it). Kept
+///    as an exclusion because that latch is
 ///    process state by construction, even though neither arm owes one at a *turn-opening* request:
 ///    both are armed here, and the armed window (`reads_this_turn`) starts at the ask, so it holds
 ///    zero reads until the turn has actually read something. The reminder belongs to mid-turn

@@ -1068,6 +1068,32 @@ side), so the two live header arms are the recall block and the pin-delta attach
 | 2026-10-26 | Jack's default output token cap is **`32000`** (`AgentConfig::DEFAULT_MAX_TOKENS`), the value the reference sends, replacing the old `4096`. A reasoning model bills its hidden thinking against `max_tokens`: at `4096` a sub-agent's final turn spent the whole budget on ~4k tokens of thinking (15.4–15.9k chars observed) and returned zero text blocks, so its report never fit and only the report-back nudge could recover it (#313 follow-up). The cap is a ceiling, not a reservation — cost is actual output, and the reference runs the same contract. No thinking-budget field is added: the observed wire carries `thinking:{type:adaptive}` with no `budget_tokens`, so the output cap is the only observed lever. | The pinned reference request capture records `max_tokens: 32000`; live evidence is the #313 child-end census (`stop_reason=max_tokens`, 15.4–15.9k thinking chars, 0 text). Pinned by `crates/jack-core/src/agent.rs::the_default_output_cap_matches_the_pinned_reference_request`, which reads the capture and fails if the shipped default drifts from it | `docs/spec/provider/wire-format.md` §2 | `provider/request-wire.json` |
 | 2026-10-26 | A model turn that stops on **`max_tokens` with zero content blocks** — hidden thinking consumed the whole output budget — is **retried once**, never silently ending the run. Live evidence: the main loop logged `empty-turn round=19 stop_reason=max_tokens thinking_chars=15646 … 0 chars of text` and then sent no request for 30 minutes. The retry injects a meta `[output-cap]` continuation and does **not** re-send the zero-block assistant message (invalid on the wire); a second empty capped turn ends the run with the cap named in `RunResult::last_turn` (`empty-turn … action=end`). | Live evidence is the supervisor's `--debug` main-loop line above (the debug log records no response bodies, so the transcript itself is gone). Tests: `an_empty_cap_turn_on_the_main_loop_is_retried_once_and_the_answer_lands` and `a_second_empty_cap_turn_ends_naming_the_cap_instead_of_looping` in `crates/jack-core/src/agent.rs` | `docs/spec/provider/wire-format.md` §2 | `provider/sse-cap-inside-thinking.sse` |
 
+# Provenance — core — the forced stop, rule (1) (#318)
+
+#318 item 5, operator-approved: **rule (1), the forced stop.** A signature the evidence proves dead
+— at least `MIN_DEAD_PROOFS` (2) dead proofs and NOT ONE fixable proof — ends the run when the
+model picks a real action on it. It is gated on its own switch `JACK_REASONING_STOPS_FORCE`
+(default off), so the refusal half keeps shipping alone and the arm can be A/B'd on its own; with
+the switch off the verdict is a no-op.
+
+The rule sits in `decide()` ahead of the give-up refusal and the swap, and `decide()` itself only
+returns `StopVerdict::ForceStop` — the decision never ends anything. The caller (`agent.rs`) is
+where the run ends: the verdict sets a pending forced stop that is held to the round boundary so
+the transcript stays paired, and the run returns `TurnOutcome::StopCondition(StopCondition::ForcedStop)`.
+
+Mixed evidence never forces: any fixable proof at all means the signature has been cleared, so it
+is not proven dead. Neither the give-up kind nor an exploration pick is a real action, so neither
+can force.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-15 | Rule (1) fires only on `dead >= MIN_DEAD_PROOFS` (2) with `fixable == 0` and a real-action pick; one dead proof, mixed evidence, the give-up kind and an exploration pick all return `Allow` | `decide()` in `crates/jack-core/src/reasoning_stops.rs`; the unit tests `a_forced_stop_needs_two_dead_proofs_and_no_fixable_proof`, `mixed_evidence_never_forces_a_stop` and `a_give_up_or_exploration_pick_is_never_forced_to_a_stop` | — | — (`crates/jack-core/src/reasoning_stops.rs`) |
+| 2026-12-15 | `JACK_REASONING_STOPS_FORCE` defaults off and is resolved by `ReasoningSettings::from_env`; the force arm is read at the verdict site (`agent.rs`), so an off install ends nothing | `ReasoningSettings::from_env` arm and the `ForceStop` match arm in `crates/jack-core/src/agent.rs` | — | — (`crates/jack-core/src/reasoning.rs`, `crates/jack-core/src/agent.rs`) |
+| 2026-12-15 | The run ends with `TurnOutcome::StopCondition(StopCondition::ForcedStop)`, whose `plain_english` names the forced stop; the condition is named `forced_stop` in the self-map | `stop.rs` variant and its render test; `condition_name` arm in `crates/jack-cli/src/selfmap.rs` (the emitted `conditions` array follows at the next regen, #412) | — | — (`crates/jack-core/src/stop.rs`) |
+| 2026-12-15 | The task summary line always carries `stop_force=N` (0 on an OFF arm), separate from `stop_refused` and `stop_swapped` so the A/B reads one line | `DecisionCounters`/`DecisionTally` fields and `task_end_summary` tests in `crates/jack-cli/src/turn.rs` | — | — |
+| 2026-12-15 | The `stop-evidence-armed` vitals row names the force arm among the armed arms (all four swap/force combinations) | `stop_evidence_row_at` in `crates/jack-cli/src/vitals.rs`; the test `the_stop_evidence_row_names_the_arm_the_force_flag_arms` | — | — |
+| 2026-12-15 | The turn-summary wire field for the force count is spelled `stop_force=` (not `stop_forced=`): `stop_forced=` contains the substring `forced=`, which the #788 safety-case gate (`crates/jack-cli/tests/reasoning_count_fill_752.rs::an_interactive_session_with_explore_armed_never_forces`) greps as its "no forcing line at all" marker, so the always-present OFF-arm field failed the gate with no forced stop having fired | Failing gate on PR #367 (`!debug.contains("forced=")` red on feature-gates); the same test green on the Jetson after the rename (`an_interactive_session_with_explore_armed_never_forces ... ok`) | — | — (`crates/jack-cli/src/turn.rs`, `crates/jack-core/src/reasoning.rs`) |
+
 # Provenance — core — the stop refusal and its swap half (#318)
 
 #318 ports the "fix E" stop rules behind one switch, `JACK_REASONING_STOPS`, with the proven-fix
@@ -1676,6 +1702,32 @@ and is not propagated to a child built before/after a toggle — a child inherit
 (4) The child's `DenyRunner` carries no MCP-shaped blocks/transcript, so a refused call is a plain
 error tool result — the same shape the lead's refusals already produced.
 
+# Provenance — core / search-command exit 1 is a no-match, not a failed call (#360, part 2)
+
+Observation-backed provenance for the no-match exit gate. The observation is issue #360's supervisor
+follow-up with the field transcript (`8c5a2fc5`): a Bash call to `grep`/`sed` with no match exits 1,
+`failure=nonzero-exit:1` is recorded roughly 60 times a day, and each such call could take the
+live-ask slot and restart the lane. **No reference source was read.** The rule is read off each
+command's documented exit interface, never its output.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-15 | **The observed fault: a search/compare command's exit 1 is recorded as a failed call.** Issue #360's follow-up lists `failure=nonzero-exit:1` at 19:35:18, 19:41:53 and 19:50:56Z (about one every 6–9 min) from `grep`/`sed` with no match. `classify("Exit code 1")` returns `NonzeroExit(1)`, which drives the recovery consult and a `[recovery]` steer | Issue #360 supervisor follow-up comment | — (issue report) | — |
+| 2026-12-16 | **The gate: exit 1 from a closed list of commands is a normal answer.** `is_no_match_exit(command, message)` (`crates/jack-core/src/tool_failure.rs:264`) returns true only when the model-facing text carries `Exit code 1` and the last shell segment's effective command (quote-aware, past `VAR=value`, redirections, and launch wrappers) is `grep`/`egrep`/`fgrep`/`rg`/`ag`/`diff`/`cmp`/`test`/`[`/`git grep`/`git diff --exit-code`/`--quiet`. Exit 2+ and every off-list command stay failures | `crates/jack-core/src/tool_failure.rs:264`; tests `a_search_or_compare_exit_one_is_a_no_match`, `an_exit_two_or_more_from_a_search_or_compare_command_is_still_a_failure`, `an_ordinary_command_exit_one_is_still_a_failure`, `a_message_without_an_exit_code_is_never_a_no_match`, `the_command_is_read_from_the_last_segment_and_quoted_data_is_not_a_separator` | — | `crates/jack-core/src/tool_failure.rs` (five unit tests) |
+| 2026-12-16 | **In the loop, a no-match exit sets no `failed_call`, no `round_failed` and fires no recovery.** The per-call result handler (`crates/jack-core/src/agent.rs:8560`) computes `no_match_exit` from the Bash input's `command` and the result text, then `call_failed = out.is_error && !no_match_exit`; the recovery consult, its `[recovery]` steer and the `observe` failure tag all key off `call_failed`. Bash's model-facing text is unchanged (`invoke-bash-nonzero` still pins `Exit code <N>`) | `crates/jack-core/src/agent.rs:8560-8665`; loop test `the_loop_does_not_fail_the_call_or_steer_on_a_no_match_exit` (`grep -q nomatch` exit 1 → 0 consults/steers; `grep needle` exit 2 → consults and a `[recovery]` steer) | — | `crates/jack-core/src/agent.rs` (`the_loop_does_not_fail_the_call_or_steer_on_a_no_match_exit`) |
+
+# Provenance — core / a queued user prompt is delivered at the next round boundary (#361)
+
+Observation-backed provenance for mid-turn delivery of queued operator prompts. The observation is
+issue #361's field episode: one turn ran 540+ rounds while operator briefs sat in the prompt queue
+until the turn ended. **No reference source was read.** The change delivers a queued prompt as its
+own user message at a round boundary so the next request sees it as the operator's new ask.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-16 | **The observed fault: a queued brief waits for the turn to end.** Issue #361 reports a long turn running 540+ rounds while prompts submitted to the session stayed in `PromptQueue`; the queue was only read at the top of a turn (`take_queued_turn`, `crates/jack-cli/src/interactive.rs`) and by `peek_queued_prompts`, which merged the prompt into the trailing user message — a results-bearing tool round at that boundary | Issue #361 description | — (issue report) | — |
+| 2026-12-16 | **The fix: deliver as its own user message at the round boundary.** `peek_queued_prompts` (`crates/jack-core/src/agent.rs:16681`) now pushes a fresh `Message { role: User, is_meta: false }` instead of appending to the trailing user message, so `live_ask_index` (#360) resolves to the queued prompt and it is not buried inside the tool round it arrived on; `mark_delivered` keeps the REPL's next-turn `take_queued_turn` from replaying it | `crates/jack-core/src/agent.rs:16681-16720`; test `a_queued_prompt_lands_mid_turn_as_its_own_user_message` (`crates/jack-core/src/agent.rs:33253`) enqueues a prompt from inside a tool callback during round one and asserts the second request of the same turn carries it as its own user message, that `live_ask_index` resolves to it, and that `has_delivered()` is set; the same test fails when the hunk is reverted | — | `crates/jack-core/src/agent.rs` (`a_queued_prompt_lands_mid_turn_as_its_own_user_message`) |
+
 # Provenance — core — #364: recall runs the lane the node's embed stamp names
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
@@ -1873,6 +1925,18 @@ predicate with registry liveness. A child that dies in the same process, or a re
 still yields no note on a later turn — silence, not a guess, which is the direction the issue
 requires ("Jack must not state a cause it did not observe"). A real restart continues to fold the
 note on its first run because the restored history is that run's input.
+
+# Provenance — core — #407 the no-edit read steer fires again and counts shell inspection
+
+**Provenance class: `own design` (no reference source).** The claim is about Jack's own read-budget
+accounting and steer latch, so there is no reference capture to cite. Every cite below is written
+`path:line @ <commit>` — the fix commit on this MR's branch.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-16 | **A lead that never edits is steered again after every full `LEAD_NUDGE_BUDGET` of further reads, not once per process.** `Agent::append_lead_read_nudge` (`crates/jack-core/src/agent.rs:13573 @ fix`) keyed its latch on `edit_streak` — a count of write calls — so a lead that never edits never moved the streak and the one-per-streak latch stayed silent for the rest of the run (measured: 230 reads at 0 edits in 30 minutes, f54b820a). The latch now keys on the reads milestone `reads_since_edit / LEAD_NUDGE_BUDGET` (`crates/jack-core/src/agent.rs:13578 @ fix`), so a fresh soft steer (never a stop: nothing here refuses a call) rides at 60, 120, 180… reads; an edit resets `reads_since_edit` to zero and the milestone with it (`:13580 @ fix`). | `a_never_editing_lead_is_steered_again_after_another_full_budget` (`crates/jack-core/src/agent.rs:23897 @ fix`): 60 reads fire the steer, 59 more keep it quiet, the 120th fires it again with no edit, and the repeat still carries "hand the work to a sub-agent". The pre-fix tree reds the third request. **Measured in CI only** — this host never compiles. | `docs/spec/core/request-assembly.md` §2–§5 | — |
+| 2026-12-16 | **A `[recovery]` steer riding a tool round does not re-anchor the armed turn's read count.** `reads_this_turn` (`crates/jack-core/src/read_budget.rs:315 @ fix`) chose its anchor as the last non-meta user message carrying text; a recovery steer is pushed onto the same user message as the tool results it answers (`results.push(Text)`), so it satisfied that test and reset the armed count to zero — 10 recovery steers in the f54b820a window meant the armed lead never got a second reminder. The anchor now also requires that the message carry no `ToolResult` (`:322 @ fix`). | `a_recovery_steer_riding_a_tool_round_does_not_reset_the_turn_count` (`crates/jack-core/src/read_budget.rs:940 @ fix`): a tool round carrying both results and a `[recovery]` line keeps the count at `ARMED_INSPECTION_BUDGET` and the reminder still fires. **Measured in CI only** — this host never compiles. | `docs/spec/core/request-assembly.md` §2–§5 | — |
+| 2026-12-16 | **Interpreter inline/heredoc scripts, `echo` headings, `which` lookups and shell `for` loops count as shell inspection toward the read budget; their write forms and file scripts stay uncounted.** In the f54b820a window 172 `python3 - <<'PY'` / `python3 -c "…"` calls, 23 `node` calls, 259 `echo`/`which` calls and 188 `for f in a b; do …; done` loops did not count, because `read_only_command` (`crates/jack-core/src/read_budget.rs:597 @ fix`) judged scripts by the shell allowlist: every script line split into a segment whose first token was `import`, and a `>` inside a script (`len(x)>500`) read as a redirect. `mask_interpreter_scripts` (`:459 @ fix`) masks an inline/heredoc script to a quoted empty string and judges the script by its write cues (`SCRIPT_WRITE_CUES`, `:436 @ fix`); a script file (`node bin/x.mjs`) is left unmasked and stays uncounted; `echo`/`which` join `READ_ONLY_COMMANDS` (`:201 @ fix`); `for`/`while`/`done` headers are inert and a `do` body is judged as a normal segment (`:660 @ fix`), so a write inside the loop fails the whole call. | `interpreter_echo_for_and_which_inspection_is_counted` (`crates/jack-core/src/read_budget.rs:930 @ fix`): each inspection shape is `read_only_command == true`, while `for f in a b; do rm -rf "$f"; done`, a `json.dump(` heredoc, `echo x > afile`, `which foo >> log.txt` and `node bin/vz.mjs sources status` are `false`. The shared redirect fixture (`crates/jack-perm/tests/fixtures/readonly-redirect.tsv`) is unchanged and still holds for both classifiers. **Measured in CI only** — this host never compiles. | `docs/spec/core/request-assembly.md` §2–§5 | — |
 
 # Provenance — core — #407 a recalled stored prompt is labelled history, never guidance
 
