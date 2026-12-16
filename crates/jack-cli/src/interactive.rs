@@ -2038,6 +2038,9 @@ pub async fn run_interactive(
                     // The command line is the operator's second identifier for a watch whose
                     // label repeats — `Monitor` accepts two pollers differing only in command.
                     activity: watch.command.clone(),
+                    // #432: the preview names the command; a monitor's `activity` already is it,
+                    // so the command column carries the same line for the lead heading.
+                    command: Some(watch.command.clone()),
                     status: "running".to_string(),
                     kind: jack_tui::KIND_MONITOR.to_string(),
                     elapsed_secs: Some(watch.age_secs),
@@ -2094,6 +2097,9 @@ pub async fn run_interactive(
                         label: watch.description().to_string(),
                         agent_type: None,
                         activity: watch.status_line(),
+                        // #432: a watch row's `activity` is its last verdict line (`status_line`),
+                        // not its command — the preview needs both, so the command rides here.
+                        command: Some(watch.target().to_string()),
                         status: if watch.is_finished() {
                             "finished".to_string()
                         } else {
@@ -3233,6 +3239,14 @@ pub async fn run_interactive(
                         label: entry.label().to_string(),
                         agent_type: entry.agent_type.clone(),
                         activity: entry.activity.clone(),
+                        // #432: a background shell keeps its command in the task's `brief` (the
+                        // registry row sets `brief: job.command`); `activity` deliberately stays
+                        // empty (`progressed` does not overwrite it), so without this the preview
+                        // fell back to a bare `output` heading. An agent's `brief` is its prompt,
+                        // not a command, so only a shell row carries one.
+                        command: (background_row_kind(entry) == jack_tui::KIND_SHELL)
+                            .then(|| entry.brief.trim().to_string())
+                            .filter(|c| !c.is_empty()),
                         status: entry.status.as_str().to_string(),
                         // #772: name the kind, so the panel can open the right view — a shell
                         // row is a stdout/stderr tail, an agent row the #387 agent view. The

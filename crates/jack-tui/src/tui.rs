@@ -6352,18 +6352,30 @@ impl<B: Backend> TuiUi<B> {
         let theme = self.theme.lock().unwrap().clone();
         let dim = Style::default().fg(theme.resolve(Token::DimDetail));
         let body_style = Style::default().fg(theme.resolve(Token::StatusText));
-        // #432: the selected row's command (or, for a watch, its last look's verdict) leads the
-        // preview, so the panel says WHAT is running before it prints any of the bytes. A watch
-        // row carries no command in the snapshot (`WatchRegistry` publishes `status_line()` as its
-        // activity), so it names the last look instead — that is what answers "waiting or dead?".
-        let activity = row.activity.trim();
-        let lead = if activity.is_empty() {
-            "output".to_string()
-        } else if row.kind == crate::KIND_WATCH {
-            format!("last look: {activity}")
-        } else {
-            format!("command: {activity}")
+        // #432: the selected row's command leads the preview, so the panel says WHAT is running
+        // before it prints any of the bytes. `row.command` is the producer's command line (a
+        // shell's `brief`, a monitor's command, a watch's target); falling back to `activity`
+        // covers a producer that only had the activity line. A watch row's `activity` is its last
+        // look's verdict (`Watch::status_line`), shown as its own `last look:` line below, so a
+        // print-on-change watch says when it last looked and what it concluded instead of reading
+        // as dead.
+        let command = row
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                let activity = row.activity.trim();
+                (row.kind != crate::KIND_WATCH && !activity.is_empty()).then_some(activity)
+            });
+        let lead = match command {
+            Some(command) => format!("command: {command}"),
+            None => "output".to_string(),
         };
+        let last_look = (row.kind == crate::KIND_WATCH)
+            .then(|| row.activity.trim())
+            .filter(|a| !a.is_empty())
+            .map(|activity| format!("last look: {activity}"));
         // How long since the file last grew: a print-on-change watch looks silent between looks,
         // and this is the clock that says it is still alive (mtime of the file it writes).
         let age_secs = row.output_path.as_deref().and_then(|path| {
@@ -6381,6 +6393,9 @@ impl<B: Backend> TuiUi<B> {
             format!("\u{2500}\u{2500} {lead}{age_note} \u{2500}\u{2500}"),
             dim,
         )));
+        if let Some(last_look) = last_look {
+            lines.push(Line::from(Span::styled(last_look, dim)));
+        }
         let Some(path) = row.output_path.as_ref() else {
             lines.push(Line::from(Span::styled("(no output yet)", dim)));
             return lines;
@@ -7757,19 +7772,36 @@ impl<B: Backend> TuiUi<B> {
                     // #432: `enter` opens the selected row's live view (the tail of its output
                     // file, or an agent's transcript). Sourced from the live keymap like the
                     // other chords, so a rebind is named under its real key (T-50).
-                    let opens = self
-                        .keymap
-                        .lock()
-                        .unwrap()
-                        .composer_binding(ComposerKey::Submit)
-                        .map(|key| key.label())
-                        .filter(|label| !label.is_empty())
-                        .unwrap_or_else(|| "enter".to_string());
+                    let opens = {
+                        let keymap = self.keymap.lock().unwrap();
+                        keymap
+                            .composer_binding(ComposerKey::Submit)
+                            .map(|key| key.label())
+                            .filter(|label| !label.is_empty())
+                            .unwrap_or_else(|| "enter".to_string())
+                    };
                     let opens = format!(" \u{b7} {opens}: view output");
-                    let block = Block::default().borders(Borders::ALL).title(format!(
-                        "background tasks \u{b7} {}{moves}{stops}{close}{opens}",
-                        rows.len()
-                    ));
+                    // #432: the full header is 84 columns, so on an 80-column terminal the new
+                    // `enter: view output` hint was the part the border clipped away — the same
+                    // dead-key class the earlier chips fixed (#295 U4). Drop WHOLE hints from the
+                    // least to the most load-bearing (`moves`, then `stops`, then `close`) until
+                    // the title fits, so what remains is always an honest, whole hint and the one
+                    // the issue asks for survives.
+                    let head = format!("background tasks \u{b7} {}", rows.len());
+                    let budget = f.area().width.saturating_sub(2) as usize;
+                    let title = [
+                        format!("{head}{moves}{stops}{close}{opens}"),
+                        format!("{head}{stops}{close}{opens}"),
+                        format!("{head}{close}{opens}"),
+                        format!("{head}{opens}"),
+                    ]
+                    .into_iter()
+                    .find(|candidate| candidate.chars().count() <= budget)
+                    .unwrap_or_else(|| {
+                        let tail = format!("{head}{opens}");
+                        fit_hints(&tail, budget)
+                    });
+                    let block = Block::default().borders(Borders::ALL).title(title);
                     let body = Paragraph::new(
                         rows.iter()
                             .enumerate()
@@ -19188,6 +19220,7 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "cargo clippy".into(),
+            command: None,
             status: "running".into(),
             kind: crate::KIND_SHELL.into(),
             elapsed_secs: Some(3),
@@ -20412,6 +20445,7 @@ mod tests {
             label: label.into(),
             agent_type: Some("general-purpose".into()),
             activity: activity.into(),
+            command: None,
             status: "running".into(),
             // #617: a child row, which is what this helper has always built — the monitor variant
             // is `monitor_row` below.
@@ -20429,6 +20463,7 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "sleep 300".into(),
+            command: None,
             status: "running".into(),
             kind: crate::KIND_MONITOR.into(),
             elapsed_secs: Some(age_secs),
@@ -20449,6 +20484,7 @@ mod tests {
             label: label.into(),
             agent_type: None,
             activity: "cargo test".into(),
+            command: None,
             status: "running".into(),
             kind: kind.into(),
             elapsed_secs: Some(4),
@@ -20712,14 +20748,15 @@ mod tests {
             "432-preview",
             b"PROOF432 tick 1\nPROOF432 tick 2\nPROOF432 tick 3\n",
         );
+        // #432: a production shell row keeps its command in `command` (`brief`), not `activity`
+        // (which stays empty — `progressed` does not overwrite it), so the preview names it from
+        // the `command` column.
+        let mut shell = tail_row("sh1", "BG_SHELL_432", crate::KIND_SHELL, Some(path));
+        shell.activity = String::new();
+        shell.command = Some("while true; do echo tick; /bin/sleep 2; done".into());
         ui.emit(UiEvent::BackgroundTasksChanged {
             count: 1,
-            rows: vec![tail_row(
-                "sh1",
-                "BG_SHELL_432",
-                crate::KIND_SHELL,
-                Some(path),
-            )],
+            rows: vec![shell],
         })
         .await;
         ui.toggle_background_tasks();
@@ -20728,7 +20765,7 @@ mod tests {
         for marker in [
             "BG_SHELL_432",
             "enter: view output",
-            "command: cargo test",
+            "command: while true; do echo tick; /bin/sleep 2; done",
             "PROOF432 tick 3",
         ] {
             assert!(
@@ -20743,12 +20780,14 @@ mod tests {
 
         // A watch row's `activity` is `Watch::status_line()` — the last look's verdict, which is
         // what tells a print-on-change watch apart from a dead one. Its file does not exist yet,
-        // so the preview says `(no output yet)` while still naming the last look.
+        // so the preview says `(no output yet)` while still naming the last look. Its command is
+        // the watch's target, in the separate `command` column.
         let watch = crate::BackgroundTaskRow {
             id: "w1".into(),
             label: "BG_WATCH_432".into(),
             agent_type: None,
             activity: "no new output for 180s".into(),
+            command: Some("tail -f /tmp/watch-432.log".into()),
             status: "running".into(),
             kind: crate::KIND_WATCH.into(),
             elapsed_secs: Some(180),
@@ -20766,8 +20805,40 @@ mod tests {
             "a watch row must show when it last ran / what it last printed (#432):\n{watch_frame}"
         );
         assert!(
+            watch_frame.contains("command: tail -f /tmp/watch-432.log"),
+            "a watch row's command must be named beside its last look (#432):\n{watch_frame}"
+        );
+        assert!(
             watch_frame.contains("(no output yet)"),
             "a watch with no file yet must say so, not leave the box blank (#432):\n{watch_frame}"
+        );
+
+        // #432: the full header is 84 columns at the default bindings — 4 over an 80-column
+        // terminal, which used to clip `enter: view output` mid-word. The header must fit by
+        // dropping WHOLE hints, always keeping the enter hint the issue asks for.
+        let narrow = TuiUi::new(TestBackend::new(80, 24));
+        narrow.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        narrow.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        narrow
+            .emit(UiEvent::BackgroundTasksChanged {
+                count: 1,
+                rows: vec![tail_row(
+                    "sh2",
+                    "BG_SHELL_80",
+                    crate::KIND_SHELL,
+                    Some(tmp_output("432-80", b"line one\n")),
+                )],
+            })
+            .await;
+        narrow.toggle_background_tasks();
+        let narrow_frame = frame(&narrow);
+        assert!(
+            narrow_frame.contains("enter: view output"),
+            "at 80 columns the header must still advertise enter: view output whole (#432):\n{narrow_frame}"
+        );
+        assert!(
+            !narrow_frame.contains("enter: view \n") && !narrow_frame.contains("enter: view  "),
+            "the enter hint was clipped mid-word (#432):\n{narrow_frame}"
         );
     }
 
