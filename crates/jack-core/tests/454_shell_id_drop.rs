@@ -182,7 +182,11 @@ async fn a_consumed_shell_completion_never_drops_a_second_shell() {
         second.handle.id,
         first.handle.id
     );
-    assert_eq!(delivered.len(), 1, "exactly one report for the second shell");
+    assert_eq!(
+        delivered.len(),
+        1,
+        "exactly one report for the second shell"
+    );
     assert_eq!(
         delivered[0].handle.id, second.handle.id,
         "the delivered report is the second shell's"
