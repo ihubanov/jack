@@ -6426,6 +6426,37 @@ pub async fn run_interactive(
                         // drawn in the status row AND written to the transcript; the generic
                         // `failed` label is only the fallback when no cause is known.
                         let detail = result.outcome.failure_detail(result.turns);
+                        // #392: `usize::clamp` PANICS when its lower bound exceeds `max`, and a
+                        // turn can legitimately return a transcript SHORTER than the history it
+                        // began from — the empty-reply recovery and the cap-escape reseed both
+                        // replace the running list with two messages (the task and a note). A long
+                        // session (start = 4104) hit `clamp(4105, 2)` and killed the whole process
+                        // on an idle pane. Compute both starts without a panic: a short result is
+                        // not a suffix of `history`, so its messages replay from the head (past the
+                        // operator's prompt already written by `record_prompt`, or the whole thing
+                        // on an autonomous turn, which has no such record — #306 S1).
+                        let result_len = result.messages.len();
+                        let lower = if autonomous { start } else { start + 1 };
+                        let high_water = written.load(Ordering::SeqCst);
+                        let from = turn_record_from(
+                            lower,
+                            high_water,
+                            result_len,
+                            usize::from(!autonomous),
+                        );
+                        if result_len < lower {
+                            jack_provider::debug::log(&format!(
+                                "turn-record: result has {result_len} message(s) but the turn began \
+                                 at history index {lower} (high-water {high_water}) — a reseed; \
+                                 recording from {from}"
+                            ));
+                        }
+                        let replay_from = turn_record_from(
+                            start + 1,
+                            start + 1,
+                            result_len,
+                            usize::from(!autonomous),
+                        );
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock_ok();
                             // #520: the provider's model for this turn, so the rows the observer
@@ -6437,31 +6468,20 @@ pub async fn run_interactive(
                             // replay starts at `start + 1`; an autonomous relay has no such record,
                             // and the folded report at `start` must be kept so the turn's assistant
                             // reply never lands on disk without its input (#306 S1).
-                            let from = written.load(Ordering::SeqCst).clamp(
-                                if autonomous { start } else { start + 1 },
-                                result.messages.len(),
+                            record_turn_messages(
+                                &mut session,
+                                &result.messages,
+                                from,
+                                autonomous,
+                                &text,
+                                detail.as_deref(),
                             );
-                            for message in &result.messages[from..] {
-                                if let Err(err) = session.record_message(message) {
-                                    // #746: the turn just finished and the pane is still live —
-                                    // this is exactly the write that used to land on the composer.
-                                    crate::notice_sink::emit(&format!("error: session: {err}"));
-                                }
-                            }
-                            // #306 S1: an autonomous relay has no user prompt to record.
-                            if !autonomous {
-                                if let Err(err) =
-                                    session.record_last_prompt_with_detail(&text, detail.as_deref())
-                                {
-                                    crate::notice_sink::emit(&format!("error: session: {err}"));
-                                }
-                            }
                         }
                         // #229 req 1/4: a turn that streamed live already rendered its text and
                         // tool lifecycle as it arrived — replaying it here would double-print. Only
                         // a turn that streamed nothing (the `NonStream` quirk) is replayed whole.
                         if !streamed_live {
-                            emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
+                            emit_messages(ui.as_ref(), &result.messages[replay_from..], turn).await;
                         }
                         ui.emit(UiEvent::TurnFinished {
                             turn,
@@ -8136,6 +8156,51 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
     // first live turn is no longer what the art yields to.
     if collapsing {
         ui.end_replay();
+    }
+}
+
+/// #392: where a settled turn's transcript recording (and its non-stream replay) begins.
+///
+/// `usize::clamp` PANICS when the lower bound exceeds the upper one, and a turn can legitimately
+/// return a message list SHORTER than the history it began from: the empty-reply recovery and the
+/// cap-escape reseed both replace the running list with two messages (the task and a note), so a
+/// long session (start = 4104) reached `clamp(4105, 2)` and killed the whole process on an idle
+/// pane. When the result is shorter than the turn's own opening index it is NOT a suffix of the
+/// history, so there is nothing to resume at: record the result's own messages from its head,
+/// skipping one leading message on a user turn (its prompt was already written by
+/// `record_prompt`). Otherwise resume at the observer's high-water mark, clamped to the result.
+fn turn_record_from(lower: usize, high_water: usize, result_len: usize, skip: usize) -> usize {
+    if result_len < lower {
+        skip.min(result_len)
+    } else {
+        high_water.clamp(lower, result_len)
+    }
+}
+
+/// #392: write a settled turn's own messages to the session transcript.
+///
+/// `from` is the start index computed by [`turn_record_from`] — already clamped so it can never
+/// exceed `messages.len()`. A failed write is surfaced through the notice sink rather than
+/// escaping: the pane is live at this point (#746), and an I/O error must never kill the session.
+fn record_turn_messages(
+    session: &mut Session,
+    messages: &[Message],
+    from: usize,
+    autonomous: bool,
+    text: &str,
+    detail: Option<&str>,
+) {
+    let from = from.min(messages.len());
+    for message in &messages[from..] {
+        if let Err(err) = session.record_message(message) {
+            crate::notice_sink::emit(&format!("error: session: {err}"));
+        }
+    }
+    // #306 S1: an autonomous relay has no user prompt to record.
+    if !autonomous {
+        if let Err(err) = session.record_last_prompt_with_detail(text, detail) {
+            crate::notice_sink::emit(&format!("error: session: {err}"));
+        }
     }
 }
 
@@ -11187,5 +11252,106 @@ mod tests {
             Verdict::Skipped,
             "an English answer in an English session stays on the free skip"
         );
+    }
+
+    /// #392: a turn that returns FEWER messages than the history index it began at must be
+    /// recorded without a panic. The original expression
+    /// `written.clamp(start + 1, result.messages.len())` panicked (`min > max`, 4105 > 2) on a long
+    /// idle session and killed the whole process. This drives the shipped recorder against a real
+    /// transcript and asserts: no panic, the session survives, and the transcript carries the
+    /// turn's own message exactly once.
+    #[test]
+    fn a_short_turn_result_is_recorded_once_and_never_panics() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "jack-392-short-result-{}-{stamp}",
+            std::process::id()
+        ));
+        let cwd = home.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = jack_core::session::new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        // A long session: `start + 1` sits far past a two-message reseed.
+        let start = 4104usize;
+        let lower = start + 1;
+        session.record_prompt("the operator's ask").unwrap();
+
+        // The shape an empty-reply recovery / cap-escape reseed produces: the task and a note.
+        let short = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "the operator's ask".into(),
+                }],
+                is_meta: true,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "recovered from an empty reply".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+
+        // The pre-fix expression IS the panic this issue reported: a high-water mark at the
+        // turn's start (`start`), clamped to the turn's lower bound and the short result's length.
+        assert!(
+            std::panic::catch_unwind(|| start.clamp(lower, short.len())).is_err(),
+            "witness: clamp(min > max) is the panic #392 fixed"
+        );
+
+        let from = turn_record_from(lower, start, short.len(), 1);
+        assert_eq!(
+            from, 1,
+            "a user turn skips its own prompt, already written by record_prompt"
+        );
+        record_turn_messages(
+            &mut session,
+            &short,
+            from,
+            false,
+            "the operator's ask",
+            None,
+        );
+
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the recorded prompt plus the turn's assistant message, and nothing twice: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| matches!(m.role, Role::Assistant))
+                .count(),
+            1,
+            "the turn's own message lands in the transcript exactly once"
+        );
+
+        // An autonomous relay has no recorded prompt, so its reseed keeps both messages.
+        let auto_id = jack_core::session::new_session_id();
+        let mut auto_session = store.create(&auto_id).unwrap();
+        let from_auto = turn_record_from(start, start, short.len(), 0);
+        assert_eq!(from_auto, 0, "an autonomous turn has no prompt to skip");
+        record_turn_messages(&mut auto_session, &short, from_auto, true, "", None);
+        let auto_messages = store.load_messages(&auto_id).unwrap();
+        assert_eq!(
+            auto_messages.len(),
+            2,
+            "an autonomous reseed records both its messages once"
+        );
+
+        // A normal (long) result still resumes at the observer's high-water mark.
+        assert_eq!(turn_record_from(1, 3, 10, 1), 3);
+        assert_eq!(turn_record_from(1, 99, 10, 1), 10);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
