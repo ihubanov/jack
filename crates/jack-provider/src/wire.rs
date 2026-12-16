@@ -219,6 +219,13 @@ fn encode_request_with_knobs(
     // into a delimited prefix of the FIRST user message. It must move here too, or the switch would
     // silently do nothing on this wire. The prefix is `take`n by that one message.
     let placement = jack_config::system_placement_for(&request.model);
+    // #372: the resolved placement, on the debug log the operator reads, so an A/B arm can say
+    // which slot the prompt actually went into without inferring it from a wire capture.
+    crate::debug::log(&format!(
+        "system-placement={} model={}",
+        placement.as_str(),
+        request.model
+    ));
     let mut prefix = match (placement, &request.system) {
         (jack_config::SystemPlacement::User, Some(system)) => {
             Some(crate::openai::system_prefix(system))
