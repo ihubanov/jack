@@ -50,6 +50,25 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// #363: set when the terminal takeover was re-asserted outside the renderer (a tool-call
+/// re-assert, the ctrl-l chord, the raw-mode self-heal). `TERMINAL_MODES_ON` includes the
+/// alternate-screen enter (`ESC[?1049h`), which CLEARS the screen, while ratatui still diffs
+/// against the buffer it believes is on it — so the next frame would skip every unchanged cell
+/// and leave a blank or column-shifted pane. The flag makes that next frame take the full clear
+/// and repaint.
+static FORCE_FULL_REPAINT: AtomicBool = AtomicBool::new(false);
+
+/// #363: ask the renderer to clear and repaint every cell on its next frame (see
+/// [`FORCE_FULL_REPAINT`]). Called by the runner whenever it re-writes the terminal takeover.
+pub fn request_full_repaint() {
+    FORCE_FULL_REPAINT.store(true, Ordering::SeqCst);
+}
+
+/// Consume the request from [`request_full_repaint`]; true means the next frame must repaint all.
+fn take_full_repaint() -> bool {
+    FORCE_FULL_REPAINT.swap(false, Ordering::SeqCst)
+}
+
 /// The user's turn reads as a typed command (#319): a shell-style prompt wordmark, then the
 /// operator's text. Kept apart from Jack's header so a gate can assert the user's turn *with its
 /// own shape* — a form the model cannot produce by quoting the prompt back in its reply.
@@ -7178,7 +7197,7 @@ impl<B: Backend> TuiUi<B> {
                 Some(at) => at.elapsed() >= Self::ERASE_CADENCE,
             }
         };
-        let erase = working.is_none() && (!child_frame || cadence_expired);
+        let erase = take_full_repaint() || (working.is_none() && (!child_frame || cadence_expired));
         if erase {
             *self.last_erase.lock().unwrap() = Some(Instant::now());
         }
