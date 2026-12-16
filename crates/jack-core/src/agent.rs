@@ -8555,24 +8555,7 @@ impl Agent {
                     // errors have a zero duration, so nothing ran). `failure=` is present only on
                     // a failed call, so an ok row keeps the shape #501 pinned. The value is a
                     // constant tag (plus a nonzero exit's code) and never any of the result text.
-                    // #360 part 2: exit 1 from a search or compare command is its documented
-                    // no-match answer (`grep`/`rg`/`ag`/`test`/`[`/`diff`/`cmp`/`git grep`/
-                    // `git diff --exit-code`), not a failed call. The result text alone cannot
-                    // say this — `Exit code 1` is the same either way — so the command word is
-                    // read from the Bash input here, where both are in hand. Exit 2+ and every
-                    // command off the closed list keep the old failure reading. Pinned at the
-                    // command table by `tool_failure::tests::a_search_or_compare_exit_one_is_a_no_match`
-                    // and at the loop by `the_loop_does_not_fail_the_call_or_steer_on_a_no_match_exit`.
-                    let no_match_exit = out.is_error
-                        && name == "Bash"
-                        && input
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|command| {
-                                crate::tool_failure::is_no_match_exit(command, &out.content)
-                            });
-                    let call_failed = out.is_error && !no_match_exit;
-                    let failure = if call_failed {
+                    let failure = if out.is_error {
                         format!(
                             " failure={}",
                             stamped
@@ -8593,8 +8576,9 @@ impl Agent {
                     // same function. Guarded by `is_empty` so a run with no recovery choice pays
                     // nothing, and so the #680 debug field keeps its own stamped-aware class.
                     if !recovery_pending.is_empty() {
-                        let tag =
-                            call_failed.then(|| crate::tool_failure::classify(&out.content).tag());
+                        let tag = out
+                            .is_error
+                            .then(|| crate::tool_failure::classify(&out.content).tag());
                         recovery_pending.observe(tag.as_deref());
                     }
                     if let Some(started) = call_started {
@@ -8613,7 +8597,7 @@ impl Agent {
                         jack_provider::debug::log(&format!(
                             "tool-call name={name} call_id={id} outcome={} duration_ms={} \
                              agent={}{failure}{input_fields}",
-                            if call_failed { "error" } else { "ok" },
+                            if out.is_error { "error" } else { "ok" },
                             started.elapsed().as_millis(),
                             self.config.agent_id.as_deref().unwrap_or("main"),
                         ));
@@ -8637,13 +8621,13 @@ impl Agent {
                     // `is_error` is required: a call refused before execution (#378 read budget,
                     // §11.5 dispatch guard) is not a command that ran, and counting it would let a
                     // run that executed nothing clear check (2)/(3) on a refusal it was handed.
-                    if call_failed {
+                    if out.is_error {
                         failed_call = true;
                         if crate::tool_failure::classify(&out.content).tag() == "permission" {
                             permission_refused = true;
                         }
                     }
-                    if !call_failed
+                    if !out.is_error
                         && crate::verify::COMMAND_TOOLS
                             .iter()
                             .any(|tool| tool == &name)
@@ -8659,7 +8643,7 @@ impl Agent {
                     }
                     let changed_state = call_changed_state(&name, &input);
                     used.push(
-                        crate::verify::ToolCall::new(name.clone(), call_failed, &out.content)
+                        crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state),
                     );
@@ -8671,7 +8655,7 @@ impl Agent {
                     // the switch off this is one `None` check.
                     if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
                         if let Some((sig, action)) = stop_pending.as_ref() {
-                            if call_failed {
+                            if out.is_error {
                                 if crate::reasoning_stops::situation_signature(&name, &out.content)
                                     == *sig
                                 {
@@ -8695,7 +8679,7 @@ impl Agent {
                     // that knows three things at once: which call failed, its model-facing result
                     // text (what the closed situation list is projected from), and the fact that it
                     // is one of many in the round.
-                    if call_failed {
+                    if out.is_error {
                         if let Some(window) =
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
@@ -8899,7 +8883,7 @@ impl Agent {
                     let stall_effect = call_effect(&name, &input);
                     if stall_effect != CallEffect::Read {
                         stall_round_tried_change = true;
-                        if !call_failed && stall_effect == CallEffect::Change {
+                        if !out.is_error && stall_effect == CallEffect::Change {
                             stall_round_changed = true;
                         }
                     }
@@ -8914,7 +8898,7 @@ impl Agent {
                         .any(|tool| tool == &name)
                     {
                         let command = format!("{name}\0{input}");
-                        if call_failed {
+                        if out.is_error {
                             stall_failed_before.insert(command);
                         } else if stall_failed_before.remove(&command) {
                             stall_round_predicate_moved = true;
@@ -16724,9 +16708,9 @@ impl Agent {
     }
 
     /// Peek the queued-user-prompt channel and inject anything not yet surfaced this run as a
-    /// lead-visible user turn (#252). Delivered as its **own** user message, never merged into the
-    /// trailing one, so the next request sees it as the operator's new ask and not as more of the
-    /// tool round it arrived on (#361).
+    /// lead-visible user turn (#252). Merged into a trailing user message when one is present (so
+    /// two user messages never sit back-to-back), else appended as a fresh one — the same shape as
+    /// [`Self::fold_background_reports`].
     ///
     /// **The queue is read, not drained** — `surfaced` accumulates the uuid-else-text keys already
     /// folded, so a prompt is not re-folded on the next tool round while it waits for the REPL to
@@ -16765,18 +16749,14 @@ impl Agent {
         let block = ContentBlock::Text {
             text: coalesce_user_prompts(&texts),
         };
-        // #361: its OWN user message, never merged into the trailing one. The round boundary
-        // arrives with a tool-result user message at the tail, and merging into it buried the
-        // operator's new ask inside a results-bearing turn: `live_ask_index` correctly ignores
-        // tool rounds (#360), so the prompt could never become the live ask or the request's
-        // pin — the model read it as more of the tool round it arrived on. A lone user turn is
-        // the same shape `fold_peer_inbox` pushes, and it is what makes a prompt typed into a
-        // busy session visible to the NEXT round of the same turn rather than only after it.
-        messages.push(Message {
-            role: Role::User,
-            content: vec![block],
-            is_meta: false,
-        });
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(block),
+            _ => messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+                is_meta: false,
+            }),
+        }
         for key in &keys {
             queue.mark_delivered(key);
         }
@@ -23239,130 +23219,6 @@ mod tests {
         witness("WITNESS #417 queued_prompt=rides orphan_tool_results=0 ask_copies=1");
     }
 
-    /// **#360: a harness-injected notice in a tool_result message must not lose the live ask.**
-    ///
-    /// The #640/#680 recovery steer and stall warning ride the tool round as a `Text` block
-    /// appended after the results (`is_meta: false`, so the round is one message). That message is
-    /// then the newest user turn with text, so `live_ask_index` picks it — it is not meta and its
-    /// `user_text()` is the `[recovery] …` line. It is also results-bearing, so `pin_live_ask`
-    /// leaves it alone and the brief that opened the turn is folded away with no carry-forward.
-    /// The next request therefore carries the `[recovery]` sentence as the "ask" and the brief is
-    /// gone — the model is answering a retry nudge instead of the operator.
-    ///
-    /// **What makes this red before the fix:** `out` carries no message whose text equals the brief
-    /// after the fold engages, and `out.last().user_text()` is the recovery sentence.
-    #[test]
-    fn a_recovery_notice_in_a_tool_result_message_never_evicts_the_brief() {
-        struct OneHitRecall;
-        impl jack_dynmem::RecallDeps for OneHitRecall {
-            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
-                None
-            }
-            fn search_transcript(
-                &self,
-                _query_vec: Option<&[f32]>,
-                _query_text: &str,
-                _k: usize,
-            ) -> Vec<jack_dynmem::RecalledItem> {
-                vec![jack_dynmem::RecalledItem {
-                    id: "recall:1".into(),
-                    text: "an older recalled note".into(),
-                    source: jack_dynmem::RecallSource::Transcript,
-                    is_prompt: false,
-                    provenance: jack_dynmem::RecallProvenance::default(),
-                    links: Vec::new(),
-                }]
-            }
-            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
-                Vec::new()
-            }
-        }
-
-        let mut agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-360".into()),
-                // #385: pin the model's window so this fixture keeps its original 16k budget / 8k cap.
-                context_window: Some(32_000),
-                ..Default::default()
-            },
-        );
-        agent.recall = Some(Arc::new(OneHitRecall));
-
-        let brief = "Supervisor: implement the #360 fix and push the branch";
-        let recovery = "[recovery] The last call failed. That is the failed CALL's scope, never the \
-                        task's. Take the change-approach path: drop this attempt and reach the same \
-                        goal by another path.";
-        let read = "filler line that stands in for a large file read\n".repeat(120);
-        let mut history = vec![Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: brief.into() }],
-            is_meta: false,
-        }];
-        for i in 0..12 {
-            let id = format!("read-{i}");
-            history.push(Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: id.clone(),
-                    name: "Read".into(),
-                    input: serde_json::json!({ "file_path": "report.md" }),
-                }],
-                is_meta: false,
-            });
-            // The final round's result message also carries the recovery steer: the exact shape
-            // the #640 seam produces (`results.push(ContentBlock::Text { text: line })` before
-            // `messages.push(Message { role: User, content: results, is_meta: false })`).
-            let mut content = vec![ContentBlock::ToolResult {
-                tool_use_id: id,
-                content: Value::String(read.clone()),
-                tool_use_result: None,
-                is_error: false,
-            }];
-            if i == 11 {
-                content.push(ContentBlock::Text {
-                    text: recovery.into(),
-                });
-            }
-            history.push(Message {
-                role: Role::User,
-                content,
-                is_meta: false,
-            });
-        }
-
-        let out = agent.request_messages(&history);
-
-        // The fold engaged: this is the folded-request shape, not the full history.
-        out.iter()
-            .position(|m| {
-                m.content.iter().any(
-                    |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
-                )
-            })
-            .expect("the fold must engage on this history (a run without it is not the shape)");
-
-        // The operator's brief survives the fold, verbatim.
-        let brief_copies = out
-            .iter()
-            .filter(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == brief)
-            .count();
-        assert_eq!(
-            brief_copies, 1,
-            "the brief that opened the turn rides the folded request exactly once: {out:#?}"
-        );
-
-        // And the harness's own recovery sentence is not the request's live ask.
-        let last = out.last().expect("the request is never empty");
-        assert_ne!(
-            last.user_text().trim(),
-            recovery,
-            "the recovery notice must never become the request's final ask"
-        );
-        witness("WITNESS #360 brief=brief_verbatim recovery_not_ask=true");
-    }
-
     /// **#407, the 05:23Z witness from the other side.** A turn opens with a new brief while the
     /// store still serves the previous brief: the new prompt and a recalled older prompt arrive
     /// **together**. The new prompt must win — it is the request's final user block, verbatim,
@@ -26518,220 +26374,6 @@ mod tests {
         assert_eq!(
             counts.conceded, 0,
             "the rule never claimed a done over unproven ground here"
-        );
-    }
-
-    // --- #360 part 2: a search/compare exit 1 is a no-match answer, not a failed call ----------
-
-    /// The recovery consult's two calls, routed by prompt like `reasoning`'s own `SideProvider`:
-    /// the decision call's closing question gets the picked label, the directive call gets a
-    /// `PREFER` line. A module-scope double because a nested `impl Provider` in an `async fn` trips
-    /// E0195 for the same reason `FailingEdit` has its own comment.
-    struct RecoveryRouteProvider;
-
-    impl Provider for RecoveryRouteProvider {
-        fn name(&self) -> &str {
-            "recovery-route"
-        }
-
-        fn quirks(&self) -> Quirks {
-            Quirks::VANILLA
-        }
-
-        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-            let user = request
-                .messages
-                .first()
-                .and_then(|message| message.content.first())
-                .and_then(|block| match block {
-                    ContentBlock::Text { text } => Some(text.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            // The decision frame asks "Your choice (one letter):"; the directive frame asks for a
-            // PREFER/AVOID line. `SideProvider` in `reasoning`'s tests routes the same two strings.
-            let reply = if user.contains("Your choice") {
-                "A"
-            } else {
-                "PREFER A: run it again once"
-            };
-            let frames = vec![
-                Ok(Event::TextDelta { text: reply.into() }),
-                Ok(Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }),
-            ];
-            Ok(Box::pin(futures_util::stream::iter(frames)))
-        }
-    }
-
-    /// A window on the RECOVERY domain over a store holding one live `retry` lesson, so a call the
-    /// loop classifies as failed reaches a pick and `recovery_steer` renders the `[recovery]` line.
-    fn a_recovery_steer_window(
-        store: &Arc<CountingLessonStore>,
-    ) -> crate::reasoning::ReasoningWindow {
-        use crate::reasoning::LessonStorage as _;
-        let scope = crate::reasoning::LessonScope {
-            project: "jack".into(),
-            role: "jack-dev".into(),
-            domain: crate::reasoning::RECOVERY_DOMAIN_ID.into(),
-        };
-        store
-            .put_generation(
-                &scope,
-                &crate::reasoning::Generation::new(
-                    1,
-                    vec![crate::reasoning::Lesson {
-                        id: "r0".into(),
-                        cue: "a call failed".into(),
-                        instruction: "prefer retry here".into(),
-                        prefer: Some("retry".into()),
-                        avoid: None,
-                        stored_rank: 0,
-                    }],
-                    None,
-                    8,
-                )
-                .expect("one lesson is under the set cap"),
-            )
-            .expect("the counting store accepts a generation");
-        store
-            .commit_pointer(
-                &crate::reasoning::LessonPointer {
-                    scope: scope.clone(),
-                    live: 1,
-                    best: 1,
-                },
-                None,
-            )
-            .expect("the pointer makes the lesson set live");
-        let seam: Arc<dyn Provider> = Arc::new(RecoveryRouteProvider);
-        let storage: Arc<dyn crate::reasoning::LessonStorage> = {
-            let concrete: Arc<CountingLessonStore> = Arc::clone(store);
-            concrete
-        };
-        crate::reasoning::ReasoningWindow::new(
-            seam,
-            "window-model",
-            Box::new(crate::reasoning::TokenOverlap),
-            storage,
-            scope,
-            crate::reasoning::ReasoningSettings {
-                gate: true,
-                parts: false,
-                fixed_rule: false,
-                situation_match: false,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Whether the run's transcript carries a harness-injected `[recovery]` block.
-    fn has_recovery_steer(messages: &[Message]) -> bool {
-        messages
-            .iter()
-            .flat_map(|message| message.content.iter())
-            .any(
-                |block| matches!(block, ContentBlock::Text { text } if text.contains("[recovery]")),
-            )
-    }
-
-    /// One arming run: a single Bash call whose runner reports `message`, then an ordinary end
-    /// turn. Returns the transcript and the recovery window's own tally.
-    async fn a_bash_failure_run(
-        command: &str,
-        message: &str,
-    ) -> (Vec<Message>, crate::reasoning::DecisionTally) {
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![
-                    Event::ToolCallDelta {
-                        id: "b0".into(),
-                        name: Some("Bash".into()),
-                        arguments_json: serde_json::json!({ "command": command }).to_string(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::ToolUse,
-                    },
-                ])
-                .with_script(end_turn_script("the command has been checked")),
-        );
-        let store = Arc::new(CountingLessonStore::default());
-        let window = a_recovery_steer_window(&store);
-        assert!(
-            window.settings().is_on(),
-            "the fixture must arm the recovery gate, or no seam is reachable"
-        );
-        let counters = window.decision_counters();
-        let agent = Agent::new(
-            Box::new(provider),
-            AgentConfig {
-                model: "stub-model".into(),
-                dispatch: DispatchSettings {
-                    headless: true,
-                    ..DispatchSettings::default()
-                },
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![budget_tool("Bash")],
-            Box::new(StubToolRunner::failing(message)),
-        )
-        .with_reasoning(Some(window));
-        let result = agent
-            .run(vec![budget_ask()])
-            .await
-            .expect("the run answers");
-        (result.messages, counters.tally())
-    }
-
-    /// **#360 part 2: exit 1 from a search/compare command is a no-match answer, not a failed call.**
-    ///
-    /// The same single-Bash-call run twice, differing only in the command and the exit code. Exit 1
-    /// from `grep -q` says "not found": the loop must neither raise a recovery choice nor render a
-    /// `[recovery]` steer. Exit 2 from the same tool is a real error and must still steer, so the
-    /// zero on the first arm is the rule firing rather than an armed-but-inert fixture.
-    #[tokio::test]
-    async fn the_loop_does_not_fail_the_call_or_steer_on_a_no_match_exit() {
-        // --- the no-match arm: grep's documented exit 1.
-        let (no_match, no_match_tally) = a_bash_failure_run(
-            "grep -q nomatch file",
-            "Exit code 1\n\n--- command output (stdout+stderr) ---\n",
-        )
-        .await;
-        assert!(
-            !has_recovery_steer(&no_match),
-            "a no-match exit 1 must not fire a [recovery] notice: {no_match:#?}"
-        );
-        assert_eq!(
-            no_match_tally.consults, 0,
-            "the loop must not even raise a recovery choice for a no-match answer"
-        );
-        assert_eq!(
-            no_match_tally.steers, 0,
-            "and no steer may be rendered: {}",
-            no_match_tally.steers
-        );
-
-        // --- the error arm: the SAME tool and a real exit 2 is still a failed call.
-        let (real_error, error_tally) = a_bash_failure_run(
-            "grep needle file",
-            "Exit code 2\n\n--- command output (stdout+stderr) ---\n\
-             grep: file: No such file or directory\n",
-        )
-        .await;
-        assert!(
-            has_recovery_steer(&real_error),
-            "exit 2 is a real failure and must still carry the recovery steer: {real_error:#?}"
-        );
-        assert!(
-            error_tally.steers > 0,
-            "the control arm must actually render a steer, or the zero above proves nothing"
-        );
-        assert!(
-            error_tally.consults > 0,
-            "and the recovery choice must have been raised in the control arm"
         );
     }
 
@@ -33295,137 +32937,6 @@ mod tests {
             queue.len(),
             0,
             "a settled turn discards the delivered prompt — no duplicate follow-up turn"
-        );
-    }
-
-    /// **#361: a prompt queued mid-turn is delivered to the NEXT round of the same turn, as its
-    /// own user message.**
-    ///
-    /// The operator types a new brief while a tool is still running. The REPL puts it on the
-    /// prompt queue; the round boundary (the seam `fold_peer_inbox` uses) must inject it for the
-    /// very next model call rather than waiting for the turn to end — one turn ran 540+ rounds
-    /// while briefs sat in the queue. Before this fix the block was merged into the trailing
-    /// tool-result user message, where `live_ask_index` ignores it, so the model read it as more
-    /// of the tool round it arrived in. The second request proves it lands as its OWN user
-    /// message, distinct from that results-bearing turn, and that the live ask resolves to it.
-    #[tokio::test]
-    async fn a_queued_prompt_lands_mid_turn_as_its_own_user_message() {
-        let queue = PromptQueue::new();
-
-        struct OperatorTypesMidTurn {
-            queue: PromptQueue,
-            typed: std::sync::atomic::AtomicBool,
-        }
-        #[async_trait]
-        impl ToolRunner for OperatorTypesMidTurn {
-            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
-                if !self.typed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    self.queue
-                        .enqueue(QueuedPrompt::new("actually fix the header first"));
-                }
-                ToolOutput {
-                    content: "line 1".into(),
-                    blocks: None,
-                    transcript: None,
-                    is_error: false,
-                    outcome: None,
-                }
-            }
-        }
-
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![
-                    Event::ToolCallDelta {
-                        id: "c1".into(),
-                        name: Some("read_file".into()),
-                        arguments_json: "{\"path\":\"a.rs\"}".into(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::ToolUse,
-                    },
-                ])
-                .with_script(end_turn_script("fixing the header now")),
-        );
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(OperatorTypesMidTurn {
-                queue: queue.clone(),
-                typed: std::sync::atomic::AtomicBool::new(false),
-            }),
-        )
-        .with_queued_prompts(queue.clone());
-
-        let result = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "read a.rs".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn answers");
-
-        let requests = provider.requests();
-        assert_eq!(
-            requests.len(),
-            2,
-            "one tool round then the ending turn — the prompt is delivered inside the turn"
-        );
-        let second = &requests[1].messages;
-        let is_mid_turn_ask = |m: &Message| {
-            m.role == Role::User
-                && !m.is_meta
-                && !m
-                    .content
-                    .iter()
-                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
-                && m.content.iter().all(|b| {
-                    matches!(b, ContentBlock::Text { text } if text == "actually fix the header first")
-                })
-        };
-        assert!(
-            second.iter().any(is_mid_turn_ask),
-            "the queued prompt must land in the SECOND request as its own user message, not be \
-             merged into the tool-result turn: {second:#?}"
-        );
-        let ask = jack_dynmem::live_ask_index(second)
-            .map(|idx| second[idx].user_text().trim().to_string());
-        assert_eq!(
-            ask.as_deref(),
-            Some("actually fix the header first"),
-            "and the live ask must resolve to the operator's new brief, not the round it arrived on"
-        );
-
-        // The peek marks the prompt delivered so the REPL's settled path discards it rather than
-        // opening a duplicate follow-up turn.
-        assert!(
-            queue.has_delivered(),
-            "the delivery is marked so the REPL does not replay it next turn"
-        );
-        let copies = result
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter(|b| {
-                matches!(b, ContentBlock::Text { text }
-                    if text.contains("actually fix the header first"))
-            })
-            .count();
-        assert_eq!(
-            copies, 1,
-            "the prompt is folded exactly once into the committed transcript"
         );
     }
 

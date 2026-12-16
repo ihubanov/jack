@@ -895,30 +895,19 @@ impl<T> FoldCache<T> {
 }
 
 /// The index of the **live ask** — the message that opened the turn in flight: the newest user item
-/// that carries text, is not meta, and is not a tool round. Scans from the end, skipping text-less
-/// user turns (a tool-result-only user message is a user turn with no text), **meta turns**
-/// (ledger #228 row `a93727b`: a folded report or a reminder is not the user's ask, so it can never
-/// become the recall cue or an objective pin) and **tool rounds**.
-///
-/// #360: a tool-result user message can carry Jack-injected text — the #640 `[recovery]` steer and
-/// the #680 stall warning ride the round as a `Text` block appended after the results, and the
-/// message stays non-meta so the pair travels intact. `user_text()` then reads that notice, so a
-/// newest-wins scan made the notice the live ask: `reseat_live_ask` skipped it as results-bearing
-/// and the real brief was folded away with no carry-forward. A turn carrying `tool_result` blocks
-/// is a round of tool traffic, never the operator's ask, so the scan skips it and finds the brief
-/// underneath — one predicate for the cue, the pin and the re-seat, as #337 requires.
+/// that carries text and is not meta. Scans from the end, skipping text-less user turns (a
+/// tool-result-only user message is a user turn with no text) **and meta turns** (ledger #228 row
+/// `a93727b`): a folded report or a reminder is not the user's ask, so it can never become the
+/// recall cue or an objective pin.
 ///
 /// #337: this is also the item [`fold_history`] re-inserts into the folded tail, so the ask whose
 /// text becomes the cue is exactly the ask the request carries verbatim — one predicate, never two
 /// that can disagree.
 #[must_use]
 pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
-    items.iter().rposition(|m| {
-        m.is_user_turn()
-            && !m.is_meta()
-            && m.tool_result_ids().is_empty()
-            && !m.user_text().trim().is_empty()
-    })
+    items
+        .iter()
+        .rposition(|m| m.is_user_turn() && !m.is_meta() && !m.user_text().trim().is_empty())
 }
 
 /// The most recent user turn's text ([`live_ask_index`]), or the empty string when no user turn
