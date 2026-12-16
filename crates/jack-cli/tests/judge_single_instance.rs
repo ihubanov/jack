@@ -2437,6 +2437,12 @@ fn a_gate_off_node_is_not_warmed() {
 /// `status: "committed"`, `memory_gate_verdicts` stays empty). The stand-in answers the submit
 /// as committed at once, so the assertion below is the COMMITTED claim (never `proposed`/held)
 /// the real node settles to.
+///
+/// Gated on `live-transport`: the write half of this test drives `--invoke-tool-commit`, which a
+/// default-feature build refuses ("this build has no live-transport feature, so nothing can be
+/// committed"). It therefore runs in the `feature-gates` job's `live-transport` leg, not in the
+/// default-feature `test` job.
+#[cfg(feature = "live-transport")]
 #[test]
 fn a_gate_off_node_reports_off_and_stores_a_write() {
     let _serial = serial();
