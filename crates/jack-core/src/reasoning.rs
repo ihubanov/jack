@@ -23148,6 +23148,23 @@ mod exploration_tests {
             settings.run_kind.may_write(),
             "but count-fill and stop evidence still record from a real-mode run"
         );
+        // The two learners keyed on may_write keep working in a real-mode run: a lesson write is
+        // permitted and the rewrite trigger still fires, so #370 does not silence what #788 kept.
+        let real = ReasoningSettings {
+            gate: true,
+            explore: true,
+            run_kind: settings.run_kind,
+            ..Default::default()
+        };
+        let trigger = RewriteTrigger::new(Outcome::Stuck, 0, true);
+        assert!(
+            lesson_write_permission(real, real.run_kind, trigger).is_ok(),
+            "a real-mode run still writes its lesson set"
+        );
+        assert!(
+            rewrite_permitted(real, real.run_kind, trigger),
+            "and the rewrite trigger still fires from a real-mode run"
+        );
         assert_eq!(settings.run_kind.as_str(), "interactive");
         // The same lookup reaches the forcing gate armed, and the gate still refuses: the kind is
         // what stops exploration on a real session, not the switch being quietly off.
