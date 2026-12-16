@@ -2093,10 +2093,6 @@ mod tests {
         assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
     }
 
-    /// #826: the placement rule, pinned as a value. The DEFAULT must be today's `system` for every
-    /// spelling except one readable `user`, because that is the only direction whose wrong answer is
-    /// "the body we already trust".
-    #[test]
     /// #372: the per-model defaults from the #826 harness results — user on Qwen4 and DeepSeek
     /// V4.x, system on Qwen3.6 and on any model the harness did not name; an explicit env value
     /// still wins over the default in both directions.
@@ -2150,6 +2146,10 @@ mod tests {
         );
     }
 
+    /// #826: the placement rule, pinned as a value. The DEFAULT must be today's `system` for every
+    /// spelling except one readable `user`, because that is the only direction whose wrong answer is
+    /// "the body we already trust".
+    #[test]
     fn resolve_system_placement_defaults_to_system_on_everything_but_user() {
         assert_eq!(resolve_system_placement(None), SystemPlacement::System);
         assert_eq!(resolve_system_placement(Some("")), SystemPlacement::System);
