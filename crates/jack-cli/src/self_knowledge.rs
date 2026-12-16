@@ -11,8 +11,10 @@
 //! bytes of true harness context, while a false negative reproduces the bug.
 //!
 //! **Only rows that are cheap and stable are inlined.** `project_layout`, `plugin_loading`,
-//! `settings_layers` and `hooks` are the four whose wrongness was reported; `config` alone carries
-//! 600+ environment rows, so it is named with a pointer to its section rather than copied.
+//! `settings_layers` and `hooks` are the four whose wrongness was reported; phase 4 (#332) adds
+//! `sage`, `hunch` and `dynmem`, each the same size class as `plugin_loading`/`hooks`, so a memory
+//! question answers from the generated rows rather than a guess. `config` alone carries 600+
+//! environment rows, so it is named with a pointer to its section rather than copied.
 
 use jack_provider::{ContentBlock, Message, Role};
 use serde_json::Value;
@@ -30,14 +32,18 @@ const INLINE_SECTIONS: &[&str] = &[
     "plugin_loading",
     "settings_layers",
     "hooks",
+    "sage",
+    "hunch",
+    "dynmem",
 ];
 
 /// Subject words that make a prompt a question about Jack itself.
 ///
-/// Matched case-insensitively as whole words. Chosen from the reported failures and the issue's
-/// own list (config, plugins, settings, hooks, flags, memory, planner); ordinary programming
-/// vocabulary ("plugin", "memory") is included on purpose, because a session asked about those in
-/// *Jack's* sense is exactly the case that went wrong.
+/// Matched case-insensitively as whole words. Chosen from the reported failures, the issue's
+/// own list (config, plugins, settings, hooks, flags, memory, planner) and the phase-4 memory
+/// subjects (sage, hunch, dynmem); ordinary programming vocabulary ("plugin", "memory") is
+/// included on purpose, because a session asked about those in *Jack's* sense is exactly the case
+/// that went wrong.
 const SUBJECTS: &[&str] = &[
     "plugin",
     "plugins",
@@ -50,6 +56,9 @@ const SUBJECTS: &[&str] = &[
     "flag",
     "flags",
     "memory",
+    "sage",
+    "hunch",
+    "dynmem",
     "planner",
     "plan",
     "skill",
@@ -168,6 +177,9 @@ mod tests {
                 "plugin_loading": {"dedupe": "by manifest name"},
                 "settings_layers": {"paths": []},
                 "hooks": {"events": []},
+                "sage": {"tools": ["sage_recall", "sage_remember"]},
+                "hunch": {"probe": {"schema": "hunch.probe/1"}},
+                "dynmem": {"stores": {"chunks": "chunks.jsonl"}},
                 "config": {"env_names": ["A", "B", "C"]},
             }
         })
@@ -221,9 +233,30 @@ mod tests {
             "what is the planner",
             "how do plugins load",
             "what is the config home",
+            "where does the sage node run",
+            "what does the hunch judge decide",
+            "where is the dynmem store",
         ] {
             assert!(is_self_question(prompt), "{prompt}");
         }
+    }
+
+    /// Phase 4 (#332): a memory question inlines the three generated memory sections, so the
+    /// eval's sage/hunch/dynmem rows can be answered from the map rather than a guess.
+    #[test]
+    fn a_memory_question_injects_the_phase4_sections() {
+        let mut history = user("where does the dynmem store keep chunks?");
+        inject(
+            &mut history,
+            "where does the dynmem store keep chunks?",
+            &map(),
+        );
+        let text = injected_text(&history).expect("injected");
+        for section in ["sage", "hunch", "dynmem"] {
+            assert!(text.contains(&format!("## {section}")), "{text}");
+        }
+        assert!(text.contains("sage_recall"), "{text}");
+        assert!(text.contains("chunks.jsonl"), "{text}");
     }
 
     /// An ordinary programming turn is left alone — no bytes, no meta turn.

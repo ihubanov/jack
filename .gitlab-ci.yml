@@ -462,6 +462,13 @@ lint-gates:
     - bash ops/feature-switches-gate.sh --self-test
     - bash ops/feature-switches-gate.sh
     #
+    # Every curated behavioural switch must be exercised by a test under `crates/`, or declared in
+    # `ops/switch-coverage-known-gaps.txt`. `--self-test` proves the REDs are reachable over a
+    # green baseline; the gate itself is offline python3 over the checkout.
+    - echo "=== switch-coverage ==="
+    - python3 ops/switch-coverage-gate.py --self-test
+    - python3 ops/switch-coverage-gate.py
+    #
     # #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
     # claude-local still the default. The whole risk of that change sits in one property: a lane
     # that did NOT opt in must still resolve to exactly today's invocation. Nothing else in this

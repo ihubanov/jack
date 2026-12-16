@@ -169,6 +169,83 @@
       "section": "stop_conditions",
       "expect": ["narrated_tool_call", "streamed_tool_call_lost"],
       "forbid": [".claude/"]
+    },
+    {
+      "id": "sage-memory-mode-off",
+      "q": "How do I tell Jack to run a session with no SAGE memory at all?",
+      "section": "sage",
+      "expect": ["JACK_MEMORY"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "sage-node-url",
+      "q": "How do I point Jack at a SAGE node that is already running elsewhere, and which env var names it?",
+      "section": "sage",
+      "expect": ["JACK_SAGE_URL"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "sage-memory-tools",
+      "q": "Which tools does Jack use to recall from and write to SAGE?",
+      "section": "sage",
+      "expect": ["sage_recall", "sage_remember"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "sage-unreachable-recall",
+      "q": "When SAGE cannot be reached, does Jack present the recall as an empty memory store?",
+      "section": "sage",
+      "expect": ["broken", "never as an empty"],
+      "forbid": ["returns an empty store", ".claude/"]
+    },
+    {
+      "id": "hunch-role",
+      "q": "What is Hunch in Jack and how is it invoked?",
+      "section": "hunch",
+      "expect": ["zipapp", "judge"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "hunch-default-url",
+      "q": "What address does Jack's judge client call by default, and which switch overrides it?",
+      "section": "hunch",
+      "expect": ["127.0.0.1:8791", "JACK_JUDGE_URL"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "hunch-probe",
+      "q": "How does Jack ask Hunch which judging modes its endpoint actually supports?",
+      "section": "hunch",
+      "expect": ["hunch probe", "hunch.probe/1"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "dynmem-store-backend",
+      "q": "How do I switch Jack's dynmem store to SQLite, and what is the default backend?",
+      "section": "dynmem",
+      "expect": ["JACK_DYNMEM_STORE", "jsonl"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "dynmem-recall-scope",
+      "q": "Is Jack's dynmem recall session-scoped or project-scoped by default, and how do I change it?",
+      "section": "dynmem",
+      "expect": ["JACK_DYNMEM_SCOPE"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "dynmem-store-files",
+      "q": "Where does Jack keep dynmem's transcript and its SQLite index, and how is the index rebuilt?",
+      "section": "dynmem",
+      "expect": ["chunks.jsonl", "index.sqlite", "dynmem reindex"],
+      "forbid": [".claude/"]
+    },
+    {
+      "id": "dynmem-thread-switch",
+      "q": "How do I turn off the dynmem thread tier in Jack?",
+      "section": "dynmem",
+      "expect": ["JACK_DYN_MEM_THREAD"],
+      "forbid": [".claude/"]
     }
   ]
 }

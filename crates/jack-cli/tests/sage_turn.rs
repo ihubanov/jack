@@ -9,6 +9,8 @@
 //! The live HTTP transport is feature-gated, so the whole file compiles out of the default build.
 #![cfg(feature = "live-transport")]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -105,9 +107,11 @@ fn serve(fact: &str) -> String {
             // #278 moved it from `POST /v1/judge` onto the MAIN route: with no judge URL named the
             // request is an ordinary `POST /v1/messages` with the verdict forced through an
             // `answer_checks` tool, so the path no longer identifies it and the tool name does.
-            if find_subslice(&buf, b"POST /v1/judge").is_some()
-                || find_subslice(&buf, b"answer_checks").is_some()
-            {
+            // #364: the bare `answer_checks` substring is not enough — the phase-4 `hunch`
+            // self-knowledge row carries `"main_route_tool": "answer_checks"` and is inlined into
+            // any prompt with a subject word, so a lead turn now contains the literal. The judge
+            // is the request that FORCES the tool through `tool_choice`.
+            if common::is_judge_request(String::from_utf8_lossy(&buf)) {
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 let _ = sock.write_all(response.as_bytes());
                 let _ = sock.flush();

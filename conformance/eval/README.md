@@ -43,7 +43,9 @@ there by design and are never committed.
 ## Editing the set
 
 `questions.json` is the whole set. Each row needs `id`, `q`, `expect` (at least one must appear),
-`forbid`, and the `section` its truth comes from. Keep `expect` to strings the self-map actually
+`forbid`, and the `section` its truth comes from. Phase 4 (#332) adds rows for the `sage`, `hunch`
+and `dynmem` sections; their `expect` tokens are the env names and file names those generated
+sections carry. Keep `expect` to strings the self-map actually
 carries — `crates/jack-cli/src/generated/self-map.json` is the source of truth, and
 `ops/self-map-regen.sh --check` keeps it honest. Add rows rather than loosening one: a question
 that passes for an answer naming nothing is worth less than no question.
