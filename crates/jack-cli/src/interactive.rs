@@ -3668,6 +3668,10 @@ pub async fn run_interactive(
     // painting all of them made resume slow enough to look hung. `history` is untouched and the
     // next turn is built from all of it, so this bounds the screen, not the context.
     replay_restored(&*ui, &history, 0).await;
+    // #409: the index in `history` of the oldest painted message — what PgUp pages older from.
+    let mut paged_from =
+        resume_tail_start(&history, history.len().saturating_sub(RESUME_TAIL_MESSAGES));
+    ui.set_has_older(paged_from > 0);
 
     // #298: a resume of THIS session inherits the watches its dead run was holding. Pushed after
     // the restored history is painted (so it reads as this launch's context, not as a prior turn
@@ -4474,6 +4478,12 @@ pub async fn run_interactive(
                     // session paints exactly the frames it did before.
                     if ui.tail_view_open() {
                         ui.tick();
+                    }
+                    // #409: the operator scrolled past the top of what is loaded — page the next
+                    // older chunk in from the history and hoist it above the pane. Display-only:
+                    // nothing here reaches the model's context.
+                    if ui.take_want_older() {
+                        page_older(&ui, &history, &mut paged_from, 0).await;
                     }
                     continue;
                 }
@@ -7991,14 +8001,7 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
         ui.begin_replay();
     }
     let cut = history.len().saturating_sub(RESUME_TAIL_MESSAGES);
-    let start = if cut == 0 {
-        0
-    } else {
-        history[cut..]
-            .iter()
-            .position(|m| m.role == Role::User)
-            .map_or(cut, |offset| cut + offset)
-    };
+    let start = resume_tail_start(history, cut);
     emit_messages(ui, &history[start..], turn).await;
     if start > 0 {
         // #409: the line is a HINT, not a dead end — the rest of the conversation is reachable
@@ -8015,6 +8018,44 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
     if collapsing {
         ui.end_replay();
     }
+}
+
+/// #409: how many messages one scroll-up page pulls in.
+const PAGE_MESSAGES: usize = 40;
+
+/// #409: the index the resume tail starts at, cutting on a **user** message boundary wherever the
+/// tail holds one so an assistant reply is never shown without the prompt that opened it. Shared
+/// by the resume replay and the driver's page-in so both agree where "the tail" began.
+fn resume_tail_start(history: &[Message], cut: usize) -> usize {
+    if cut == 0 {
+        0
+    } else {
+        history[cut..]
+            .iter()
+            .position(|m| m.role == Role::User)
+            .map_or(cut, |offset| cut + offset)
+    }
+}
+
+/// #409: page the next OLDER chunk of the conversation into the transcript pane.
+///
+/// `paged_from` is the index in `history` of the oldest message currently PAINTED — the resume
+/// tail's start on a resumed session. Each call renders up to [`PAGE_MESSAGES`] messages before it
+/// (cut on a user boundary), then [`TuiUi::hoist_paged`] moves them above what is on screen and
+/// holds the reader's scroll position. When `paged_from` reaches zero there is nothing older left
+/// to ask for and `has_older` is cleared, so the next scroll past the top is a no-op.
+async fn page_older(ui: &jack_tui::TuiUi, history: &[Message], paged_from: &mut usize, turn: u64) {
+    if *paged_from == 0 {
+        ui.set_has_older(false);
+        return;
+    }
+    let cut = paged_from.saturating_sub(PAGE_MESSAGES);
+    let start = resume_tail_start(history, cut);
+    let mark = ui.transcript_len();
+    emit_messages(ui, &history[start..*paged_from], turn).await;
+    ui.hoist_paged(mark);
+    *paged_from = start;
+    ui.set_has_older(*paged_from > 0);
 }
 
 /// #392: where a settled turn's transcript recording (and its non-stream replay) begins.
