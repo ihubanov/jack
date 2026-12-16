@@ -373,16 +373,6 @@ fn armed_inspection_nudge(reads: usize) -> Message {
     }
 }
 
-/// The streak an edit starts: how many write calls the transcript holds. The lead's latch keys on
-/// this, so a reminder fired once stays fired until an edit begins a new streak.
-pub(crate) fn edit_streak(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .flat_map(|message| message.content.iter())
-        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if is_write_call(name)))
-        .count()
-}
-
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
 /// spent budget and the call that did not run; the rest is the operator's two ways out.
 /// `writer` is the **allowed alternative**, named concretely: the write tool this child actually
@@ -434,13 +424,49 @@ const INTERPRETERS: &[&str] = &["python", "python3", "node", "nodejs"];
 /// uncounted. Conservative by construction — an API not named here leaves the call uncounted too,
 /// because a script file we cannot see is never assumed pure.
 const SCRIPT_WRITE_CUES: &[&str] = &[
-    "json.dump(", "json.dump (", ".dump(", ".write(", ".writelines(", ".write_text(",
-    ".write_bytes(", "os.remove", "os.unlink", "os.rename", "os.replace", "os.mkdir", "os.makedirs",
-    "os.rmdir", "os.system", "os.popen", "os.chmod", "os.chown", "os.truncate", "shutil.",
-    "subprocess", "rmtree", "tempfile", "NamedTemporary", "fs.writeFile", "fs.appendFile",
-    "fs.unlink", "fs.rename", "fs.mkdir", "fs.rmdir", "fs.rm(", "writeFileSync", "appendFileSync",
-    "open(p, 'w", "open(p,'w", "open(p, \"w", "open(p,\"w", "'w')", "\"w\")", "'a')", "\"a\")",
-    "'x')", "\"x\")",
+    "json.dump(",
+    "json.dump (",
+    ".dump(",
+    ".write(",
+    ".writelines(",
+    ".write_text(",
+    ".write_bytes(",
+    "os.remove",
+    "os.unlink",
+    "os.rename",
+    "os.replace",
+    "os.mkdir",
+    "os.makedirs",
+    "os.rmdir",
+    "os.system",
+    "os.popen",
+    "os.chmod",
+    "os.chown",
+    "os.truncate",
+    "shutil.",
+    "subprocess",
+    "rmtree",
+    "tempfile",
+    "NamedTemporary",
+    "fs.writeFile",
+    "fs.appendFile",
+    "fs.unlink",
+    "fs.rename",
+    "fs.mkdir",
+    "fs.rmdir",
+    "fs.rm(",
+    "writeFileSync",
+    "appendFileSync",
+    "open(p, 'w",
+    "open(p,'w",
+    "open(p, \"w",
+    "open(p,\"w",
+    "'w')",
+    "\"w\")",
+    "'a')",
+    "\"a\")",
+    "'x')",
+    "\"x\")",
 ];
 
 fn script_is_read(script: &str) -> bool {
@@ -529,9 +555,7 @@ fn mask_interpreter_scripts(command: &str) -> Option<(String, bool)> {
                         // (and the matching one after the word) so the closing-line scan sees
                         // the same bare word bash does.
                         let quoted = k < n && matches!(chars[k], '\'' | '"' | '\\');
-                        if quoted && chars[k] != '\\' {
-                            k += 1;
-                        } else if quoted {
+                        if quoted {
                             k += 1;
                         }
                         while k < n && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
