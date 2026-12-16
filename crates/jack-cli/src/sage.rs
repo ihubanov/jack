@@ -1842,6 +1842,35 @@ impl SageSurface {
 
     /// Drain spooled held writes on the way out (#125), on the exiting thread.
     ///
+    /// #397: write one lesson-record memory in `domain` through the live wire, returning the
+    /// node's `memory_id`. `None` when this surface has no live wire (nothing was written).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn write_domain_memory(
+        &self,
+        domain: &str,
+        content: &str,
+    ) -> Option<Result<String, SageError>> {
+        self.sage
+            .client()
+            .transport()
+            .live(|live| live.write_domain_memory(domain, content))
+    }
+
+    /// #397: every memory in `domain`, in storage order, through the live wire. `None` when this
+    /// surface has no live wire.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn list_domain_memories(
+        &self,
+        domain: &str,
+    ) -> Option<Result<Vec<(String, String)>, SageError>> {
+        self.sage
+            .client()
+            .transport()
+            .live(|live| live.list_domain_memories(domain))
+    }
+
+    /// Drain spooled held writes on the way out (#125), on the exiting thread.
+    ///
     /// A spawned drain dies with the process, so a clean exit runs this synchronously. Fail-soft
     /// and `None` without a live wire: an exit must never fail on housekeeping.
     #[cfg(feature = "live-transport")]

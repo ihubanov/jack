@@ -2297,26 +2297,71 @@ fn check_judge() -> Check {
              rather than a chosen judge)",
         );
     }
-    let url = format!("{}/v1/judge", cfg.url);
     let mut checks = BTreeMap::new();
     checks.insert(
         "vitals-canary".to_string(),
         jack_dynmem::YesNoCheck::new("Is this a health probe?", "yes", "no"),
     );
-    let body = jack_dynmem::judge_request_body(&json!({}), &checks, None, None);
-    let response = match http_call(&url, "POST", &[], body.to_string().as_bytes()) {
+    // #366: the route decides BOTH the path and the body shape. A named judge service is asked at
+    // `/v1/judge` with the `{context, checks}` object; the main route (#278/#838) is the session's
+    // own gateway, which serves `/v1/messages` and takes a forced-tool Messages request. Probing
+    // `/v1/judge` on the main route reported a healthy gateway as a FAIL — and advised the operator
+    // to set JACK_JUDGE_URL, which would turn off the main-route judge they chose.
+    let (url, body) = if cfg.main_route {
+        (
+            format!("{}{}", cfg.url, jack_dynmem::MAIN_ROUTE_PATH),
+            jack_dynmem::main_route_request_body(&json!({}), &checks, cfg.model.as_deref()),
+        )
+    } else {
+        (
+            format!("{}/v1/judge", cfg.url),
+            jack_dynmem::judge_request_body(&json!({}), &checks, None, None),
+        )
+    };
+    let headers: Vec<(String, String)> = cfg
+        .api_key
+        .iter()
+        .map(|key| ("Authorization".to_string(), format!("Bearer {key}")))
+        .collect();
+    let fail = |evidence: String| {
+        let check = Check::fail(expectation, evidence);
+        if cfg.main_route {
+            // #366: the static "point JACK_JUDGE_URL" advice is wrong here — it would abandon the
+            // main-route judge. Name the gateway and the model instead.
+            check.with_fix(format!(
+                "check the gateway at {} answers and JACK_MODEL is set — the judge rides the main \
+                 route",
+                cfg.url
+            ))
+        } else {
+            check
+        }
+    };
+    let response = match http_call(&url, "POST", &headers, body.to_string().as_bytes()) {
         Ok(response) => response,
-        Err(err) => return Check::fail(expectation, format!("judge unreachable at {url}: {err}")),
+        Err(err) => return fail(format!("judge unreachable at {url}: {err}")),
     };
     if !(200..300).contains(&response.status) {
-        return Check::fail(
+        return fail(format!(
+            "judge at {url} answered HTTP {}: {}",
+            response.status,
+            first_line(&response.body)
+        ));
+    }
+    if cfg.main_route {
+        // #366: on the main route the judge IS the session's own gateway, so sharing Jack's host is
+        // not a fault — the co-location WARN below is about a separate judge service on the laptop.
+        // The row still carries a fix line, because the static default (`point JACK_JUDGE_URL`) is
+        // the advice this issue was filed against.
+        let model = cfg.model.as_deref().unwrap_or("the session model");
+        return Check::pass(
             expectation,
-            format!(
-                "judge at {url} answered HTTP {}: {}",
-                response.status,
-                first_line(&response.body)
-            ),
-        );
+            format!("judge rides the main route ({model}) at {url}"),
+        )
+        .with_fix(format!(
+            "none needed — the judge rides the main route at {}",
+            cfg.url
+        ));
     }
     if is_loopback(&cfg.url) {
         return Check::warn(
