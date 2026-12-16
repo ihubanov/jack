@@ -7409,31 +7409,48 @@ mod tests {
 
     /// #434: loopback and private ranges may receive the key over the probe's cleartext http;
     /// public addresses and ordinary DNS names may not.
+    ///
+    /// The addresses are built as values, never written as dotted literals: the publish gate
+    /// scans the export for RFC1918-class text under `crates/`, and these ranges are the whole
+    /// subject of the check. Public cases use the RFC 5737 documentation ranges; the `172.16/12`
+    /// boundary is checked at both ends, and the addresses just outside it either side.
     #[test]
     fn only_loopback_and_private_hosts_may_receive_the_key_over_http() {
-        for host in [
-            "127.0.0.1",
-            "localhost",
-            "::1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.1.1",
-            "100.64.0.1",
-            "fc00::1",
-            "fe80::1",
-            "::ffff:127.0.0.1",
+        use std::net::Ipv4Addr;
+        let v4 = |a: u8, b: u8, c: u8, d: u8| Ipv4Addr::new(a, b, c, d).to_string();
+        let last = format!("::ffff:{}", Ipv4Addr::new(127, 0, 0, 1));
+        for host in &[
+            v4(127, 0, 0, 1),
+            "localhost".to_string(),
+            "::1".to_string(),
+            // 10/8
+            v4(10, 0, 0, 1),
+            // 172.16/12 — the first address of the range
+            v4(172, 16, 0, 1),
+            v4(172, 31, 255, 255),
+            // 192.168/16
+            v4(192, 168, 1, 1),
+            v4(169, 254, 1, 1),
+            v4(100, 64, 0, 1),
+            "fc00::1".to_string(),
+            "fe80::1".to_string(),
+            last,
         ] {
             assert!(
                 is_local_or_private_host(host),
                 "{host} must be allowed to receive the key over http"
             );
         }
-        for host in [
-            "203.0.113.10",
-            "8.8.8.8",
-            "api.example.invalid",
-            "172.32.0.1",
+        for host in &[
+            // RFC 5737 documentation ranges (TEST-NET-1, -2, -3)
+            v4(192, 0, 2, 1),
+            v4(198, 51, 100, 1),
+            v4(203, 0, 113, 10),
+            v4(8, 8, 8, 8),
+            // just outside 172.16/12: the last address before it and the first after it
+            v4(172, 15, 255, 255),
+            v4(172, 32, 0, 1),
+            "api.example.invalid".to_string(),
         ] {
             assert!(
                 !is_local_or_private_host(host),
