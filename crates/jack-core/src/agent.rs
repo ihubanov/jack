@@ -20725,8 +20725,8 @@ mod tests {
     ///
     /// The `filter-branch` call is what makes axis A refuse: the run rewrote history and showed no
     /// later `fsck`/clone, so `coherence_gap` is a real surface finding and the refusal is the one
-    /// the operator's session hit. The stub has NO scripts, so every reply is an empty stream —
-    /// the live shape, without a hand-written script list to keep in step with the loop.
+    /// the operator's session hit. Every reply after it is a genuine empty (a stop reason, no
+    /// blocks), sized off the ladder's own constants so the fixture keeps step with the loop.
     #[tokio::test]
     async fn empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget() {
         fn rewrite_round() -> Vec<Event> {
@@ -20742,11 +20742,23 @@ mod tests {
             ]
         }
         let budget = crate::verify::DEFAULT_MAX_REFUSALS;
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(rewrite_round())
-                .with_script(Vec::new()),
-        );
+        // #430: the empties below are GENUINE empty replies (a stop reason, zero blocks). A script
+        // with no frames is a stop-reason-less TRANSPORT empty, which #430 routes down its own
+        // retry ladder and never through the refusal budget — so it cannot stand in for an empty
+        // reply the gate is meant to judge and refuse.
+        fn empty_round() -> Vec<Event> {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        }
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(rewrite_round());
+        // #430: a genuine empty walks the silence bound and then the unattended escape rungs
+        // before the ending fires; one extra round lets the last rung land on the ending rather
+        // than draining the stub into a stop-reason-less transport empty.
+        for _ in 0..(EMPTY_REPLY_SILENCES + EMPTY_ESCAPE_ROUNDS + 1) {
+            stub = stub.with_script(empty_round());
+        }
+        let provider = SharedStub::new(stub);
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -34342,9 +34354,19 @@ mod tests {
     async fn zero_content_turn_is_not_a_success_and_the_text_twin_is() {
         // (a) ZERO content blocks, a model IS configured -> NoContent: non-zero exit, non-success
         // subtype. This is the exact measured defect (assistant `content: []`, subtype success).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        // #430: every round is a GENUINE zero-block reply (a stop reason, zero blocks). A dry
+        // script is a stop-reason-less TRANSPORT empty, which #430 ends on its own allowance
+        // without ever pushing the assistant message this case is about.
+        let zero_block = || {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        };
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         assert_eq!(
             result.messages.last().unwrap().content,
@@ -34366,9 +34388,11 @@ mod tests {
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         let verdict = result.verdict("");
         assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));

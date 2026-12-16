@@ -346,7 +346,7 @@ async fn three_empty_transport_streams_in_a_row_continue_and_do_not_blame_the_re
     assert!(
         detail
             .as_deref()
-            .map_or(true, |d| !d.contains("refusal budget"))
+            .is_none_or(|d| !d.contains("refusal budget"))
             && !matches!(
                 &result.outcome,
                 TurnOutcome::BudgetExhausted { budget, .. } if *budget == "refusal budget"
