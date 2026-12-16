@@ -413,6 +413,59 @@ fn a_launch_stages_a_newer_release_and_the_next_launch_flips_it() {
     );
 }
 
+/// A prefix whose shared `bin/` holds a non-Jack wrapper script plus unrelated files survives an
+/// unattended flip-on-launch untouched (#427): nothing is moved into the version tree, the
+/// wrapper is not overwritten, and the flip is left to the user.
+#[test]
+fn a_shared_prefix_bin_survives_an_unattended_flip_untouched() {
+    let _s = serial();
+    let home = Home::new();
+    trust(&home);
+    seed_current(&home, "0.2.0");
+    let wrapper =
+        b"#!/bin/sh\nexport JACK_MODEL=operator\nexec /usr/local/opt/jack/bin/jack \"$@\"\n";
+    fs::write(home.prefix().join("bin/jack"), wrapper).unwrap();
+    fs::write(home.prefix().join("bin/herdr"), b"herdr").unwrap();
+    fs::write(home.prefix().join("bin/some-pip-tool"), b"tool").unwrap();
+    pre_stage(&home, "99.0.0", STAGED_SHA);
+
+    let run = jack(&home, &["-p", "hi"], &[]);
+
+    assert_eq!(
+        fs::read(home.prefix().join("bin/jack")).unwrap(),
+        wrapper,
+        "the wrapper must be untouched: stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(!home.prefix().join("bin/jack").is_symlink());
+    assert_eq!(fs::read(home.prefix().join("bin/herdr")).unwrap(), b"herdr");
+    assert_eq!(
+        fs::read(home.prefix().join("bin/some-pip-tool")).unwrap(),
+        b"tool"
+    );
+    let version_bin = home.version_dir("99.0.0").join("bin");
+    assert!(
+        !version_bin.join("herdr").exists() && !version_bin.join("some-pip-tool").exists(),
+        "unrelated files must never be moved into a version: stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("0.2.0"),
+        "the flip must not move current under an unowned launcher: stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        home.version_dir("99.0.0").join(".staged").is_file(),
+        "an unowned launcher leaves the flip to the user: stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+}
+
 /// Another jack process still running from the version directory `current` points at blocks the
 /// flip: the staged tree stays staged for a later launch and `current` is untouched.
 #[test]
