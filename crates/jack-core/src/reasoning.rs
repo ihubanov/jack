@@ -23128,6 +23128,16 @@ mod exploration_tests {
             "but count-fill and stop evidence still record from a real-mode run"
         );
         assert_eq!(settings.run_kind.as_str(), "interactive");
+        // The same lookup reaches the forcing gate armed, and the gate still refuses: the kind is
+        // what stops exploration on a real session, not the switch being quietly off.
+        let choice = a_choice(&[("A", "retry"), ("B", "narrow"), ("C", "change-approach")]);
+        let verdict = adjudicate(&choice.options, &[], None);
+        let ledger = ExplorationLedger::new();
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], settings, &ledger),
+            None,
+            "explore armed in a real session must never force an untried kind"
+        );
     }
 
     /// Code's own pick stands: exploration fills a vacuum rather than overruling a decision.
