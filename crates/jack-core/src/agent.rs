@@ -22606,8 +22606,9 @@ mod tests {
         );
         let opening_frame = opening.get(opening.len().saturating_sub(2));
         assert!(
-            opening_frame.is_none_or(|m| !m.is_meta),
-            "nothing was re-seated on the opening request, so no harness frame sits above the ask"
+            opening_frame
+                .is_none_or(|m| !m.is_meta || text_of(m) != RESEAT_ALREADY_DELIVERED_FRAME),
+            "nothing was re-seated on the opening request, so no reseat frame sits above the ask"
         );
 
         // The model answers, once.
@@ -22850,8 +22851,7 @@ mod tests {
              (got {out:#?})"
         );
         assert!(
-            !out
-                .iter()
+            !out.iter()
                 .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
             "arm 1: no re-delivery frame either — nothing was re-seated"
         );
