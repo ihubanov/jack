@@ -22316,27 +22316,32 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
                 "the irc prompt never appeared ({case}, {cols} cols); grid:\n{}",
                 sess.grid_text()
             );
-            sess.send(b"hi");
-            std::thread::sleep(Duration::from_millis(80));
-            sess.send(b"\r"); // submit
+            sess.submit_prompt("hi");
 
             // The tool badge is the row AFTER the reply, so it has to be up before the gap means
             // anything; the LAST text row of the reply is what the gap is measured from.
             let last = if para_break { P_TWO } else { ONE };
-            // The nick row is awaited WITH the text, not assumed: a mid-frame snapshot can
-            // carry the reply line before the row's `[hh:mm] <jack>` prefix has been drawn, and
-            // the position lookup below reads one snapshot. Without this the gate failed on a
-            // frame that was still arriving (#841 CI).
-            await_or_block!(
-                sess.wait_until(|s| {
-                    let g = s.grid_text();
-                    g.contains(last) && g.contains("GAPTOOLZ") && g.contains("] <jack>")
-                }),
-                "the reply/tool/nick row never rendered ({case}, {cols} cols); grid:\n{}",
-                sess.grid_text()
-            );
-
-            let rows = sess.grid_rows();
+            // #436: grade ONE SETTLED FRAME. The previous code awaited part of the screen and
+            // then took a bare `grid_rows()` snapshot for the composer label; `draw()` erases
+            // (`term.clear()`) before repainting, so that snapshot could be a torn frame carrying
+            // the reply rows without the composer row — the CI panic 'the irc composer label
+            // `[nick] > ` is not on screen' (#442's settled-frame rule). The wait must cover
+            // EVERY row this gate reads: the reply text, the tool badge, the nick row, and the
+            // composer label the operator's text column is measured from.
+            let grid = match sess.wait_settled(|g| {
+                g.contains(last)
+                    && g.contains("GAPTOOLZ")
+                    && g.contains("] <jack>")
+                    && g.contains("[zoe] > ")
+            }) {
+                Some(frame) => frame,
+                None => fail_blocked(&format!(
+                    "the reply/tool/nick/composer frame never settled ({case}, {cols} cols); \
+                     grid:\n{}",
+                    sess.grid_text()
+                )),
+            };
+            let rows: Vec<String> = grid.lines().map(str::to_string).collect();
             // The operator's text column, taken from the composer label the frame itself draws —
             // never a literal, so a renamed nick moves the expectation with it. Matched on the
             // whole label (`[zoe] > `): the user's transcript row also ends its nick with `> `,
@@ -22344,37 +22349,23 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
             let cont_col = rows
                 .iter()
                 .find_map(|r| r.find("[zoe] > ").map(|at| at + "[zoe] > ".len()))
-                .expect("the irc composer label `[nick] > ` is not on screen");
+                .unwrap_or_else(|| {
+                    fail_blocked(&format!(
+                        "the irc composer label `[nick] > ` is not on screen ({case}, {cols} cols)"
+                    ))
+                });
             assert!(
                 cont_col > 0,
                 "the composer label produced a zero text column"
             );
-            // The rows are a SECOND snapshot taken after the await above, and by then the row can
-            // be gone again: the await matches the whole grid, so a frame that still carries the
-            // reply further up can satisfy it while the nick row has already scrolled out of view.
-            // Wait on the row itself and re-take the snapshot, rather than unwrapping a stale one
-            // (the shape of the #136 CI panic — 'no `[hh:mm] <jack>` row on screen').
-            let rows = {
-                let mut taken = rows;
-                let mut tries = 0u32;
-                while !taken.iter().any(|r| r.contains("] <jack>")) {
-                    if tries >= 400 {
-                        break;
-                    }
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(25));
-                    taken = sess.grid_rows();
-                }
-                taken
-            };
             let nick = rows
                 .iter()
                 .position(|r| r.contains("] <jack>"))
                 .unwrap_or_else(|| {
-                    panic!(
+                    fail_blocked(&format!(
                         "no `[hh:mm] <jack>` row on screen ({case}, {cols} cols); grid:\n{}",
                         sess.grid_text()
-                    )
+                    ))
                 });
 
             // (1) The nick row carries the reply's first line.
