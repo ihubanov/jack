@@ -40,7 +40,7 @@ polarity in the house wording and names its issue, add a row to
 
 ## The switches
 
-235 switches.
+236 switches.
 
 | switch | issue | default | purpose | evidence | state |
 | --- | --- | --- | --- | --- | --- |
@@ -53,6 +53,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_AUTO_UPDATE` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_BACKGROUND_UPDATE_CHECK` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_BACKGROUND_WAIT_SECS` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
+| `JACK_BANG_REVIEW` | #354 | on | JACK_BANG_REVIEW (#354): ON by default. | none | experimental |
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |
 | `JACK_BASH_OBSERVE` | #696 | on | The one switch that arms output observation for long Bash calls (#696). | #696 | proven (propose default-on) |
 | `JACK_BASH_SCRIPT` | #680 | unset | #680: the environment variable that carries a command's script text into its shell. | none | run-ending or operator-only (never default) |
@@ -334,7 +335,7 @@ default-on. The flag still turns it off, so the opt-out survives as the A/B arm.
 | `JACK_WAIT_CONVERT` | none |
 | `JACK_WEBSEARCH_HUNCH_PICK` | none |
 
-### Experimental with no evidence yet (46) — each needs ONE measurement
+### Experimental with no evidence yet (47) — each needs ONE measurement
 
 These stay opt-in. Each gets one named measurement instead of an opinion; a
 measurement that shows no win is a valid result and the switch simply stays here.
@@ -342,6 +343,7 @@ measurement that shows no win is a valid result and the switch simply stays here
 | switch | measurement that would earn a promotion |
 | --- | --- |
 | `JACK_AUTODISPATCH_GATE` | count of dispatch calls per turn, arms split on the gate |
+| `JACK_BANG_REVIEW` | review turn usefulness judged against the local-only notice, same corpus |
 | `JACK_CAP_ESCAPE` | trials ending on an empty max_tokens round, escape on vs the shipped two-round end |
 | `JACK_CHILD_SEAM_CAPTURE` | child lines captured per run vs the transcription's error count |
 | `JACK_DYNMEM_SCOPE` | recall precision by scope, narrow vs wide |

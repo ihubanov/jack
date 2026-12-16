@@ -654,24 +654,148 @@ fn bounded_markers(text: &str) -> Vec<String> {
     out
 }
 
-/// Run `body` as a shell command in `cwd` — the `!`-prefix shell mode (T-42, spec §9.2),
-/// returning its combined stdout+stderr. Jack's **own** local execution: the model never sees the
-/// command or its output. A command that cannot be spawned (no `sh`, a bad cwd) is `Err`. A
-/// non-zero exit is NOT an `Err` — the output is still what the user asked to see, with the code
-/// appended so a failure is never indistinguishable from an empty success.
-fn run_shell(body: &str, cwd: &Path) -> Result<String, String> {
+/// One `!` shell command's captured result (T-42, #354): its two streams and how it ended.
+///
+/// The streams are kept SEPARATE so the model's review turn can label them (`bash-stdout` /
+/// `bash-stderr`, #354), while the transcript keeps rendering [`ShellOutcome::combined`] exactly as
+/// it always has.
+struct ShellOutcome {
+    stdout: String,
+    stderr: String,
+    /// The shell's exit code; `None` when a signal killed it.
+    exit: Option<i32>,
+    /// True when Ctrl+C (or another signal) stopped the command before it exited cleanly.
+    interrupted: bool,
+}
+
+impl ShellOutcome {
+    /// A clean exit: not interrupted and code 0.
+    fn is_success(&self) -> bool {
+        !self.interrupted && self.exit == Some(0)
+    }
+
+    /// stdout then stderr — what the transcript has always shown for a `!` command — with a
+    /// failure never indistinguishable from an empty success: the exit code is appended when the
+    /// command did not succeed (the pre-#354 rendering, kept byte-for-byte so the local display
+    /// does not change when the review turn is switched off).
+    fn combined(&self) -> String {
+        let mut text = self.stdout.clone();
+        text.push_str(&self.stderr);
+        if !self.is_success() {
+            text.push_str(&format!("[exit {}]", self.exit.unwrap_or(-1)));
+        }
+        text
+    }
+}
+
+/// Run `body` as a shell command in `cwd` — the `!`-prefix shell mode (T-42, spec §9.2, #354),
+/// returning its captured streams and exit status. Jack's **own** local execution: without the
+/// review turn the model never sees the command or its output. A command that cannot be spawned
+/// (no `sh`, a bad cwd) is `Err`. A non-zero exit is NOT an `Err` — the output is still what the
+/// user asked to see, with the code appended by [`ShellOutcome::combined`].
+fn run_shell(body: &str, cwd: &Path) -> Result<ShellOutcome, String> {
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(body)
         .current_dir(cwd)
         .output()
         .map_err(|err| format!("shell: {err}"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
-        text.push_str(&format!("[exit {}]", out.status.code().unwrap_or(-1)));
+    let exit = out.status.code();
+    // A signal-killed child has no exit code; a shell that caught SIGINT reports 130. Both are
+    // an interrupted command, and #354 reviews them marked as such rather than as a failure.
+    let interrupted = exit.is_none() || exit == Some(130);
+    Ok(ShellOutcome {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        exit,
+        interrupted,
+    })
+}
+
+/// `JACK_BANG_REVIEW` (#354): ON by default. When enabled, a `!` command's result is handed to the
+/// model for ONE review turn that explains it and offers the next step as a question. An explicit
+/// falsy value (`0`, `false`, `no`, `off`, `disabled`, or empty) restores the local-only behaviour:
+/// run, show, nothing to the model.
+const BANG_REVIEW_SWITCH: &str = "JACK_BANG_REVIEW";
+
+/// Whether the `!`-command review turn is on (#354) — resolved from [`BANG_REVIEW_SWITCH`], ON by
+/// default.
+fn bang_review_enabled() -> bool {
+    bang_review_from(std::env::var(BANG_REVIEW_SWITCH).ok().as_deref())
+}
+
+/// The value half of [`bang_review_enabled`], split out so the resolution is testable without
+/// mutating the process environment.
+fn bang_review_from(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off" | "disabled"
+        ),
+        None => true,
     }
-    Ok(text)
+}
+
+/// Bound one captured `!` stream for the model (#354): keep the HEAD and the TAIL, and put a size
+/// marker in the middle saying how much was cut. The bytes kept are split evenly between the two
+/// ends, and both cuts snap to a UTF-8 char boundary so the marker never splits a character.
+fn bound_bash_output(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let head_budget = max_bytes / 2;
+    let tail_budget = max_bytes - head_budget;
+    let mut head_end = head_budget;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - tail_budget;
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    let lines = text[head_end..tail_start].lines().count();
+    format!(
+        "{}\n[... {omitted} bytes ({lines} lines) omitted ...]\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+/// The ONE review turn a `!` command starts (#354): the command, its exit status and its
+/// (bounded) output wrapped in tagged blocks so the model knows the USER ran it, not the model,
+/// followed by the instruction that steers the reply.
+fn bang_review_prompt(body: &str, outcome: &ShellOutcome) -> String {
+    /// Per-stream cap; enough for a command's key output, never enough to flood the context.
+    const BANG_OUTPUT_MAX_BYTES: usize = 8_000;
+    let stdout = bound_bash_output(&outcome.stdout, BANG_OUTPUT_MAX_BYTES);
+    let stderr = bound_bash_output(&outcome.stderr, BANG_OUTPUT_MAX_BYTES);
+    let exit = match (outcome.interrupted, outcome.exit) {
+        (true, Some(code)) => format!("{code} (interrupted)"),
+        (true, None) => "interrupted".to_string(),
+        (false, Some(code)) => code.to_string(),
+        (false, None) => "signal".to_string(),
+    };
+    format!(
+        "The user ran this shell command themselves in the session (it was not a model tool \
+         call). Review its result.\n\n\
+         <bash-input>\n{body}\n</bash-input>\n\
+         <bash-stdout>\n{stdout}</bash-stdout>\n\
+         <bash-stderr>\n{stderr}</bash-stderr>\n\
+         <exit-code>\n{exit}\n</exit-code>\n\n\
+         Say briefly what the result means (success or failure, and the key line). Then offer \
+         1-3 concrete next steps, the most obvious one first, using the AskUserQuestion tool so \
+         the user can pick one with a key or type something else of their own. Run no other \
+         tool in this turn: the user's pick starts the next one. Never re-run this command \
+         yourself.\n"
+    )
+}
+
+/// The `!` intercept's review decision (#354): `Some(prompt)` starts ONE model turn carrying the
+/// tagged command/output blocks, `None` keeps the pre-#354 local-only behaviour after the command
+/// has been shown. Split out from the driver loop so the switch is testable without a terminal.
+fn bang_review_text(body: &str, outcome: &ShellOutcome, enabled: bool) -> Option<String> {
+    enabled.then(|| bang_review_prompt(body, outcome))
 }
 
 /// Parse a placeholder at the start of `s`. Returns `(id, consumed bytes)` when the whole shape
@@ -4506,6 +4630,10 @@ pub async fn run_interactive(
                 if !autonomous && text.trim().is_empty() {
                     continue;
                 }
+                // #354: a `!` command's line is echoed by the shell intercept below; when the
+                // review turn that follows reaches the ordinary user-turn block, the wrapped
+                // prompt must not be drawn as a second user row.
+                let mut bang_echoed = false;
                 // #915: the operator taking a turn closes the peer stretch. Speaking IS the reset —
                 // a burst after it starts clean.
                 if !autonomous && peer_woke.is_none() {
@@ -4535,20 +4663,26 @@ pub async fn run_interactive(
                         text: text.clone(),
                     })
                     .await;
+                    // #354: the `!` line already has its transcript row above, so a review turn
+                    // that follows must not echo the wrapped prompt as a second user turn.
+                    bang_echoed = true;
                     match run_shell(body, &cwd) {
                         Ok(out) => {
                             // One `Notice` per line: the renderer builds a single row per event and
                             // an embedded `\n` would be welded into it (the #186 defect), so
                             // multi-line output is split here rather than passed through whole.
-                            let out = out.trim_end_matches('\n');
-                            if out.is_empty() {
+                            // The transcript keeps the pre-#354 combined rendering (stdout, then
+                            // stderr, `[exit N]` on failure) byte-for-byte.
+                            let shown = out.combined();
+                            let shown = shown.trim_end_matches('\n');
+                            if shown.is_empty() {
                                 ui.emit(UiEvent::Notice {
                                     level: jack_tui::NoticeLevel::Info,
                                     message: "(no output)".into(),
                                 })
                                 .await;
                             } else {
-                                for line in out.lines() {
+                                for line in shown.lines() {
                                     ui.emit(UiEvent::Notice {
                                         level: jack_tui::NoticeLevel::Info,
                                         message: line.to_string(),
@@ -4556,12 +4690,21 @@ pub async fn run_interactive(
                                     .await;
                                 }
                             }
+                            // #354: hand the command and its result to the model for ONE review
+                            // turn. Replacing `text` with the tagged prompt lets the ordinary turn
+                            // path below run the model once and keep the command and output in the
+                            // conversation for later turns; the operator's pick starts the next
+                            // turn. `JACK_BANG_REVIEW=0` restores the local-only behaviour.
+                            match bang_review_text(body, &out, bang_review_enabled()) {
+                                Some(prompt) => text = prompt,
+                                None => continue,
+                            }
                         }
                         Err(message) => {
                             ui.emit(UiEvent::Error { message }).await;
+                            continue;
                         }
                     }
-                    continue;
                 }
 
                 // #171 / #202 defect 3: INTERCEPT a leading `/word` BEFORE the model sees it. An
@@ -5416,7 +5559,7 @@ pub async fn run_interactive(
                     // #891: a promoted turn already has its row (the pending one, now solid), so
                     // only the DRAW is skipped — the history push, the session record and the goal
                     // seed below must still run, exactly as they did for a queued turn before.
-                    if !promoted {
+                    if !promoted && !bang_echoed {
                         let shown = if display.trim().is_empty() {
                             text.clone()
                         } else {
@@ -6283,6 +6426,37 @@ pub async fn run_interactive(
                         // drawn in the status row AND written to the transcript; the generic
                         // `failed` label is only the fallback when no cause is known.
                         let detail = result.outcome.failure_detail(result.turns);
+                        // #392: `usize::clamp` PANICS when its lower bound exceeds `max`, and a
+                        // turn can legitimately return a transcript SHORTER than the history it
+                        // began from — the empty-reply recovery and the cap-escape reseed both
+                        // replace the running list with two messages (the task and a note). A long
+                        // session (start = 4104) hit `clamp(4105, 2)` and killed the whole process
+                        // on an idle pane. Compute both starts without a panic: a short result is
+                        // not a suffix of `history`, so its messages replay from the head (past the
+                        // operator's prompt already written by `record_prompt`, or the whole thing
+                        // on an autonomous turn, which has no such record — #306 S1).
+                        let result_len = result.messages.len();
+                        let lower = if autonomous { start } else { start + 1 };
+                        let high_water = written.load(Ordering::SeqCst);
+                        let from = turn_record_from(
+                            lower,
+                            high_water,
+                            result_len,
+                            usize::from(!autonomous),
+                        );
+                        if result_len < lower {
+                            jack_provider::debug::log(&format!(
+                                "turn-record: result has {result_len} message(s) but the turn began \
+                                 at history index {lower} (high-water {high_water}) — a reseed; \
+                                 recording from {from}"
+                            ));
+                        }
+                        let replay_from = turn_record_from(
+                            start + 1,
+                            start + 1,
+                            result_len,
+                            usize::from(!autonomous),
+                        );
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock_ok();
                             // #520: the provider's model for this turn, so the rows the observer
@@ -6294,31 +6468,20 @@ pub async fn run_interactive(
                             // replay starts at `start + 1`; an autonomous relay has no such record,
                             // and the folded report at `start` must be kept so the turn's assistant
                             // reply never lands on disk without its input (#306 S1).
-                            let from = written.load(Ordering::SeqCst).clamp(
-                                if autonomous { start } else { start + 1 },
-                                result.messages.len(),
+                            record_turn_messages(
+                                &mut session,
+                                &result.messages,
+                                from,
+                                autonomous,
+                                &text,
+                                detail.as_deref(),
                             );
-                            for message in &result.messages[from..] {
-                                if let Err(err) = session.record_message(message) {
-                                    // #746: the turn just finished and the pane is still live —
-                                    // this is exactly the write that used to land on the composer.
-                                    crate::notice_sink::emit(&format!("error: session: {err}"));
-                                }
-                            }
-                            // #306 S1: an autonomous relay has no user prompt to record.
-                            if !autonomous {
-                                if let Err(err) =
-                                    session.record_last_prompt_with_detail(&text, detail.as_deref())
-                                {
-                                    crate::notice_sink::emit(&format!("error: session: {err}"));
-                                }
-                            }
                         }
                         // #229 req 1/4: a turn that streamed live already rendered its text and
                         // tool lifecycle as it arrived — replaying it here would double-print. Only
                         // a turn that streamed nothing (the `NonStream` quirk) is replayed whole.
                         if !streamed_live {
-                            emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
+                            emit_messages(ui.as_ref(), &result.messages[replay_from..], turn).await;
                         }
                         ui.emit(UiEvent::TurnFinished {
                             turn,
@@ -7996,6 +8159,51 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
     }
 }
 
+/// #392: where a settled turn's transcript recording (and its non-stream replay) begins.
+///
+/// `usize::clamp` PANICS when the lower bound exceeds the upper one, and a turn can legitimately
+/// return a message list SHORTER than the history it began from: the empty-reply recovery and the
+/// cap-escape reseed both replace the running list with two messages (the task and a note), so a
+/// long session (start = 4104) reached `clamp(4105, 2)` and killed the whole process on an idle
+/// pane. When the result is shorter than the turn's own opening index it is NOT a suffix of the
+/// history, so there is nothing to resume at: record the result's own messages from its head,
+/// skipping one leading message on a user turn (its prompt was already written by
+/// `record_prompt`). Otherwise resume at the observer's high-water mark, clamped to the result.
+fn turn_record_from(lower: usize, high_water: usize, result_len: usize, skip: usize) -> usize {
+    if result_len < lower {
+        skip.min(result_len)
+    } else {
+        high_water.clamp(lower, result_len)
+    }
+}
+
+/// #392: write a settled turn's own messages to the session transcript.
+///
+/// `from` is the start index computed by [`turn_record_from`] — already clamped so it can never
+/// exceed `messages.len()`. A failed write is surfaced through the notice sink rather than
+/// escaping: the pane is live at this point (#746), and an I/O error must never kill the session.
+fn record_turn_messages(
+    session: &mut Session,
+    messages: &[Message],
+    from: usize,
+    autonomous: bool,
+    text: &str,
+    detail: Option<&str>,
+) {
+    let from = from.min(messages.len());
+    for message in &messages[from..] {
+        if let Err(err) = session.record_message(message) {
+            crate::notice_sink::emit(&format!("error: session: {err}"));
+        }
+    }
+    // #306 S1: an autonomous relay has no user prompt to record.
+    if !autonomous {
+        if let Err(err) = session.record_last_prompt_with_detail(text, detail) {
+            crate::notice_sink::emit(&format!("error: session: {err}"));
+        }
+    }
+}
+
 async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     for message in messages {
         match message.role {
@@ -9583,6 +9791,126 @@ mod tests {
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
 
+    /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the
+    /// review turn off — an unset variable and any other value keep it.
+    #[test]
+    fn bang_review_switch_defaults_on_and_falsy_values_turn_it_off() {
+        assert!(bang_review_from(None), "unset is ON");
+        assert!(bang_review_from(Some("1")));
+        assert!(bang_review_from(Some("true")));
+        for off in ["", "0", "false", "no", "off", "disabled", " FALSE "] {
+            assert!(
+                !bang_review_from(Some(off)),
+                "{off:?} must disable the review turn"
+            );
+        }
+    }
+
+    /// #354: an over-long stream is bounded to head plus tail with a size marker naming what was
+    /// omitted, and a short stream passes through untouched.
+    #[test]
+    fn bang_output_is_bounded_head_and_tail_with_a_size_marker() {
+        assert_eq!(bound_bash_output("short\n", 8_000), "short\n");
+        let text: String = (0..2_000).map(|i| format!("line-{i:04}\n")).collect();
+        assert!(text.len() > 8_000);
+        let bounded = bound_bash_output(&text, 8_000);
+        assert!(bounded.len() < text.len(), "the bound must actually cut");
+        assert!(bounded.starts_with("line-0000"), "head kept: {bounded:?}");
+        assert!(bounded.ends_with("line-1999\n"), "tail kept: {bounded:?}");
+        assert!(bounded.contains("bytes"), "size marker: {bounded:?}");
+        assert!(
+            bounded.contains("lines) omitted"),
+            "line count: {bounded:?}"
+        );
+    }
+
+    /// #354: the review prompt wraps the command, both streams and the exit status in the tagged
+    /// blocks, and its instruction steers the model to explain then ask, running no other tool.
+    #[test]
+    fn bang_review_prompt_wraps_command_output_and_exit_in_tagged_blocks() {
+        let outcome = ShellOutcome {
+            stdout: "hello stdout\n".into(),
+            stderr: "warn stderr\n".into(),
+            exit: Some(3),
+            interrupted: false,
+        };
+        let prompt = bang_review_prompt("echo hi", &outcome);
+        assert!(prompt.contains("<bash-input>\necho hi\n</bash-input>"));
+        assert!(prompt.contains("<bash-stdout>\nhello stdout\n</bash-stdout>"));
+        assert!(prompt.contains("<bash-stderr>\nwarn stderr\n</bash-stderr>"));
+        assert!(prompt.contains("<exit-code>\n3\n</exit-code>"));
+        assert!(prompt.contains("AskUserQuestion"));
+        assert!(prompt.contains("Run no other tool in this turn"));
+    }
+
+    /// #354: an interrupted command is still reviewed, marked interrupted in the exit block.
+    #[test]
+    fn bang_review_prompt_marks_an_interrupted_command() {
+        let caught = ShellOutcome {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit: Some(130),
+            interrupted: true,
+        };
+        let prompt = bang_review_prompt("sleep 9", &caught);
+        assert!(
+            prompt.contains("<exit-code>\n130 (interrupted)\n</exit-code>"),
+            "{prompt}"
+        );
+        let signaled = ShellOutcome {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit: None,
+            interrupted: true,
+        };
+        let prompt = bang_review_prompt("sleep 9", &signaled);
+        assert!(
+            prompt.contains("<exit-code>\ninterrupted\n</exit-code>"),
+            "{prompt}"
+        );
+    }
+
+    /// #354: the `!` intercept's switch: ON hands the result to ONE review turn (the prompt),
+    /// OFF returns `None` so the driver `continue`s with the pre-#354 local-only behaviour and
+    /// the model sees no turn at all.
+    #[test]
+    fn bang_review_text_is_the_review_turn_only_when_enabled() {
+        let outcome = ShellOutcome {
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            exit: Some(0),
+            interrupted: false,
+        };
+        let Some(prompt) = bang_review_text("echo ok", &outcome, true) else {
+            panic!("an enabled `!` command must yield the one review turn");
+        };
+        assert!(prompt.contains("<bash-input>\necho ok\n</bash-input>"));
+        assert!(prompt.contains("<exit-code>\n0\n</exit-code>"));
+        assert!(
+            bang_review_text("echo ok", &outcome, false).is_none(),
+            "JACK_BANG_REVIEW=0 must yield no review turn"
+        );
+    }
+
+    /// #354: `run_shell` keeps the two streams and the exit status separate, while `combined`
+    /// reproduces the pre-#354 transcript rendering (`stdout`, `stderr`, `[exit N]` on failure).
+    #[test]
+    fn run_shell_keeps_stdout_stderr_and_exit_separate() {
+        let cwd = Path::new(".");
+        let failed = run_shell("printf out; printf err >&2; exit 4", cwd).expect("spawn");
+        assert_eq!(failed.stdout, "out");
+        assert_eq!(failed.stderr, "err");
+        assert_eq!(failed.exit, Some(4));
+        assert!(!failed.interrupted);
+        assert!(!failed.is_success());
+        assert_eq!(failed.combined(), "outerr[exit 4]");
+
+        let ok = run_shell("printf ok", cwd).expect("spawn");
+        assert_eq!(ok.exit, Some(0));
+        assert!(ok.is_success());
+        assert_eq!(ok.combined(), "ok");
+    }
+
     /// #913 item 3: a turn that ends with "I'll report when the watcher lands" must leave the
     /// operator a thread to pull. The line names the count in the right plurality, and — the part
     /// that was missing on every surface before this issue — the LIVE `toggle-background-tasks`
@@ -10924,5 +11252,106 @@ mod tests {
             Verdict::Skipped,
             "an English answer in an English session stays on the free skip"
         );
+    }
+
+    /// #392: a turn that returns FEWER messages than the history index it began at must be
+    /// recorded without a panic. The original expression
+    /// `written.clamp(start + 1, result.messages.len())` panicked (`min > max`, 4105 > 2) on a long
+    /// idle session and killed the whole process. This drives the shipped recorder against a real
+    /// transcript and asserts: no panic, the session survives, and the transcript carries the
+    /// turn's own message exactly once.
+    #[test]
+    fn a_short_turn_result_is_recorded_once_and_never_panics() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "jack-392-short-result-{}-{stamp}",
+            std::process::id()
+        ));
+        let cwd = home.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = jack_core::session::new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        // A long session: `start + 1` sits far past a two-message reseed.
+        let start = 4104usize;
+        let lower = start + 1;
+        session.record_prompt("the operator's ask").unwrap();
+
+        // The shape an empty-reply recovery / cap-escape reseed produces: the task and a note.
+        let short = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "the operator's ask".into(),
+                }],
+                is_meta: true,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "recovered from an empty reply".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+
+        // The pre-fix expression IS the panic this issue reported: a high-water mark at the
+        // turn's start (`start`), clamped to the turn's lower bound and the short result's length.
+        assert!(
+            std::panic::catch_unwind(|| start.clamp(lower, short.len())).is_err(),
+            "witness: clamp(min > max) is the panic #392 fixed"
+        );
+
+        let from = turn_record_from(lower, start, short.len(), 1);
+        assert_eq!(
+            from, 1,
+            "a user turn skips its own prompt, already written by record_prompt"
+        );
+        record_turn_messages(
+            &mut session,
+            &short,
+            from,
+            false,
+            "the operator's ask",
+            None,
+        );
+
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the recorded prompt plus the turn's assistant message, and nothing twice: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| matches!(m.role, Role::Assistant))
+                .count(),
+            1,
+            "the turn's own message lands in the transcript exactly once"
+        );
+
+        // An autonomous relay has no recorded prompt, so its reseed keeps both messages.
+        let auto_id = jack_core::session::new_session_id();
+        let mut auto_session = store.create(&auto_id).unwrap();
+        let from_auto = turn_record_from(start, start, short.len(), 0);
+        assert_eq!(from_auto, 0, "an autonomous turn has no prompt to skip");
+        record_turn_messages(&mut auto_session, &short, from_auto, true, "", None);
+        let auto_messages = store.load_messages(&auto_id).unwrap();
+        assert_eq!(
+            auto_messages.len(),
+            2,
+            "an autonomous reseed records both its messages once"
+        );
+
+        // A normal (long) result still resumes at the observer's high-water mark.
+        assert_eq!(turn_record_from(1, 3, 10, 1), 3);
+        assert_eq!(turn_record_from(1, 99, 10, 1), 10);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
