@@ -2198,6 +2198,17 @@ pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 /// carries this allowance and the count of consecutive silent turns that led to it.
 pub const EMPTY_EXHAUSTED_BUDGET: &str = "empty-reply escape rounds";
 
+/// #430: the allowance named on the outcome when a burst of TRANSPORT-empty rounds (a stream that
+/// ended with no stop reason at all) is what ended the turn. The gateway failed, the model never
+/// spoke and the refusal gate never judged anything, so the footer must not claim the refusal
+/// budget was spent.
+pub const EMPTY_TRANSPORT_BUDGET: &str = "transport failures";
+
+/// #430: the allowance named when the empty-reply silence ladder ended the turn before the gate's
+/// own refusal budget was spent — the reported run had used only 3 of 5 refusals while the footer
+/// said the refusal budget was spent.
+pub const EMPTY_SILENCE_BUDGET: &str = "empty-reply silence allowance";
+
 /// #169 §3.5: how many TERMINAL empty bursts in a row an unattended run may end on before it stops
 /// re-firing ([`EMPTY_REFIRE_CONSEQUENCE`]). One non-empty turn resets the count (E6).
 ///
@@ -2283,11 +2294,19 @@ fn escalated_empty_ending(
     } else {
         "re-firing the task"
     };
+    // #430: a burst of TRANSPORT-empty rounds (no stop reason) is the gateway failing, not the
+    // model declining and not a spent refusal or silence allowance. The ending must say which
+    // allowance actually stopped the run.
+    let budget = if last_turn.stop_reason.is_none() {
+        EMPTY_TRANSPORT_BUDGET
+    } else {
+        EMPTY_EXHAUSTED_BUDGET
+    };
     RunResult {
         messages,
         // The allowance is named, not merely "a budget": #821 is the same rule one ending over.
         outcome: TurnOutcome::BudgetExhausted {
-            budget: EMPTY_EXHAUSTED_BUDGET,
+            budget,
             unproven: None,
         },
         turns,
@@ -2672,7 +2691,9 @@ impl RunResult {
         // no-content turn fails loudly. Judged on the ALLOWANCE, so a refusal-budget stop keeps its
         // own story and this arm covers exactly this ending.
         if let TurnOutcome::BudgetExhausted { budget, .. } = &self.outcome {
-            if *budget == EMPTY_EXHAUSTED_BUDGET {
+            // #430: the transport-failure allowance is the same no-content ending arrived at
+            // through the gateway ladder, so it maps to the same verdict the escape ending does.
+            if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
             }
         }
@@ -7571,12 +7592,17 @@ impl Agent {
                 // (spec lane pid 2606629, rounds 41 and 145: `continue`, `wait=4001ms`, then the
                 // ending with the retry the trace had just called for never sent).
                 let transport_failure = last_turn.stop_reason.is_none();
+                // #430: a transport-empty (no stop reason) is the GATEWAY failing, not the model
+                // declining. It retries with backoff up to the ONE ladder bound
+                // ([`EMPTY_REPLY_RETRY_MAX`]) and spends neither the refusal nor the silence
+                // budget, so no arm here may arm a refusal-budget ending for it. The reported
+                // session lost turns to a burst of these that ended as "refusal budget".
                 let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
                 // it — so counting only steers would let the run exceed the bound by exactly the
                 // turn that earns the refusal.
-                if (steer || self.config.verify.gate) && !retried_here {
+                if (steer || self.config.verify.gate) && !transport_failure && !retried_here {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
@@ -7591,11 +7617,23 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                let gate_silence_spent = silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
-                let unarmed_spent =
-                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
-                let would_end = gate_silence_spent || unarmed_spent;
+                // #430: a transport-empty burst is the GATEWAY failing — the model never spoke
+                // and the gate judged nothing — so once the fast ladder is spent it must not be
+                // mistaken for a spent refusal or silence budget. It keeps its own route: back
+                // off, re-fire, and only name the transport when the whole ladder is spent.
+                let transport_spent = transport_failure && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                // #430: only a run with NO READER gets this route. An attended turn keeps the
+                // shipped behaviour byte-for-byte (a reader is present to answer).
+                let transport_unattended =
+                    transport_spent && (self.config.unattended || self.config.dispatch.headless);
+                let gate_silence_spent = !transport_failure
+                    && (silence_spent
+                        || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget));
+                let unarmed_spent = !transport_failure
+                    && !steer
+                    && !self.config.verify.gate
+                    && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent || transport_unattended;
                 // #169: the arms below would end the turn and this run has NO READER, so ending
                 // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
                 // the reported session idled 4h47m with a standing prompt and freshly injected
@@ -7657,6 +7695,46 @@ impl Agent {
                     }
                     self.backoff_sleep(wait).await;
                     continue;
+                }
+                // #430: the transport ladder (and, unattended, the escape ladder above it) is
+                // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
+                // failures, not the refusal gate's budget. Falls through for no reader either, so
+                // an attended burst still names itself rather than reading as a clean `EndTurn`.
+                if transport_spent {
+                    // #725: the ladder was spent with nothing back, so the turn is STRANDED —
+                    // counted beside the ending, as the `action=end` arm below does. #430 moves
+                    // the ending here, so the counter moves with it or a persistent transport
+                    // failure stops being tallied as stranded.
+                    self.empty_stream.note_stranded();
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — the gateway failed on every retry; stopping the turn"
+                        ));
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::BudgetExhausted {
+                            budget: EMPTY_TRANSPORT_BUDGET,
+                            unproven: None,
+                        },
+                        turns,
+                        verified: false,
+                        verified_reason: Some(
+                            "a transport-empty burst spent its retry ladder; the gateway never \
+                             returned a reply"
+                                .to_string(),
+                        ),
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
                 }
                 if gate_silence_spent {
                     jack_provider::debug::log(&format!(
