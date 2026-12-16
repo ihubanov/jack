@@ -24196,8 +24196,14 @@ const MARQUEE_LONG: &str = "watch the deploy while I keep working and report eve
 /// the eight `wave3` frames (`crates/jack-tui/src/status.rs`) carry an ASCII `.`, so on those frames
 /// a surviving dot shifted the compare and this gate failed about one run in three — `jack  .
 /// Thinking` against `jack   Thinking`. A frame is exactly [`SPINNER_W`] cells drawn from
-/// [`SPINNER_CELLS`], and the live row puts it directly before a [`SPINNER_VERBS`] word, so a run
-/// is dropped only when that word follows. The notice's own `.` and `o` survive either way.
+/// [`SPINNER_CELLS`], and the live row puts it directly before a status verb, so a run is dropped
+/// only when such a word follows. The notice's own `.` and `o` survive either way.
+///
+/// The verb is dropped with the spinner (#405): it is not stable between two reads of a row that
+/// did not move. The live row says `Thinking` while the model works, `Running` while a tool call
+/// is in flight (#437, `TOOL_VERB`), and `Waiting` on a pool round (`POOL_WAIT_VERB`). Those are
+/// ASCII, so keeping the verb made a still notice compare unequal on a pair such as
+/// `jack  . Running` against `jack   Thinking` — the flake this gate was.
 const SPINNER_CELLS: [char; 5] = ['.', '\u{2092}', '\u{2218}', '\u{1d52}', '\u{b0}'];
 const SPINNER_W: usize = 3;
 
@@ -24212,14 +24218,21 @@ fn notice_part(row: &str) -> String {
             .count();
         // `run` cells, then a space, then a verb: that is the live row's spinner and nothing else.
         let after: String = chars[(i + run).min(chars.len())..].iter().collect();
-        if run == SPINNER_W
-            && after.starts_with(' ')
-            && jack_tui::status::SPINNER_VERBS
+        if run == SPINNER_W && after.starts_with(' ') {
+            let rest = after.trim_start();
+            let gap = after.chars().count() - rest.chars().count();
+            let verb = jack_tui::status::SPINNER_VERBS
                 .iter()
-                .any(|v| after.trim_start().starts_with(v))
-        {
-            i += run;
-            continue;
+                .copied()
+                .chain([
+                    jack_tui::status::TOOL_VERB,
+                    jack_tui::status::POOL_WAIT_VERB,
+                ])
+                .find(|v| rest.starts_with(*v));
+            if let Some(verb) = verb {
+                i += run + gap + verb.chars().count();
+                continue;
+            }
         }
         if chars[i].is_ascii() {
             out.push(chars[i]);
