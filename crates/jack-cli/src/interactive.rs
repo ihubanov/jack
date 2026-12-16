@@ -9742,8 +9742,8 @@ fn spawn_key_reader<
                 Ok(crossterm::event::Event::FocusLost) => {
                     jack_provider::debug::log("jack-tui: focus-out");
                 }
-                // Other non-key events do not affect the composer.
-                Ok(_) => {}
+                // Every `Event` variant is matched above, so there is no catch-all arm here: one
+                // would be an unreachable pattern, and clippy runs with `-D warnings`.
                 // #329: a read failure is NOT the human quitting. Send `Fatal` (which carries the
                 // cause) so the driver ends the session with a failure status; `Quit` here was a
                 // silent success for a terminal that had died under the session.
