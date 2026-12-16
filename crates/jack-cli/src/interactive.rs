@@ -6210,8 +6210,9 @@ pub async fn run_interactive(
                                         text,
                                     })
                                     .await;
-                                    ui.emit(jack_tui::UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
+                                    ui.emit(jack_tui::UiEvent::QueuedNotice {
+                                        turn,
+                                        seq,
                                         message: "queued — the model sees it at the next tool \
                                                   call"
                                             .to_string(),

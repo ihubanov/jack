@@ -212,6 +212,7 @@ impl HeadlessUi {
             | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::QueuedPending { .. }
+            | UiEvent::QueuedNotice { .. }
             | UiEvent::QueuedDelivered { .. }
             | UiEvent::QueuedDropped { .. }
             | UiEvent::MetaTurn { .. }
@@ -299,6 +300,12 @@ impl HeadlessUi {
             UiEvent::Notice { message, .. } => {
                 writeln!(out, "[note] {message}")?;
             }
+            // #413: the queued acknowledgement is an ordinary notice to a plain-text sink — the
+            // same `[note]` row it drew while this travelled as `UiEvent::Notice`, so a `-p`
+            // transcript stays byte-identical. Only the interactive pane binds and rewrites it.
+            UiEvent::QueuedNotice { message, .. } => {
+                writeln!(out, "[note] {message}")?;
+            }
             // #757: one `[note]` row per source line, the same shape the interactive pane draws.
             // The plain sink has no theme, so it uses the `[note]` prefix the default theme uses.
             UiEvent::NoticeBlock { message } => {
@@ -332,6 +339,7 @@ impl HeadlessUi {
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::QueuedPending { .. }
+            | UiEvent::QueuedNotice { .. }
             | UiEvent::QueuedDelivered { .. }
             | UiEvent::QueuedDropped { .. }
             | UiEvent::MetaTurn { .. }
