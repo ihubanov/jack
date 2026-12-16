@@ -143,6 +143,7 @@ JACK_REASONING_SITUATION_MATCH	proven		on	none	AVOID removals correct with the r
 JACK_REASONING_STEER	never		unset	none		selects the steer wording; the measured default is applied
 JACK_REASONING_STOPS	experimental		off	none	recovery rate on Qwen4, refusal armed vs not	the stop refusal: argues with a give-up the evidence disproves
 JACK_REASONING_STOPS_SWAP	experimental		off	none	recovery rate on Qwen4, swap armed vs not	the swap half: steers to the action that has cleared this failure
+JACK_REASONING_STOPS_FORCE	experimental		off	none	recovery rate on Qwen4, forced stop armed vs not	the forced stop: ends a run on a signature the evidence proves dead
 JACK_REASONING_TRAINING	experimental		off	none	score delta on a held-out corpus, steering on vs off	
 JACK_REPEAT_NUDGE	proven	1	on	none	repeated calls caught vs allowed, same corpus	
 JACK_REPEAT_SHRINK	proven	1	on	none	bytes per repeated result, shrink on vs off	

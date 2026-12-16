@@ -20,6 +20,8 @@
 //!   selectable per run rather than per process).
 #![cfg(feature = "live-transport")]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -101,12 +103,11 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
                 // `thinking` field at all (the consult is not a model turn), so the parse below
                 // would report the setting as absent no matter what the run actually sent.
                 //
-                // A judge body is JSON with a `checks` payload; a model turn carries `messages`.
-                // That shape test alone is not enough since #278: the judge rides the main route as
-                // an ordinary `POST /v1/messages` carrying its own `messages`, so it passed as a
-                // model turn and was recorded first. The forced `answer_checks` tool in the whole
-                // request is the discriminator; the `/v1/judge` arm keeps a configured judge URL.
-                if text.contains("answer_checks") || text.contains("/v1/judge") {
+                // #364: the bare `answer_checks` substring is not enough — the phase-4 `hunch`
+                // self-knowledge row carries `"main_route_tool": "answer_checks"` and is inlined
+                // into any prompt with a subject word, so a lead turn now contains the literal.
+                // The judge is the request that FORCES the tool through `tool_choice`.
+                if common::is_judge_request(&text) {
                     let verdict = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{verdict}",

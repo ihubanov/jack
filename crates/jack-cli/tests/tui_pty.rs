@@ -212,8 +212,20 @@ fn is_judge_request(raw: &[u8]) -> bool {
     // could never match, and every real judge request fell through as a MODEL turn — consuming the
     // reply the first prompt was owed, so the gate hung on a turn that never finished.
     let body = find_bytes(raw, b"\r\n\r\n").map_or(&[][..], |i| &raw[i + 4..]);
-    body.windows(b"answer_checks".len())
-        .any(|window| window == b"answer_checks")
+    // #364: the bare `answer_checks` name is no longer enough — the phase-4 `hunch` self-knowledge
+    // row carries `"main_route_tool": "answer_checks"`, and any prompt with a subject word (`plan`
+    // among them) now inlines it, so a model turn contains the literal. The judge is the request
+    // that FORCES the tool through `tool_choice`; a lead turn never does.
+    let body = String::from_utf8_lossy(body);
+    let json = body.find('{').map_or(body.as_ref(), |i| &body[i..]);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+        return value
+            .get("tool_choice")
+            .and_then(|choice| choice.get("name"))
+            .and_then(serde_json::Value::as_str)
+            == Some("answer_checks");
+    }
+    body.contains("\"tool_choice\"") && body.contains("answer_checks")
 }
 
 /// Answer a judge request with the empty verdict map and take no script index.
