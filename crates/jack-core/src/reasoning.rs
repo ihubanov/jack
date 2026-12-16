@@ -23133,7 +23133,10 @@ mod exploration_tests {
     fn an_interactive_run_is_real_work_even_with_explore_armed() {
         let explore_armed = |key: &str| (key == ENV_REASONING_EXPLORE).then(|| "1".to_string());
         let settings = ReasoningSettings::from_get(explore_armed);
-        assert!(settings.explore, "the explore switch is armed by the lookup");
+        assert!(
+            settings.explore,
+            "the explore switch is armed by the lookup"
+        );
         assert!(
             settings.count_fill_rewrite,
             "count-fill stays on for a real-mode run, so its counts keep recording"
@@ -23143,7 +23146,10 @@ mod exploration_tests {
             RunKind::Interactive,
             "arming explore must not make a real session training"
         );
-        assert!(!settings.run_kind.may_explore(), "so exploration cannot fire");
+        assert!(
+            !settings.run_kind.may_explore(),
+            "so exploration cannot fire"
+        );
         assert!(
             settings.run_kind.may_write(),
             "but count-fill and stop evidence still record from a real-mode run"
