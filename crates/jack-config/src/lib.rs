@@ -298,6 +298,44 @@ pub fn resolve_system_placement(raw: Option<&str>) -> SystemPlacement {
     }
 }
 
+/// The per-model default placement from the #826 harness results (#372).
+///
+/// `user` wins on Qwen4 and DeepSeek V4.x; `system` on Qwen3.6; a model the harness did not name
+/// keeps today's placement (`system`). Pure, so the mapping is a test rather than a launch.
+#[must_use]
+pub fn default_system_placement_for_model(model: &str) -> SystemPlacement {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("qwen4")
+        || lower.contains("qwen-4")
+        || lower.contains("qwen_4")
+        || lower.contains("qwen 4")
+        || (lower.contains("deepseek") && lower.contains("v4"))
+    {
+        SystemPlacement::User
+    } else {
+        SystemPlacement::System
+    }
+}
+
+/// Resolve the placement for a model: an explicit env value wins, else the per-model default.
+///
+/// `raw` is `JACK_SYSTEM_PLACEMENT` as [`env_first_set`] read it. An explicit `user`/`system`
+/// is honoured verbatim; absent, blank or unparsable falls through to
+/// [`default_system_placement_for_model`].
+#[must_use]
+pub fn resolve_system_placement_for_model(raw: Option<&str>, model: &str) -> SystemPlacement {
+    if let Some(value) = raw {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("user") {
+            return SystemPlacement::User;
+        }
+        if value.eq_ignore_ascii_case("system") {
+            return SystemPlacement::System;
+        }
+    }
+    default_system_placement_for_model(model)
+}
+
 /// The placement as the current process resolves it (`JACK_SYSTEM_PLACEMENT`).
 ///
 /// Read at request-build time rather than once per session: the request builder is a pure function
@@ -306,6 +344,13 @@ pub fn resolve_system_placement(raw: Option<&str>) -> SystemPlacement {
 #[must_use]
 pub fn system_placement() -> SystemPlacement {
     resolve_system_placement(env_first_set(SYSTEM_PLACEMENT_KEYS).as_deref())
+}
+
+/// The placement for a **named model** as the current process resolves it (#372): an explicit
+/// `JACK_SYSTEM_PLACEMENT` wins, else the per-model default from the harness results.
+#[must_use]
+pub fn system_placement_for(model: &str) -> SystemPlacement {
+    resolve_system_placement_for_model(env_first_set(SYSTEM_PLACEMENT_KEYS).as_deref(), model)
 }
 
 /// The env name for the **embedding endpoint** used by the dynamic-memory transcript tier
