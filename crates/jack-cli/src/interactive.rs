@@ -5074,6 +5074,17 @@ pub async fn run_interactive(
                                             if let Some((new_session, new_history)) = switched {
                                                 session = Some(new_session);
                                                 history = new_history;
+                                                // #409: a switch rebinds `history`, so re-anchor the
+                                                // paging cursor on the NEW session's tail — a later
+                                                // PgUp would otherwise page the old session's messages
+                                                // into the pane.
+                                                paged_from = resume_tail_start(
+                                                    &history,
+                                                    history
+                                                        .len()
+                                                        .saturating_sub(RESUME_TAIL_MESSAGES),
+                                                );
+                                                ui.set_has_older(paged_from > 0);
                                                 // #765: the exit hint must name the session this
                                                 // window is in NOW. Left pointing at the launch
                                                 // id, it would send the operator back to the
