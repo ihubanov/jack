@@ -27,12 +27,10 @@
 /// the debug log.
 #[must_use]
 pub(crate) fn step_line(step: &str, phase: &str, elapsed: Option<std::time::Duration>) -> String {
+    let head = format!("jack-startup-step: step={step} phase={phase}");
     match elapsed {
-        Some(d) => format!(
-            "jack-startup-step: step={step} phase={phase} elapsed_ms={}",
-            d.as_millis()
-        ),
-        None => format!("jack-startup-step: step={step} phase={phase}"),
+        Some(d) => format!("{head} elapsed_ms={}", d.as_millis()),
+        None => head,
     }
 }
 
@@ -233,19 +231,18 @@ mod tests {
             "jack-startup-step: step=hunch-smoke phase=end elapsed_ms=19340"
         );
         // The two unlogged gaps from #428 are named steps, so a resume log can be grepped for them.
+        let one_ms = Some(std::time::Duration::from_millis(1));
         for step in [
             "hunch-smoke",
             "vector-store-open",
             "skills-catalog",
             "agents-catalog",
         ] {
-            assert!(step_line(step, "start", None).contains(&format!("step={step}")));
-            assert!(step_line(
-                step,
-                "end",
-                Some(std::time::Duration::from_millis(1))
-            )
-            .starts_with(&format!("jack-startup-step: step={step} phase=end elapsed_ms=")));
+            let start_named = step_line(step, "start", None);
+            assert!(start_named.contains(&format!("step={step}")));
+            let end_named = step_line(step, "end", one_ms);
+            let prefix = format!("jack-startup-step: step={step} phase=end elapsed_ms=");
+            assert!(end_named.starts_with(&prefix));
         }
     }
 
