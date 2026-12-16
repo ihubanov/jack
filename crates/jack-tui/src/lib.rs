@@ -624,6 +624,20 @@ pub enum UiEvent {
         /// The prompt text exactly as submitted.
         text: String,
     },
+    /// #413: the acknowledgement notice for a prompt that is still waiting.
+    ///
+    /// Separate from [`UiEvent::Notice`] because this row is bound to the prompt it announces:
+    /// when the prompt reaches the model ([`UiEvent::QueuedDelivered`]) the renderer rewrites it
+    /// in place to say it was delivered, so the operator can tell a delivered message from one
+    /// still waiting. A prompt that has not been delivered keeps its notice untouched.
+    QueuedNotice {
+        /// The turn this was submitted during.
+        turn: TurnId,
+        /// The binding tag from [`UiEvent::QueuedPending`].
+        seq: u64,
+        /// The notice text, exactly as emitted.
+        message: String,
+    },
     /// #891: the model received a queued prompt. Its pending row becomes the ordinary user row —
     /// the same text, solid, in the same place, so the steer appears on the grid exactly once.
     QueuedDelivered {
