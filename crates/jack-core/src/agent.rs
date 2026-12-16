@@ -7603,8 +7603,8 @@ impl Agent {
                 // bound only ends the turn once the refusal budget it names is actually spent —
                 // that is what #804's row 2 documents as the intended gate ("the end-on-steer
                 // arm is gated on the budget being spent").
-                let silence_bound = silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
+                let silence_bound =
+                    silence_spent || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
                 let gate_silence_spent = silence_bound && refusals >= budget;
                 let unarmed_spent =
                     !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
