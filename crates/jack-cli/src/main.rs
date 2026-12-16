@@ -138,6 +138,8 @@ mod interactive;
 // User keybinding overrides merged over the pinned key table (T-49).
 #[cfg(feature = "tui")]
 mod keybindings;
+// #397: the SAGE-backed `LessonStorage` (node-authoritative, file store as fallback).
+mod lesson_store;
 // The one-time status-bar tips the two-line bar (#771) shows each once — the ledger that
 // remembers which an operator has already read.
 // #369: the accepted-vs-refused tally for recall-outcome reports. `outcome_wiring.rs` writes it

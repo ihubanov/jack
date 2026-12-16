@@ -4920,11 +4920,216 @@ impl HttpSageTransport {
         let detail = response.body_text();
         Ok(classify_outcome(response.status, &detail))
     }
+
+    /// #397: write one lesson-record memory in `domain`, returning the node's `memory_id`.
+    ///
+    /// Goes through the audited submit (read-back confirmed), so an id is only returned when the
+    /// store actually holds the record.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] when the
+    /// node refuses the write, [`SageError::Malformed`] when the submit carries no id.
+    pub fn write_domain_memory(&self, domain: &str, content: &str) -> Result<String, SageError> {
+        let mut request = RememberRequest::new(content);
+        request.domain = Some(domain.to_string());
+        // A lesson record is written by Jack itself, not asserted by a model turn, so it is not
+        // subject to the #919 grounding split.
+        request.grounded = true;
+        let (accepted, _readback) = self.submit_audited("sage_lessons", &request, &[])?;
+        accepted
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: "the lesson submit returned no memory_id".into(),
+            })
+    }
+
+    /// #397: every memory in `domain`, in **storage order** (oldest first), as
+    /// `(memory_id, content)`.
+    ///
+    /// TODO(#397): the list route is `GET /v1/memory/list?domain=…&limit=…&sort=newest` — the one
+    /// observed shape (spec sage-client.md §7). The node answers newest-first and the lesson store
+    /// folds records in storage order, so the rows are reversed here.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] on a
+    /// non-200, [`SageError::Malformed`] when the body carries no `memories` array.
+    pub fn list_domain_memories(&self, domain: &str) -> Result<Vec<(String, String)>, SageError> {
+        let url = format!(
+            "{}{MEMORY_PATH}/list?domain={}&limit={LESSON_LIST_LIMIT}&sort=newest",
+            self.config.endpoint,
+            url_encode(domain),
+        );
+        let headers = self.auth_headers("GET", signed_path(&url), &[])?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        if response.status != 200 {
+            return Err(SageError::Rejected {
+                tool: "sage_lessons".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        let parsed: Value =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: format!("parse /v1/memory/list response: {e}"),
+            })?;
+        let rows = parsed
+            .get("memories")
+            .and_then(Value::as_array)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: "response carried no `memories` array".into(),
+            })?;
+        let mut out: Vec<(String, String)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(id), Some(content)) = (
+                row.get("memory_id").and_then(Value::as_str),
+                row.get("content").and_then(Value::as_str),
+            ) {
+                out.push((id.to_string(), content.to_string()));
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
 }
+
+/// #397: how many lesson-domain rows one read asks the node for. A scope's lesson domain holds a
+/// handful of generations plus a few records each, so this is well above any real scope.
+const LESSON_LIST_LIMIT: u32 = 200;
 
 #[cfg(test)]
 mod egress_tests {
     use super::*;
+
+    /// #397: a lesson written through the node keeps the node's `memory_id`, and an outcome
+    /// report naming that id is accepted by the node (2xx) — the two halves of the lesson-storage
+    /// seam the reasoning window depends on.
+    ///
+    /// The stub node records every request and answers the submit with `memory_id:"mem-1"` and the
+    /// outcome POST with 200; the assertions read what actually left the client.
+    #[test]
+    fn a_lesson_memory_id_from_the_node_takes_an_outcome_report() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
+        let addr = listener.local_addr().expect("stub node addr");
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4u8 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
+                        let need = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= sep + 4 + need {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let mut lines = text.lines();
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let sep = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
+                let body = text.get(sep..).unwrap_or_default().to_string();
+                seen_writer.lock().unwrap().push((method, path.clone(), body));
+
+                let payload = if path.contains("/memory/submit") {
+                    r#"{"accepted":true,"memory_id":"mem-1","status":"committed"}"#
+                } else if path.contains("/outcome") {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+
+        // TODO(#397): the stub node speaks plain HTTP on loopback, so egress must allow it; a
+        // real node needs no such flag.
+        let cfg = HttpSageConfig {
+            endpoint: format!("http://{addr}"),
+            embed_endpoint: format!("http://{addr}"),
+            embed_model: "test-model".into(),
+            embedder_configured: false,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+            replaces: false,
+            evidence: false,
+            federation: RecallScope::Local,
+            write_audit_path: None,
+            embed_api_key: None,
+            recall_timeout: Duration::from_secs(60),
+            outbox_path: None,
+        };
+        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
+
+        let id = transport
+            .write_domain_memory("jack.lessons.project.dev.recovery", r#"{"record":"lesson"}"#)
+            .expect("the node mints a lesson memory id");
+        assert_eq!(id, "mem-1", "the lesson must carry the node's memory_id");
+
+        let report = transport.report_memory_outcome(&id, crate::outcome::MemoryOutcome::Helped);
+        assert!(
+            report.is_ok(),
+            "an outcome report for the node-minted id must be accepted: {report:?}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|(m, p, _)| m == "POST" && p.contains("/memory/submit")),
+            "the lesson write must reach the node's submit route, saw {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(m, p, b)| m == "POST" && p.contains("/outcome") && b.contains("mem-1")),
+            "the outcome report must name the node id, saw {seen:?}"
+        );
+        drop(seen);
+        let _ = server.join();
+    }
 
     /// #695: the outcome answer is classified by what the node means, not by the bare status.
     ///
