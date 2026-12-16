@@ -202,9 +202,6 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "ls", "find", "tree", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "pwd",
     "stat", "file", "du", "df", "cut", "tr", "column", "nl", "tac", "rev", "paste", "comm", "diff",
     "cmp", "strings", "od", "xxd", "hexdump", "jq",
-    // #407: `echo` headings and `which` lookups are inspection too, and they were 259 of the
-    // 556 uncounted calls in the f54b820a window. Both are accounting-only additions.
-    "echo", "which",
 ];
 
 /// `find` predicates that run a command or delete — never a read.
@@ -303,25 +300,16 @@ pub(crate) fn lead_nudge_message(messages: &[Message]) -> Option<Message> {
 /// editing are opposites), so its window would span every earlier turn and a freshly armed turn
 /// would look already-spent on the first request.
 ///
-/// The boundary must be the ask — a non-meta user message carrying **text** and no tool results —
-/// not merely "the last non-meta user message". Every tool round is pushed as a non-meta user
-/// message holding the results, so keying on `!is_meta` alone would anchor on the newest tool
-/// round, count nothing after it, and leave this budget unable to fire at all.
-///
-/// #407: a `[recovery]` steer rides the same round as the results it answers (`results.push(Text)`),
-/// so a tool round that carries a recovery line was still a tool round. Requiring "no ToolResult"
-/// keeps it from re-anchoring the window: in the f54b820a window, 10 recovery steers reset the
-/// armed count to 0 and the lead never got a second reminder.
+/// The boundary must be the ask — a non-meta user message carrying **text** — not merely "the last
+/// non-meta user message". Every tool round is pushed as a non-meta user message holding the
+/// results, so keying on `!is_meta` alone would anchor on the newest tool round, count nothing
+/// after it, and leave this budget unable to fire at all.
 pub(crate) fn reads_this_turn(messages: &[Message]) -> usize {
     let start = messages
         .iter()
         .rposition(|message| {
             matches!(message.role, Role::User)
                 && !message.is_meta
-                && !message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
                 && message
                     .content
                     .iter()
@@ -373,6 +361,16 @@ fn armed_inspection_nudge(reads: usize) -> Message {
     }
 }
 
+/// The streak an edit starts: how many write calls the transcript holds. The lead's latch keys on
+/// this, so a reminder fired once stays fired until an edit begins a new streak.
+pub(crate) fn edit_streak(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if is_write_call(name)))
+        .count()
+}
+
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
 /// spent budget and the call that did not run; the rest is the operator's two ways out.
 /// `writer` is the **allowed alternative**, named concretely: the write tool this child actually
@@ -415,211 +413,6 @@ pub(crate) fn report_request(reads: usize) -> Message {
     }
 }
 
-/// #407: the interpreters whose inline script is a read when the script writes nothing. In the
-/// f54b820a window 172 of 740 calls were `python3 - <<'PY'` / `python3 -c "…"` and 23 were `node`,
-/// every one of them inspection (printing keys, lengths, greps over JSON).
-const INTERPRETERS: &[&str] = &["python", "python3", "node", "nodejs"];
-
-/// File-writing APIs. A script embedding any of these is not a read: the whole call stays
-/// uncounted. Conservative by construction — an API not named here leaves the call uncounted too,
-/// because a script file we cannot see is never assumed pure.
-const SCRIPT_WRITE_CUES: &[&str] = &[
-    "json.dump(",
-    "json.dump (",
-    ".dump(",
-    ".write(",
-    ".writelines(",
-    ".write_text(",
-    ".write_bytes(",
-    "os.remove",
-    "os.unlink",
-    "os.rename",
-    "os.replace",
-    "os.mkdir",
-    "os.makedirs",
-    "os.rmdir",
-    "os.system",
-    "os.popen",
-    "os.chmod",
-    "os.chown",
-    "os.truncate",
-    "shutil.",
-    "subprocess",
-    "rmtree",
-    "tempfile",
-    "NamedTemporary",
-    "fs.writeFile",
-    "fs.appendFile",
-    "fs.unlink",
-    "fs.rename",
-    "fs.mkdir",
-    "fs.rmdir",
-    "fs.rm(",
-    "writeFileSync",
-    "appendFileSync",
-    "open(p, 'w",
-    "open(p,'w",
-    "open(p, \"w",
-    "open(p,\"w",
-    "'w')",
-    "\"w\")",
-    "'a')",
-    "\"a\")",
-    "'x')",
-    "\"x\")",
-];
-
-fn script_is_read(script: &str) -> bool {
-    !SCRIPT_WRITE_CUES.iter().any(|cue| script.contains(cue))
-}
-
-/// #407: a heredoc handed to an interpreter (`python3 - <<'PY' … PY`) or an inline `-c "…"` /
-/// `-e "…"` script is a SCRIPT, not shell syntax. The separator splitter below would tear every
-/// script line into its own "command" (first token `import`) and refuse it, and a `>` inside a
-/// script (`len(txt)>500`, 16 lines in the window) would read as a shell redirection. So the script
-/// text is masked out as `""` and judged by its write cues, while the shell skeleton around it
-/// (`cd … && python3 -c ""`) goes through the ordinary classifier unchanged.
-///
-/// Returns `None` when the command names no interpreter — nothing is masked then, so every other
-/// command is classified exactly as before.
-fn mask_interpreter_scripts(command: &str) -> Option<(String, bool)> {
-    let chars: Vec<char> = command.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(command.len());
-    let mut clean = true;
-    let mut found = false;
-    let mut i = 0;
-    while i < n {
-        let at_cmd = i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '&' | '|');
-        if at_cmd {
-            let start = i;
-            let mut j = i;
-            while j < n && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | '.'))
-            {
-                j += 1;
-            }
-            let word: String = chars[start..j].iter().collect();
-            let base = word.rsplit('/').next().unwrap_or("");
-            if INTERPRETERS.contains(&base) {
-                found = true;
-                let mut inline_masked = false;
-                let mut i = j;
-                let mut tail = String::new();
-                while i < n {
-                    // Inline `-c "…"` / `-e "…"` script.
-                    if chars[i] == '-'
-                        && i + 1 < n
-                        && matches!(chars[i + 1], 'c' | 'e')
-                        && (i + 2 == n || !chars[i + 2].is_ascii_alphanumeric())
-                    {
-                        let mut k = i + 2;
-                        while k < n && matches!(chars[k], ' ' | '\t') {
-                            k += 1;
-                        }
-                        if k < n && (chars[k] == '"' || chars[k] == '\'') {
-                            let quote = chars[k];
-                            let mut m = k + 1;
-                            let mut script = String::new();
-                            while m < n && chars[m] != quote {
-                                if chars[m] == '\\' && quote == '"' && m + 1 < n {
-                                    m += 1;
-                                }
-                                script.push(chars[m]);
-                                m += 1;
-                            }
-                            if m < n {
-                                if !script_is_read(&script) {
-                                    clean = false;
-                                }
-                                inline_masked = true;
-                                let flag: String = chars[i..i + 2].iter().collect();
-                                tail.push_str(&flag);
-                                tail.push_str(" \"\"");
-                                i = m + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    // Heredoc `<<'DELIM'` / `<<-DELIM` whose closing delimiter line exists.
-                    if chars[i] == '<' && i + 1 < n && chars[i + 1] == '<' {
-                        let mut k = i + 2;
-                        if k < n && chars[k] == '-' {
-                            k += 1;
-                        }
-                        while k < n && matches!(chars[k], ' ' | '\t') {
-                            k += 1;
-                        }
-                        let mut delim = String::new();
-                        // The delimiter may be quoted (`<<'PY'`, `<<"PY"`, `<<\PY`), which the
-                        // observed window used in 172 `python3 - <<'PY'` calls. Skip the quote
-                        // (and the matching one after the word) so the closing-line scan sees
-                        // the same bare word bash does.
-                        let quoted = k < n && matches!(chars[k], '\'' | '"' | '\\');
-                        if quoted {
-                            k += 1;
-                        }
-                        while k < n && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
-                            delim.push(chars[k]);
-                            k += 1;
-                        }
-                        while k < n && (chars[k] == '\'' || chars[k] == '"') {
-                            k += 1;
-                        }
-                        if !delim.is_empty() {
-                            let mut nl = k;
-                            while nl < n && chars[nl] != '\n' {
-                                nl += 1;
-                            }
-                            let body_start = nl + 1;
-                            let mut pos = body_start;
-                            let mut close = None;
-                            while pos < n {
-                                let mut e = pos;
-                                while e < n && chars[e] != '\n' {
-                                    e += 1;
-                                }
-                                let line: String = chars[pos..e].iter().collect();
-                                if line.trim() == delim {
-                                    close = Some(e);
-                                    break;
-                                }
-                                pos = e + 1;
-                            }
-                            if let Some(cend) = close {
-                                let body: String = chars[body_start..pos.min(n)].iter().collect();
-                                if !script_is_read(&body) {
-                                    clean = false;
-                                }
-                                inline_masked = true;
-                                tail.push_str(" <<''");
-                                i = cend;
-                                continue;
-                            }
-                        }
-                    }
-                    tail.push(chars[i]);
-                    i += 1;
-                }
-                // Only an INLINE script (or heredoc) handed to an interpreter is accepted as a
-                // read; `python3 script.py` / `node script.mjs` runs a file we cannot see and
-                // stays uncounted. Where it is accepted, emit `echo` in place of the interpreter
-                // so the ordinary allowlist check below passes it unchanged.
-                if inline_masked {
-                    out.push_str("echo");
-                    out.push_str(&tail);
-                } else {
-                    out.push_str(&word);
-                    out.push_str(&tail);
-                }
-                break;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    found.then_some((out, clean))
-}
-
 /// Whether a shell command only reads. Quote-aware enough for the guard it is: an unquoted
 /// redirection, a backtick or `$(` disqualifies the whole command, every pipeline/sequence
 /// segment must start with an allowlisted program (or a guarded `sed -n`), a leading `VAR=value`
@@ -631,16 +424,6 @@ fn mask_interpreter_scripts(command: &str) -> Option<(String, bool)> {
 /// that shape was 132 of the fence's false refusals. Sharing it also keeps the two classifiers
 /// from drifting apart on what a write even is.
 fn read_only_command(command: &str) -> bool {
-    // #407: mask interpreter scripts first, so the redirect scan and the splitter see the shell
-    // skeleton rather than the script text (a `>` in python is a comparison, not a redirect).
-    let masked = mask_interpreter_scripts(command);
-    let (command, scripts_clean) = match &masked {
-        Some((skeleton, clean)) => (skeleton.as_str(), *clean),
-        None => (command, true),
-    };
-    if !scripts_clean {
-        return false;
-    }
     if jack_perm::writes_via_redirection(command) || command.contains('`') || command.contains("$(")
     {
         return false;
@@ -695,19 +478,6 @@ fn segment_is_read_only(segment: &str) -> bool {
     // before this point, so `cd "$(rm -rf x)"` is already not a read.
     if program == "cd" {
         return true;
-    }
-    // #407: a shell `for` survey (`for f in a b; do echo "$f"; cat "$f"; done`) splits at the `;`
-    // into a header (`for f in …`), a `do …` body line and a `done`. The body is judged here like
-    // any other segment, so a write inside the loop (`do rm -rf $f`) still fails the whole call.
-    // The header itself runs nothing: `$(` and backticks were already rejected above.
-    if program == "for" || program == "while" || program == "done" {
-        return true;
-    }
-    if program == "do" {
-        if args.is_empty() {
-            return true;
-        }
-        return segment_is_read_only(&args.join(" "));
     }
     // A path-qualified program (`./ls`, `/bin/cat`) is refused, as is a leading assignment
     // (`PATH=/tmp/evil ls`): neither proves the named read ran.
@@ -805,75 +575,6 @@ mod tests {
             }],
             is_meta: false,
         }
-    }
-
-    /// #407: the operator's real window (f54b820a) was 230 read-only calls in 30 min with 0 edits.
-    /// Each of these shapes was common in it and none counted, so the counter stayed below every
-    /// budget: `python3 -c "…"`, `python3 - <<'PY'`, `echo "=== … ==="`, `for f in a b; do …, done`,
-    /// `which chrome`, `node -e "…"`. A file script (`node bin/x.mjs`) stays uncounted.
-    #[test]
-    fn interpreter_echo_for_and_which_inspection_is_counted() {
-        for command in [
-            "cd /repo && echo \"=== manifest ===\"",
-            "which google-chrome chromium chromium-browser 2>/dev/null",
-            "cd /repo && for f in a.txt b.txt; do echo \"=== $f\"; cat \"$f\"; done",
-            "cd /repo && python3 -c \"import json; m=json.load(open('m.json')); print(len(m))\"",
-            "cd /repo && python3 - <<'PY'\nimport json\nprint(json.load(open('m.json')))\nPY",
-            "cd /repo && node -e \"const fs=require('fs'); console.log(fs.readFileSync('a','utf8'))\"",
-        ] {
-            assert!(
-                read_only_command(command),
-                "`{command}` is inspection and must count toward the read budget"
-            );
-        }
-        // The write forms stay excluded: a loop body that writes, an interpreter script that
-        // writes, a print-bearing redirect, and a script FILE we cannot inspect.
-        for command in [
-            "for f in a b; do rm -rf \"$f\"; done",
-            "python3 - <<'PY'\nimport json\njson.dump({}, open('out.json','w'))\nPY",
-            "echo x > afile",
-            "which foo >> log.txt",
-            "node bin/vz.mjs sources status ./sources",
-        ] {
-            assert!(
-                !read_only_command(command),
-                "`{command}` writes (or runs a file script) and must NOT count as a read"
-            );
-        }
-    }
-
-    /// #407: a `[recovery]` steer rides the same user message as the tool results it answers, so
-    /// requiring "text and no ToolResult" is what keeps a tool round from re-anchoring the window.
-    /// In the f54b820a window 10 recovery steers reset the armed count to 0 and the armed lead
-    /// never got a second reminder.
-    #[test]
-    fn a_recovery_steer_riding_a_tool_round_does_not_reset_the_turn_count() {
-        let mut messages = vec![ask("survey the read budget")];
-        for _ in 0..ARMED_INSPECTION_BUDGET - 1 {
-            messages.push(call("Read"));
-        }
-        messages.push(Message {
-            role: Role::User,
-            content: vec![
-                ContentBlock::ToolResult {
-                    tool_use_id: "c".into(),
-                    content: serde_json::json!("…"),
-                    tool_use_result: None,
-                    is_error: false,
-                },
-                ContentBlock::Text {
-                    text: "[recovery] the last several rounds changed nothing".into(),
-                },
-            ],
-            is_meta: false,
-        });
-        messages.push(call("Read"));
-        assert_eq!(
-            reads_this_turn(&messages),
-            ARMED_INSPECTION_BUDGET,
-            "a recovery steer on a tool round must not re-anchor the count"
-        );
-        assert!(armed_inspection_nudge_message(&messages).is_some());
     }
 
     #[test]
