@@ -381,15 +381,35 @@ fn spawn_child(
     // Entering the dedicated runtime is what registers the child (and its signal handling)
     // with *this* runtime rather than with whatever the caller is inside.
     let _entered = runtime.enter();
-    let mut child = Command::new(command)
+    // Keep the program name for the error message: the `Command` value below shadows the `&str`
+    // parameter and is not `Display`, so `format!("spawn `{program}`: {e}")` is what names it.
+    let program = command;
+    let mut command = Command::new(program);
+    command
         .args(args)
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // #282: piped, not null — a server that will not start says why here.
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // #363: an MCP server must not hold Jack's controlling terminal. Piped stdio alone does not
+    // stop a child opening `/dev/tty` and taking the alternate screen or the line discipline away
+    // from the TUI, so start it in its own session (`setsid`). Async-signal-safe, child-only.
+    #[cfg(unix)]
+    {
+        // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command
         .spawn()
-        .map_err(|e| McpError::Transport(format!("spawn `{command}`: {e}")))?;
+        .map_err(|e| McpError::Transport(format!("spawn `{program}`: {e}")))?;
     let stdin = child
         .stdin
         .take()

@@ -212,17 +212,6 @@ scripts/build-hunch-zipapp.sh	GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihuban
 # around a wire identifier. Each pin is one occurrence of one exact line.
 crates/jack-cli/tests/tui_pty.rs	    let manifest = root.join(".claude-plugin");	Test fixture (#902): writes a plugin root manifest directory, the on-disk format name Jack reads (same as tests/cli.rs).
 crates/jack-cli/src/dump.rs	/// [`discover_servers`] documents — they live here, and the doc there stays the reference.	Doc comment (#917): points at the shared builder's doc instead of restating precedence, so the word "reference" is prose about our own docs, not a citation of the excluded tree.
-crates/jack-cli/src/assets.rs	            source: "plugin:kai".to_string(),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            mk("kai-ops", "runs the deploys"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            mk("kai-review", "reviews a change"),	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            "agents: 2 (plugin:kai 2)",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            "plugin:kai (2):",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            "  kai-ops     runs the deploys",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-cli/src/assets.rs	            "  kai-review  reviews a change",	`plugin:kai` fixture — the plugin NAME an operator sees in `plugin list`
-crates/jack-core/src/agent.rs	                        "kai",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
-crates/jack-core/src/agent.rs	                        "/tmp/kai.sock",	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
-crates/jack-core/src/agent.rs	            after.contains("NEW — differs from the previous message from kai"),	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
-crates/jack-core/src/agent.rs	        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");	peer-inbox fixture — `kai` is a peer SESSION name, and its socket path
 crates/jack-core/src/agent.rs	                    // never appended to the `tool_result` above — the observed reference left the	#129-adjacent: names the reference the tool_result seam was measured on
 crates/jack-core/src/hooks.rs	    /// "separate message" half, which is exactly what §8.2 measured on the reference.	hook context pin: names the reference the §8.2 measurement was taken on
 crates/jack-core/src/hooks.rs	    /// diverge from the reference.	hook context pin: names the reference the doc may diverge from
