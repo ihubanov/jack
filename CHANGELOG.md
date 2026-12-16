@@ -1,0 +1,195 @@
+# Changelog
+
+Notable, **user-visible** changes to Jack. Newest first. Jack is `0.x`: the minor bump carries
+user-visible change, the patch carries fixes, and a **tag** cuts the release
+(`docs/release/versioning.md`).
+
+This file starts at `0.2.0` rather than backfilling the ~947 commits behind it — a changelog
+reconstructed after the fact is fiction; this one is written at the moment of change.
+
+## Unreleased
+
+### Changed
+
+- **The `Bash` foreground `timeout` ceiling is an hour, and a clamp now says so (#9).** `MAX_TIMEOUT_MS`
+  was 600000 ms and is now 3600000 ms. The 120 s default is untouched, so a call that says nothing is
+  held exactly as before and only work that asks for the room takes it: widening is strictly
+  permissive. The old ceiling was a hard cliff measured over a day of real lane logs — nothing ran
+  between 269 s and 600 s, then sixteen calls sat at 600-629 s, twenty of twenty-one timeouts WERE
+  the ceiling, and nothing survived past 900 s — so a long build that overshot by minutes was killed
+  on its last leg and re-run from scratch. An over-max ask is now clamped **visibly**: the result
+  carries a note naming the figure asked for and the ceiling and pointing at `run_in_background`,
+  because a silent clamp is indistinguishable from a hung command. The schema property and the
+  description bullet both state the new bound, and a test reads both off the constants so neither
+  can drift from what the call path enforces.
+
+- **37 proven feature switches ship default-ON (#76).** Every behaviour change ships opt-in, and
+  nothing promoted one after it proved itself, so "opt-in" decayed into "off forever": a fresh
+  install got none of the merged improvements, and only `JACK_THEME` matched the operator's own
+  build. The switches below have evidence and a measurement in `ops/feature-switches.tsv` (the
+  `proven` rows), so each is now **on when unset** and an explicit falsy spelling
+  (`0`/`false`/`no`/`off`, any case, trimmed) is the opt-out. An unset, empty or unrecognised value
+  stays on, so a typo never silently disarms a behaviour. Promoted: `JACK_BASH_OBSERVE`,
+  `JACK_COMPANION`, `JACK_COMPANION_INTERRUPT`, `JACK_COMPANION_MEMORY`, `JACK_COMPANION_STEER`,
+  `JACK_DELIVERABLE_CHECK`, `JACK_DIRECTIVE_NAME_MAP`, `JACK_DYN_MEM_CUELESS_BOUND`,
+  `JACK_EVIDENCE_TAG`, `JACK_LANGUAGE_DRIFT_REDO`, `JACK_MEMORY_HOTSET`, `JACK_MEMORY_PREFETCH`,
+  `JACK_MISSING_TOOL_HINT`, `JACK_POLL_BACKOFF`, `JACK_POLL_NUDGE`,
+  `JACK_REASONING_REWRITE_COUNT_FILL`, `JACK_REASONING_REWRITE_OUTCOME_GROUNDED`,
+  `JACK_REASONING_SITUATION_MATCH`, `JACK_REPEAT_NUDGE`, `JACK_REPEAT_SHRINK`, `JACK_ROUTE_ENFORCE`,
+  `JACK_SAGE_EVIDENCE`, `JACK_SAGE_OUTCOME_RANKING`, `JACK_SAGE_RECALL_DEDUPE`,
+  `JACK_SELF_CORRECTIONS`, `JACK_SELF_HEAL`, `JACK_SESSION_SETUP_OVERLAP`, `JACK_STAGNATION`,
+  `JACK_TAKEOVER_AGENTIC`, `JACK_TRANSCRIPT_DENSE`, `JACK_VERIFY_DONE_CHECK`,
+  `JACK_VERIFY_GOAL_KINDS`, `JACK_VERIFY_REFUSAL_EVIDENCE`, `JACK_VERIFY_SKIP_VERIFIED`,
+  `JACK_VERIFY_STOP_GATE_RELAY`, `JACK_WAIT_CONVERT`, `JACK_WEBSEARCH_HUNCH_PICK`.
+
+  Deliberately still off: the four A/B arms (`JACK_REASONING_INERT_DECISION_CALL`,
+  `JACK_REASONING_AGENT_PARTS`, `JACK_REASONING_AGENT_FIXED_RULE`, `JACK_REASONING_REWRITE_EFFORT`),
+  `JACK_STALL_TERMINATE` (it ends the run, which contradicts a budget never stopping the job), and
+  the rows the operator runs off on purpose — `JACK_GRAPH` (until the planner issues are cleaned
+  up), `JACK_REASONING_AGENT`, `JACK_REASONING_EXPLORE` and `JACK_DYN_MEM_SUFFICIENCY_GATE`.
+  `JACK_JUDGE_DEADLINE_MS` is value-only and still unset.
+
+  Three tests were stale rather than broken by this and are corrected here: the switch-truthiness
+  tests asserted unset == off, and the turn tests asserted an exact tool result that now carries
+  `poll_nudge`'s note — those tests disarm the nudge in their own settings instead of loosening the
+  assertion.
+
+- **`JACK_MAX_OUTPUT_TOKENS` declares the output token cap (#680).** Jack's `max_tokens` used to
+  be the fixed `32000` the pinned gateway capture records, which is right for that model and wrong
+  for any model that needs more room to think or less room to spend. A deployment can now declare
+  its own cap. Unset keeps `32000`, so nothing changes for a deployment that says nothing, and an
+  empty, unparsable or zero value also keeps the default rather than quietly becoming zero. The
+  value is the cap Jack sends on every request **and** the reservation its fold's engagement ruler
+  is computed against, so the two can no longer disagree. One related fix: a cap declared above
+  the retry ceiling (`64000`) is no longer *lowered* on the one cap retry — the ceiling bounds the
+  raise, and retrying with less room than the call that just failed was never the intent.
+
+  **The measured recommendation is `28672`.** On b2-control (1005 calls, 41 trials) the calls that
+  produced usable output have a p99.9 of 24,622 tokens and a maximum of 27,188, so 28,672 leaves
+  every productive call untouched — 0 of 1002 exceed it — while clipping the first call of each of
+  the three runaways (0.30% of calls, 8.3% of all output tokens, each spending exactly 32,000 on
+  hidden reasoning and returning no text) by 3,328 tokens. That is 9,984 tokens, 0.87% of corpus
+  output: smaller than the runaways' share because each was retried, and every retry finished
+  under the old cap (11,481 / 14,455 / 21,654), so a lower cap bounds the first call and cannot
+  starve the retry.
+- **A per-round thinking policy can switch hidden reasoning off on the rounds that cannot justify
+  it (`JACK_THINK_POLICY=adaptive`, #680).** Unset, nothing changes. `adaptive` leaves the session's
+  thinking mode alone on every round *except* a plain continuation — one that follows exactly one
+  successful tool result and nothing else — where it sends `enable_thinking: false`. Reasoning stays
+  on for the first round, after a user or meta message, after any failed tool call, and after a round
+  that issued more than one call (a plan still unfolding). Over the 37 passing trials of
+  `b2-control`, that OFF class is **69.1% of rounds and 70.2% of output tokens** — but that is a
+  bound on exposure, not on savings: on the pinned gateway, thinking-off **relocates** tokens into
+  visible text (a probe spent 0 reasoning and 2,768 completion tokens) rather than deleting them, so
+  the saving is the reasoning share of those rounds, and only the bench can say what survives the
+  pass-rate check. An unrecognised value is ignored with a warning rather than silently switching
+  reasoning off across a run.
+- **A per-step reasoning budget caps the rounds that do not need to think hard
+  (`JACK_THINK_POLICY=budget`, #661).** A second mode on the same switch, using the same round
+  classifier as `adaptive`: the first round, a round after a failed tool call, a round after a plan
+  and a round after a user or meta message all keep the session's full budget, while a plain
+  continuation — one successful tool result and nothing else — is sent with a lower per-call effort
+  hint instead of reasoning being switched off. Unset, nothing changes; an unrecognised value is
+  warned about and ignored. The cap is `low` by default, the one rung measured (496 → 355 completion
+  tokens on a rewrite-shaped prompt) and the same vocabulary `--effort` uses; a deployment that wants
+  a different rung declares `JACK_THINK_BUDGET_EFFORT` (`low`, `medium`, `high`, `max`, with the
+  wire's `xhigh` accepted as `max`). An unrecognised cap warns and keeps `low` rather than sending a
+  level nobody measured. A wire that cannot honour a per-call effort is sent today's request
+  unchanged, so on such a provider `budget` states nothing rather than inventing a field.
+
+- **`jack --version` now names the build, not just the version (#687).** It prints
+  `jack 0.2.0 (<sha> <date>)` — the short commit sha and the commit date of the build, taken from
+  the build environment — and the same value rides in the `stream-json` init frame's
+  `jack_code_version`. A working-tree build says `-dirty`. A build that recorded neither prints
+  `jack 0.2.0 (unknown)` rather than guessing: a value that looks like a sha but names another
+  commit is worse than no value, since telling builds apart is the whole point. Before this, every
+  main build printed the same `jack 0.2.0` as the `v0.2.0` tag, so nobody pinning Jack could tell
+  which one they were running. `ops/release.sh` populates the fields for shipped artifacts; a plain
+  `cargo build` reports `unknown`, which is the honest answer for it.
+
+### Fixed
+
+- **A refusal now names the allowed alternative instead of costing a model round (Cost 4).** A
+  refusal that only says "no" is a wall: the model has to guess the way past it, spend a round on
+  the guess, and spend another when the guess was wrong — for mistakes that are one field or one
+  tool wide.
+  The read-budget refusal (a child past `READ_ONLY_BUDGET` reads, whose read-only call is refused
+  unexecuted) now states, in the same tool result, that the call was **not** run and must not be
+  re-issued, then names **the write tool that child actually holds** (`Write`, `Edit`,
+  `NotebookEdit` — read from its own tool set, not the literal "Edit/Write", half of which can be
+  absent) and keeps the plain-text report as the second way out.
+  The `dangerouslyDisableSandbox` confinement refusal likewise hands back the exact one-field fix —
+  send the *same* `command` with the flag dropped or `false` — and names the rejected form as not
+  to be repeated, plus the case where the flag is not the cause at all (a command needing the
+  network or a write outside the workspace).
+  Both refusals still fire exactly as before; only the text got a destination.
+
+- **A monitor that reprints the same output no longer wakes you every interval (#768).** The
+  sampler emits a window whenever the script printed anything, so a poller whose status line had
+  not moved — the documented `until <check>; do sleep 2; done` shape echoing the same line each
+  tick, a `tail -f` that repeats — deposited a window **and woke the driver** every ~5 s with bytes
+  the lead already had. A window byte-identical to the previous one from the same watch is now
+  folded: no deposit, no wake. The fold is recorded rather than silent — the next window that does
+  differ, and the job's ending, name how many unchanged windows were absorbed (`[monitor "…" output
+  3 unchanged window(s) folded]`), so a watch that reprinted one line for a minute reads as quiet,
+  not as stalled. A watch's **ending** is never folded, even when its closing residue repeats the
+  last window, because how the job ended is the one thing a lead must always be woken for; the
+  first window and every changed window are delivered exactly as before, so no output is lost.
+
+  A **stalled** watch is now still reported, **once**. Folding alone left the transcript silent, and
+  a lead promised "you will be woken as it prints" could not tell a stuck watch from a dead one.
+  Once one uninterrupted run of repeats passes 120 s (`JACK_MONITOR_STALL_SECS`, `0` to disable),
+  the sink delivers a single `[monitor "…" stalled: no new output for 120s]` and folds the rest of
+  that run silently, so a watch stuck for twenty minutes produces one report and not twenty. The
+  report is **not** an ending: the watch still holds the driver, `-p` keeps waiting and
+  `timeoutSeconds` still bounds it. New output ends the run and reads as progress, so a recovered
+  poller is delivered normally and can stall again later — reported once in its own right.
+
+- **The done-check's goal list and refusal budget now belong to your TASK, not to the turn
+  (#768).** Two per-run facts used to reset on every wake: the criteria side-call re-worded the
+  goal list each time ("a sweep artifact exists" → "the sweep identifies which conversations" →
+  "a sweep is produced"), so the model proved a list that no longer existed by the next wake; and
+  `DEFAULT_MAX_REFUSALS` was a run-local counter, so a monitor wake handed the allowance back
+  whole. Neither could converge, which is the livelock the operator saw. The goal list is now
+  derived **once per user task** and reused verbatim, and the refusal count rides the same record,
+  cleared only when your input changes — a wake re-sends the same transcript, so it is the same
+  task, while a genuinely new ask necessarily is not. Reusing the list keeps its **texts** and
+  drops its **citations**, because a citation is a position in a call log each run rebuilds from
+  empty; a stale position would let the gate match an unrelated call and pass work it never
+  earned, so the dropped citation becomes the honest "no call in this run shows it" refusal
+  instead. When the budget is finally spent the run ends with an explicit **`unverified: …`**
+  summary naming what was never proved — carried on the trace and to the pane, and read off the
+  task record, so a refusal found in an earlier run still ends this one honestly — rather than
+  waking you again with a bare "the budget ran out".
+
+- **The linux-x64 bundle no longer needs the host's `python3` (#516).** `hunch.pyz` now runs under
+  a pinned `python-build-standalone` CPython that ships inside the tarball
+  (`<prefix>/lib/jack/python`); the host interpreter is only a fallback for legacy artifacts. This
+  is what lets the M8 clean-container install complete a turn on `debian:bookworm-slim`, which has
+  no `python3` at all. The #272 fail-closed rule is unchanged: no interpreter means a loud failure,
+  never a silently-absent judge. macOS is unchanged (it ships `--no-hunch`).
+
+## [0.2.0] — 2026-10-12
+
+**Release cut 2026-11-07: tag `v0.2.0`** — the first tagged release; ships main at the `v0.2.0` tag.
+
+The release line that carries the **interactive TUI** work, and the first with a single source of
+truth for the version.
+
+### Changed
+
+- **The version is now one source of truth (#139).** All 15 crates inherit
+  `[workspace.package].version` — ten of them previously hardcoded `0.1.0` — and `ops/release.sh`
+  derives the artifact name from the workspace instead of the literal `v0.1.0-g<sha>`. A version
+  bump now moves every crate *and* the shipped tarball name; enforced by `ops/version-gate.sh`.
+- **The memory/learning layer is documented as CORE (#137).** It is presented in the README
+  opening and the plan of record, and is explicitly exempt from the clean-room rule (it is
+  original work, not derived) — not deferred.
+
+### Known limitations
+
+- The interactive TUI is **not yet usable**: #132 (no keystroke echo; the renderer never erases
+  before writing) and #128 (a frame painted before the provider resolves) are open. `0.2.x` is the
+  line that will carry their fixes; do not read this entry as "the TUI works".
+- Tool-output parity is asserted with `contains`, never byte-equality (#135), and the CLI
+  help/version text is intentionally not byte-identical (#134, class **c**).

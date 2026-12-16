@@ -1,0 +1,40 @@
+# Jack's pinned SAGE — its own brain (#147). Recorded in ONE place.
+#
+# A tag can be MOVED upstream under us, so the full commit sha is the pin of record;
+# the tag is a human label. BOTH are recorded.
+#
+# Upstream cut a release the same day #147 was filed, and the version first quoted
+# (v11.23.16 / 58812b01) was already stale inside 24 hours — a bare number rots
+# immediately. The sha plus the check below are what make this a pin, not a wish.
+#
+# Refresh rule (how this stays honest):
+#   BUMP   — take the upstream latest release (SAGE_UPSTREAM below), set SAGE_TAG to
+#            its tag and SAGE_SHA to the FULL commit sha, and re-bundle the sage-gui
+#            that install.sh places beside the binary.
+#   CHECK  — `scripts/sage-pin-check.sh` runs `sage-gui version` and compares the
+#            reported tag + commit against these values.
+#   RED    — a bundle whose version/commit does not match exits NON-ZERO, and
+#            `install.sh` REFUSES to install a drifting bundle. With no bundle
+#            present the check is INDETERMINATE (stated, exit 0) — never a silent pass.
+#
+# Why the sha alone is not enough either: it pins the source, not the artifact. The
+# check compares the BUILT binary's own report, so it catches a bundle built from the
+# wrong commit, which the lock file alone cannot.
+
+SAGE_UPSTREAM=https://github.com/l33tdawg/sage
+SAGE_TAG=v11.26.1
+SAGE_SHA=3994b2015cd76d3bf7b4d0b647788400b37c6348
+SAGE_LICENCE=Apache-2.0
+SAGE_PINNED_AT=2026-12-12
+SAGE_PIN_PREVIOUS=v11.25.16 (55f6272a90d4ccfee29a9980b913f11e59b3621e) — the release that CARRIES the `SAGE_MEMORY_GATE_RETRY_UNAVAILABLE` interval jack now passes through (off by default), plus app-v30 taint coverage reaching REST, MCP, CEREBRUM and the Python SDK, Root/domain-owner evidence operations, and org-policy/CAS-bound checks; app-v29 stays active and app30/app31 explicit, with no consensus state-machine change, chain reset or data migration. The v11.25.14 entry below describes where the retry interval first landed. v11.26.1 itself is dependency and local-Secrets maintenance: the app-v30 ceiling that v11.26.0 turns AUTOMATIC (lineage/taint/governance from H+1, activation block keeping app-v29 semantics) is unchanged by it, and upstream names no migration.
+SAGE_PIN_PREVIOUS_PRIOR=v11.25.14 (be34e4347b499cf71126503136ae756cf7aa2420) — adds the opt-in `SAGE_MEMORY_GATE_RETRY_UNAVAILABLE` interval (below), which re-judges memories held only because the judge was unavailable without retrying model abstains or overriding operator decisions (upstream PR #589); app-v30 taint coverage and typed errors reach REST, MCP, CEREBRUM and the Python SDK, Root/domain-owner evidence operations pin decision digests and release cleanup references after commit, and accepted org-policy judge pins and CAS-bound equivocation acknowledgements are enforced locally (#594). App-v29 remains active and app30/app31 stay explicit; upstream's UPGRADING note says no consensus state-machine change, chain reset or data migration. Neither the release body nor that note names an embedding-format migration, so no repack is expected — but that is their silence, not a verified absence, so the #695 pre-upgrade snapshot still fires and is the safeguard: the recorded sentinel (v11.25.14) differs from the incoming tag, which is what `needs_snapshot` keys on.
+
+# Switches — knobs on the NODE process, not values Jack reads; recorded beside the pin so the
+# pin's face is one file. Set as an environment variable on the bundled sage-gui; the value is a
+# positive Go duration (e.g. `15m`).
+#   SAGE_MEMORY_GATE_RETRY_UNAVAILABLE — re-judges a memory held ONLY because the judge could not
+#     answer (endpoint down, deadline exceeded) at most once per interval, for either judge; real
+#     model abstains and operator review decisions are never retried. OFF by default: unset, zero,
+#     negative or invalid (also warned) keeps such holds until an operator review or a judge-version
+#     change.
+SAGE_MEMORY_GATE_RETRY_UNAVAILABLE=

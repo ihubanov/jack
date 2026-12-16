@@ -1,0 +1,58 @@
+# jack-sage — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically.
+
+[package]
+name = "jack-sage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's SAGE client seam: recall/record, fitness, and the board curator, wired through the jack-hooks lifecycle (docs/spec/sage/sage-client.md, #93)."
+
+[dependencies]
+# The lifecycle event names this client is wired through (SESSION_START / USER_PROMPT_SUBMIT /
+# STOP). A path dep — jack-hooks is a leaf crate with no runtime of its own.
+jack-hooks = { path = "../jack-hooks" }
+# The client-level egress guard (#95/#109): the SAGE client DECLARES the hosts it requires
+# (its node + embedding endpoints) via `egress::check_allowing`, so the recall path's permission
+# is explicit rather than permitted by denylist-omission (spec sage-client.md §2.4).
+jack-sandbox.workspace = true
+# The SAGE node URL is resolved through `jack_config::env_first_set` (Jack's OWN `JACK_*` chain),
+# so the wire reads the same single source of truth as every other knob — never a vendor-shared
+# name (#207).
+jack-config.workspace = true
+# The process-wide `--debug` sink (#292). The node's `ignored_fields` report is known only at this
+# wire (#500 note 26915), and the sink is the same seam every layer below the CLI writes through.
+# The `debug` module is always compiled; `live-transport` stays optional and off here.
+jack-provider.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Ed25519 signing + SHA-256 for the observed SAGE request-auth scheme. `ring` is already in the
+# lockfile (via rustls), so this adds no new resolved dependency; it gives the recall wire its
+# signature without pulling an async runtime into this synchronous transport.
+ring = "0.17"
+# #691: the remote-node identity check AND its data plane. A pinned node is proven by a TLS
+# handshake, so that same rustls client config must also carry the requests -- a check that gates
+# attach and then hands a plaintext socket to an `https://` node would prove nothing about the
+# traffic that follows.
+#
+# `default-features = false` is deliberate: rustls's default set pulls `aws-lc-rs`, which needs a C
+# toolchain and a newer rustc than this workspace's MSRV pin. The `ring` provider is already the one
+# resolved in the lockfile (via reqwest), so naming it here adds no new compiled dependency.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+
+# #489 rule 2: the local embedding server is armed with `PR_SET_PDEATHSIG` in `pre_exec`, so it
+# cannot outlive the process that spawned it. `prctl`/`getppid`/`_exit` are the whole use.
+# TARGET-SCOPED for the same reason `jack-sandbox` scopes its `libc` (#357): `scripts/release.sh`
+# builds `--all-features` on every host, and an unconditional `libc` here would put a Linux-only
+# mechanism into the darwin dependency graph for no reason.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

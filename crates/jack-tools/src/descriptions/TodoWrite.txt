@@ -1,0 +1,21 @@
+Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
+
+## When to Use This Tool
+
+Complex or multi-step work: a task needing 3 or more distinct steps, careful planning, or several places changed at once. Also when the user asks for a todo list or hands you a list of things to do, and immediately after new instructions so the requirements are captured.
+
+## When NOT to Use This Tool
+
+Skip it for a single straightforward task, something trivial, work under 3 trivial steps, or a purely informational answer. With only one trivial task, just do it.
+
+## Task States and Management
+
+1. **States**: `pending` (not started), `in_progress` (being worked on, ONE at a time), `completed` (finished successfully).
+2. **Two forms**: every item carries `content` (imperative — "Run tests") and `activeForm` (present continuous — "Running tests").
+3. **Management**: update status as you work, mark items complete IMMEDIATELY rather than batching, keep exactly ONE `in_progress`, finish current items before starting new ones, and delete items that no longer apply.
+
+## Task Completion Requirements
+
+Mark an item `completed` only when it is FULLY done. Keep it `in_progress` through errors and blockers, and add a new item describing what must be resolved. Never mark it complete while tests fail, the implementation is partial, an error is unresolved, or you could not find the files or dependencies.
+
+Break complex work into specific, manageable, clearly named steps. When in doubt, use this tool.

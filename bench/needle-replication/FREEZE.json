@@ -1,0 +1,18 @@
+{
+ "frozen_utc": "2026-12-09T18:42:31Z",
+ "jack_commit": "a96c37207fbe03aceacbfddde3d5b614a8845639",
+ "seeds": [1, 2, 3],
+ "lengths": [20, 100, 400, 1200, 2400],
+ "arms": {
+  "full": {"JACK_CONTEXT_WINDOW": "2000000"},
+  "jack": {"JACK_CONTEXT_WINDOW": "60000"}
+ },
+ "analysis": {"resamples": 20000, "bootstrap_seed": 20261209, "cluster": "task x seed"},
+ "sha256": {
+  "PROTOCOL.md": "cb6b2c4ab01cdeaf6d13565b872e98883f4c59c8c6e9bac35bc7343960ba96e6",
+  "run_needle.py": "f1292b01695e07d9df158b0cf3d2622cac37e85da5919f8b380a4c41caa8d0c6",
+  "analyze_needle.py": "8526c9b394c5863479f069e37dec7e7f827b4fb798cb4d24e3a0452719773415",
+  "tasks/tasks_exec.py": "9e8477a6c5f0c2f03cdeb965a41b9a6d74e54634310aae5ff3320fd2f5d76535",
+  "tasks/tasks_heldout.py": "aba575f179cbd8d07b39415c9d75f3cdf7972015aba4eb57d147a7ab28f542ac"
+ }
+}
