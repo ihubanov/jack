@@ -1284,22 +1284,22 @@ mod tests {
     fn the_agents_listing_matches_the_golden_text() {
         let mk = |name: &str, description: &str| Row {
             name: name.to_string(),
-            source: "plugin:kai".to_string(),
+            source: "plugin:acme".to_string(),
             path: PathBuf::from("<built-in>").join(name),
             shadowed_by: None,
             description: description.to_string(),
             disabled_in_project: false,
         };
         let rows = vec![
-            mk("kai-ops", "runs the deploys"),
-            mk("kai-review", "reviews a change"),
+            mk("acme-ops", "runs the deploys"),
+            mk("acme-review", "reviews a change"),
         ];
         let expected = [
-            "agents: 2 (plugin:kai 2)",
+            "agents: 2 (plugin:acme 2)",
             "",
-            "plugin:kai (2):",
-            "  kai-ops     runs the deploys",
-            "  kai-review  reviews a change",
+            "plugin:acme (2):",
+            "  acme-ops     runs the deploys",
+            "  acme-review  reviews a change",
             "",
         ]
         .join("\n");
