@@ -11517,6 +11517,10 @@ impl Agent {
         // beside the token ledger line so one model call's cost and its two clocks are readable
         // together. Shapes only — a time, a count and the model id, never a prompt or a reply.
         let output_tokens = usage.map_or(0, |usage| usage.output_tokens);
+        // #371: the hidden-reasoning count rides directly after `output_tokens` (field order is
+        // load-bearing for the bench scorer), so a thinking-off arm can prove it really spent 0
+        // reasoning tokens; a provider that never reports the detail reads as 0.
+        let reasoning_tokens = usage.map_or(0, |usage| usage.reasoning_tokens);
         // #680: the cache counts ride the same line as the two clocks, because a warm turn's cost
         // is the uncached remainder and the operator could not see it before — `cached_tokens` was
         // `null` on every record in the ledger (114,860 rows when measured). `-` is "the provider
@@ -11531,7 +11535,7 @@ impl Agent {
         let input_tokens = usage.map_or(0, |usage| usage.input_tokens);
         jack_provider::debug::log(&format!(
             "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} input_tokens={input_tokens} \
-             output_tokens={output_tokens} cached_tokens={cache_read} \
+             output_tokens={output_tokens} reasoning_tokens={reasoning_tokens} cached_tokens={cache_read} \
              cache_creation_tokens={cache_creation} attempt={attempt} model={model} agent={}",
             self.config.agent_id.as_deref().unwrap_or("main"),
         ));
