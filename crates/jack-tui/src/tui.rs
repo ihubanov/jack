@@ -2881,7 +2881,10 @@ impl<B: Backend> TuiUi<B> {
             return;
         }
         let moved = len - mark;
-        let added_rows: usize = t[mark..].iter().map(|l| wrapped_height(l, width)).sum();
+        let added_rows: usize = t[mark..]
+            .iter()
+            .map(|l| wrapped_height(l, width) as usize)
+            .sum();
         // Rotate: the freshly emitted batch moves from the tail to the head. Anchors are
         // index-based, so each one is translated by the same rotation (`splice_block`'s rule).
         let suffix: Vec<Line<'static>> = t.split_off(mark);
@@ -2926,21 +2929,6 @@ impl<B: Backend> TuiUi<B> {
         drop(thoughts);
         self.bump_transcript();
         self.draw();
-    }
-
-    /// #409: tell the renderer whether older history exists on disk. `scroll_up` only asks for a
-    /// page while this is true, so a session whose every message is already loaded never asks.
-    pub fn set_has_older(&self, has: bool) {
-        self.has_older
-            .store(has, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// #409: take (and clear) a pending page request raised by scrolling past the top of what is
-    /// loaded. The driver calls this and answers it by loading one page from the session `.jsonl`
-    /// and handing it back through [`TuiUi::hoist`].
-    pub fn take_want_older(&self) -> bool {
-        self.want_older
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// #409: prepend one page of older history above what is already loaded. The rows were read
