@@ -23148,6 +23148,14 @@ mod exploration_tests {
             None,
             "explore armed in a real session must never force an untried kind"
         );
+        let training = ReasoningSettings::from_get(|key| {
+            (key == ENV_REASONING_TRAINING || key == ENV_REASONING_EXPLORE).then(|| "1".to_string())
+        });
+        assert_eq!(
+            exploration_pick(&choice, &verdict, &[], training, &ledger),
+            Some("A".to_string()),
+            "the same table under explicit training still explores, so the kind is the difference"
+        );
     }
 
     /// Code's own pick stands: exploration fills a vacuum rather than overruling a decision.
