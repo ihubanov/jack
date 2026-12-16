@@ -116,11 +116,6 @@ def managed_runtime_installed():
 # #525: the gate-off arm must report Off even though this run asked `start-ollama` (the fake's
 # usual gate_on-or-asked("start") rule would otherwise flip it on).
 force_off = os.environ.get("JUDGE_TEST_GATE_FORCE_OFF", "") == "1"
-# #368: model the pinned node reporting a non-nil `fleet-policy-pin` gate with
-# ZERO judges: `enabled: true` with `judges: 0`.
-zero_judges = os.environ.get("JUDGE_TEST_GATE_ZERO_JUDGES", "") == "1"
-# #368: a write the stand-in accepts, so the same-session recall can return it.
-memory_store = os.environ.get("JUDGE_TEST_MEMORY_STORE", "")
 
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
     for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
@@ -213,17 +208,6 @@ def read_request(c):
             if not chunk:
                 break
             data += chunk
-        head, _, body = data.partition(b"\r\n\r\n")
-        length = 0
-        for line in head.split(b"\r\n")[1:]:
-            if line.lower().startswith(b"content-length:"):
-                length = int(line.split(b":", 1)[1].strip() or 0)
-        while len(body) < length:
-            chunk = c.recv(4096)
-            if not chunk:
-                break
-            body += chunk
-        data = head + b"\r\n\r\n" + body
     except Exception:
         pass
     return data
@@ -334,52 +318,12 @@ def handle(c):
         respond(c, json.dumps({"ok": True, "url": ollama_url}).encode())
     elif path == "/v1/dashboard/health":
         record("health")
-        if zero_judges:
-            gate_report = {"enabled": True, "judges": 0, "evidence_judges": 0,
-                           "judge_version": "fleet-policy-pin"}
-        else:
-            gate_report = {"enabled": (not force_off) and (gate_on or asked("start")),
-                           "judges": 1, "judge_version": "local:test"}
-        body = json.dumps({"status": "healthy", "memory_gate": gate_report}).encode()
+        body = json.dumps({
+            "status": "healthy",
+            "memory_gate": {"enabled": (not force_off) and (gate_on or asked("start")),
+                            "judges": 1, "judge_version": "local:test"},
+        }).encode()
         respond(c, body)
-    elif path == "/v1/memory/submit":
-        body_bytes = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
-        try:
-            req = json.loads(body_bytes.decode("utf-8"))
-        except Exception:
-            req = {}
-        content = req.get("content", "")
-        mid = "stub-368-%d" % (len(open(memory_store).read().splitlines())
-                               + 1 if memory_store and os.path.isfile(memory_store) else 1)
-        if memory_store:
-            with open(memory_store, "a") as f:
-                f.write(json.dumps({"memory_id": mid, "content": content,
-                                    "memory_type": req.get("memory_type", "fact"),
-                                    "status": "committed"}) + "\n")
-        respond(c, json.dumps({"memory_id": mid, "status": "committed",
-                               "committed": True, "ignored_fields": []}).encode())
-    elif path == "/v1/memory/pre-validate":
-        respond(c, json.dumps({"valid": True, "action": "accept", "reason": "ok"}).encode())
-    elif path in ("/v1/memory/hybrid", "/v1/memory/query"):
-        results = []
-        if memory_store and os.path.isfile(memory_store):
-            try:
-                with open(memory_store) as f:
-                    for line in f:
-                        if line.strip():
-                            item = json.loads(line)
-                            item.setdefault("status", "committed")
-                            item.setdefault("confidence_score", 0.95)
-                            results.append(item)
-            except Exception:
-                pass
-        respond(c, json.dumps({"results": results, "total_count": len(results),
-                               "filtered": {}}).encode())
-    elif path == "/v1/embed":
-        respond(c, json.dumps({"embedding": [0.25] * 1536, "len": 1536}).encode())
-    elif path == "/v1/agent/register":
-        respond(c, json.dumps({"tx_hash": "stub", "nonce": 1, "committed": True,
-                               "message": "ok"}).encode())
     elif path in ("/health", "/ready"):
         respond(c, b'{"status":"healthy"}')
     else:
@@ -2419,204 +2363,6 @@ fn a_gate_off_node_is_not_warmed() {
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
             std::fs::read_to_string(dir.join("jack-warm-off.err")).unwrap_or_default()
-        );
-    }
-    reap_fresh_install(&dir, &mut embedder);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// #368: the pinned v11.26.1 node reports a non-nil `fleet-policy-pin` gate with ZERO judges
-/// even when `JACK_SAGE_MEMORY_GATE=off` removed every judge env var. The node reports
-/// `enabled: true, judges: 0` and Jack must read that report as OFF (no judge, no gate), must
-/// not warm or probe a judge, and a write made in this session must be COMMITTED (not held) and
-/// recallable.
-///
-/// Real-node truth this stand-in reproduces (observed on the pinned v11.26.1 binary, 2026-12-16):
-/// the zero-judge gate does NOT judge and does NOT hold — the submit is accepted and the node's
-/// own auto-voter quorum-commits it (status `proposed` -> `committed`; recall returns it as
-/// `status: "committed"`, `memory_gate_verdicts` stays empty). The stand-in answers the submit
-/// as committed at once, so the assertion below is the COMMITTED claim (never `proposed`/held)
-/// the real node settles to.
-///
-/// Gated on `live-transport`: the write half of this test drives `--invoke-tool-commit`, which a
-/// default-feature build refuses ("this build has no live-transport feature, so nothing can be
-/// committed"). It therefore runs in the `feature-gates` job's `live-transport` leg, not in the
-/// default-feature `test` job.
-#[cfg(feature = "live-transport")]
-#[test]
-fn a_gate_off_node_reports_off_and_stores_a_write() {
-    let _serial = serial();
-    let dir = scratch("gate-off-zero-judges-368");
-    common::guard_thread(&dir);
-    let routes = dir.join("routes.txt");
-    let env_record = dir.join("node-env.txt");
-    let memory_store = dir.join("memory-store.jsonl");
-    let (mut embedder, embed_url) = start_remote_embedder(&dir);
-
-    let (mut jack, _engine) = spawn_fresh_install_jack_with(
-        &dir,
-        "jack-368.err",
-        &routes,
-        &env_record,
-        &embed_url,
-        "2048",
-        &[
-            ("JACK_SAGE_MEMORY_GATE", "off".to_string()),
-            ("JUDGE_TEST_GATE_ZERO_JUDGES", "1".to_string()),
-            (
-                "JUDGE_TEST_MEMORY_STORE",
-                memory_store.display().to_string(),
-            ),
-        ],
-    );
-
-    let snap = wait_attached(&dir, &mut [&mut jack], 1, &["jack-368.err"]);
-    // Give a wrong implementation the same window the warm-up would need to arrive.
-    std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(
-        snap.get("judge")
-            .and_then(|judge| judge.get("enabled"))
-            .and_then(serde_json::Value::as_bool),
-        Some(false),
-        "a zero-judge gate must be read as OFF; got:\n{snap:#}"
-    );
-    assert_eq!(
-        count_prefix(&routes, "warm "),
-        0,
-        "an OFF gate (zero judges) must never receive a warm-up; routes:\n{}",
-        lines(&routes).join("\n")
-    );
-    assert_eq!(
-        count_prefix(&routes, "probe "),
-        0,
-        "an OFF gate (zero judges) is not probed either; routes:\n{}",
-        lines(&routes).join("\n")
-    );
-    let log = std::fs::read_to_string(dir.join("jack-368.err")).unwrap_or_default();
-    assert!(
-        !log.contains("warmed in") && !log.contains("is still loading"),
-        "no warm-up may run when the gate has zero judges; stderr:\n{log}"
-    );
-
-    let addr = snap
-        .get("addr")
-        .and_then(serde_json::Value::as_str)
-        .expect("the sentinel records the node address");
-    let url = if addr.starts_with("http") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    };
-
-    // A memory write through the real tool path, with the SAME gate-off env and the node.
-    let fact = "The #368 gate-off write is stored and recallable.";
-    let write = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .arg("--invoke-tool")
-        .arg("remember_fact")
-        .arg("--input")
-        .arg(serde_json::json!({ "fact": fact }).to_string())
-        .arg("--invoke-tool-commit")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &dir)
-        .env(jack_config::CONFIG_DIR_KEYS[0], &dir)
-        .env("JACK_SAGE_URL", &url)
-        .env("JACK_SAGE_MEMORY_GATE", "off")
-        .env("JACK_EMBED_URL", &embed_url)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the memory write");
-    let write_out = String::from_utf8_lossy(&write.stdout);
-    let write_err = String::from_utf8_lossy(&write.stderr);
-    assert!(
-        write.status.success(),
-        "the write must commit against a gate-off node; stdout:\n{write_out}\nstderr:\n{write_err}"
-    );
-    let write_json: serde_json::Value =
-        serde_json::from_str(write_out.trim()).unwrap_or_else(|_| serde_json::json!({}));
-    assert_eq!(
-        write_json
-            .get("turn_end")
-            .and_then(|t| t.get("status"))
-            .and_then(serde_json::Value::as_str),
-        Some("ok"),
-        "the turn-end commit must succeed on a gate-off node; stdout:\n{write_out}"
-    );
-    assert_eq!(
-        write_json
-            .get("turn_end")
-            .and_then(|t| t.get("committed"))
-            .and_then(serde_json::Value::as_u64),
-        Some(1),
-        "the write must be reported COMMITTED, not held; stdout:\n{write_out}"
-    );
-    assert_eq!(
-        write_json
-            .get("turn_end")
-            .and_then(|t| t.get("held"))
-            .and_then(serde_json::Value::as_u64),
-        Some(0),
-        "nothing may be held on a gate-off node; stdout:\n{write_out}"
-    );
-    let stored = std::fs::read_to_string(&memory_store).unwrap_or_default();
-    assert!(
-        stored.contains(fact),
-        "the node stand-in must have stored the write; store:\n{stored}\nstdout:\n{write_out}"
-    );
-    assert!(
-        !stored.contains("\"status\": \"proposed\"") && !stored.contains("\"status\":\"proposed\""),
-        "the stored record must not be left proposed (held); store:\n{stored}"
-    );
-    assert!(
-        stored
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .any(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .map(|row| {
-                        row.get("content").and_then(serde_json::Value::as_str) == Some(fact)
-                            && row.get("status").and_then(serde_json::Value::as_str)
-                                == Some("committed")
-                    })
-                    .unwrap_or(false)
-            }),
-        "the stored record must carry status committed, not proposed; store:\n{stored}"
-    );
-
-    // Recall it from the same node, in this same session's env.
-    let recall = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .arg("--sage-recall")
-        .arg(fact)
-        .arg("--json")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &dir)
-        .env(jack_config::CONFIG_DIR_KEYS[0], &dir)
-        .env("JACK_SAGE_URL", &url)
-        .env("JACK_SAGE_MEMORY_GATE", "off")
-        .env("JACK_EMBED_URL", &embed_url)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the recall");
-    let recall_out = String::from_utf8_lossy(&recall.stdout);
-    let recall_err = String::from_utf8_lossy(&recall.stderr);
-    assert!(
-        recall.status.success(),
-        "the recall must succeed; stdout:\n{recall_out}\nstderr:\n{recall_err}"
-    );
-    assert!(
-        recall_out.contains(fact),
-        "the stored write must be recallable; stdout:\n{recall_out}\nstderr:\n{recall_err}"
-    );
-
-    signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
-        reap(&mut jack);
-        reap_fresh_install(&dir, &mut embedder);
-        panic!(
-            "jack did not exit on SIGTERM; stderr:\n{}",
-            std::fs::read_to_string(dir.join("jack-368.err")).unwrap_or_default()
         );
     }
     reap_fresh_install(&dir, &mut embedder);

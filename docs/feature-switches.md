@@ -50,7 +50,7 @@ polarity in the house wording and names its issue, add a row to
 | `JACK_AUTODISPATCH` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
 | `JACK_AUTODISPATCH_GATE` | #303 | off | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | experimental |
 | `JACK_AUTODISPATCH_WORKERS` | #303 | unset | §11.5 auto-dispatch — Jack's own decision to hand a real request to a teammate. | none | run-ending or operator-only (never default) |
-| `JACK_AUTO_UPDATE` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
+| `JACK_AUTO_UPDATE` | #299 | ? | JACK_AUTO_UPDATE=0 is the operator's off switch for the unattended stage+flip. | none |  |
 | `JACK_BACKGROUND_UPDATE_CHECK` | #299 | ? | #299 — unattended self-update: the client side of the trust chain. | none |  |
 | `JACK_BACKGROUND_WAIT_SECS` | none | unset | The live -p turn (M1 acceptance, issue #33). | none | run-ending or operator-only (never default) |
 | `JACK_BASE_URL` | #153 | unset | The env name for the provider base URL (plan §4.4): JACK_BASE_URL. | none | run-ending or operator-only (never default) |

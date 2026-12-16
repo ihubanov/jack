@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 26] = [
+const CHECK_IDS: [&str; 25] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -85,9 +85,6 @@ const CHECK_IDS: [&str; 26] = [
     "ceilings-clear-route",
     // #318: beside the ceilings row, as `run_all` places it — both are reasoning-agent rows.
     "stop-evidence-armed",
-    // #369: beside the stop-evidence row — reads the outcome-feedback tally written by the last
-    // reporting run.
-    "outcome-feedback",
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
@@ -884,10 +881,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `stop-evidence-armed` (#318) skips for its own reason — with `JACK_REASONING_STOPS` unset
     // nothing writes the store, so there is no file to find and a PASS would claim a wiring this
     // install never armed. That is one more skip, 20.
-    // `outcome-feedback` (#369) skips on a fresh home too: no turn has reported yet, so there is
-    // no tally file to read — and a PASS on a missing tally would claim the node accepted reports
-    // that never left the process. That is 21.
-    assert_eq!(report["skipped"], json!(21));
+    assert_eq!(report["skipped"], json!(20));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

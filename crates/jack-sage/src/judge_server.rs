@@ -507,30 +507,14 @@ pub enum GateReport {
 
 /// Parse the node's `memory_gate` block. Pure, so the report's shape is a unit test rather than an
 /// assumption about a live node.
-///
-/// #368: a gate with ZERO judges is not a running gate. The pinned v11.26.1 node reports a
-/// non-nil `fleet-policy-pin` gate with `enabled: true` and `judges: 0` even when Jack removed both
-/// judge env vars with `JACK_SAGE_MEMORY_GATE=off`; such a gate has no judge behind it, and a
-/// write made against the real node settled to `committed` with no judge verdict. Read the node's
-/// own `judges` count and call that OFF. An older report without the count cannot prove zero and
-/// keeps the old answer.
 #[must_use]
 pub fn gate_report(body: &Value) -> GateReport {
-    let gate = body.get("memory_gate");
-    match gate
+    match body
+        .get("memory_gate")
         .and_then(|gate| gate.get("enabled"))
         .and_then(Value::as_bool)
     {
-        Some(true) => {
-            let judges = gate
-                .and_then(|gate| gate.get("judges"))
-                .and_then(Value::as_u64);
-            if judges == Some(0) {
-                GateReport::Off
-            } else {
-                GateReport::On
-            }
-        }
+        Some(true) => GateReport::On,
         Some(false) => GateReport::Off,
         None => GateReport::Absent,
     }
@@ -2549,39 +2533,6 @@ mod tests {
         assert_eq!(
             gate_report(&json!({ "memory_gate": { "judges": 1 } })),
             GateReport::Absent
-        );
-    }
-
-    /// #368: the pinned v11.26.1 node reports a non-nil `fleet-policy-pin` gate with ZERO judges
-    /// even when Jack removed both judge env vars for `JACK_SAGE_MEMORY_GATE=off`. The node then
-    /// reports `enabled: true, judges: 0`, which `gate_report` must read as OFF: a gate
-    /// with no judge behind it cannot judge and would only hold every write. A report with NO
-    /// `judges` field (an older node) keeps the previous `On` reading, because it cannot prove
-    /// zero.
-    #[test]
-    fn a_gate_with_zero_judges_is_read_as_off() {
-        assert_eq!(
-            gate_report(&json!({
-                "memory_gate": {
-                    "enabled": true,
-                    "judges": 0,
-                    "evidence_judges": 0
-                }
-            })),
-            GateReport::Off,
-            "a judge-less gate is not a running gate"
-        );
-        // Control: a report carrying no count keeps the On reading.
-        assert_eq!(
-            gate_report(&json!({ "memory_gate": { "enabled": true } })),
-            GateReport::On
-        );
-        // Control: a gate WITH a judge stays On, so the zero-judge rule is not "always off".
-        assert_eq!(
-            gate_report(&json!({
-                "memory_gate": { "enabled": true, "judges": 1, "evidence_judges": 0 }
-            })),
-            GateReport::On
         );
     }
 
