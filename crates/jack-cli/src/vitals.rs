@@ -277,6 +277,17 @@ pub enum Expectation {
     /// so the run reported success and ranking had nothing to rank on. This row reads the tally the
     /// reporting path writes and separates accepted, refused and skipped-for-want-of-an-id.
     OutcomeFeedback,
+    /// The situation-match rule withholds few of the directives it votes on — #351.
+    ///
+    /// The miss: since #825 an armed rule **withholds** a situation-scoped lesson whenever code
+    /// cannot place the decision (`current=""`), and the only surface that said how often was the
+    /// `--debug` directive line — 262 of 362 directives (67%) on the lanes, which is why the
+    /// operator kept the reasoning agent off. This row is the withheld/total ratio that makes the
+    /// classifier's progress (or its stagnation) visible during a session.
+    ///
+    /// The evidence is the session's own live counters, so a fresh `jack vitals` process has none
+    /// and SKIPs.
+    SituationWithheld,
 }
 
 impl Expectation {
@@ -310,6 +321,7 @@ impl Expectation {
             Self::WatchesRestored => "watches",
             Self::StopEvidenceArmed => "stop-evidence-armed",
             Self::OutcomeFeedback => "outcome-feedback",
+            Self::SituationWithheld => "situation-withheld",
         }
     }
 
@@ -396,6 +408,10 @@ impl Expectation {
             Self::OutcomeFeedback => {
                 "recall-outcome reports the node was sent were accepted, not refused or skipped \
                  for want of a node memory id (#369)"
+            }
+            Self::SituationWithheld => {
+                "the situation-match rule withholds few of the directives it votes on, and the \
+                 ratio is visible while the session runs (#351)"
             }
         }
     }
@@ -518,6 +534,11 @@ impl Expectation {
                 "read which lessons the last run reported and what the node answered: skipped \
                  counts local-only ids (`l0`, ...) that are not SAGE memories; refused counts \
                  reports the node rejected, so ranking got nothing to rank on",
+            ),
+            Self::SituationWithheld => Some(
+                "a high withheld share is a `current=` that resolved to empty: re-read the \
+                 `directive … rule=armed match=unknown` debug lines for the failure tags behind it \
+                 and confirm `recovery_situation_for` places them (a mapped tag withholds nothing)",
             ),
         }
     }
@@ -692,6 +713,7 @@ pub fn run_all() -> Vec<Check> {
         check_hooks(config_home.as_deref()),
         check_empty_stream(),
         check_forward_intent_consent(),
+        check_situation_withheld(),
         check_memory_mode(),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
@@ -3804,6 +3826,63 @@ fn check_forward_intent_consent() -> Check {
     forward_intent_consent_row(jack_core::narration::live_stats())
 }
 
+/// #351: the withheld/total directive ratio of the situation-match rule.
+fn check_situation_withheld() -> Check {
+    situation_withheld_row(jack_core::reasoning::live_situation_stats())
+}
+
+/// The pure core of [`check_situation_withheld`]: no process handle, so every arm is testable.
+///
+/// The ladder mirrors the issue's own acceptance bar: the operator wants withheld below 30% of
+/// voted directives. Above that is a WARN (the classifier is failing to place decisions, so
+/// situation-scoped lessons are being withheld), and only a row with nothing withheld PASSes. There
+/// is no FAIL: a withheld lesson is safe — the rule refused to apply it rather than applying it in
+/// the wrong situation — so a high share is a lost opportunity, not a wrong action.
+fn situation_withheld_row(stats: Option<jack_core::reasoning::SituationStats>) -> Check {
+    let expectation = Expectation::SituationWithheld;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no reasoning agent has voted on a situation-scoped lesson in this process, so there \
+             are no counters to read; the row speaks inside a run",
+        );
+    };
+    let Some(share) = stats.withheld_share() else {
+        return Check::skip(
+            expectation,
+            format!("armed but nothing voted on yet: {}", stats.debug_line()),
+        );
+    };
+    let percent = format!("{:.0}%", share * 100.0);
+    let counters = stats.debug_line();
+    if stats.withheld == 0 {
+        return Check::pass(
+            expectation,
+            format!(
+                "no directive withheld: {percent} of {} voted; {counters}",
+                stats.total
+            ),
+        );
+    }
+    if share >= 0.30 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} of {} voted directive(s) withheld ({percent}) — above the 30% acceptance bar: \
+                 {counters}",
+                stats.withheld, stats.total
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{} of {} voted directive(s) withheld ({percent}); {counters}",
+            stats.withheld, stats.total
+        ),
+    )
+}
+
 /// #318: the stop-evidence row — the file the rule writes has records in it, at the path the run
 /// reads.
 ///
@@ -6061,6 +6140,65 @@ mod tests {
                 Expectation::LanguageDrift
             );
         }
+    }
+
+    /// #351: the situation-withheld row's four arms.
+    ///
+    /// The row exists because the #825 rule withholds a situation-scoped lesson whenever code
+    /// cannot place the decision, and nothing outside `--debug` said how often that was. Each arm
+    /// below is one state the operator has to be able to tell apart.
+    #[test]
+    fn the_situation_withheld_row_reports_the_ratio_and_warns_past_the_acceptance_bar() {
+        use jack_core::reasoning::SituationStats;
+
+        // No agent voted at all ⇒ SKIP, never a healthy-looking 0% (#217).
+        let none = situation_withheld_row(None);
+        assert_eq!(none.level, Level::Skip);
+        assert_eq!(none.expectation, Expectation::SituationWithheld);
+
+        // Nothing voted yet is also a SKIP, not a pass: armed and untouched is not a measurement.
+        let untouched = situation_withheld_row(Some(SituationStats {
+            withheld: 0,
+            total: 0,
+        }));
+        assert_eq!(untouched.level, Level::Skip);
+
+        // Every voted directive placed ⇒ PASS, with the counters carried so "nothing withheld" is
+        // measured rather than assumed.
+        let clean = situation_withheld_row(Some(SituationStats {
+            withheld: 0,
+            total: 12,
+        }));
+        assert_eq!(clean.level, Level::Pass);
+        assert!(
+            clean.evidence.contains("withheld=0") && clean.evidence.contains("total=12"),
+            "the counters ride the PASS: {}",
+            clean.evidence
+        );
+
+        // Below the 30% acceptance bar ⇒ PASS, ratio named.
+        let under = situation_withheld_row(Some(SituationStats {
+            withheld: 1,
+            total: 10,
+        }));
+        assert_eq!(under.level, Level::Pass, "{}", under.evidence);
+        assert!(under.evidence.contains("10%"), "{}", under.evidence);
+
+        // At or above the bar ⇒ WARN, naming the ratio and the threshold.
+        let over = situation_withheld_row(Some(SituationStats {
+            withheld: 7,
+            total: 10,
+        }));
+        assert_eq!(over.level, Level::Warn, "{}", over.evidence);
+        assert!(
+            over.evidence.contains("70%") && over.evidence.contains("30%"),
+            "{}",
+            over.evidence
+        );
+        assert!(
+            over.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
     }
 
     /// The defect row: a guard whose script is gone WARNs, names the missing path, and carries the
