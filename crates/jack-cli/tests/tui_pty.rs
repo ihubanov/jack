@@ -24459,3 +24459,90 @@ fn gate255_every_row_carries_a_description_and_a_new_filter_expands_its_first_ma
     );
     let _ = sess.wait_exit_code(20);
 }
+
+/// GATE 256 (#409) — scrolling up past the resumed tail pages older messages in from the
+/// session `.jsonl` on disk instead of stopping at what was painted.
+///
+/// The transcript is seeded directly (the store's own JSONL shape) at 600 messages, far past
+/// `RESUME_TAIL_MESSAGES`, so the resumed view necessarily starts on the tail. `Home` then
+/// `PgUp` must reach the very first message, which can only come from disk.
+#[test]
+fn gate256_scroll_up_pages_older_messages_from_the_transcript_on_disk() {
+    let _serial = pty_lock();
+    const SID: &str = "40940940-9490-4409-8409-409409409409";
+    const EARLIEST: &str = "EARLIEST_409_MARK";
+    const LATEST: &str = "LATEST_409_MARK";
+    const MESSAGES: usize = 600;
+
+    let home = scratch_home("jack-tui-pty-409");
+    let dir = home.join("projects").join(
+        std::env::current_dir()
+            .expect("cwd for the project slug")
+            .to_string_lossy()
+            .replace('/', "-"),
+    );
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    let mut body = String::new();
+    for i in 0..MESSAGES {
+        let (kind, text) = if i == 0 {
+            ("user", EARLIEST.to_string())
+        } else if i == MESSAGES - 1 {
+            ("assistant", LATEST.to_string())
+        } else if i % 2 == 0 {
+            ("user", format!("old-turn-{i}"))
+        } else {
+            ("assistant", format!("old-reply-{i}"))
+        };
+        let message = if kind == "user" {
+            serde_json::json!({ "role": "user", "content": text })
+        } else {
+            serde_json::json!({
+                "role": "assistant",
+                "content": [ { "type": "text", "text": text } ]
+            })
+        };
+        let record = serde_json::json!({
+            "type": kind,
+            "uuid": format!("40940940-9490-4409-8409-{i:012}"),
+            "message": message,
+        });
+        body.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(dir.join(format!("{SID}.jsonl")), body).expect("write the seed transcript");
+
+    let sess = Session::start_with(&serve_sse("REPLY_409"), &home, &["--resume", SID]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(LATEST)),
+        "the resumed tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // The held-back count is now a hint that says how to reach the rest, not a dead end.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("scroll for")),
+        "no `scroll for` hint after resume:\n{}",
+        sess.grid_text()
+    );
+    // Home jumps to the top of what is loaded; PgUp then pages the previous page in from disk.
+    sess.send(b"\x1b[H"); // Home
+    for _ in 0..8 {
+        sess.send(b"\x1b[5~"); // PageUp
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(EARLIEST)),
+        "scrolling up never paged the earliest message in from disk:\n{}",
+        sess.grid_text()
+    );
+    // End returns to the live tail.
+    sess.send(b"\x1b[F"); // End
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(LATEST)),
+        "End did not return to the live tail:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}

@@ -8001,11 +8001,12 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
     };
     emit_messages(ui, &history[start..], turn).await;
     if start > 0 {
-        // The count is what was NOT painted, and the second half is the fact that keeps it from
-        // reading as data loss: the model still has every one of them.
+        // #409: the line is a HINT, not a dead end — the rest of the conversation is reachable
+        // by scrolling up, paged from the on-disk transcript as the view nears the top. The
+        // count stays: it tells the operator how far back there is to go.
         ui.emit(UiEvent::Notice {
             level: jack_tui::NoticeLevel::Info,
-            message: format!("{start} earlier messages not shown — kept on disk, still in context"),
+            message: format!("↑ scroll for {start} earlier messages"),
         })
         .await;
     }

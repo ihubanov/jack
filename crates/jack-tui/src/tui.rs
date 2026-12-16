@@ -1544,6 +1544,14 @@ pub struct TuiUi<B: Backend> {
     scroll_offset: Mutex<Option<usize>>,
     /// Output arrived while the view was pinned (#343) — what raises the jump-to-live pill.
     unseen: Mutex<bool>,
+    /// #409: whether there is older history on disk than what is loaded. The driver sets it once
+    /// per resume/page, and `scroll_up` only asks for a page while it is true, so a session whose
+    /// every message is already on screen never asks for a page it cannot get.
+    has_older: AtomicBool,
+    /// #409: the operator scrolled past the top of what is loaded and the driver should page one
+    /// more chunk in. Set by `scroll_up`, cleared by `take_want_older`, so a single gesture asks
+    /// once rather than once per repaint.
+    want_older: AtomicBool,
     /// `transcript_version` seen on the last prompt-screen frame, so [`TuiUi::draw`] can tell that
     /// new output arrived while the view was pinned.
     seen_version: Mutex<u64>,
@@ -1866,6 +1874,8 @@ impl<B: Backend> TuiUi<B> {
             notice_blocks: Mutex::new(Vec::new()),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
+            has_older: AtomicBool::new(false),
+            want_older: AtomicBool::new(false),
             seen_version: Mutex::new(0),
             last_total_rows: Mutex::new(0),
             last_view_rows: Mutex::new(0),
@@ -2747,8 +2757,16 @@ impl<B: Backend> TuiUi<B> {
         let (tail, _) = self.tail_bounds();
         let mut off = self.scroll_offset.lock().unwrap();
         let cur = (*off).unwrap_or(tail);
-        *off = Some(cur.saturating_sub(n as usize));
+        let next = cur.saturating_sub(n as usize);
+        *off = Some(next);
         drop(off);
+        // #409: the view has reached the top of what is loaded and there is older history on
+        // disk. Raise the want-older flag; the driver answers it by loading one page and calling
+        // [`TuiUi::hoist`], which prepends it above what is already on screen.
+        if next == 0 && self.has_older.load(std::sync::atomic::Ordering::Relaxed) {
+            self.want_older
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.draw();
     }
 
@@ -2794,6 +2812,12 @@ impl<B: Backend> TuiUi<B> {
     fn go_live(&self) {
         *self.unseen.lock().unwrap() = false;
         *self.selection.lock().unwrap() = None;
+    }
+
+    /// #409: whether the transcript view is currently pinned away from the live tail.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        self.scroll_offset.lock().unwrap().is_some()
     }
 
     /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
