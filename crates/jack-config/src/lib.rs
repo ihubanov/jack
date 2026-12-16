@@ -2120,7 +2120,7 @@ mod tests {
         for model in [
             "Qwen3.6",
             "qwen3.6-plus",
-            "Claude-Sonnet-4",
+            "some-other-model",
             "",
             "unknown-model",
         ] {
