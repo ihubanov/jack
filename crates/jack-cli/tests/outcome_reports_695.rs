@@ -170,9 +170,9 @@ fn stub_node() -> (String, Arc<Mutex<Vec<Request>>>) {
                     .rsplit('/')
                     .nth(1)
                     .unwrap_or_default();
-                let local_only = memory_id
-                    .strip_prefix('l')
-                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+                let local_only = memory_id.strip_prefix('l').is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                });
                 let (status, reason, body) = if is_outcome && local_only {
                     (
                         404,

@@ -3776,7 +3776,10 @@ fn check_stop_evidence(config_home: Option<&Path>) -> Check {
 #[cfg(feature = "live-transport")]
 fn check_outcome_feedback(config_home: Option<&Path>) -> Check {
     let Some(home) = config_home else {
-        return Check::skip(Expectation::OutcomeFeedback, "no config home could be resolved");
+        return Check::skip(
+            Expectation::OutcomeFeedback,
+            "no config home could be resolved",
+        );
     };
     let path = crate::outcome_tally::vitals_path(home);
     outcome_feedback_row_at(&path)
@@ -6569,11 +6572,7 @@ mod tests {
         skipped_only.write_to(&path);
         let check = outcome_feedback_row_at(&path);
         assert_eq!(check.level, Level::Warn, "{}", check.evidence);
-        assert!(
-            check.evidence.contains("local-only"),
-            "{}",
-            check.evidence
-        );
+        assert!(check.evidence.contains("local-only"), "{}", check.evidence);
 
         // Any refusal (including a 404 rejection) => FAIL, even with acceptances beside it.
         let refused = crate::outcome_tally::OutcomeTally {
@@ -6596,11 +6595,7 @@ mod tests {
         accepted.write_to(&path);
         let check = outcome_feedback_row_at(&path);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
-        assert!(
-            check.evidence.contains("2 accepted"),
-            "{}",
-            check.evidence
-        );
+        assert!(check.evidence.contains("2 accepted"), "{}", check.evidence);
     }
 
     /// #796: the report is a TABLE. The golden rows below are the whole contract: a named

@@ -204,7 +204,10 @@ impl OutcomeTally {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, serde_json::to_vec(&self.to_value()).unwrap_or_default());
+        let _ = std::fs::write(
+            path,
+            serde_json::to_vec(&self.to_value()).unwrap_or_default(),
+        );
     }
 
     /// Read the tally the last reporting run wrote. `None` when the file does not exist (no run has
@@ -255,7 +258,8 @@ mod tests {
         assert!(!OutcomeTally::default().all_accepted());
         let good = OutcomeTally::with_verdicts([ReportVerdict::Accepted, ReportVerdict::Accepted]);
         assert!(good.all_accepted());
-        let mixed = OutcomeTally::with_verdicts([ReportVerdict::Accepted, ReportVerdict::Federated]);
+        let mixed =
+            OutcomeTally::with_verdicts([ReportVerdict::Accepted, ReportVerdict::Federated]);
         assert!(!mixed.all_accepted());
         assert_eq!(mixed.accepted(), 1);
         assert_eq!(mixed.refused(), 1);
@@ -299,7 +303,10 @@ mod tests {
             ReportVerdict::from_report_text("Rejected { status: 404, detail: \"not found\" }"),
             ReportVerdict::Rejected
         );
-        assert_eq!(ReportVerdict::from_report_text("something else"), ReportVerdict::Rejected);
+        assert_eq!(
+            ReportVerdict::from_report_text("something else"),
+            ReportVerdict::Rejected
+        );
     }
 
     /// The summary line names every count, so a vitals row can print it verbatim.
