@@ -502,22 +502,16 @@ pub fn fetch(url: &str, dest: &Path) -> Result<()> {
 /// here — the stall case is an ESTABLISHED connection that stops moving, which only `--max-time`
 /// bounds.
 fn fetch_within(url: &str, dest: &Path, timeout: Option<Duration>) -> Result<()> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--output",
-    ])
-    .arg(dest);
-    // `--max-time` and its value as SEPARATE argv entries: a curl patched to accept only the
-    // space-separated form (seen on Ubuntu 22.04 aarch64, curl 7.81) rejects `--max-time=5` as
-    // "is unknown", while both forms accept the two-argument shape.
-    if let Some(t) = timeout {
-        cmd.args(["--max-time", &t.as_secs().to_string()]);
-    }
-    let out = cmd
+    let out = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+        ])
+        .arg(dest)
+        .args(timeout.map(|t| format!("--max-time={}", t.as_secs())))
         .arg(url)
         .output()
         .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
@@ -788,24 +782,12 @@ pub fn is_bad(version_dir: &Path) -> bool {
 /// tree is kept rather than deleted out from under a running session.
 #[must_use]
 pub fn live_versions(layout: &Layout) -> Vec<String> {
-    live_versions_except(layout, None)
-}
-
-/// [`live_versions`] ignoring one pid — the launch asking about its OWN version directory.
-///
-/// A launch running `versions/<v>/bin/jack` must not count itself as another session holding
-/// `<v>`, or the unattended flip on every launch from `<v>` would refuse forever.
-fn live_versions_except(layout: &Layout, exclude_pid: Option<u32>) -> Vec<String> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return installed_versions(layout);
     };
-    let exclude = exclude_pid.map(|p| p.to_string());
     let root = layout.versions();
     let mut live = Vec::new();
     for entry in entries.flatten() {
-        if exclude.as_deref() == Some(entry.file_name().to_string_lossy().as_ref()) {
-            continue;
-        }
         let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
             continue;
         };
@@ -1023,322 +1005,6 @@ pub fn install_and_flip(
     })
 }
 
-/// The version of the build that is RUNNING.
-///
-/// #700/#299 gap 3: the manifest literal `CARGO_PKG_VERSION` sat at `0.2.0` for thousands of
-/// commits, so a binary that reported it called itself `0.2.0` on `0.2.3899`. The stamped build
-/// version is the derived `MAJOR.MINOR.PATCH` `jack --version` prints
-/// ([`jack_tui::build_stamp::version`]), falling back to the manifest literal only when the build
-/// could not derive one. Everything the updater names as "the running version" — the `--check`
-/// report, the flat-install migration, the newer-than comparison, the background notice — reads
-/// it from here.
-#[must_use]
-fn running_version() -> &'static str {
-    jack_tui::build_stamp::version()
-}
-
-/// The version a manifest offers, as the installer records it: the leading `v` stripped, so
-/// `v0.2.999` compares and prints as `0.2.999`.
-///
-/// The strip matters for [`is_newer`]: its numeric fields parse a leading `v` as `u64::MAX`, so
-/// comparing the raw manifest string would make even `v0.0.1` look newer than any running build.
-fn offered_version(manifest: &Manifest) -> String {
-    manifest.version.trim_start_matches('v').to_owned()
-}
-
-// ---------------------------------------------------------------------------------------------
-// #299 gap 4: the unattended update — stage in the background, flip at the NEXT launch
-// ---------------------------------------------------------------------------------------------
-//
-// Compiled with the background check it serves: the staging half is reached only from
-// `background_pass` (called by the TUI and `-p` launches), and the flip half only from the
-// launch seam in `main.rs`, both gated on the same features. The default build starts no
-// session at all, so nothing here has a caller there. `jack update` / `--check` / `--rollback`
-// stay ungated: they are a subcommand, not a launch.
-
-/// `JACK_AUTO_UPDATE=0` is the operator's off switch for the unattended stage+flip.
-///
-/// This and the once-a-day REMINDER switch (`policy.background_update_check` /
-/// `JACK_BACKGROUND_UPDATE_CHECK`, see [`check_enabled`]) are separate gates: the reminder switch
-/// decides whether the background pass runs at all, and therefore whether a newer release is
-/// noticed and downloaded into a staged version directory; this switch is the hard "do not install
-/// unattended" gate — a launch neither stages nor flips a staged version while it is `0`. An
-/// explicit `jack update` still installs, and `--now` overrides it for that command (see [`run`]).
-///
-/// UNGATED: the explicit `jack update` subcommand reads it in the default build too.
-pub const AUTO_UPDATE_ENV: &str = "JACK_AUTO_UPDATE";
-
-/// Whether unattended stage+flip is allowed (`JACK_AUTO_UPDATE=0` disables it).
-#[must_use]
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub fn unattended_enabled() -> bool {
-    !std::env::var(AUTO_UPDATE_ENV).is_ok_and(|v| v.trim() == "0")
-}
-
-/// One greppable line from the unattended path.
-///
-/// Always on stderr — a headless `-p` launch or a pre-TUI launch has no footer to put it in — and
-/// mirrored into the `JACK_DEBUG` log, so the debug lines the issue asks for are visible either way.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn unattended_line(msg: &str) {
-    eprintln!("jack update: {msg}");
-    jack_provider::debug::log(&format!("jack-update: {msg}"));
-}
-
-/// Marker inside a version directory that says a background pass staged it and it has not been
-/// flipped yet. It carries the manifest's `sha`, which is what [`smoke`] binds the build to.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn staged_marker(version_dir: &Path) -> PathBuf {
-    version_dir.join(".staged")
-}
-
-/// Whether `version_dir` holds a staged, not-yet-flipped build.
-#[must_use]
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub fn is_staged(version_dir: &Path) -> bool {
-    staged_marker(version_dir).is_file()
-}
-
-/// The manifest sha a staged version recorded, empty when it did not.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn staged_sha(version_dir: &Path) -> String {
-    fs::read_to_string(staged_marker(version_dir))
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
-
-/// What one background staging pass did, for the greppable debug line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub enum StageOutcome {
-    /// Downloaded, verified, unpacked and published into `versions/<version>`, not yet flipped.
-    Staged { version: String, sha: String },
-    /// `versions/<version>` already held a complete staged tree.
-    AlreadyStaged { version: String },
-    /// The version is already what `current` (or a flat install) runs.
-    Current { version: String },
-    /// The offered version is not newer than what is installed.
-    NotNewer { version: String, installed: String },
-    /// The version previously failed its smoke test and is marked bad.
-    Bad { version: String },
-}
-
-/// Download, verify and stage `manifest`'s build into `versions/<v>`, WITHOUT flipping `current`.
-///
-/// Everything runs outside the flip lock: a staged version directory is not `current`, so nothing
-/// reads it until the next launch's flip decides to point `current` at it. The manifest itself has
-/// already been signature-verified by the caller ([`verified_manifest`]); the tarball is checked
-/// against the manifest's declared length, sha256 and its own minisign signature by
-/// [`verify_asset`], and only then unpacked and shaped exactly the way [`install_and_flip`] does.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub fn stage_manifest(layout: &Layout, manifest: &Manifest) -> Result<StageOutcome> {
-    let version = manifest.version.trim_start_matches('v').to_owned();
-    let installed = layout
-        .current_version()
-        .unwrap_or_else(|| running_version().to_owned());
-    if installed == version {
-        return Ok(StageOutcome::Current { version });
-    }
-    if !is_newer(&version, &installed) {
-        return Ok(StageOutcome::NotNewer { version, installed });
-    }
-    let final_dir = layout.version_dir(&version);
-    if is_bad(&final_dir) {
-        return Ok(StageOutcome::Bad { version });
-    }
-    if is_staged(&final_dir) && final_dir.join("bin/jack").is_file() {
-        return Ok(StageOutcome::AlreadyStaged { version });
-    }
-    let slug = platform_slug();
-    let asset = manifest
-        .asset(slug)
-        .ok_or_else(|| UpdateError::Fetch(format!("the manifest has no {slug} artifact")))?;
-
-    layout.ensure()?;
-    // Per-process scratch, as in `install_and_flip`: two launches staging at once must not share a
-    // download path or an unpack tree.
-    let pid = std::process::id();
-    let tarball = layout.versions().join(format!(".{version}.{pid}.download"));
-    fetch(&asset.url, &tarball)?;
-    let bytes = fs::read(&tarball)?;
-    let verified = verify_asset(&bytes, asset);
-    let _ = fs::remove_file(&tarball);
-    verified?;
-
-    let staging = layout.versions().join(format!(".{version}.{pid}.stage"));
-    let _ = fs::remove_dir_all(&staging);
-    unpack(&bytes, &staging)?;
-    shape_version_tree(layout, &staging)?;
-
-    // PUBLISH by rename. A leftover directory that is not a complete staged tree (a crashed
-    // unpack from an earlier attempt) is replaced; a concurrent launch that finished first wins
-    // and its tree is adopted instead of overwritten.
-    if final_dir.exists() && !is_staged(&final_dir) {
-        let _ = fs::remove_dir_all(&final_dir);
-    }
-    if fs::rename(&staging, &final_dir).is_err() {
-        let _ = fs::remove_dir_all(&staging);
-        if is_staged(&final_dir) && final_dir.join("bin/jack").is_file() {
-            return Ok(StageOutcome::AlreadyStaged { version });
-        }
-        return Err(UpdateError::Unpack(format!(
-            "could not publish the staged tree to {}",
-            final_dir.display()
-        )));
-    }
-    fs::write(staged_marker(&final_dir), &manifest.sha)?;
-    Ok(StageOutcome::Staged {
-        version,
-        sha: manifest.sha.clone(),
-    })
-}
-
-/// The newest staged, non-bad version that is newer than what is installed, if one exists.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn next_staged(layout: &Layout) -> Option<(String, String)> {
-    let installed = layout
-        .current_version()
-        .unwrap_or_else(|| running_version().to_owned());
-    let mut best: Option<String> = None;
-    for version in installed_versions(layout) {
-        let dir = layout.version_dir(&version);
-        if !is_staged(&dir) || is_bad(&dir) || !is_newer(&version, &installed) {
-            continue;
-        }
-        if best
-            .as_deref()
-            .is_none_or(|current_best| is_newer(&version, current_best))
-        {
-            best = Some(version);
-        }
-    }
-    best.map(|version| {
-        let sha = staged_sha(&layout.version_dir(&version));
-        (version, sha)
-    })
-}
-
-/// Flip the version a previous launch staged: the unattended update's NEXT-LAUNCH half.
-///
-/// Runs on every real launch (interactive and `-p`), BEFORE the session starts, and does only the
-/// fast local work — no network. A staged version is otherwise left alone: `JACK_AUTO_UPDATE=0`,
-/// another jack process still running from the version directory `current` points at, or a held
-/// flip lock each skip the flip and leave the staged tree for a later launch.
-///
-/// On success `current` is swapped atomically under [`FlipLock`], the previous version is recorded
-/// for `jack update --rollback`, the new build is smoke-tested (rolling back and marking it bad on
-/// failure, exactly like [`install_and_flip`]) and old versions are garbage-collected.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub fn flip_staged_on_launch(layout: &Layout) -> Result<Option<Applied>> {
-    let Some((version, _)) = next_staged(layout) else {
-        return Ok(None);
-    };
-    if !unattended_enabled() {
-        unattended_line(&format!(
-            "flip skipped: {version} is staged, but JACK_AUTO_UPDATE=0"
-        ));
-        return Ok(None);
-    }
-    // Refuse to flip while another jack process still runs from the version directory this flip
-    // would move `current` away from: a live session must keep executing the tree it started on.
-    // Our own pid is excluded — this launch runs from that very directory.
-    if let Some(current) = layout.current_version() {
-        if live_versions_except(layout, Some(std::process::id())).contains(&current) {
-            unattended_line(&format!(
-                "flip skipped: {version} is staged, but another jack process still runs {current}"
-            ));
-            return Ok(None);
-        }
-    }
-    // A flat install has no `current` yet: adopt it first so the flip has a rollback target and
-    // the launcher follows `current` afterwards.
-    if layout.current_version().is_none() {
-        match migrate_flat(layout, running_version()) {
-            Ok(Migrated::Moved { version: adopted }) => {
-                unattended_line(&format!("adopted the flat install as {adopted}"));
-            }
-            Ok(_) => {}
-            Err(e) => unattended_line(&format!("could not adopt the flat install first: {e}")),
-        }
-    }
-
-    let lock = FlipLock::acquire(&layout.root());
-    if lock.is_none() {
-        unattended_line(&format!(
-            "flip skipped: the flip lock is held; {version} stays staged"
-        ));
-        return Ok(None);
-    }
-    // Re-read under the lock: a racing launch may already have flipped this version.
-    let Some((version, sha)) = next_staged(layout) else {
-        return Ok(None);
-    };
-    let previous = layout.current_version();
-    let final_dir = layout.version_dir(&version);
-    // A fresh prefix may not have the launcher's directory yet; `link_launcher` creates the link
-    // itself but not its parent, so make sure the parent exists before the flip chain can fail on it.
-    let _ = fs::create_dir_all(layout.root().join("bin"));
-    // Every step that can fail BEFORE the smoke test is guarded the same way the smoke failure is:
-    // a half-done flip must never leave `current` moved without its rollback target recorded and
-    // the launcher linked. Without this, an error from `record_previous`/`point_current`/
-    // `link_launcher` propagated while `current` already pointed at the un-smoke-tested tree.
-    let moved = record_previous(layout, previous.as_deref())
-        .and_then(|()| point_current(layout, &version))
-        .and_then(|()| link_launcher(layout));
-    if let Err(e) = moved {
-        if let Some(prev) = &previous {
-            let _ = point_current(layout, prev);
-        } else {
-            let _ = fs::remove_file(layout.current());
-        }
-        let _ = link_launcher(layout);
-        let _ = fs::remove_file(staged_marker(&final_dir));
-        drop(lock);
-        unattended_line(&format!(
-            "flip of {version} could not be applied; left {version} staged: {e}"
-        ));
-        return Err(e);
-    }
-    drop(lock);
-
-    if let Err(e) = smoke(&final_dir, &sha) {
-        // Undo exactly as `install_and_flip` does: back to what ran before (or `current` unset if
-        // there was nothing), and mark the broken build bad so no later launch retries it.
-        if let Some(prev) = &previous {
-            let _ = point_current(layout, prev);
-        } else {
-            let _ = fs::remove_file(layout.current());
-        }
-        let _ = link_launcher(layout);
-        let _ = mark_bad(&final_dir);
-        let _ = fs::remove_file(staged_marker(&final_dir));
-        unattended_line(&format!(
-            "flip of {version} failed its smoke test; rolled back: {e}"
-        ));
-        return Err(e);
-    }
-    let _ = fs::remove_file(staged_marker(&final_dir));
-    let keep: Vec<&str> = previous
-        .iter()
-        .map(String::as_str)
-        .chain([version.as_str()])
-        .collect();
-    let removed = gc(layout, &keep).unwrap_or_default();
-    unattended_line(&format!(
-        "flipped current -> {version} ({sha}; was {}) — restart to run it",
-        previous.as_deref().unwrap_or("none")
-    ));
-    for gone in &removed {
-        unattended_line(&format!("removed old version {gone}"));
-    }
-    Ok(Some(Applied {
-        version,
-        sha,
-        previous,
-        removed,
-    }))
-}
-
 // ---------------------------------------------------------------------------------------------
 // The `jack update` command
 // ---------------------------------------------------------------------------------------------
@@ -1382,14 +1048,14 @@ pub fn run(check: bool, now: bool, rollback: bool) -> std::process::ExitCode {
     if check {
         return report(&layout);
     }
-    if !now && std::env::var(AUTO_UPDATE_ENV).is_ok_and(|v| v.trim() == "0") {
+    if !now && std::env::var("JACK_AUTO_UPDATE").is_ok_and(|v| v.trim() == "0") {
         println!("jack: updates are off (JACK_AUTO_UPDATE=0)");
         return std::process::ExitCode::SUCCESS;
     }
 
     // Adopt a flat install before the first update so there is a version to fall back to. Only a
     // run that actually moved something says so; every later run is a silent no-op.
-    match migrate_flat(&layout, running_version()) {
+    match migrate_flat(&layout, env!("CARGO_PKG_VERSION")) {
         Ok(Migrated::Moved { version }) => println!(
             "jack: moved the flat install to versions/{version} and pointed `current` at it"
         ),
@@ -1465,17 +1131,7 @@ fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// `--check`: report the layout and whether a newer release is published, without touching it.
-///
-/// #299 gap 2: this command's own help promises it reports "whether a newer version exists", so it
-/// fetches and VERIFIES the signed manifest (through [`check_manifest`], the same path the
-/// background pass uses) and prints the verdict. It never installs and never migrates.
-///
-/// A check that cannot COMPLETE (unconfigured build, unreachable or stalled mirror, bad signature,
-/// unparseable manifest, missing platform artifact) prints an explicit "could not complete ...
-/// unverified" line and NEVER claims the install is up to date. The exit code stays 0: `--check`
-/// is a report, and the pre-existing contract (`tests/cli.rs`) runs it against an unconfigured
-/// dev build where no manifest is reachable at all.
+/// `--check`: report the layout without touching it.
 fn report(layout: &Layout) -> std::process::ExitCode {
     match layout.current_version() {
         Some(v) => println!("jack: current version {v}"),
@@ -1487,20 +1143,7 @@ fn report(layout: &Layout) -> std::process::ExitCode {
     if flat.is_file() && !flat.is_symlink() && layout.current_version().is_none() {
         println!("jack: a flat install is in place; the next update migrates it under versions/");
     }
-    println!("jack: running {}", running_version());
-    match check_manifest() {
-        ManifestCheck::Newer { version } => println!(
-            "jack: newer v{version} available (running {}); run `jack update` to install it",
-            running_version()
-        ),
-        ManifestCheck::UpToDate { offered } => println!(
-            "jack: up to date (running {}; mirror offers v{offered})",
-            running_version()
-        ),
-        ManifestCheck::Unavailable { reason } => {
-            println!("jack: update check could not complete: {reason} (status unverified)")
-        }
-    }
+    println!("jack: running {}", env!("CARGO_PKG_VERSION"));
     let installed = installed_versions(layout);
     if !installed.is_empty() {
         println!("jack: installed: {}", installed.join(", "));
@@ -1529,122 +1172,14 @@ pub const SETTING_KEY: &str = "policy.background_update_check";
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 
-/// The per-request cap for a manifest check's two fetches (the manifest and its signature).
+/// The per-request cap for a background check's two fetches (the manifest and its signature).
 ///
-/// [`fetch`] alone is UNBOUNDED — it is curl with no timeout — so a launch (or a `--check` report)
-/// must never sit behind a mirror that accepts the connection and then stops sending. The check
-/// therefore uses [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the
-/// only thing that bounds a stalled connection, which is the case that actually happens on a bad
-/// network.
+/// [`fetch`] alone is UNBOUNDED — it is curl with no timeout — so a launch must never sit behind a
+/// mirror that accepts the connection and then stops sending. The check therefore uses
+/// [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the only thing that
+/// bounds a stalled connection, which is the case that actually happens on a bad network.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
-
-/// What one manifest check found, with a reason when it could not complete.
-///
-/// Shared by `jack update --check` (which prints the answer) and the background pass (which turns
-/// `Newer` into a reminder and ignores the rest). It is NOT feature-gated: `--check` must work in
-/// the default build, where the background check's launch hooks are compiled out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManifestCheck {
-    /// The signed mirror offers a release strictly newer than the running build.
-    Newer {
-        /// The version the mirror offers, the leading `v` stripped.
-        version: String,
-    },
-    /// The mirror's answer is verified and is not newer than the running build.
-    UpToDate {
-        /// The version the mirror offers, the leading `v` stripped.
-        offered: String,
-    },
-    /// The check could not COMPLETE — no manifest URL, offline, a stalled mirror, a tampered or
-    /// unsigned manifest, unparseable JSON, or no artifact for this platform. The reason is for
-    /// the operator's eyes; it is never reported as "up to date".
-    Unavailable {
-        /// Why the check is unverified.
-        reason: String,
-    },
-}
-
-/// Fetch and VERIFY the signed manifest, compare it with the running build, and answer.
-///
-/// The one implementation behind both `jack update --check` and the background pass, so the two
-/// can never disagree about whether a mirror's answer counts. The signature is a precondition of
-/// any answer: an unsigned or tampered manifest is `Unavailable`, never a version nobody stands
-/// behind. It only ever reads the manifest — nothing is unpacked or installed.
-#[must_use]
-pub fn check_manifest() -> ManifestCheck {
-    let url = match manifest_url() {
-        Ok(url) => url,
-        Err(e) => {
-            return ManifestCheck::Unavailable {
-                reason: e.to_string(),
-            }
-        }
-    };
-    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
-    let sig_tmp = tmp.with_extension("minisig");
-    let result = match fetch_within(&url, &tmp, Some(CHECK_BUDGET)) {
-        Err(e) => ManifestCheck::Unavailable {
-            reason: e.to_string(),
-        },
-        Ok(()) => match fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)) {
-            Err(e) => ManifestCheck::Unavailable {
-                reason: format!("could not fetch the manifest signature: {e}"),
-            },
-            Ok(()) => match fs::read(&tmp) {
-                Err(e) => ManifestCheck::Unavailable {
-                    reason: format!("could not read the fetched manifest: {e}"),
-                },
-                Ok(bytes) => {
-                    let sig = fs::read_to_string(&sig_tmp).unwrap_or_default();
-                    interpret_manifest(&bytes, &sig)
-                }
-            },
-        },
-    };
-    let _ = fs::remove_file(&tmp);
-    let _ = fs::remove_file(&sig_tmp);
-    result
-}
-
-/// Verify, parse and compare a fetched manifest against the running build.
-///
-/// Split out of [`check_manifest`] so the signature-then-parse-then-compare order is one
-/// function, shared with nothing that skips it.
-fn interpret_manifest(bytes: &[u8], sig: &str) -> ManifestCheck {
-    if let Err(e) = verify_manifest(bytes, sig) {
-        return ManifestCheck::Unavailable {
-            reason: e.to_string(),
-        };
-    }
-    let manifest: Manifest = match serde_json::from_slice(bytes) {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            return ManifestCheck::Unavailable {
-                reason: format!("manifest is not valid JSON: {e}"),
-            }
-        }
-    };
-    let slug = platform_slug();
-    if manifest.asset(slug).is_none() {
-        return ManifestCheck::Unavailable {
-            reason: format!("the manifest has no {slug} artifact"),
-        };
-    }
-    verdict_for(&manifest)
-}
-
-/// Compare a VERIFIED manifest's offered version with the running build.
-///
-/// The one place the comparison against the running build happens, so the unit tests can pin that
-/// the floor is the stamped build version and not the manifest literal.
-fn verdict_for(manifest: &Manifest) -> ManifestCheck {
-    let offered = offered_version(manifest);
-    if is_newer(&offered, running_version()) {
-        ManifestCheck::Newer { version: offered }
-    } else {
-        ManifestCheck::UpToDate { offered }
-    }
-}
 
 /// What one background check did.
 ///
@@ -1706,19 +1241,51 @@ fn due_path(layout: &Layout) -> PathBuf {
 /// rule: a failure must not spend the day, or one bad network at launch would silence the feature
 /// until tomorrow. Nothing is reported in either case; there is no one to fail to.
 ///
-/// Non-blocking is the caller's job: this does the network, through [`check_manifest`] (whose two
-/// fetches run under [`CHECK_BUDGET`]).
+/// Non-blocking is the caller's job: this does the network. Its two fetches run under
+/// [`CHECK_BUDGET`] via [`fetch_within`] — plain [`fetch`] is unbounded.
 ///
 /// Deliberately NOT an install: the brief is that the new build applies at the NEXT launch, never
 /// mid-session, so this only ever reads the signed manifest and compares versions.
 #[must_use]
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn check_once() -> Option<Checked> {
-    match check_manifest() {
-        ManifestCheck::Newer { version } => Some(Checked::Newer { version }),
-        ManifestCheck::UpToDate { .. } => Some(Checked::Nothing),
-        ManifestCheck::Unavailable { .. } => None,
+    let Ok(url) = manifest_url() else {
+        return None;
+    };
+    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
+    if fetch_within(&url, &tmp, Some(CHECK_BUDGET)).is_err() {
+        return None;
     }
+    let Ok(bytes) = fs::read(&tmp) else {
+        return None;
+    };
+    let sig = match fetch_within(
+        &format!("{url}.minisig"),
+        &tmp.with_extension("minisig"),
+        Some(CHECK_BUDGET),
+    ) {
+        Ok(()) => fs::read_to_string(tmp.with_extension("minisig")).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(tmp.with_extension("minisig"));
+
+    // An unsigned or tampered answer must not produce a reminder that names a version nobody
+    // stands behind, so verification is a precondition of the answer rather than a later step.
+    if verify_manifest(&bytes, &sig).is_err() {
+        return None;
+    }
+    let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+        return None;
+    };
+    manifest.asset(platform_slug())?;
+    Some(if is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
+        Checked::Newer {
+            version: manifest.version,
+        }
+    } else {
+        Checked::Nothing
+    })
 }
 
 /// Whether this launch should run the check, against a day already completed.
@@ -1798,36 +1365,8 @@ fn available_notice(candidate: &str, installed: &str) -> Option<String> {
         .then(|| format!("jack {candidate} available, restart to update (`jack update`)"))
 }
 
-/// Fetch and VERIFY the signed manifest, returning the parsed manifest when its signature holds.
-///
-/// The unattended staging pass needs the parsed manifest (tarball URL and sha) while the reminder
-/// path only needs the version comparison. This is the same fetch-and-verify sequence as
-/// [`check_manifest`], with [`verify_manifest`] gating the parse: an unsigned or tampered manifest
-/// yields `None`, so nothing is ever staged from bytes nobody stands behind.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn verified_manifest() -> Option<Manifest> {
-    let url = manifest_url().ok()?;
-    let tmp = std::env::temp_dir().join(format!("jack-stage-{}.json", std::process::id()));
-    let sig_tmp = tmp.with_extension("minisig");
-    let result = (|| {
-        fetch_within(&url, &tmp, Some(CHECK_BUDGET)).ok()?;
-        fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)).ok()?;
-        let bytes = fs::read(&tmp).ok()?;
-        let sig = fs::read_to_string(&sig_tmp).unwrap_or_default();
-        verify_manifest(&bytes, &sig).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    })();
-    let _ = fs::remove_file(&tmp);
-    let _ = fs::remove_file(&sig_tmp);
-    result
-}
-
-/// The whole background pass, for ONE launch: claim the day, check unless already claimed, STAGE the
-/// offered release unattended, and hand the version to `emit` for the reminder.
-///
-/// Staging is a download + verify + unpack into `versions/<v>` with a `.staged` marker, NEVER a
-/// flip: the flip happens at the NEXT launch ([`flip_staged_on_launch`]). `JACK_AUTO_UPDATE=0`
-/// suppresses the stage entirely (the reminder still shows, since the check itself is harmless).
+/// The whole background pass, for ONE launch: claim the day, check unless already claimed, and
+/// hand the offered version to `emit` when there is one.
 ///
 /// `emit` is a callback rather than a return because the two callers surface the answer very
 /// differently — a TUI footer slot and a stderr line — and neither should have to re-run the check
@@ -1843,33 +1382,7 @@ pub fn background_pass(layout: &Layout, today: &str, emit: impl FnOnce(&str)) {
     };
     record_completion(layout, today);
     if let Checked::Newer { version } = checked {
-        if unattended_enabled() {
-            if let Some(manifest) = verified_manifest() {
-                match stage_manifest(layout, &manifest) {
-                    Ok(StageOutcome::Staged { version, sha }) => unattended_line(&format!(
-                        "staged {version} ({sha}) — flips at the next launch"
-                    )),
-                    Ok(StageOutcome::AlreadyStaged { version }) => {
-                        unattended_line(&format!("{version} is already staged"));
-                    }
-                    Ok(StageOutcome::Current { version }) => {
-                        unattended_line(&format!("{version} is already current"));
-                    }
-                    Ok(StageOutcome::NotNewer { version, installed }) => {
-                        unattended_line(&format!("{version} is not newer than {installed}"));
-                    }
-                    Ok(StageOutcome::Bad { version }) => {
-                        unattended_line(&format!("{version} is marked bad; not staging"));
-                    }
-                    Err(e) => unattended_line(&format!("stage failed: {e}")),
-                }
-            }
-        } else {
-            unattended_line(&format!(
-                "stage skipped: {version} is available, but JACK_AUTO_UPDATE=0"
-            ));
-        }
-        if let Some(line) = available_notice(&version, running_version()) {
+        if let Some(line) = available_notice(&version, env!("CARGO_PKG_VERSION")) {
             emit(&line);
         }
     }
@@ -2300,52 +1813,5 @@ mod tests {
         );
         assert!(available_notice("0.2.0", "0.2.0").is_none());
         assert!(available_notice("0.1.0", "0.2.0").is_none());
-    }
-
-    /// #299 gap 3: the updater's running version IS the stamped build version `jack --version`
-    /// prints, not the frozen `CARGO_PKG_VERSION` literal. Pinning it to the same accessor is what
-    /// stops a regression to `env!("CARGO_PKG_VERSION")` from passing silently.
-    #[test]
-    fn the_running_version_is_the_stamped_build_version() {
-        assert_eq!(running_version(), jack_tui::build_stamp::version());
-    }
-
-    /// A manifest's `v`-prefixed version compares as the installer records it: `v0.0.1` must be
-    /// OLDER than the running build rather than parsing its leading `v` as `u64::MAX`.
-    #[test]
-    fn an_offered_version_is_compared_without_its_leading_v() {
-        let manifest = |version: &str| Manifest {
-            version: version.to_owned(),
-            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-            platforms: BTreeMap::new(),
-        };
-        assert_eq!(offered_version(&manifest("v0.0.1")), "0.0.1");
-        assert_eq!(offered_version(&manifest("v0.2.999")), "0.2.999");
-        assert!(
-            !is_newer(&offered_version(&manifest("v0.0.1")), running_version()),
-            "v0.0.1 must not look newer than the running build"
-        );
-        // Whatever the stamped running version is, a manifest advertising the same version (with
-        // or without the `v`) is up to date, and a strictly larger patch is newer.
-        match verdict_for(&manifest(&format!("v{}", running_version()))) {
-            ManifestCheck::UpToDate { offered } => assert_eq!(offered, running_version()),
-            other => panic!("same version must be up to date, got {other:?}"),
-        }
-        let bumped = bump_patch(running_version());
-        match verdict_for(&manifest(&format!("v{bumped}"))) {
-            ManifestCheck::Newer { version } => assert_eq!(version, bumped),
-            other => panic!("a bumped patch must be newer, got {other:?}"),
-        }
-    }
-
-    /// The next patch above a derived version, for the comparison test above.
-    fn bump_patch(version: &str) -> String {
-        let mut parts: Vec<u64> = version
-            .split('.')
-            .map(|p| p.parse().expect("derived version fields are numeric"))
-            .collect();
-        assert_eq!(parts.len(), 3, "running version is MAJOR.MINOR.PATCH");
-        *parts.last_mut().unwrap() += 1;
-        format!("{}.{}.{}", parts[0], parts[1], parts[2])
     }
 }

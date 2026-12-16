@@ -2673,19 +2673,6 @@ async fn run(mut cli: Cli) -> ExitCode {
         .as_ref()
         .and_then(herdr_launch::Advertisement::publisher);
 
-    // #299 gap 4: the unattended NEXT-LAUNCH half. An earlier launch's background pass staged a
-    // verified newer build into `versions/<v>` (`.staged` marker) without touching `current`; this
-    // launch flips it atomically under `FlipLock`, smoke-tests, records the rollback target and
-    // gc's — BEFORE the session starts, and doing only local fast work (no network). It runs on
-    // every real launch (interactive, held and `-p`), never for `--version`, subcommands or a
-    // refusal — all of which returned above. `JACK_AUTO_UPDATE=0` makes it skip and leave the
-    // staged tree for a later launch. Best-effort: a flip fault is logged by the updater and never
-    // refuses the launch.
-    #[cfg(any(feature = "live-transport", feature = "tui"))]
-    {
-        let _ = crate::update::flip_staged_on_launch(&crate::update::Layout::default_prefix());
-    }
-
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
     // prompt is needed; a supplied one is ignored in this mode.

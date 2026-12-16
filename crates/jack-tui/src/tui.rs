@@ -1563,6 +1563,14 @@ pub struct TuiUi<B: Backend> {
     scroll_offset: Mutex<Option<usize>>,
     /// Output arrived while the view was pinned (#343) — what raises the jump-to-live pill.
     unseen: Mutex<bool>,
+    /// #409: whether there is older history on disk than what is loaded. The driver sets it once
+    /// per resume/page, and `scroll_up` only asks for a page while it is true, so a session whose
+    /// every message is already on screen never asks for a page it cannot get.
+    has_older: AtomicBool,
+    /// #409: the operator scrolled past the top of what is loaded and the driver should page one
+    /// more chunk in. Set by `scroll_up`, cleared by `take_want_older`, so a single gesture asks
+    /// once rather than once per repaint.
+    want_older: AtomicBool,
     /// `transcript_version` seen on the last prompt-screen frame, so [`TuiUi::draw`] can tell that
     /// new output arrived while the view was pinned.
     seen_version: Mutex<u64>,
@@ -1885,6 +1893,8 @@ impl<B: Backend> TuiUi<B> {
             notice_blocks: Mutex::new(Vec::new()),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
+            has_older: AtomicBool::new(false),
+            want_older: AtomicBool::new(false),
             seen_version: Mutex::new(0),
             last_total_rows: Mutex::new(0),
             last_view_rows: Mutex::new(0),
@@ -2766,8 +2776,16 @@ impl<B: Backend> TuiUi<B> {
         let (tail, _) = self.tail_bounds();
         let mut off = self.scroll_offset.lock().unwrap();
         let cur = (*off).unwrap_or(tail);
-        *off = Some(cur.saturating_sub(n as usize));
+        let next = cur.saturating_sub(n as usize);
+        *off = Some(next);
         drop(off);
+        // #409: the view has reached the top of what is loaded and there is older history on
+        // disk. Raise the want-older flag; the driver answers it by loading one page and calling
+        // [`TuiUi::hoist`], which prepends it above what is already on screen.
+        if next == 0 && self.has_older.load(std::sync::atomic::Ordering::Relaxed) {
+            self.want_older
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.draw();
     }
 
@@ -2813,6 +2831,140 @@ impl<B: Backend> TuiUi<B> {
     fn go_live(&self) {
         *self.unseen.lock().unwrap() = false;
         *self.selection.lock().unwrap() = None;
+        // #409: back at the live tail — a page-in request raised on the way up must not be
+        // answered after the operator has already returned to live, or history would be hoisted
+        // under a view that is no longer looking at it.
+        self.want_older
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// #409: whether the transcript view is currently pinned away from the live tail.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        self.scroll_offset.lock().unwrap().is_some()
+    }
+
+    /// #409: whether the on-disk conversation holds pages older than what is loaded, so a scroll
+    /// past the top is worth answering with a page read.
+    pub fn set_has_older(&self, older: bool) {
+        self.has_older
+            .store(older, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// #409: consume the "page one more chunk in" request `scroll_up` raised at the top.
+    pub fn take_want_older(&self) -> bool {
+        self.want_older
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// #409: how many logical lines the transcript holds, so the driver can mark where a page
+    /// batch starts before emitting it.
+    #[must_use]
+    pub fn transcript_len(&self) -> usize {
+        self.transcript.lock().unwrap().len()
+    }
+
+    /// #409: hoist the rows appended after `mark` to the FRONT of the transcript — the page that
+    /// was just emitted is OLDER than everything already loaded, so it belongs above it. The
+    /// view keeps the operator's place: the scroll offset moves down by the height of what landed
+    /// above, so the rows they were reading do not jump under them.
+    pub fn hoist_paged(&self, mark: usize) {
+        let width = self.heights_valid.lock().unwrap().0.max(1);
+        let mut thoughts = self.thinking_blocks.lock().unwrap();
+        let mut runs = self.tool_runs.lock().unwrap();
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        let mut assistant_start = self.assistant_start.lock().unwrap();
+        let mut thinking_start = self.thinking_start.lock().unwrap();
+        let len = t.len();
+        if mark == 0 || mark >= len {
+            return;
+        }
+        let moved = len - mark;
+        let added_rows: usize = t[mark..]
+            .iter()
+            .map(|l| wrapped_height(l, width) as usize)
+            .sum();
+        // Rotate: the freshly emitted batch moves from the tail to the head. Anchors are
+        // index-based, so each one is translated by the same rotation (`splice_block`'s rule).
+        let suffix: Vec<Line<'static>> = t.split_off(mark);
+        let suffix_folds: Vec<FoldKind> = fr.split_off(mark);
+        let mut next: Vec<Line<'static>> = suffix;
+        next.extend(t.drain(..));
+        *t = next;
+        let mut next_folds: Vec<FoldKind> = suffix_folds;
+        next_folds.extend(fr.drain(..));
+        *fr = next_folds;
+        let shift = |i: usize| -> usize {
+            if i >= mark {
+                i - mark
+            } else {
+                i + moved
+            }
+        };
+        for block in thoughts.iter_mut() {
+            block.start = shift(block.start);
+        }
+        for run in runs.iter_mut() {
+            run.start = shift(run.start);
+        }
+        *assistant_start = shift(*assistant_start);
+        *thinking_start = shift(*thinking_start);
+        for note in self.notice_blocks.lock().unwrap().iter_mut() {
+            note.start = shift(note.start);
+        }
+        // A pending queued prompt's row is keyed by a row index too; it cannot be pending across
+        // a resume in practice, and dropping the key only loses an in-place rewrite.
+        self.queued_rows.lock().unwrap().clear();
+        *self.notice_group.lock().unwrap() = None;
+        *self.selection.lock().unwrap() = None;
+        if let Some(o) = *self.scroll_offset.lock().unwrap() {
+            *self.scroll_offset.lock().unwrap() = Some(o.saturating_add(added_rows));
+        }
+        drop(thinking_start);
+        drop(assistant_start);
+        drop(fr);
+        drop(t);
+        drop(runs);
+        drop(thoughts);
+        self.bump_transcript();
+        self.draw();
+    }
+
+    /// #409: prepend one page of older history above what is already loaded. The rows were read
+    /// from the on-disk transcript, so they are display-only: nothing here reaches the model, the
+    /// session record, or the fold. Every row anchor (thinking blocks, tool runs, the live
+    /// assistant/thinking starts, notice details) moves down by the inserted count so an
+    /// expansion still lands on the rows it was recorded against.
+    pub fn hoist(&self, rows: Vec<Line<'static>>) -> usize {
+        let n = rows.len();
+        if n == 0 {
+            return 0;
+        }
+        {
+            let mut t = self.transcript.lock().unwrap();
+            t.splice(0..0, rows);
+        }
+        {
+            let mut fr = self.fold_rows.lock().unwrap();
+            fr.splice(0..0, vec![FoldKind::Line; n]);
+        }
+        for block in self.thinking_blocks.lock().unwrap().iter_mut() {
+            block.start += n;
+        }
+        for run in self.tool_runs.lock().unwrap().iter_mut() {
+            run.start += n;
+        }
+        *self.assistant_start.lock().unwrap() += n;
+        *self.thinking_start.lock().unwrap() += n;
+        for note in self.notice_blocks.lock().unwrap().iter_mut() {
+            note.start += n;
+        }
+        *self.notice_group.lock().unwrap() = None;
+        self.queued_rows.lock().unwrap().clear();
+        *self.selection.lock().unwrap() = None;
+        self.bump_transcript();
+        n
     }
 
     /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
