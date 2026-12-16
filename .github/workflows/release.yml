@@ -11,8 +11,9 @@ name: release
 #
 # TWO ARMS, ONE WORKFLOW:
 #   * a `vX.Y.Z` TAG push publishes a real GitHub Release named after the tag;
-#   * a `main` push publishes/updates the rolling pre-release tagged `main`
-#     (`prerelease: true`), so the newest build is always downloadable without cutting a tag.
+#   * a `main` push publishes/updates the rolling release tagged `main` as a NORMAL release
+#     (not a prerelease, and marked `latest`), so the newest build is always downloadable via
+#     `/releases/latest/download/` without cutting a tag.
 # Both arms re-run safely on a repeated push: the release is created only when absent and the
 # assets are re-uploaded with `--clobber`, so an update never fails on "already exists".
 #
@@ -578,7 +579,7 @@ jobs:
           fi
 
           # A tag push is a real version; the rolling `main` arm is a distinct, comparable one, so
-          # a client on the pre-release channel and one on a tag never see each other as upgrades.
+          # a client on the rolling channel and one on a tag never see each other as upgrades.
           if [ "$REF_TYPE" = "tag" ]; then version="$REF_NAME"; else version="main-${GITHUB_SHA:0:12}"; fi
 
           # Sign in place: minisign writes `<asset>.minisig` beside it.
@@ -646,12 +647,19 @@ jobs:
             fi
           else
             tag="main"
-            echo "release: MAIN arm — publishing the rolling pre-release 'main'"
+            echo "release: MAIN arm — publishing the rolling release 'main'"
             if ! gh release view "$tag" >/dev/null 2>&1; then
-              gh release create "$tag" --target main --title main --prerelease \
-                --notes "Rolling pre-release built from the tip of \`main\`."
+              # `--latest` makes the rolling release win the repository's latest pointer, which is
+              # what `/releases/latest/download/jack-update.json` resolves through.
+              gh release create "$tag" --target main --title main --latest \
+                --notes "Rolling release built from the tip of \`main\`."
             else
-              echo "release: the 'main' release exists — updating its assets in place"
+              echo "release: the 'main' release exists — converting it to a normal latest release and updating its assets in place"
+              # An earlier workflow created the rolling release as a prerelease, and
+              # `gh release upload --clobber` never clears `isPrerelease`. `releases/latest` skips
+              # prereleases, so without this conversion the signed manifest would 404 for every
+              # installed updater.
+              gh release edit "$tag" --prerelease=false --latest
             fi
           fi
           # Each tarball travels WITH its `.sha256`: the checksum is what the install instructions
@@ -673,5 +681,22 @@ jobs:
             printf '%s\n' "$assets" | grep -qx "$required" \
               || { echo "release: the release carries no $required — the update path is broken"; exit 1; }
           done
+          prerelease="$(gh release view "$tag" --json isPrerelease --jq '.isPrerelease')"
+          if [ "$prerelease" != "false" ]; then
+            echo "release: the '$tag' release is a prerelease — /releases/latest skips prereleases, so jack-update.json would 404 for every updater"
+            exit 1
+          fi
+          # `releases/latest` is the endpoint every installed client resolves. Assert it actually
+          # points at THIS release before the job can be called a successful publish.
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          if [ "$latest_tag" != "$tag" ]; then
+            echo "release: /releases/latest resolves to '$latest_tag', not '$tag' — installed updaters would hit the wrong release or 404"
+            exit 1
+          fi
+          latest_code="$(curl -sL -o /dev/null -w '%{http_code}' "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/jack-update.json")"
+          if [ "$latest_code" != "200" ]; then
+            echo "release: /releases/latest/download/jack-update.json returned HTTP $latest_code — installed updaters cannot reach the signed manifest"
+            exit 1
+          fi
           gh release view "$tag" --json tagName,isPrerelease,assets --jq \
             '"release: \(.tagName) prerelease=\(.isPrerelease) assets=\(.assets | length)"'
