@@ -7166,8 +7166,35 @@ mod tests {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let mut buf = [0u8; 8192];
-            let _ = sock.read(&mut buf);
+            // Read the WHOLE request (headers + Content-Length body) before answering: closing
+            // with unread request bytes waiting resets the connection, which reaches the client as
+            // a transport error instead of the response under test.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut need = None::<usize>;
+            loop {
+                let Ok(n) = sock.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() {
+                    if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        need = Some(split + 4 + len);
+                    }
+                }
+                if need.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
             let _ = sock.write_all(response.as_bytes());
             let _ = sock.flush();
         });
