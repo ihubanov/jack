@@ -1453,9 +1453,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // `JACK_SAGE_OUTCOME_RANKING` (default OFF) — with the arm off this is one env read and
             // nothing else, so the shipped default stays byte-identical.
             if let Some(path) = prep.graph_path.as_deref() {
-                let sent = crate::outcome_wiring::report_resolved_choices(path, &prep.sage);
-                if sent > 0 {
-                    jack_provider::debug::log(&format!("#695: reported {sent} choice outcome(s)"));
+                let tally = crate::outcome_wiring::report_resolved_choices(
+                    path,
+                    &prep.sage,
+                    &prep.config_home,
+                );
+                if tally.attempted() > 0 || tally.skipped_no_memory_id > 0 {
+                    jack_provider::debug::log(&format!("#695: {}", tally.summary_line()));
                 }
             }
             // #604 stage 2: the after-turn observation, immediately after `Stop` fired — the turn's
