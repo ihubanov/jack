@@ -1657,7 +1657,11 @@ pub async fn run_interactive(
     // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
     // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
     // reports: it lands above the TUI on the primary screen and is discarded with it.
+    // #428: start/end debug lines for every startup step, so a resume log attributes its wall time.
+    let vitals_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("vitals", "start", None);
     let startup_vital = crate::vitals::startup_line_once();
+    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
 
     // #765: the two things the operator has to be able to read AFTER this process gives the
     // terminal back — the refusal that keeps them out of a held session, and the way back in.
@@ -2921,7 +2925,10 @@ pub async fn run_interactive(
     });
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
+    let sage_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("sage-surface", "start", None);
     let sage_surface = crate::sage::session_surface();
+    crate::startup_overlap::log_step("sage-surface", "end", Some(sage_step.elapsed()));
     crate::sage::register_with(&mut set, sage_surface.clone());
     // #680: same withholding as the `--print` launcher, from the same session surface.
     //
@@ -3041,12 +3048,15 @@ pub async fn run_interactive(
     // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
     // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
     // Hunch child instead of one per site.
+    let hunch_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("hunch-smoke", "start", None);
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
         Some(model.as_str()),
         jack_dynmem::sink(),
     );
+    crate::startup_overlap::log_step("hunch-smoke", "end", Some(hunch_step.elapsed()));
     // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
     // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
     if let Some(reason) = judges.unavailable_reason() {
@@ -3165,6 +3175,8 @@ pub async fn run_interactive(
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
+    let skills_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("skills-catalog", "start", None);
     let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
         cwd: cwd.clone(),
         config_home: config_home.clone(),
@@ -3184,6 +3196,7 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
+    crate::startup_overlap::log_step("skills-catalog", "end", Some(skills_step.elapsed()));
     // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
     // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
     agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
@@ -3276,8 +3289,11 @@ pub async fn run_interactive(
     // #431: created above the toolset, because the worktree tools' announcement rides it too.
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
+    let dynmem_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("vector-store-open", "start", None);
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    crate::startup_overlap::log_step("vector-store-open", "end", Some(dynmem_step.elapsed()));
     // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
     // here because `dynmem` itself is moved into the agent's builder far below
     // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
@@ -3535,6 +3551,8 @@ pub async fn run_interactive(
     // must arm it identically — a window built in one and not the other is how the switch came to
     // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
     // the session's own.
+    let reasoning_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window", "start", None);
     let reasoning = crate::turn::reasoning_window(
         // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
         // shares its provider across consults and so takes an `Arc`. Converting here keeps the
@@ -3546,6 +3564,7 @@ pub async fn run_interactive(
         // is reached.
         Some(&sage_surface),
     );
+    crate::startup_overlap::log_step("reasoning-window", "end", Some(reasoning_step.elapsed()));
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Same announcement as the `-p` driver, at the same moment, for the same reason.
     //
@@ -3742,6 +3761,8 @@ pub async fn run_interactive(
     } else {
         None
     };
+    let transcript_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("resume-transcript-load", "start", None);
     let mut history = match session.as_ref() {
         Some(session) => match session.lock_ok().history() {
             Ok(history) => history,
@@ -3752,6 +3773,11 @@ pub async fn run_interactive(
         },
         None => Vec::new(),
     };
+    crate::startup_overlap::log_step(
+        "resume-transcript-load",
+        "end",
+        Some(transcript_step.elapsed()),
+    );
     // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
     // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
     // agent inline, so it keeps its own copies of the same two things and calls the bare
@@ -3846,7 +3872,10 @@ pub async fn run_interactive(
         &cwd,
         &config_home,
     ));
+    let agents_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("agents-catalog", "start", None);
     jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
+    crate::startup_overlap::log_step("agents-catalog", "end", Some(agents_step.elapsed()));
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the interactive start is byte-identical to the pre-#680 path.
