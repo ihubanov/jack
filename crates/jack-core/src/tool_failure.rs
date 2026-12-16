@@ -73,19 +73,6 @@ pub enum FailureClass {
     ReadBudget,
     /// The verification child's call budget was spent (#390).
     VerificationBudget,
-    /// The file tools' read-before-write gate refused the call: the file was never read this
-    /// session (#41). Pinned to `jack-tools/src/edit.rs`'s `NOT_READ` sentence.
-    FileNotRead,
-    /// The file tools refused the call because the file had changed on disk after the read (#887).
-    /// Pinned to `edit.rs`'s `STALE` sentence.
-    FileStale,
-    /// The file tool refused the call because the path is outside the session's readable scope
-    /// (#895). Pinned to `edit.rs`'s `OUT_OF_SCOPE` sentence, which opens with the `NOT_READ`
-    /// wording and is checked FIRST so it cannot be swallowed by it.
-    FileOutOfScope,
-    /// `Edit` refused the call because `old_string` did not match the file as written — not found,
-    /// or ambiguous without `replace_all` (`docs/spec/tools/edit-write.md` §4).
-    EditNoMatch,
     /// A failure this classifier does not recognise. Carries no text, by design.
     Other,
 }
@@ -101,63 +88,29 @@ impl FailureClass {
         match self {
             Self::NonzeroExit(code) => format!("{TAG_NONZERO_EXIT_PREFIX}{code}"),
             Self::Timeout => TAG_TIMEOUT.to_string(),
-            Self::Cancelled => TAG_CANCELLED.to_string(),
-            Self::Permission => TAG_PERMISSION.to_string(),
-            Self::Confinement => TAG_CONFINEMENT.to_string(),
-            Self::FileNotFound => TAG_FILE_NOT_FOUND.to_string(),
+            Self::Cancelled => "cancelled".to_string(),
+            Self::Permission => "permission".to_string(),
+            Self::Confinement => "confinement".to_string(),
+            Self::FileNotFound => "file-not-found".to_string(),
             Self::InvalidArguments => TAG_INVALID_ARGUMENTS.to_string(),
-            Self::DispatchRefused => TAG_DISPATCH_REFUSED.to_string(),
-            Self::HookBlocked => TAG_HOOK_BLOCKED.to_string(),
-            Self::Unavailable => TAG_UNAVAILABLE.to_string(),
-            Self::ChildBound => TAG_CHILD_BOUND.to_string(),
-            Self::ReadBudget => TAG_READ_BUDGET.to_string(),
-            Self::VerificationBudget => TAG_VERIFICATION_BUDGET.to_string(),
-            Self::FileNotRead => TAG_FILE_NOT_READ.to_string(),
-            Self::FileStale => TAG_FILE_STALE.to_string(),
-            Self::FileOutOfScope => TAG_FILE_OUT_OF_SCOPE.to_string(),
-            Self::EditNoMatch => TAG_EDIT_NO_MATCH.to_string(),
+            Self::DispatchRefused => "dispatch-refused".to_string(),
+            Self::HookBlocked => "hook-blocked".to_string(),
+            Self::Unavailable => "unavailable".to_string(),
+            Self::ChildBound => "child-bound".to_string(),
+            Self::ReadBudget => "read-budget".to_string(),
+            Self::VerificationBudget => "verification-budget".to_string(),
             Self::Other => "other".to_string(),
         }
     }
 }
 
-/// The tag [`FailureClass::InvalidArguments`] renders — the first tag a recovery situation mapped
-/// from (#640), and one of the family [`crate::reasoning::recovery_situation_for`] places in the
-/// closed list (#351). Named so the situation mapping in `reasoning` and [`FailureClass::tag`]
-/// cannot drift.
+/// The tag [`FailureClass::InvalidArguments`] renders — the one tag a recovery situation maps from
+/// (#640). Named so the situation mapping in `reasoning` and [`FailureClass::tag`] cannot drift.
 pub const TAG_INVALID_ARGUMENTS: &str = "invalid-arguments";
 /// The tag [`FailureClass::Timeout`] renders.
 pub const TAG_TIMEOUT: &str = "timeout";
 /// The stem [`FailureClass::NonzeroExit`] renders before its exit code.
 pub const TAG_NONZERO_EXIT_PREFIX: &str = "nonzero-exit:";
-/// The tag [`FailureClass::Cancelled`] renders.
-pub const TAG_CANCELLED: &str = "cancelled";
-/// The tag [`FailureClass::Permission`] renders.
-pub const TAG_PERMISSION: &str = "permission";
-/// The tag [`FailureClass::Confinement`] renders.
-pub const TAG_CONFINEMENT: &str = "confinement";
-/// The tag [`FailureClass::FileNotFound`] renders.
-pub const TAG_FILE_NOT_FOUND: &str = "file-not-found";
-/// The tag [`FailureClass::DispatchRefused`] renders.
-pub const TAG_DISPATCH_REFUSED: &str = "dispatch-refused";
-/// The tag [`FailureClass::HookBlocked`] renders.
-pub const TAG_HOOK_BLOCKED: &str = "hook-blocked";
-/// The tag [`FailureClass::Unavailable`] renders.
-pub const TAG_UNAVAILABLE: &str = "unavailable";
-/// The tag [`FailureClass::ChildBound`] renders.
-pub const TAG_CHILD_BOUND: &str = "child-bound";
-/// The tag [`FailureClass::ReadBudget`] renders.
-pub const TAG_READ_BUDGET: &str = "read-budget";
-/// The tag [`FailureClass::VerificationBudget`] renders.
-pub const TAG_VERIFICATION_BUDGET: &str = "verification-budget";
-/// The tag [`FailureClass::FileNotRead`] renders (#351).
-pub const TAG_FILE_NOT_READ: &str = "file-not-read";
-/// The tag [`FailureClass::FileStale`] renders (#351).
-pub const TAG_FILE_STALE: &str = "file-stale";
-/// The tag [`FailureClass::FileOutOfScope`] renders (#351).
-pub const TAG_FILE_OUT_OF_SCOPE: &str = "file-out-of-scope";
-/// The tag [`FailureClass::EditNoMatch`] renders (#351).
-pub const TAG_EDIT_NO_MATCH: &str = "edit-no-match";
 
 /// Classify one failed tool call from its model-facing result text (#680).
 ///
@@ -185,35 +138,6 @@ pub fn classify(message: &str) -> FailureClass {
     }
     if message.starts_with("auto-dispatch is armed") {
         return FailureClass::DispatchRefused;
-    }
-
-    // #351: the file tools' own refusal sentences. These are byte-pinned in
-    // `jack-tools/src/edit.rs` (NOT_READ / OUT_OF_SCOPE / STALE, and the two no-match replies) and
-    // `write.rs`/`notebook_edit.rs` share NOT_READ. They do NOT carry the `Edit: ` prefix that
-    // [`is_file_tool_message`] keys on — they open with `<tool_use_error>` — so they are matched on
-    // that opening instead. They were `Other` before #351, which is why `other` was the commonest
-    // live failure tag and why `recovery_situation_for` answered `""` on the largest live source.
-    // OUT_OF_SCOPE is checked FIRST because its sentence opens with the NOT_READ wording
-    // ("File has not been read yet, and it is outside the session's readable scope").
-    if message.starts_with("<tool_use_error>") {
-        if message.starts_with(
-            "<tool_use_error>File has not been read yet, and it is outside the session's readable \
-             scope",
-        ) {
-            return FailureClass::FileOutOfScope;
-        }
-        if message.starts_with("<tool_use_error>File has not been read yet") {
-            return FailureClass::FileNotRead;
-        }
-        if message.starts_with("<tool_use_error>File has changed on disk since it was read") {
-            return FailureClass::FileStale;
-        }
-        if message.starts_with("<tool_use_error>String to replace not found in file.")
-            || (message.starts_with("<tool_use_error>Found ")
-                && message.contains("matches of the string to replace"))
-        {
-            return FailureClass::EditNoMatch;
-        }
     }
 
     // The runner's own wording. `bash.rs` pins every one of these shapes in its tests, so the
@@ -698,60 +622,6 @@ mod tests {
         assert_eq!(
             classify("<verification-budget>\nBudget exhausted: this verification run"),
             FailureClass::VerificationBudget
-        );
-    }
-
-    #[test]
-    fn the_file_tools_refusals_get_their_own_classes() {
-        // #351: the five `edit.rs` refusal sentences, byte-pinned there (`NOT_READ`/`OUT_OF_SCOPE`/
-        // `STALE` and the two no-match replies). Before #351 all five were `Other`, which made
-        // `other` the commonest live failure tag and left every Edit refusal with `current=""`.
-        assert_eq!(
-            classify(
-                "<tool_use_error>File has not been read yet. Read it first before writing to \
-                 it.</tool_use_error>"
-            ),
-            FailureClass::FileNotRead
-        );
-        assert_eq!(
-            classify(
-                "<tool_use_error>File has changed on disk since it was read (an external edit or \
-                 append). Read it again, then re-apply this change — the text you based it on is \
-                 no longer what is there.</tool_use_error>"
-            ),
-            FailureClass::FileStale
-        );
-        // OUT_OF_SCOPE opens with the NOT_READ wording, so it is checked FIRST and must not be
-        // swallowed by the plain not-read arm.
-        assert_eq!(
-            classify(
-                "<tool_use_error>File has not been read yet, and it is outside the session's \
-                 readable scope (the workspace root and any --add-dir root), so a Read of it was \
-                 refused and re-reading cannot help. Restart with --add-dir on its directory, or \
-                 enable the outside-read switch.</tool_use_error>"
-            ),
-            FailureClass::FileOutOfScope
-        );
-        assert_eq!(
-            classify(
-                "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
-            ),
-            FailureClass::EditNoMatch
-        );
-        assert_eq!(
-            classify(
-                "<tool_use_error>Found 3 matches of the string to replace, but replace_all is \
-                 false. To replace all occurrences, set replace_all to true. To replace only one \
-                 occurrence, please provide more context to uniquely identify the intended \
-                 match.</tool_use_error>"
-            ),
-            FailureClass::EditNoMatch
-        );
-        // A `<tool_use_error>` that matches NONE of the pinned sentences is still `Other`: the
-        // classifier never guesses from the marker alone.
-        assert_eq!(
-            classify("<tool_use_error>Something the classifier has never seen</tool_use_error>"),
-            FailureClass::Other
         );
     }
 

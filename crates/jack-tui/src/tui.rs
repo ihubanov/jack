@@ -97,10 +97,6 @@ struct QueuedRow {
     /// queue (#332), so its row must then survive the cancel unmarked — re-promoted in place by
     /// the next turn instead of being left marked `(dropped)` beside a duplicate.
     delivered: bool,
-    /// #413: the `queued — …` notice row this prompt drew, and the exact text on it, so delivery
-    /// can rewrite that row in place instead of leaving it claiming the prompt is still waiting.
-    notice_row: Option<usize>,
-    notice_written: Option<String>,
 }
 /// Jack's turn opens with its own header line (`[jack] HH:MM:SSZ`), replacing the old
 /// prose label (#319). The clock is pinned by the capture harness through
@@ -2965,17 +2961,7 @@ impl<B: Backend> TuiUi<B> {
             note.start += n;
         }
         *self.notice_group.lock().unwrap() = None;
-        // #413: a live queued prompt's rows move down with everything else; keeping the binding
-        // (rather than clearing it) lets delivery still rewrite the real rows afterwards.
-        {
-            let mut queued = self.queued_rows.lock().unwrap();
-            for entry in queued.values_mut() {
-                entry.row += n;
-                if let Some(row) = entry.notice_row.as_mut() {
-                    *row += n;
-                }
-            }
-        }
+        self.queued_rows.lock().unwrap().clear();
         *self.selection.lock().unwrap() = None;
         self.bump_transcript();
         n
@@ -5094,51 +5080,6 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript_from(row);
     }
 
-    /// #413: rewrite the queued acknowledgement notice in place once its prompt reaches the model.
-    ///
-    /// The guard is the same one `push_notice` uses for its group: the row must still carry the
-    /// exact text we wrote there, so a splice or a stranger's row can never be overwritten. A row
-    /// that no longer matches is left alone — the operator still keeps whatever is on screen.
-    fn mark_queued_notice(&self, seq: u64) {
-        let Some((notice_row, written)) = self
-            .queued_rows
-            .lock()
-            .unwrap()
-            .get(&seq)
-            .and_then(|entry| Some((entry.notice_row?, entry.notice_written.clone()?)))
-        else {
-            return;
-        };
-        let theme = self.theme.lock().unwrap().clone();
-        let color = theme.resolve(Token::DimDetail);
-        let clock = header_clock(
-            std::env::var(CLOCK_ENV).ok().as_deref(),
-            *self.clock_zone.lock().unwrap(),
-        );
-        let message = format!("delivered at {clock}");
-        let short = crate::notice::shorten(&message);
-        let shown = note_text(theme.is_irc(), &short);
-        let mut t = self.transcript.lock().unwrap();
-        let ours = t.get(notice_row).is_some_and(|row| {
-            row.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-                == written
-        });
-        if !ours {
-            return;
-        }
-        t[notice_row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
-        drop(t);
-        // The full-detail view is keyed by the same row and must carry what the row now says.
-        self.record_notice_detail(notice_row, 1, &message);
-        if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
-            entry.notice_written = Some(shown);
-        }
-        self.bump_transcript_from(notice_row);
-    }
-
     /// #478: invalidate a cache whose first `row` lines are untouched — an in-place re-render
     /// truncated back to `row` and re-extended from there, so the heights before `row` still hold.
     fn bump_transcript_from(&self, row: usize) {
@@ -5609,21 +5550,6 @@ impl<B: Backend> TuiUi<B> {
             for block in thoughts.iter_mut() {
                 if block.start >= end {
                     block.start = (block.start as isize + delta) as usize;
-                }
-            }
-            // #413: a queued prompt's notice row and pending row are keyed by transcript index
-            // too, so they move with the rows around them.
-            {
-                let mut queued = self.queued_rows.lock().unwrap();
-                for entry in queued.values_mut() {
-                    if entry.row >= end {
-                        entry.row = (entry.row as isize + delta) as usize;
-                    }
-                    if let Some(row) = entry.notice_row.as_mut() {
-                        if *row >= end {
-                            *row = (*row as isize + delta) as usize;
-                        }
-                    }
                 }
             }
             for run in runs.iter_mut() {
@@ -11568,32 +11494,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         row,
                         written: rendered,
                         delivered: false,
-                        notice_row: None,
-                        notice_written: None,
                     },
                 );
                 self.seal_assistant_block();
-            }
-            // #413: the acknowledgement notice for this queued prompt. It is recorded against the
-            // prompt's row so the delivery below can rewrite it in place — without that the row
-            // kept saying the prompt was still waiting after the model had already answered it.
-            UiEvent::QueuedNotice { seq, message, .. } => {
-                self.seal_thinking_block();
-                self.push_notice(&message);
-                self.seal_assistant_block();
-                // The notice just pushed (or rewrote its group) is this prompt's notice row.
-                let bound = self
-                    .notice_group
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|g| (g.row, g.shown.clone()));
-                if let Some((notice_row, shown)) = bound {
-                    if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
-                        entry.notice_row = Some(notice_row);
-                        entry.notice_written = Some(shown);
-                    }
-                }
             }
             // #891: the model received it. Rewrite the pending row in place as the ordinary user
             // row — same position, now solid and without the marker — so the steer shows on the
@@ -11605,21 +11508,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 if !self.promote_queued_row(seq, &text) {
                     self.push_user_turn(&text);
                 }
-                // #413: the prompt reached the model, so its queued notice must stop claiming it is
-                // still waiting. Rewrite that row in place (or leave it when its text no longer
-                // matches what we wrote, so a stranger's row is never overwritten).
-                self.mark_queued_notice(seq);
             }
             // #891: the queue was dropped. Keep the row and say so, rather than letting the text
             // vanish and leaving the operator to wonder whether it went.
             UiEvent::QueuedDropped { seq, merged, .. } => {
                 self.drop_queued_row(seq, if merged { USER_MERGED } else { USER_DROPPED });
-                // #413: a `merged` row DID reach the model (folded into the burst above it), so its
-                // notice is rewritten as delivered; a plain drop is a failed delivery and keeps
-                // its waiting notice, per the issue.
-                if merged {
-                    self.mark_queued_notice(seq);
-                }
             }
             // #846: a replayed harness nudge. Live these are notices, so a restored screen must
             // draw the same `-!-` row rather than a `<nick>` line with words the operator never
