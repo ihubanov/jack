@@ -2548,6 +2548,32 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
             "the managed node reports its judge is off (the memory gate is not enabled)",
         );
     }
+    // #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
+    // must FAIL rather than fall through to the "no recorded endpoint" SKIP or a debug line. The
+    // sentinel's `judge.runtime` carries `judge unavailable: <reason>` when the reconcile pass
+    // found the engine down (and `judge.report` carries the same notice as a sentence).
+    if let Some(reason) = judge
+        .and_then(|j| {
+            j.get("unavailable")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    j.get("runtime")
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.strip_prefix("judge unavailable: "))
+                        .map(str::to_string)
+                })
+        })
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        return Check::fail(
+            expectation,
+            format!(
+                "the node's memory gate is configured but its judge is UNAVAILABLE ({reason}) — \
+                 memory writes are HELD for review and none becomes recallable until it loads"
+            ),
+        );
+    }
     // The address the sentinel was written for: the override is consulted only for that node, so a
     // restarted engine can never be reported as proof about a different node's judge.
     let node_addr = sentinel
@@ -4518,6 +4544,66 @@ mod tests {
             "{}",
             on.evidence
         );
+    }
+
+    /// #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
+    /// must FAIL rather than fall through to the "a start never happened" SKIP. Driven from the
+    /// sentinel alone: both shapes the reconcile pass records (`judge.unavailable` and the
+    /// `judge.runtime` `judge unavailable: <reason>` prefix) must trip the same FAIL, and a
+    /// configured judge with a healthy runtime must still reach the endpoint arm (SKIP here,
+    /// because no endpoint was recorded) so the FAIL is not a catch-all.
+    #[test]
+    fn a_configured_gate_with_an_unavailable_judge_fails_the_row() {
+        let home = std::env::temp_dir().join(format!("jack-vitals-368-{}", std::process::id()));
+        let sage = home.join("sage");
+        std::fs::create_dir_all(&sage).expect("sage dir");
+        let sentinel = sage.join("jack-node.json");
+
+        for body in [
+            serde_json::json!({
+                "judge": {
+                    "enabled": true,
+                    "unavailable": "connect 127.0.0.1:11434 refused"
+                }
+            }),
+            serde_json::json!({
+                "judge": {
+                    "enabled": true,
+                    "runtime": "judge unavailable: connect 127.0.0.1:11434 refused"
+                }
+            }),
+        ] {
+            std::fs::write(&sentinel, body.to_string()).expect("sentinel");
+            let check = check_managed_judge(Some(&home));
+            assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+            assert!(
+                check.evidence.contains("UNAVAILABLE") && check.evidence.contains("HELD"),
+                "{}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains("connect 127.0.0.1:11434 refused"),
+                "the reason is carried: {}",
+                check.evidence
+            );
+        }
+
+        // Control: a healthy runtime with no recorded endpoint still takes the not-yet-started
+        // SKIP, so the FAIL above is keyed on the unavailable state and not on every gate-ON row.
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({"judge": {"enabled": true, "runtime": "prepare failed: x"}})
+                .to_string(),
+        )
+        .expect("sentinel");
+        let control = check_managed_judge(Some(&home));
+        assert_eq!(control.level, Level::Skip, "{}", control.evidence);
+        assert!(
+            control.evidence.contains("no judge endpoint"),
+            "{}",
+            control.evidence
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
