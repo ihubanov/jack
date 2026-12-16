@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 27] = [
+const CHECK_IDS: [&str; 28] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -100,6 +100,9 @@ const CHECK_IDS: [&str; 27] = [
     "situation-withheld",
     // #726: last, because it explains the SKIPs above it on a no-memory session.
     "memory-mode",
+    // #372: the resolved system-prompt placement for the configured model, beside the memory row
+    // and before the derived index, as `run_all` places it.
+    "system-placement",
     // #861: last, as `run_all` appends it, because it is the only row that answers whether the
     // DERIVED index behind the rows above is itself current.
     "dynmem-index",
