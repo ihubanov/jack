@@ -218,7 +218,7 @@ fn encode_request_with_knobs(
     // #826: `JACK_SYSTEM_PLACEMENT=user` moves the same text out of the top-level `system` field
     // into a delimited prefix of the FIRST user message. It must move here too, or the switch would
     // silently do nothing on this wire. The prefix is `take`n by that one message.
-    let placement = jack_config::system_placement();
+    let placement = jack_config::system_placement_for(&request.model);
     let mut prefix = match (placement, &request.system) {
         (jack_config::SystemPlacement::User, Some(system)) => {
             Some(crate::openai::system_prefix(system))
