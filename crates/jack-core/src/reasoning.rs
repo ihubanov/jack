@@ -10559,6 +10559,11 @@ pub fn consult(
 /// is [`Self::Interactive`]: it still LEARNS, but a run has to say [`Self::Training`] out loud before
 /// exploration may steer its real task.
 ///
+/// That default is also the operator's ruling of 2026-12-15 (#370): an interactive session — and a
+/// lane session, which resolves through this same function — is real work, never training, so no
+/// exploration may act on it. No product path sets [`ENV_REASONING_TRAINING`]; the training class is
+/// harness-only, armed explicitly by a runner that wants exploration.
+///
 /// The three-way rule, in the one place it is resolved ([`run_kind_from_get`]): truthy
 /// [`ENV_REASONING_EVAL`] is [`Self::Evaluation`], truthy [`ENV_REASONING_TRAINING`] is
 /// [`Self::Training`], and otherwise [`Self::Interactive`].
@@ -23101,6 +23106,28 @@ mod exploration_tests {
             ReasoningSettings::default().run_kind,
             "from_get and Default must agree, or the two readings diverge"
         );
+    }
+
+    /// #370: an interactive run — the product default — is real work, never training. The most an
+    /// operator can arm in a real session is `JACK_REASONING_EXPLORE=1`, and even then the run kind
+    /// stays interactive, so exploration cannot fire while count-fill and stop evidence still
+    /// record (may_write stays true).
+    #[test]
+    fn an_interactive_run_is_real_work_even_with_explore_armed() {
+        let explore_armed = |key: &str| (key == ENV_REASONING_EXPLORE).then(|| "1".to_string());
+        let settings = ReasoningSettings::from_get(explore_armed);
+        assert!(settings.explore, "the explore switch is armed by the lookup");
+        assert_eq!(
+            settings.run_kind,
+            RunKind::Interactive,
+            "arming explore must not make a real session training"
+        );
+        assert!(!settings.run_kind.may_explore(), "so exploration cannot fire");
+        assert!(
+            settings.run_kind.may_write(),
+            "but count-fill and stop evidence still record from a real-mode run"
+        );
+        assert_eq!(settings.run_kind.as_str(), "interactive");
     }
 
     /// Code's own pick stands: exploration fills a vacuum rather than overruling a decision.
