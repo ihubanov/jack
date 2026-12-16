@@ -7591,8 +7591,21 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                let gate_silence_spent = silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
+                // **#442**: the silence bound may NOT end the turn on its own. The debug log
+                // that proved the defect (session db8bf6cc, 2026-12-16T18:25:38.100Z) had
+                // `refusals=3 of=5` — the refusal budget had two refusals left — yet three
+                // transport-empty replies tripped `silence_spent`, ended the run with
+                // `action=end-verify-steer`, and the footer still said "the run spent its
+                // refusal budget". The refusal budget bounds how often the GATE may refuse; it
+                // has nothing to do with the provider dropping the stream. So while the refusal
+                // budget is unspent an empty reply falls through to the gate, which refuses and
+                // steers again (advancing `refusals`), instead of ending the job. The silence
+                // bound only ends the turn once the refusal budget it names is actually spent —
+                // that is what #804's row 2 documents as the intended gate ("the end-on-steer
+                // arm is gated on the budget being spent").
+                let silence_bound = silence_spent
+                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
+                let gate_silence_spent = silence_bound && refusals >= budget;
                 let unarmed_spent =
                     !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
                 let would_end = gate_silence_spent || unarmed_spent;
