@@ -79,12 +79,27 @@ pub(crate) fn install<B: Backend + Send + 'static>(ui: Arc<jack_tui::TuiUi<B>>) 
     if saved < 0 {
         return false;
     }
+    // #363: the saved duplicate is a tty fd, and `dup` does not set close-on-exec. Left as-is,
+    // every child this session spawns (MCP servers, hooks, hunch, Bash tools) inherits it as a
+    // live handle on the controlling terminal — the reported "every child inherits Jack's tty as
+    // fd 13". Mark it close-on-exec so no child holds a tty fd through it.
+    if unsafe { libc::fcntl(saved, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        unsafe { libc::close(saved) };
+        return false;
+    }
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         unsafe { libc::close(saved) };
         return false;
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
+    // #363: the pipe ends are Jack's own as well (`pipe` sets no close-on-exec). `dup2` below drops
+    // the flag on fd 2 — the one descriptor a child must keep — so marking both originals here
+    // stops one more leaked descriptor per child without changing what the child inherits.
+    unsafe {
+        libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
     // fd 2 now IS the write end. The original write end is closed at once so the pipe has exactly
     // one writer for its whole life — see the module note on EOF.
     if unsafe { libc::dup2(write_fd, libc::STDERR_FILENO) } < 0 {

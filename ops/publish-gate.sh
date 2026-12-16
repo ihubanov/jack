@@ -54,7 +54,8 @@ case "${1:-}" in
     # deliberately STAYS — and that vector is asserted GREEN right after.
     for plant in 'https://h:9510/v1' 'model org/x-NVFP4' 'model nvidia/x' \
                  'install .claude-local' 'install .claude_local' 'session 3T-download' \
-                 'cwd /work/fdef' 'schedule owner fdef' 'fixture fdef-only'; do
+                 'cwd /work/fdef' 'schedule owner fdef' 'fixture fdef-only' \
+                 'plugin:kai' 'peer session KAI'; do
       echo "$plant" > "$out/name.txt"
       run && { echo "SELF-TEST FAIL: a leaked-name plant stayed GREEN ($plant)."; exit 1; }
     done
@@ -270,7 +271,7 @@ content_scan() {
   #: The CLASS — org-agnostic, NO literal internal value here (so the file could ship without
   #: leaking one). Same family as conformance/gates/ip-fixtures/scan.py: local absolute paths,
   #: RFC1918 literals, a generic internal-host prefix shape, a URL-encoded path separator.
-  local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+|nvidia/|NVFP4|:9510|claude[-_]local|3T-download|/work/fdef|owner[ _]fdef|fdef[-_]'
+  local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+|nvidia/|NVFP4|:9510|claude[-_]local|3T-download|/work/fdef|owner[ _]fdef|fdef[-_]|\b[Kk][Aa][Ii]\b'
 
   # CONTENT-SCAN exemptions (#201): files that hold a PATTERN by construction — a detector's own
   # regex, or its self-test fixture (which MUST contain a flagged string or it tests nothing). ONE

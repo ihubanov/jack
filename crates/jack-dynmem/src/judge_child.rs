@@ -1106,6 +1106,23 @@ impl LibraryTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // #363: the judge child must not hold Jack's controlling terminal. Piped stdio alone does
+        // not stop a child opening `/dev/tty` and taking the alternate screen or the line
+        // discipline away from the TUI, so start it in its own session (`setsid`).
+        // Async-signal-safe, child-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         // #511: a fresh install's managed config names no endpoint. Hunch never discovers the
         // agent's provider, but it DOES read its own `HUNCH_BACKEND_*`; supply them from Jack's
         // own gateway only where the deployment left them unset (see the precedence on
