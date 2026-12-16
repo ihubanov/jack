@@ -10823,10 +10823,13 @@ fn a_queued_notice_is_rewritten_as_delivered_once_the_model_receives_the_prompt(
     const FIRST: &str = "STEER_413_FIRST";
     const SECOND: &str = "STEER_413_SECOND";
     const WAITING: &str = "queued — the model sees it at the next tool call";
-    let cmd = serde_json::json!({"command": "sleep 2"}).to_string();
+    // Two DISTINCT commands: an identical second `sleep 2` trips Bash's #816 repeat fence, which
+    // holds the repeated poll for its full 60 s cap and leaves the turn un-finished.
+    let first_cmd = serde_json::json!({"command": "sleep 2"}).to_string();
+    let second_cmd = serde_json::json!({"command": "sleep 3 && echo SECOND_413"}).to_string();
     let (base, _captured) = serve_seq_capturing(vec![
-        tool_use_turn_body("call_413_a", "Bash", &cmd),
-        tool_use_turn_body("call_413_b", "Bash", &cmd),
+        tool_use_turn_body("call_413_a", "Bash", &first_cmd),
+        tool_use_turn_body("call_413_b", "Bash", &second_cmd),
         text_turn_body("STEER_DONE_413"),
     ]);
     let home = temp_home();
