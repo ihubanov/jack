@@ -15076,16 +15076,52 @@ fn gate95_enter_on_a_busy_pane_queues_with_no_submit_row_in_the_table() {
 // ---- #557: the terminal comes back on EVERY exit path ------------------------
 
 /// The restore bytes the contract pins (`docs/spec/tui/terminal-restore.md` §1), in the order
-/// `TERMINAL_MODES_OFF` writes them: mouse reporting 1006/1002/1000 (#343), bracketed paste (T-14),
-/// the alternate screen, then the cursor.
-const RESTORE_MODES: [&[u8]; 6] = [
+/// `TERMINAL_MODES_OFF` writes them: mouse reporting 1006/1002/1000 (#343), focus reporting
+/// 1004 (#363), bracketed paste (T-14), the alternate screen, then the cursor.
+const RESTORE_MODES: [&[u8]; 7] = [
     b"\x1b[?1006l",
+    b"\x1b[?1004l",
     b"\x1b[?1002l",
     b"\x1b[?1000l",
     b"\x1b[?2004l",
     b"\x1b[?1049l",
     b"\x1b[?25h",
 ];
+
+/// GATE 363 (#363) — a child that leaves the alternate screen is taken back: Ctrl-L re-asserts
+/// the WHOLE terminal takeover, not raw mode alone.
+///
+/// The operator's flashing screen was a child's `ESC[?1049l` (or a terminal reset) leaving the TUI
+/// painting on the primary screen. A `!` shell command writes the leave sequence straight into the
+/// pty (through the session's own stdout descriptor, since the child runs in its own session with
+/// no controlling terminal — the other half of #363), then Ctrl-L must re-emit the full
+/// `TERMINAL_MODES_ON` set: bracketed paste, alternate screen, hidden cursor, and the three mouse
+/// modes, in that order.
+#[test]
+fn gate363_ctrl_l_reasserts_the_whole_terminal_takeover_after_a_child_leaves_the_alt_screen() {
+    let _serial = pty_lock();
+    let home = private_home("363-alt-screen");
+    let sess = boot_home(&home);
+    let pid = sess.pid;
+    let cmd = format!("!printf '\\033[?1049l' > /proc/{pid}/fd/1");
+    sess.submit_prompt(&cmd);
+    assert!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the `!` shell child never wrote the alternate-screen leave (ESC[?1049l) into the pty"
+    );
+    let before = sess.raw_bytes().len();
+    sess.send(&[0x0c]); // Ctrl-L, the operator's redraw chord
+    assert!(
+        sess.wait_until(|s| {
+            contains(
+                &s.raw_bytes()[before.min(s.raw_bytes().len())..],
+                b"\x1b[?2004h\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h",
+            )
+        }),
+        "Ctrl-L did not re-assert TERMINAL_MODES_ON after the child left the alternate screen \
+         (#363) — the TUI is still painting on the primary screen"
+    );
+}
 
 /// Assert the full restore for one session, and say WHICH path failed in the message.
 ///
@@ -15309,8 +15345,9 @@ fn gate99_a_normal_return_restores_every_flag() {
 /// Bracketed paste is the one with a reported symptom: a shell handed `ESC[?2004h` with no matching
 /// off reads the next paste's framing bytes as input and types them literally (`zsh: bad pattern:
 /// [200~cd`). A partial restore is therefore visible to the operator, not merely untidy.
-const EVERY_TAKEN_MODE_OFF: [&[u8]; 6] = [
+const EVERY_TAKEN_MODE_OFF: [&[u8]; 7] = [
     b"\x1b[?1006l", // mouse: SGR encoding (#343)
+    b"\x1b[?1004l", // focus reporting (#363)
     b"\x1b[?1002l", // mouse: motion while a button is held (#343)
     b"\x1b[?1000l", // mouse: press/release (#343)
     b"\x1b[?2004l", // **bracketed paste** (T-14) — the leftover of the reported incident

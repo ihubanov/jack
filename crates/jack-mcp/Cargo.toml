@@ -52,6 +52,10 @@ icu_normalizer = { workspace = true, optional = true }
 icu_properties = { workspace = true, optional = true }
 icu_properties_data = { workspace = true, optional = true }
 icu_provider = { workspace = true, optional = true }
+# #363: the stdio transport starts its child in its own session (`setsid`) so an MCP server can
+# never touch the TUI's controlling terminal. Target-scoped: non-Unix needs no libc.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # The dead-child regression test bounds its request with `tokio::time::timeout`, so it fails in
