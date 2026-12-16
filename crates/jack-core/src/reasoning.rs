@@ -17014,6 +17014,56 @@ mod tests {
         );
     }
 
+    /// #371: the side-call thinking mode is OFF on every model by default and is overridable per
+    /// arm. The directive and decision calls carry the override; the rewrite ladder does not read
+    /// it. An unrecognised value falls back to the default rather than passing through.
+    #[test]
+    fn the_side_call_thinking_mode_defaults_off_and_is_overridable() {
+        assert_eq!(ReasoningSettings::default().side_thinking, "disabled");
+        assert_eq!(
+            ReasoningSettings::from_get(|key| {
+                (key == ENV_REASONING_SIDE_THINKING).then(|| "enabled".to_string())
+            })
+            .side_thinking,
+            "enabled"
+        );
+        assert_eq!(
+            ReasoningSettings::from_get(|key| {
+                (key == ENV_REASONING_SIDE_THINKING).then(|| "bogus".to_string())
+            })
+            .side_thinking,
+            "disabled"
+        );
+
+        let provider = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            ("Map:", Ok("A")),
+        ]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let mut settings = on();
+        settings.side_thinking = "enabled";
+        let consultation = ask(0, &provider, &choice, &lessons, settings);
+        assert!(consultation.is_some(), "the gate is on");
+        let calls = provider.calls();
+        let directive = calls
+            .iter()
+            .find(|(user, _, _)| user.contains("retry later"))
+            .expect("the directive call was made");
+        assert_eq!(
+            directive.2,
+            CallOptions::side("enabled", DIRECTIVE_TEMPERATURE_TENTHS)
+        );
+        let decision = calls
+            .iter()
+            .find(|(user, _, _)| user.starts_with("Map:"))
+            .expect("the decision call was made");
+        assert_eq!(
+            decision.2,
+            CallOptions::side("enabled", DECISION_TEMPERATURE_TENTHS)
+        );
+    }
+
     /// A2: a **failed** decision call and a **parser fallback** are not the same fact, though both
     /// leave `fell_back: true` on the same label.
     ///
