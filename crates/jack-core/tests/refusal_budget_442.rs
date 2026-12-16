@@ -1,8 +1,7 @@
 //! #442 acceptance: the empty-reply silence bound must not end a turn while the refusal budget
 //! it names is still unspent.
 //!
-//! Proof log: `/home/sniffski/.jack/debug/jack-680574.txt` lines 375-485 (session db8bf6cc,
-//! 2026-12-16):
+//! The debug log that proved this defect (issue #442, 2026-12-16) showed:
 //!
 //! * `done-check: … round=block unverified=3`, `stop-gate-refusal: axis=A refusal=3 of=5` — the
 //!   refusal budget was NOT spent (3 of 5).

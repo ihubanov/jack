@@ -7592,7 +7592,7 @@ impl Agent {
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
                 // **#442**: the silence bound may NOT end the turn on its own. The debug log
-                // that proved the defect (session db8bf6cc, 2026-12-16T18:25:38.100Z) had
+                // that proved the defect (2026-12-16T18:25:38.100Z) had
                 // `refusals=3 of=5` — the refusal budget had two refusals left — yet three
                 // transport-empty replies tripped `silence_spent`, ended the run with
                 // `action=end-verify-steer`, and the footer still said "the run spent its
