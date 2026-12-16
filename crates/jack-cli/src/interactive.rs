@@ -8180,7 +8180,12 @@ fn resume_tail_start(history: &[Message], cut: usize) -> usize {
 /// (cut on a user boundary), then [`TuiUi::hoist_paged`] moves them above what is on screen and
 /// holds the reader's scroll position. When `paged_from` reaches zero there is nothing older left
 /// to ask for and `has_older` is cleared, so the next scroll past the top is a no-op.
-async fn page_older(ui: &jack_tui::TuiUi, history: &[Message], paged_from: &mut usize, turn: u64) {
+async fn page_older<B: Backend + Send>(
+    ui: &jack_tui::TuiUi<B>,
+    history: &[Message],
+    paged_from: &mut usize,
+    turn: u64,
+) {
     if *paged_from == 0 {
         ui.set_has_older(false);
         return;
