@@ -1690,8 +1690,16 @@ fn check_system_placement() -> Check {
         format!(
             "system prompt placement is `{}` for model `{}` ({})",
             placement.as_str(),
-            if model.trim().is_empty() { "(unset)" } else { &model },
-            if explicit { "explicit JACK_SYSTEM_PLACEMENT" } else { "per-model default (#826 harness)" }
+            if model.trim().is_empty() {
+                "(unset)"
+            } else {
+                &model
+            },
+            if explicit {
+                "explicit JACK_SYSTEM_PLACEMENT"
+            } else {
+                "per-model default (#826 harness)"
+            }
         ),
     )
 }

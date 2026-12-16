@@ -2103,19 +2103,51 @@ mod tests {
     #[test]
     fn the_system_placement_default_follows_the_model() {
         use super::SystemPlacement::{System, User};
-        for model in ["Qwen4", "qwen4-flash", "Qwen-4-32B", "DeepSeek-V4.1-Flash", "deepseek/DeepSeek-V4.1"] {
+        for model in [
+            "Qwen4",
+            "qwen4-flash",
+            "Qwen-4-32B",
+            "DeepSeek-V4.1-Flash",
+            "deepseek/DeepSeek-V4.1",
+        ] {
             assert_eq!(default_system_placement_for_model(model), User, "{model}");
-            assert_eq!(resolve_system_placement_for_model(None, model), User, "{model}");
+            assert_eq!(
+                resolve_system_placement_for_model(None, model),
+                User,
+                "{model}"
+            );
         }
-        for model in ["Qwen3.6", "qwen3.6-plus", "Claude-Sonnet-4", "", "unknown-model"] {
+        for model in [
+            "Qwen3.6",
+            "qwen3.6-plus",
+            "Claude-Sonnet-4",
+            "",
+            "unknown-model",
+        ] {
             assert_eq!(default_system_placement_for_model(model), System, "{model}");
-            assert_eq!(resolve_system_placement_for_model(None, model), System, "{model}");
+            assert_eq!(
+                resolve_system_placement_for_model(None, model),
+                System,
+                "{model}"
+            );
         }
         // Explicit env wins in both directions, and a blank/unparsable value falls to the default.
-        assert_eq!(resolve_system_placement_for_model(Some("system"), "DeepSeek-V4.1-Flash"), System);
-        assert_eq!(resolve_system_placement_for_model(Some("user"), "Qwen3.6"), User);
-        assert_eq!(resolve_system_placement_for_model(Some("  "), "DeepSeek-V4.1-Flash"), User);
-        assert_eq!(resolve_system_placement_for_model(Some("bogus"), "Qwen3.6"), System);
+        assert_eq!(
+            resolve_system_placement_for_model(Some("system"), "DeepSeek-V4.1-Flash"),
+            System
+        );
+        assert_eq!(
+            resolve_system_placement_for_model(Some("user"), "Qwen3.6"),
+            User
+        );
+        assert_eq!(
+            resolve_system_placement_for_model(Some("  "), "DeepSeek-V4.1-Flash"),
+            User
+        );
+        assert_eq!(
+            resolve_system_placement_for_model(Some("bogus"), "Qwen3.6"),
+            System
+        );
     }
 
     fn resolve_system_placement_defaults_to_system_on_everything_but_user() {
