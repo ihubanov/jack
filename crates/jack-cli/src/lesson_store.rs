@@ -37,6 +37,7 @@
 //! the node already has a pointer (idempotent), and a partial failure leaves generation memories
 //! written but inert (no pointer yet) so the next session resumes from the missing numbers.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -498,23 +499,17 @@ impl LessonStorage for NodeLessonStore {
     }
 }
 
-/// Pick the store for a session: node-backed when a live node was supplied, else the file store.
-///
-/// `None` is the offline arm — no `JACK_SAGE_URL`, memory off, or a refused node — and it returns
-/// the [`LessonFileStore`] alone, byte-identical to the store before #397. The migration from the
-/// file to the node runs here, once per scope, and a failure is logged rather than fatal: lessons
-/// are an optimisation and an unreadable migration must not stop a session starting.
 /// #397: the live-node [`LessonNode`] adapter — the SAGE wire's domain-memory routes.
 ///
 /// TODO(#397): the read route is `GET /v1/memory/list` (spec sage-client.md §7); the lesson
 /// domain is read whole and folded in storage order by [`NodeLessonStore`], so one read of the
 /// domain is what the adapter asks for.
-#[cfg(any(feature = "live-transport", feature = "tui"))]
+#[cfg(feature = "live-transport")]
 pub(crate) struct SageLessonNode {
     surface: crate::sage::SageSurface,
 }
 
-#[cfg(any(feature = "live-transport", feature = "tui"))]
+#[cfg(feature = "live-transport")]
 impl LessonNode for SageLessonNode {
     fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
         match self.surface.write_domain_memory(domain, content) {
@@ -539,11 +534,20 @@ impl LessonNode for SageLessonNode {
 
 /// #397: the node adapter for a session surface — `None` when the surface has no live wire, so
 /// the caller falls back to the file store exactly as it did before.
+#[cfg(feature = "live-transport")]
 #[must_use]
 pub(crate) fn lesson_node_for(surface: &crate::sage::SageSurface) -> Option<Arc<dyn LessonNode>> {
     surface
         .is_live()
         .then(|| Arc::new(SageLessonNode { surface: surface.clone() }) as Arc<dyn LessonNode>)
+}
+
+/// #397: without the live transport feature there is no wire to adapt, so the caller keeps the
+/// file store.
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub(crate) fn lesson_node_for(_surface: &crate::sage::SageSurface) -> Option<Arc<dyn LessonNode>> {
+    None
 }
 
 /// #397: the `-p` driver's node adapter: the session's own surface when it has a live wire.
@@ -620,6 +624,14 @@ impl MemoryLessonNode {
 
     pub(crate) fn rows(&self) -> Vec<(String, String)> {
         self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The outcome reports the node accepted, as `(memory_id, outcome)` pairs.
+    pub(crate) fn outcomes(&self) -> Vec<(String, String)> {
+        self.outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -727,7 +739,7 @@ mod tests {
             incumbent_gen: None,
             incumbent: None,
             candidate: jack_core::reasoning::Attempt {
-                outcome: jack_core::reasoning::Outcome::Completed,
+                outcome: jack_graph::choice::Outcome::Completed,
                 steps: 3,
             },
         };

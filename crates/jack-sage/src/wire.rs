@@ -5067,8 +5067,6 @@ mod egress_tests {
 
                 let payload = if path.contains("/memory/submit") {
                     r#"{"accepted":true,"memory_id":"mem-1","status":"committed"}"#
-                } else if path.contains("/outcome") {
-                    r#"{"ok":true}"#
                 } else {
                     r#"{"ok":true}"#
                 };
