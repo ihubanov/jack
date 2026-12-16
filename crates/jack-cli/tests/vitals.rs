@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 26] = [
+const CHECK_IDS: [&str; 27] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -95,6 +95,9 @@ const CHECK_IDS: [&str; 26] = [
     // #863: the consent counter, immediately before the memory row it survives a no-memory session
     // beside — the row reports a RATIO, and a skip here is not a failure.
     "forward-intent-consent",
+    // #351: the situation-match rule's withheld/total directive ratio, beside the other live-counter
+    // ratio rows — the rule withholds a scoped lesson when code cannot place the decision.
+    "situation-withheld",
     // #726: last, because it explains the SKIPs above it on a no-memory session.
     "memory-mode",
     // #861: last, as `run_all` appends it, because it is the only row that answers whether the
@@ -868,7 +871,8 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `gate-verdict-source` and `gate-verdict-rate` (#831) skip with it: both read the same node, so
     // with no node there is no arm to name and no window to count. `forward-intent-consent` (#863)
     // skips for `language-drift`'s reason: a fresh `jack vitals` process has armed no agent, so
-    // there are no consent counters to read.
+    // there are no consent counters to read. `situation-withheld` (#351) skips for the same reason:
+    // nothing has voted on a situation-scoped lesson in a fresh process.
     // `dynmem-index` (#861) no longer skips here: since #252 the backend defaults to sqlite, so
     // with an unmigrated store the row WARNs ("no migration has started") rather than skipping on
     // a jsonl backend — one skip out, and one warn added to the two assertions above.
@@ -887,7 +891,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `outcome-feedback` (#369) skips on a fresh home too: no turn has reported yet, so there is
     // no tally file to read — and a PASS on a missing tally would claim the node accepted reports
     // that never left the process. That is 21.
-    assert_eq!(report["skipped"], json!(21));
+    // `situation-withheld` (#351) is the 22nd skip: a fresh process has voted on no situation-scoped
+    // lesson, so there are no live counters to read.
+    assert_eq!(report["skipped"], json!(22));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
