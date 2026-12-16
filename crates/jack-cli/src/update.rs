@@ -184,6 +184,8 @@ pub enum UpdateError {
     Fetch(String),
     /// Unpacking failed.
     Unpack(String),
+    /// The manifest named a version that is not a safe single path component (#439).
+    InvalidVersion(String),
     /// The smoke test after the flip failed; the swap has already been undone.
     Smoke(String),
     /// A filesystem step failed.
@@ -202,6 +204,7 @@ impl std::fmt::Display for UpdateError {
             Self::BadAssetSignature(e) => write!(f, "tarball signature did not verify: {e}"),
             Self::Fetch(e) => write!(f, "download failed: {e}"),
             Self::Unpack(e) => write!(f, "unpack failed: {e}"),
+            Self::InvalidVersion(e) => write!(f, "invalid version: {e}"),
             Self::Smoke(e) => write!(f, "the new build failed its smoke test: {e}"),
             Self::Io(e) => write!(f, "filesystem: {e}"),
         }
@@ -215,6 +218,51 @@ impl From<io::Error> for UpdateError {
 }
 
 type Result<T> = std::result::Result<T, UpdateError>;
+
+/// Whether `version` is a safe single path component (#439).
+///
+/// Only ASCII alphanumerics plus `.`, `-` and `+`, non-empty, with no `/`, `\`, `..`, or
+/// leading/trailing `.`. This is the check both [`checked_version`] (after stripping the optional
+/// release-tag `v`) and the on-disk directory-name checks use, so a name read back from disk is
+/// never normalised into a different directory.
+fn is_valid_version_component(version: &str) -> bool {
+    !version.is_empty()
+        && version != "."
+        && version != ".."
+        && !version.contains("..")
+        && !version.contains('/')
+        && !version.contains('\\')
+        && !version.starts_with('.')
+        && !version.ends_with('.')
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// Validate a version string before it is ever used as a path component (#439).
+///
+/// The manifest is signed, but a signed manifest can still carry `"version": ".."`, and
+/// [`install_and_flip`] removes `<versions>/<version>` before renaming the staging tree into
+/// place — so a malformed version would delete or write outside the version tree. The same string
+/// also becomes the `current` symlink target and is read back from `.previous` during rollback.
+///
+/// One optional leading `v` is stripped (the release tag form `v0.2.999`); the remainder must be a
+/// single safe path component ([`is_valid_version_component`]): ASCII alphanumerics plus `.`, `-`
+/// and `+`, with no `/`, `\`, `..`, or leading/trailing `.`. That accepts the release forms
+/// (`0.2.999`, `main-<hex>`) and RC/build forms (`0.2.1-rc.1+build`) while refusing anything that
+/// could name another directory.
+fn checked_version(raw: &str) -> Result<String> {
+    let version = raw.strip_prefix('v').unwrap_or(raw);
+    if !is_valid_version_component(version) {
+        return Err(UpdateError::InvalidVersion(format!(
+            "{raw:?} is not a single safe path component (ASCII letters, digits and '.', '-', '+' only; no '/', '\\', '..', or leading/trailing '.')"
+        )));
+    }
+    Ok(version.to_owned())
+}
+
+/// The contained placeholder [`Layout::version_dir`] addresses when handed an invalid version.
+const INVALID_VERSION_DIR: &str = ".invalid-version";
 
 // ---------------------------------------------------------------------------------------------
 // Layout
@@ -263,9 +311,17 @@ impl Layout {
     }
 
     /// One version's directory.
+    ///
+    /// Defensively contained: a version that is not a safe single path component never escapes
+    /// `versions/`, even if a caller forgot the entry-point check (#439). Entry points validate
+    /// first and report the invalid value themselves.
     #[must_use]
     pub fn version_dir(&self, version: &str) -> PathBuf {
-        self.versions().join(version)
+        if is_valid_version_component(version) {
+            self.versions().join(version)
+        } else {
+            self.versions().join(INVALID_VERSION_DIR)
+        }
     }
 
     /// The launcher the user types, `bin/jack` under the prefix.
@@ -283,11 +339,12 @@ impl Layout {
         Ok(())
     }
 
-    /// The version `current` names, if any.
+    /// The version `current` names, if any — only when it is a safe version component (#439).
     #[must_use]
     pub fn current_version(&self) -> Option<String> {
         let target = fs::read_link(self.current()).ok()?;
-        target.file_name().map(|n| n.to_string_lossy().into_owned())
+        let name = target.file_name()?.to_str()?;
+        is_valid_version_component(name).then(|| name.to_owned())
     }
 }
 
@@ -384,6 +441,8 @@ fn launcher_is_safe(layout: &Layout) -> bool {
 /// that is not a Jack ELF (e.g. the operator's wrapper script) also stops the migration before
 /// anything moves, leaving the whole prefix untouched.
 pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
+    let version = checked_version(version)?;
+    let version = version.as_str();
     layout.ensure()?;
     if layout.current().exists() {
         return Ok(Migrated::AlreadyVersioned);
@@ -504,9 +563,10 @@ pub fn link_launcher(layout: &Layout) -> Result<()> {
 /// The symlink is created under a temporary name and renamed over `current`, so a reader sees
 /// either the old target or the new one and never a missing link. The caller holds the flip lock.
 fn point_current(layout: &Layout, version: &str) -> Result<()> {
+    let version = checked_version(version)?;
     let tmp = layout.root().join("current.new");
     let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp)?;
+    std::os::unix::fs::symlink(Path::new("versions").join(&version), &tmp)?;
     fs::rename(&tmp, layout.current())?;
     Ok(())
 }
@@ -620,7 +680,125 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
     archive
         .unpack(dest)
         .map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    refuse_escaping_symlinks(dest)?;
     Ok(())
+}
+
+/// Refuse any symlink in the just-unpacked tree whose target leaves `dest` (#441).
+///
+/// `tar` validates member PATHS (so a member cannot traverse a symlink to write outside), but it
+/// deliberately allows a symlink entry whose TARGET points anywhere — the link itself is created
+/// inside `dest`. The shaping step that follows (`shape_version_tree`, `copy_managed_etc`) then
+/// follows those links and writes outside the tree: a `bin -> /outside` link makes every rename
+/// and the shim write escape, and a `lib/jack -> /outside` link makes the inner
+/// `python-runtime.tar.gz` unpack outside.
+///
+/// The walk never follows symlinks (cycles are impossible): `fs::read_dir` lists entries and
+/// `fs::symlink_metadata` reports a link without resolving it. Every link target is resolved
+/// relative to the link's parent (absolute targets used as-is), normalized lexically, and required
+/// to stay inside the canonicalised root. A link whose target stays inside the tree is allowed,
+/// since release artifacts may carry relative internal links.
+fn refuse_escaping_symlinks(dest: &Path) -> Result<()> {
+    let root = fs::canonicalize(dest).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    refuse_escaping_symlinks_under(&root, &root)
+}
+
+/// Recursive worker for [`refuse_escaping_symlinks`]: walk `dir` without following symlinks.
+///
+/// `dir` is always rooted at the canonical `root`, so relative targets join correctly even when
+/// the caller's `dest` path traverses a symlink (e.g. `/var` -> `/private/var`).
+fn refuse_escaping_symlinks_under(root: &Path, dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| UpdateError::Unpack(e.to_string()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+            let link_display = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let resolved = resolve_link_target(root, &path, &target);
+            if !resolved.starts_with(root) {
+                return Err(UpdateError::Unpack(format!(
+                    "refusing unsafe symlink {link_display} -> {}: target leaves the staging tree",
+                    target.display()
+                )));
+            }
+        } else if file_type.is_dir() {
+            refuse_escaping_symlinks_under(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `target` as a symlink at `link_path` would resolve, lexically and WITHOUT touching the
+/// filesystem beyond `root`, so both existing and dangling targets are covered (#441).
+///
+/// An absolute target is used as-is; a relative one is joined to the link's parent. `.` components
+/// are dropped and `..` pops a component (never past the filesystem root), then the result is
+/// compared against the canonical root. The path is resolved through the deepest existing
+/// ancestor's `canonicalize`, so a chain of symlinks or `..` cannot smuggle a resolution out of the
+/// tree even when the final component is dangling.
+fn resolve_link_target(root: &Path, link_path: &Path, target: &Path) -> PathBuf {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(target)
+    };
+    let normalized = normalize_lexically(&joined);
+    if !normalized.starts_with(root) {
+        return normalized;
+    }
+    // Canonicalize the deepest EXISTING ancestor (following any symlinks along the way) and append
+    // the remaining (possibly dangling) components. If no ancestor exists at all, the normalized
+    // path is already vetted against the root.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(existing) {
+            let mut out = canonical;
+            for component in tail.iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        existing = parent;
+    }
+}
+
+/// Lexically resolve `.` and `..` in `path` without touching the filesystem.
+///
+/// Used for dangling symlink targets (where `canonicalize` fails): a `..` pops the previous
+/// component, but never above the root (`/`), so an escaping target still starts outside `root`.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Past the filesystem root: keep the `..` so containment still fails.
+                    out.push(Component::ParentDir);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The `jack-hunch` shim `install.sh` writes, reproduced for a version the updater installs.
@@ -842,13 +1020,18 @@ fn record_previous(layout: &Layout, version: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The recorded rollback target, if one survives.
+/// The recorded rollback target, if one survives, validated with [`checked_version`] (#439).
+///
+/// A `.previous` file is operator-visible state, so `--rollback` must not trust it as a path
+/// component: a corrupted or hostile value must read as "no valid rollback target", never address a
+/// directory outside `versions/`.
 #[must_use]
 pub fn recorded_previous(layout: &Layout) -> Option<String> {
-    fs::read_to_string(previous_record(layout))
+    let recorded = fs::read_to_string(previous_record(layout))
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    checked_version(&recorded).ok()
 }
 
 /// Mark a version bad so it is skipped until a newer one appears.
@@ -932,6 +1115,10 @@ pub fn gc(layout: &Layout, keep: &[&str]) -> Result<Vec<String>> {
         if protected.contains(&version) {
             continue;
         }
+        // A directory whose name is not a safe version is never addressed through version_dir.
+        if checked_version(&version).is_err() {
+            continue;
+        }
         fs::remove_dir_all(layout.version_dir(&version))?;
         removed.push(version);
     }
@@ -992,7 +1179,9 @@ pub fn install_and_flip(
     verify_manifest(manifest_bytes, manifest_signature)?;
     let manifest: Manifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| UpdateError::Fetch(format!("manifest is not valid JSON: {e}")))?;
-    let version = manifest.version.trim_start_matches('v').to_owned();
+    // #439: validate BEFORE any filesystem use (scratch names, `is_bad`, `version_dir`) so an
+    // escaped version can never name a directory outside `versions/`.
+    let version = checked_version(&manifest.version)?;
     let slug = platform_slug();
     let asset = manifest
         .asset(slug)
@@ -1134,8 +1323,11 @@ fn running_version() -> &'static str {
 ///
 /// The strip matters for [`is_newer`]: its numeric fields parse a leading `v` as `u64::MAX`, so
 /// comparing the raw manifest string would make even `v0.0.1` look newer than any running build.
-fn offered_version(manifest: &Manifest) -> String {
-    manifest.version.trim_start_matches('v').to_owned()
+/// The version is validated with [`checked_version`] (#439): the comparison entry points must not
+/// treat a hostile `version` as a real release, so it returns the error for [`verdict_for`] to
+/// report `Unavailable` instead of comparing it.
+fn offered_version(manifest: &Manifest) -> Result<String> {
+    checked_version(&manifest.version)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1224,7 +1416,9 @@ pub enum StageOutcome {
 /// [`verify_asset`], and only then unpacked and shaped exactly the way [`install_and_flip`] does.
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn stage_manifest(layout: &Layout, manifest: &Manifest) -> Result<StageOutcome> {
-    let version = manifest.version.trim_start_matches('v').to_owned();
+    // #439: validate before ANY filesystem use (is_bad/version_dir/scratch names) in the
+    // unattended staging path too.
+    let version = checked_version(&manifest.version)?;
     let installed = layout
         .current_version()
         .unwrap_or_else(|| running_version().to_owned());
@@ -1293,6 +1487,10 @@ fn next_staged(layout: &Layout) -> Option<(String, String)> {
         .unwrap_or_else(|| running_version().to_owned());
     let mut best: Option<String> = None;
     for version in installed_versions(layout) {
+        // Never address a directory name that is not a safe version component (#439).
+        if checked_version(&version).is_err() {
+            continue;
+        }
         let dir = layout.version_dir(&version);
         if !is_staged(&dir) || is_bad(&dir) || !is_newer(&version, &installed) {
             continue;
@@ -1544,9 +1742,28 @@ fn install_from(layout: &Layout, url: &str) -> Result<Applied> {
 
 /// `--rollback`: put the recorded previous version back.
 fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
-    let Some(previous) = recorded_previous(layout) else {
-        eprintln!("jack update: no previous version is recorded");
-        return std::process::ExitCode::from(1);
+    let raw = recorded_previous(layout);
+    // Distinguish "nothing recorded" from "recorded, but not a safe version" when the raw record
+    // fails the #439 check.
+    let previous = if let Some(previous) = raw {
+        previous
+    } else {
+        let recorded = fs::read_to_string(previous_record(layout))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match recorded {
+            Some(bad) => {
+                eprintln!(
+                    "jack update: the recorded version {bad:?} is not a valid version; refusing to roll back"
+                );
+                return std::process::ExitCode::from(1);
+            }
+            None => {
+                eprintln!("jack update: no previous version is recorded");
+                return std::process::ExitCode::from(1);
+            }
+        }
     };
     if !layout.version_dir(&previous).is_dir() {
         eprintln!("jack update: the recorded version {previous} is no longer on disk");
@@ -1742,7 +1959,16 @@ fn interpret_manifest(bytes: &[u8], sig: &str) -> ManifestCheck {
 /// The one place the comparison against the running build happens, so the unit tests can pin that
 /// the floor is the stamped build version and not the manifest literal.
 fn verdict_for(manifest: &Manifest) -> ManifestCheck {
-    let offered = offered_version(manifest);
+    // #439: an invalid offered version is not a release, so it must read as `Unavailable` rather
+    // than being compared (and possibly advertised as newer).
+    let offered = match offered_version(manifest) {
+        Ok(offered) => offered,
+        Err(e) => {
+            return ManifestCheck::Unavailable {
+                reason: e.to_string(),
+            }
+        }
+    };
     if is_newer(&offered, running_version()) {
         ManifestCheck::Newer { version: offered }
     } else {
@@ -2327,6 +2553,90 @@ mod tests {
         assert!(matches!(err, UpdateError::Smoke(_)), "{err}");
     }
 
+    fn gzip(tar_bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = Vec::new();
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+        enc.write_all(tar_bytes).unwrap();
+        enc.finish().unwrap();
+        gz
+    }
+
+    /// A gzipped tarball with `files` data members and `links` symlink members `(path, target)`.
+    fn tar_with_symlinks(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, data, mode) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(*mode);
+                builder
+                    .append_data(&mut header, *path, *data)
+                    .expect("append file");
+            }
+            for (path, target) in links {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header
+                    .set_link_name_literal(target.as_bytes())
+                    .expect("link target fits");
+                builder
+                    .append_data(&mut header, *path, &[][..])
+                    .expect("append symlink");
+            }
+            builder.finish().unwrap();
+        }
+        gzip(&tar_bytes)
+    }
+
+    /// #441: a symlink entry whose target leaves the staging tree is refused by `unpack`, before
+    /// `shape_version_tree`/`copy_managed_etc` could follow it and write outside.
+    #[test]
+    fn unpack_refuses_a_symlink_that_leaves_the_staging_tree() {
+        let outside = tempdir::TempDir::new("jack-update-outside").expect("outside dir");
+        let escape_dir = outside.path().join("escaped");
+        let escape_file = outside.path().join("escaped.txt");
+        let gz = tar_with_symlinks(
+            &[("bin/jack", &b"x"[..], 0o755)],
+            &[
+                ("lib/jack", escape_dir.to_str().expect("utf-8 dir")),
+                ("bin/jack-hunch", escape_file.to_str().expect("utf-8 file")),
+            ],
+        );
+
+        let (_d, layout) = layout();
+        let dest = layout.version_dir("0.9.9");
+        let err = unpack(&gz, &dest).expect_err("an escaping symlink must be refused");
+        assert!(matches!(err, UpdateError::Unpack(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("unsafe symlink"), "{msg}");
+        assert!(msg.contains("leaves the staging tree"), "{msg}");
+        assert!(!escape_dir.exists());
+        assert!(!escape_file.exists());
+    }
+
+    /// #441: containment is by target, so a symlink that stays inside the staging tree is allowed.
+    #[test]
+    fn unpack_allows_a_symlink_that_stays_inside_the_tree() {
+        let gz = tar_with_symlinks(
+            &[("bin/jack", &b"x"[..], 0o755)],
+            &[("bin/jack-alias", "jack")],
+        );
+        let (_d, layout) = layout();
+        let dest = layout.version_dir("0.9.9");
+        unpack(&gz, &dest).expect("an internal symlink must be allowed");
+        assert!(dest
+            .join("bin/jack-alias")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(dest.join("bin/jack").is_file());
+    }
+
     #[test]
     fn the_flip_lock_is_exclusive_and_released_on_drop() {
         let (_d, layout) = layout();
@@ -2490,12 +2800,27 @@ mod tests {
             sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             platforms: BTreeMap::new(),
         };
-        assert_eq!(offered_version(&manifest("v0.0.1")), "0.0.1");
-        assert_eq!(offered_version(&manifest("v0.2.999")), "0.2.999");
+        assert_eq!(offered_version(&manifest("v0.0.1")).unwrap(), "0.0.1");
+        assert_eq!(offered_version(&manifest("v0.2.999")).unwrap(), "0.2.999");
         assert!(
-            !is_newer(&offered_version(&manifest("v0.0.1")), running_version()),
+            !is_newer(
+                &offered_version(&manifest("v0.0.1")).unwrap(),
+                running_version()
+            ),
             "v0.0.1 must not look newer than the running build"
         );
+        // #439: a hostile version is refused as an unverified answer, never compared as newer.
+        for bad in ["..", ".", "../escape", "a/b", ""] {
+            match verdict_for(&manifest(bad)) {
+                ManifestCheck::Unavailable { reason } => {
+                    assert!(
+                        reason.contains("invalid version"),
+                        "the refusal must name the invalid version: {reason}"
+                    );
+                }
+                other => panic!("{bad:?} must be unavailable, got {other:?}"),
+            }
+        }
         // Whatever the stamped running version is, a manifest advertising the same version (with
         // or without the `v`) is up to date, and a strictly larger patch is newer.
         match verdict_for(&manifest(&format!("v{}", running_version()))) {
@@ -2507,6 +2832,95 @@ mod tests {
             ManifestCheck::Newer { version } => assert_eq!(version, bumped),
             other => panic!("a bumped patch must be newer, got {other:?}"),
         }
+    }
+
+    /// #439: every entry point that turns a version into a path component goes through
+    /// `checked_version`, which strips one optional leading `v` and then requires a single safe
+    /// component: ASCII alphanumerics plus `.`, `-`, `+`, no `/`, `\`, `..`, and no leading or
+    /// trailing `.`.
+    #[test]
+    fn version_must_be_a_single_safe_path_component() {
+        for (raw, expected) in [
+            ("v0.2.999", "0.2.999"),
+            ("0.2.5", "0.2.5"),
+            ("main-abcdef123456", "main-abcdef123456"),
+            ("0.2.1-rc.1+build", "0.2.1-rc.1+build"),
+        ] {
+            assert_eq!(
+                checked_version(raw).unwrap_or_else(|e| panic!("{raw:?} must be valid: {e}")),
+                expected
+            );
+        }
+        for bad in [
+            "..",
+            ".",
+            "../x",
+            "../escape",
+            "a/b",
+            "",
+            "v",
+            "0.2.1/../../x",
+            "..foo",
+            ".hidden",
+            "trailing.",
+            "a\\b",
+        ] {
+            let err = checked_version(bad).unwrap_err();
+            assert!(
+                matches!(err, UpdateError::InvalidVersion(_)),
+                "{bad:?} must be InvalidVersion, got {err}"
+            );
+            assert!(
+                err.to_string().contains("invalid version"),
+                "the refusal must name the invalid version: {err}"
+            );
+        }
+        // `Layout::version_dir` stays contained even if a caller skips the entry-point check.
+        let (_d, layout) = layout();
+        let dir = layout.version_dir("..");
+        assert!(
+            dir.starts_with(layout.versions()),
+            "version_dir must never escape versions/: {}",
+            dir.display()
+        );
+        assert_ne!(dir, layout.root());
+    }
+
+    /// #439: the unattended staging path validates the manifest version before touching the
+    /// filesystem.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn staging_an_invalid_version_is_refused_before_any_path_use() {
+        let (_d, layout) = layout();
+        let manifest = |version: &str| Manifest {
+            version: version.to_owned(),
+            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            platforms: BTreeMap::new(),
+        };
+        for bad in ["..", "../escape", "a/b"] {
+            match stage_manifest(&layout, &manifest(bad)) {
+                Err(UpdateError::InvalidVersion(msg)) => {
+                    assert!(msg.contains(bad), "must name the bad version: {msg}");
+                }
+                Ok(_) => panic!("{bad:?} must be refused by stage_manifest"),
+                Err(other) => panic!("{bad:?} must fail validation, got {other}"),
+            }
+        }
+        assert!(!layout.versions().exists(), "nothing may be created");
+    }
+
+    /// #439: `migrate_flat` and the recorded rollback target both validate before path use.
+    #[test]
+    fn rollback_and_migration_refuse_invalid_versions() {
+        let (_d, layout) = layout();
+        let err = migrate_flat(&layout, "../escape").expect_err("an escaped version must refuse");
+        assert!(matches!(err, UpdateError::InvalidVersion(_)), "{err}");
+
+        layout.ensure().unwrap();
+        fs::write(previous_record(&layout), "../escape\n").unwrap();
+        assert_eq!(recorded_previous(&layout), None);
+        fs::write(previous_record(&layout), "v0.2.5\n").unwrap();
+        assert_eq!(recorded_previous(&layout).as_deref(), Some("0.2.5"));
     }
 
     /// The next patch above a derived version, for the comparison test above.
