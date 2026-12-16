@@ -10567,6 +10567,16 @@ pub fn consult(
 /// The three-way rule, in the one place it is resolved ([`run_kind_from_get`]): truthy
 /// [`ENV_REASONING_EVAL`] is [`Self::Evaluation`], truthy [`ENV_REASONING_TRAINING`] is
 /// [`Self::Training`], and otherwise [`Self::Interactive`].
+///
+/// Audit for #370 — every behaviour keyed on [`Self::Training`] in the product:
+/// * exploration (`#788`) is gated by [`Self::may_explore`] alone, so it is training-only;
+/// * count-fill, the rewrite trigger and lesson writes go through [`Self::may_write`], which is
+///   true for [`Self::Interactive`], so they keep learning from a real session;
+/// * #318 stop evidence and the stop-force counter are written under [`Self::may_write`] too, so a
+///   real session still records them;
+/// * nothing in the product sets [`ENV_REASONING_TRAINING`] — only the `conformance/ab` harness
+///   does, so in shipped code the training class is never selected and exploration stays
+///   harness-only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RunKind {
     /// An ordinary session: the agent may rewrite, trial and adopt, so lessons still learn.
