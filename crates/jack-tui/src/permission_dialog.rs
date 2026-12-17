@@ -96,18 +96,25 @@ impl PermissionDialog {
     /// **Jack's own voice** — the body names no vendor product (`#146`/`#154`). Options: `1`
     /// trusts (the session proceeds), `2` exits.
     pub fn workspace_trust(cwd: &std::path::Path) -> Self {
+        // #495: the trust screen greets with the APPROVED wordmark (#839 / #760) — the same
+        // `irc::wordmark()` the `irc` splash draws, taken from the same source so the two can never
+        // diverge — and no older logo or banner art. The body is plain text, so the mark travels as
+        // its rows; `wordmark()` builds them from the glyph constants, so the mark is never ragged.
+        let mut body: Vec<String> = crate::irc::wordmark();
+        body.push(String::new());
+        body.push(cwd.display().to_string());
+        body.push(String::new());
+        body.push(
+            "Quick safety check: is this a project you created, or one you trust? If not, take \
+             a moment to review what is in this folder first."
+                .to_string(),
+        );
+        body.push(String::new());
+        body.push("Jack will be able to read, edit and execute files here.".to_string());
         Self {
             header: "Accessing workspace:".to_string(),
             title: String::new(),
-            body: vec![
-                cwd.display().to_string(),
-                String::new(),
-                "Quick safety check: is this a project you created, or one you trust? If not, take \
-                 a moment to review what is in this folder first."
-                    .to_string(),
-                String::new(),
-                "Jack will be able to read, edit and execute files here.".to_string(),
-            ],
+            body,
             question: String::new(),
             options: vec![
                 "1. Yes, I trust this folder".to_string(),
