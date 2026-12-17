@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 /// refuses the push. The bytes are `conformance/fixtures/provider/sse-tool-turn.sse`, restated,
 /// the same treatment `cache_ledger_680.rs` gives `sse-text-turn.sse`.
 const TOOL_TURN: &str = r#"event: message_start
-data: {"type":"message_start","message":{"id":"chatcmpl-94d7cafe9b7b3971","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26860,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26860,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","content_block":{"type":"thinking","thinking":""},"index":0}
@@ -82,13 +82,13 @@ event: content_block_delta
 data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"."},"index":0}
 
 event: content_block_delta
-data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"4e8d59a82bc249faab155f919e80226c"},"index":0}
+data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"test-signature"},"index":0}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: content_block_start
-data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"chatcmpl-tool-b7b5ff72cf122710","name":"Bash","input":{}},"index":1}
+data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool-1","name":"Bash","input":{}},"index":1}
 
 event: content_block_delta
 data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\": \""},"index":1}
@@ -118,7 +118,7 @@ data: {"type":"message_stop"}
 /// The captured plain text turn, served for every request after the tool round. INLINED for the
 /// same reason; the bytes are `conformance/fixtures/provider/sse-text-turn.sse`, restated.
 const TEXT_TURN: &str = r#"event: message_start
-data: {"type":"message_start","message":{"id":"chatcmpl-a18fb051457cf3cb","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg-2","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","content_block":{"type":"text","text":""},"index":0}
