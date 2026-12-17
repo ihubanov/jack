@@ -477,7 +477,7 @@ fn encode_request_with_knobs(
 /// Build the OpenAI `messages` array: an optional leading `system` message, then each neutral
 /// message projected to the OpenAI shape (assistant `tool_calls`; `role:tool` results).
 fn encode_messages(request: &Request) -> Result<Vec<Value>, ProviderError> {
-    encode_messages_with(request, jack_config::system_placement())
+    encode_messages_with(request, jack_config::system_placement_for(&request.model))
 }
 
 /// The delimiter that opens the carried prefix. A fixed literal, never interpolated with anything

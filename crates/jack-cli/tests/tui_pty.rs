@@ -18770,6 +18770,116 @@ fn gate127_ctrl_l_repaints_a_stray_write_away() {
     sess.quit();
 }
 
+/// GATE 428 — a focus regain and a SIGWINCH repaint a surface that was dropped (#428).
+///
+/// Reported from the operator's herdr session: switching away from the pane and back left it black
+/// until `Ctrl-L`. On focus-in the TUI re-asserted the terminal modes, and that sequence enters the
+/// alternate screen (`ESC[?1049h`), which CLEARS the surface — but nothing asked the renderer to
+/// paint a frame, and ratatui diffs against its cached buffer, so no later frame redrew the cells
+/// either. A herdr pane re-attach also does not always deliver a `Resize` event through crossterm's
+/// source, so a SIGWINCH handler records the request for the key reader's tick.
+///
+/// The gate injects a stray write OUTSIDE the renderer (the same shape gate127 uses), then proves
+/// each trigger repaints it away: first `ESC [ I` (focus-in, the report the `?1004` mode we enable
+/// asks the terminal for), then `SIGWINCH` delivered to the child. The debug log must carry a line
+/// for each event; before the fix the log had no resize or focus line at all.
+#[test]
+fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
+    let _serial = pty_lock();
+    let home = private_home("428-repaint");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &serve_sse("ok"),
+        &home,
+        &[],
+        &["--debug-file", debug_s.as_str()],
+    );
+    // Every row this gate measures comes from a SETTLED frame (#442): a repaint reaches the pty as
+    // several writes (the alt-screen clear, then the frame), so a sample taken between them is a
+    // torn grid whose composer row is momentarily absent. `wait_until` would return on the first
+    // passing sample and the very next read could land inside the next write.
+    let boot_frame = match sess.wait_settled(|grid| composer_row_in(grid).is_some()) {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "the composer row never settled on screen after boot (#428); grid:\n{}",
+            sess.grid_text()
+        )),
+    };
+    let rule_row = composer_row_in(&boot_frame)
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+
+    // Focus-in: the operator switched back to this herdr pane.
+    let stray = stray_cup(rule_row, "GARBLE428FOCUS");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428FOCUS"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[I");
+    // The re-assert writes `ESC[?1049h`, which CLEARS the test grid, so the stray token vanishing
+    // alone would pass even with no repaint at all. The frame itself is the proof: a settled frame
+    // must carry the composer row AND be free of the stray.
+    let focus_frame = match sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428FOCUS"))
+    {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
+             until Ctrl-L:\n{}",
+            sess.grid_text()
+        )),
+    };
+
+    // SIGWINCH: the pane was re-attached and its pty signalled, with no Resize event reaching the
+    // event source (the size is unchanged). The second rule row comes from the settled focus
+    // frame, so it cannot be measured mid-repaint either.
+    let rule_row = composer_row_in(&focus_frame)
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    let stray = stray_cup(rule_row, "GARBLE428WINCH");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428WINCH"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        unsafe { libc::kill(sess.pid, libc::SIGWINCH) },
+        0,
+        "could not signal the session with SIGWINCH"
+    );
+    if sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428WINCH"))
+        .is_none()
+    {
+        fail_blocked(&format!(
+            "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
+             for a frame:\n{}",
+            sess.grid_text()
+        ));
+    }
+
+    // Both triggers leave a line in the debug log; the issue measured the log with neither.
+    // crossterm's own SIGWINCH pipe may surface the signal as `Event::Resize` before the key
+    // reader's tick sees `REPAINT_REQUESTED`, and `terminal::size()` returns the unchanged size —
+    // either path logs a `jack-tui:` line, and either is a repaint the issue asked for.
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("jack-tui: focus-in"),
+        "focus-in left no line in the debug log (#428):\n{log_text}"
+    );
+    assert!(
+        log_text.contains("jack-tui: SIGWINCH")
+            || log_text.contains("jack-tui: pane geometry changed")
+            || log_text.contains("jack-tui: resize to"),
+        "SIGWINCH left no line in the debug log (#428):\n{log_text}"
+    );
+    sess.quit();
+}
+
 /// Write `body` as an executable script at `path` (the fake `node`/`npx` the Squire gate needs).
 fn write_executable(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -22316,27 +22426,32 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
                 "the irc prompt never appeared ({case}, {cols} cols); grid:\n{}",
                 sess.grid_text()
             );
-            sess.send(b"hi");
-            std::thread::sleep(Duration::from_millis(80));
-            sess.send(b"\r"); // submit
+            sess.submit_prompt("hi");
 
             // The tool badge is the row AFTER the reply, so it has to be up before the gap means
             // anything; the LAST text row of the reply is what the gap is measured from.
             let last = if para_break { P_TWO } else { ONE };
-            // The nick row is awaited WITH the text, not assumed: a mid-frame snapshot can
-            // carry the reply line before the row's `[hh:mm] <jack>` prefix has been drawn, and
-            // the position lookup below reads one snapshot. Without this the gate failed on a
-            // frame that was still arriving (#841 CI).
-            await_or_block!(
-                sess.wait_until(|s| {
-                    let g = s.grid_text();
-                    g.contains(last) && g.contains("GAPTOOLZ") && g.contains("] <jack>")
-                }),
-                "the reply/tool/nick row never rendered ({case}, {cols} cols); grid:\n{}",
-                sess.grid_text()
-            );
-
-            let rows = sess.grid_rows();
+            // #436: grade ONE SETTLED FRAME. The previous code awaited part of the screen and
+            // then took a bare `grid_rows()` snapshot for the composer label; `draw()` erases
+            // (`term.clear()`) before repainting, so that snapshot could be a torn frame carrying
+            // the reply rows without the composer row — the CI panic 'the irc composer label
+            // `[nick] > ` is not on screen' (#442's settled-frame rule). The wait must cover
+            // EVERY row this gate reads: the reply text, the tool badge, the nick row, and the
+            // composer label the operator's text column is measured from.
+            let grid = match sess.wait_settled(|g| {
+                g.contains(last)
+                    && g.contains("GAPTOOLZ")
+                    && g.contains("] <jack>")
+                    && g.contains("[zoe] > ")
+            }) {
+                Some(frame) => frame,
+                None => fail_blocked(&format!(
+                    "the reply/tool/nick/composer frame never settled ({case}, {cols} cols); \
+                     grid:\n{}",
+                    sess.grid_text()
+                )),
+            };
+            let rows: Vec<String> = grid.lines().map(str::to_string).collect();
             // The operator's text column, taken from the composer label the frame itself draws —
             // never a literal, so a renamed nick moves the expectation with it. Matched on the
             // whole label (`[zoe] > `): the user's transcript row also ends its nick with `> `,
@@ -22344,37 +22459,23 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
             let cont_col = rows
                 .iter()
                 .find_map(|r| r.find("[zoe] > ").map(|at| at + "[zoe] > ".len()))
-                .expect("the irc composer label `[nick] > ` is not on screen");
+                .unwrap_or_else(|| {
+                    fail_blocked(&format!(
+                        "the irc composer label `[nick] > ` is not on screen ({case}, {cols} cols)"
+                    ))
+                });
             assert!(
                 cont_col > 0,
                 "the composer label produced a zero text column"
             );
-            // The rows are a SECOND snapshot taken after the await above, and by then the row can
-            // be gone again: the await matches the whole grid, so a frame that still carries the
-            // reply further up can satisfy it while the nick row has already scrolled out of view.
-            // Wait on the row itself and re-take the snapshot, rather than unwrapping a stale one
-            // (the shape of the #136 CI panic — 'no `[hh:mm] <jack>` row on screen').
-            let rows = {
-                let mut taken = rows;
-                let mut tries = 0u32;
-                while !taken.iter().any(|r| r.contains("] <jack>")) {
-                    if tries >= 400 {
-                        break;
-                    }
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(25));
-                    taken = sess.grid_rows();
-                }
-                taken
-            };
             let nick = rows
                 .iter()
                 .position(|r| r.contains("] <jack>"))
                 .unwrap_or_else(|| {
-                    panic!(
+                    fail_blocked(&format!(
                         "no `[hh:mm] <jack>` row on screen ({case}, {cols} cols); grid:\n{}",
                         sess.grid_text()
-                    )
+                    ))
                 });
 
             // (1) The nick row carries the reply's first line.
@@ -24401,14 +24502,36 @@ fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The live-notice span of the footer row: the bracketed `[background shell <id> ("…") update]`
+/// report, with its starting column so "stays put" means the same place as well as the same words.
+///
+/// #405: the fitting-notice gate samples the row twice a second apart and asks whether the notice
+/// moved. Comparing the whole [`notice_part`] row also compares the row's own animation: the
+/// spinner is stripped, but the status verb beside it still changes between two reads of a still
+/// notice (`Running` while a tool call is in flight, `Thinking` while the model works), so the gate
+/// failed on `jack  . Running` against `jack   Thinking`. Only the notice itself is the subject.
+///
+/// The column is a CHARACTER count, not a byte offset: the spinner's ring glyphs are multi-byte
+/// and differ in width between frames, so a byte offset would move under the notice on its own.
+fn notice_span(row: &str) -> Option<(usize, String)> {
+    let start = row.find("[background shell")?;
+    let end = row[start..].find(']')?;
+    let span = row[start..=start + end].to_string();
+    Some((row[..start].chars().count(), span))
+}
+
 #[test]
 fn accept_835_a_fitting_notice_stays_put() {
     let _serial = pty_lock();
     let home = private_home("835-fits");
-    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    // A description that leaves the whole live notice inside the marquee slice, so nothing may
+    // move. Byte math against the 58-cell slice at 120 cols: the bracketed report is
+    // `[background shell monitor-<11 hex>-<seq> ("<desc>") update]` = 52 + desc, so a 4-char
+    // description is 56 and fits with 2 cells to spare. The old `short watch` was 63 — it scrolled,
+    // and the gate's wait matched the `1 monitor (short watch)` chip before the notice was up.
     let monitor_input = serde_json::json!({
         "command": "echo READY-835; sleep 300",
-        "description": "short watch",
+        "description": "wait",
         "timeoutSeconds": 600,
     })
     .to_string();
@@ -24423,15 +24546,15 @@ fn accept_835_a_fitting_notice_stays_put() {
     submit(&sess, "watch that deploy for me");
 
     await_or_block!(
-        sess.wait_until(|s| s.status_row().contains("short watch")),
+        sess.wait_until(|s| notice_span(&s.status_row()).is_some()),
         "the live notice never reached the footer row; row = {:?}",
         sess.status_row()
     );
-    let first = notice_part(&sess.status_row());
+    let first = notice_span(&sess.status_row());
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
         first,
-        notice_part(&sess.status_row()),
+        notice_span(&sess.status_row()),
         "a notice that FITS must not scroll, but the notice moved"
     );
 
