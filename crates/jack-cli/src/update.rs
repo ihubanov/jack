@@ -725,12 +725,56 @@ fn fetch_within(url: &str, dest: &Path, timeout: Option<Duration>) -> Result<()>
 /// The caller passes the `.tmp` path and renames after, so a half-unpacked tree is never `current`.
 pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
+    // #498 test seam: the staging root exists, no member written yet — the exact window in which a
+    // concurrent launch's `gc()` could delete another launch's scratch tree. See the function.
+    hold_unpack_for_test(dest)?;
     let decoder = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     archive
         .unpack(dest)
         .map_err(|e| UpdateError::Unpack(e.to_string()))?;
     refuse_escaping_symlinks(dest)?;
+    Ok(())
+}
+
+/// Test-only seam (#498): hold the FIRST `unpack` in this process so a test can force the exact
+/// cross-launch ordering WITHOUT a sleep.
+///
+/// When `JACK_UPDATE_TEST_HOLD_UNPACK` names a directory, the first `unpack` call in this process
+/// writes `<dir>/unpack-ready` (whose contents name the staging directory it paused on) and then
+/// blocks until `<dir>/unpack-go` exists, or the 60 s bound expires. The hold fires AFTER the root
+/// `create_dir_all` and BEFORE `tar` writes any member, so the staging tree is on disk and this
+/// launch is demonstrably mid-unpack — which is the condition `two_launches_leave_one_untorn_current`
+/// needs in order to prove that a second launch's `gc()` does not collect it.
+///
+/// Only the first unpack pauses (the nested `python-runtime.tar.gz` unpack in
+/// `shape_version_tree` must not). Unset in every ordinary run, and read once, so the cost when
+/// unset is a single `env::var`.
+fn hold_unpack_for_test(dest: &Path) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let Ok(dir) = std::env::var("JACK_UPDATE_TEST_HOLD_UNPACK") else {
+        return Ok(());
+    };
+    if dir.is_empty() || HELD.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let dir = PathBuf::from(dir);
+    let ready = dir.join("unpack-ready");
+    let go = dir.join("unpack-go");
+    fs::write(&ready, dest.display().to_string())
+        .map_err(|e| UpdateError::Unpack(format!("test hold sentinel: {e}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !go.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(UpdateError::Unpack(format!(
+                "test hold on `{}` timed out waiting for {}",
+                dest.display(),
+                go.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 
@@ -1166,6 +1210,10 @@ pub fn gc(layout: &Layout, keep: &[&str]) -> Result<Vec<String>> {
             continue;
         }
         // A directory whose name is not a safe version is never addressed through version_dir.
+        // This is also what keeps EVERY per-process scratch tree out of gc: `.download`, `.stage`
+        // and (since #498) the unpack tree all start with `.` precisely so `checked_version`
+        // refuses them. Were a scratch tree named like a version, gc would delete another launch's
+        // tree while it was still unpacking into it — the #498 race.
         if checked_version(&version).is_err() {
             continue;
         }
@@ -1284,12 +1332,24 @@ pub fn install_and_flip(
     let bytes = fs::read(&tarball)?;
     verify_asset(&bytes, asset)?;
 
-    let staging = layout.versions().join(format!("{version}.{pid}.tmp"));
+    // #498: the unpack tree is DOT-PREFIXED for the same reason `.download` and `.stage` are. A
+    // name like `{version}.{pid}.tmp` reads as a valid version component to
+    // `is_valid_version_component`, so a concurrent launch's `gc()` — which walks every DIRECTORY
+    // in `versions/` and deletes what `checked_version` accepts — collected this tree while this
+    // process was still unpacking into it, and the next tar member create failed with
+    // `failed to create …/versions/0.2.999.<pid>.tmp/bin`. The leading `.` is rejected by
+    // `checked_version`, so no consumer of `installed_versions` can ever mistake scratch for an
+    // installed version.
+    let staging = layout.versions().join(format!(".{version}.{pid}.tmp"));
     let _ = fs::remove_dir_all(&staging);
-    unpack(&bytes, &staging)?;
     // The artifact is FLAT (it is also what `install.sh` consumes); a version directory has to be
     // shaped like an installed prefix before it can be smoked or run.
-    shape_version_tree(layout, &staging)?;
+    if let Err(e) = unpack(&bytes, &staging).and_then(|()| shape_version_tree(layout, &staging)) {
+        // #498: gc no longer collects this tree, so an abandoned one would leak. It is ours alone
+        // (per-pid), so removing it here cannot touch another launch's work.
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     let _ = fs::remove_file(&tarball);
 
     // The flip: the only locked region.
@@ -1306,6 +1366,9 @@ pub fn install_and_flip(
     // loser adopts the winner's tree instead of replacing it.
     let final_dir = layout.version_dir(&version);
     if layout.current_version().as_deref() == Some(version.as_str()) && !is_bad(&final_dir) {
+        // #498: the staging tree is per-pid and gc can no longer see it, so the launch that LOSES
+        // the flip has to drop its own tree — otherwise it leaks in `versions/` forever.
+        let _ = fs::remove_dir_all(&staging);
         drop(lock);
         return Ok(Applied {
             version,
@@ -2613,6 +2676,37 @@ mod tests {
         assert_eq!(removed, vec!["0.1.0".to_owned()]);
         assert!(layout.version_dir("0.2.0").exists());
         assert!(layout.version_dir("0.3.0").exists());
+    }
+
+    /// #498: gc must never collect another launch's per-process scratch, so EVERY scratch naming
+    /// convention in `versions/` has to be invisible to `checked_version`. The unpack tree
+    /// (`{version}.{pid}.tmp`) used to be named like a version, and gc deleted it mid-unpack.
+    #[test]
+    fn gc_spares_per_process_scratch_trees() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        fs::create_dir_all(layout.version_dir("0.1.0")).unwrap();
+        point_current(&layout, "0.1.0").unwrap();
+        // The three per-process scratch names: download temp, stage tree, unpack tree.
+        let scratch = [
+            ".0.2.999.1234.download",
+            ".0.2.999.1234.stage",
+            ".0.2.999.1234.tmp",
+        ];
+        for name in scratch {
+            fs::create_dir_all(layout.versions().join(name)).unwrap();
+        }
+        let removed = gc(&layout, &["0.1.0"]).unwrap();
+        assert!(
+            !removed.iter().any(|r| r.starts_with(".0.2.999")),
+            "gc must never collect per-process scratch: {removed:?}"
+        );
+        for name in scratch {
+            assert!(
+                layout.versions().join(name).is_dir(),
+                "gc collected the scratch tree {name}"
+            );
+        }
     }
 
     #[test]
