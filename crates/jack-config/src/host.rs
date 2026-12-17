@@ -178,15 +178,30 @@ mod tests {
     /// let a public host pass as the loopback spelling it starts with.
     #[test]
     fn host_of_url_drops_userinfo_port_and_brackets() {
-        assert_eq!(host_of_url("http://127.0.0.1:8791"), Some("127.0.0.1".into()));
-        assert_eq!(host_of_url("http://localhost:8791/v1"), Some("localhost".into()));
-        assert_eq!(host_of_url("http://User:Pa@ss@Host.Example/x"), Some("host.example".into()));
+        assert_eq!(
+            host_of_url("http://127.0.0.1:8791"),
+            Some("127.0.0.1".into())
+        );
+        assert_eq!(
+            host_of_url("http://localhost:8791/v1"),
+            Some("localhost".into())
+        );
+        assert_eq!(
+            host_of_url("http://User:Pa@ss@Host.Example/x"),
+            Some("host.example".into())
+        );
         assert_eq!(
             host_of_url("http://localhost@public.example:80"),
             Some("public.example".into())
         );
-        assert_eq!(host_of_url("http://[fe80::1]:8080/p"), Some("fe80::1".into()));
-        assert_eq!(host_of_url("https://example.invalid?q=1"), Some("example.invalid".into()));
+        assert_eq!(
+            host_of_url("http://[fe80::1]:8080/p"),
+            Some("fe80::1".into())
+        );
+        assert_eq!(
+            host_of_url("https://example.invalid?q=1"),
+            Some("example.invalid".into())
+        );
         assert_eq!(host_of_url("not a url"), None);
         assert_eq!(host_of_url("http://"), None);
         assert_eq!(host_of_url("http:///path"), None);
@@ -202,7 +217,9 @@ mod tests {
         assert!(url_may_receive_bearer_key("http://localhost:8791"));
         assert!(url_may_receive_bearer_key("http://[::1]:8791"));
         assert!(!url_may_receive_bearer_key("http://public.example"));
-        assert!(!url_may_receive_bearer_key("http://localhost@public.example:8791"));
+        assert!(!url_may_receive_bearer_key(
+            "http://localhost@public.example:8791"
+        ));
         assert!(!url_may_receive_bearer_key("http://203.0.113.10:8791"));
         assert!(!url_may_receive_bearer_key("public.example"));
         assert!(!url_may_receive_bearer_key(""));

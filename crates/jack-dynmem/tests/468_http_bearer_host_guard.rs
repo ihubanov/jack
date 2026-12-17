@@ -260,7 +260,11 @@ async fn a_loopback_embed_still_receives_the_bearer_key() {
     let stub = spawn_stub();
     let cfg = embed_cfg(format!("http://127.0.0.1:{}/v1/embeddings", stub.port));
     let got = embed_texts(&["hello".to_string()], &cfg).await;
-    assert_eq!(got, Some(vec![vec![0.5, 0.5]]), "the loopback embed answers");
+    assert_eq!(
+        got,
+        Some(vec![vec![0.5, 0.5]]),
+        "the loopback embed answers"
+    );
     let heads = stub.heads();
     assert_eq!(heads.len(), 1, "exactly one request: {heads:?}");
     assert!(
