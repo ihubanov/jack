@@ -160,9 +160,12 @@ back into force as the binding limit:
   cap evicted exactly the round that overran it, so the head moved one round per continued request
   and the provider's byte-prefix cache missed on each (measured ~30% cached against ~97%). A trim
   the head does not follow would pull the evicted rounds back on the next slice, so the
-  continuation arm sets the anchor at `plan.cut + trimmed` — the post-trim head. The tail therefore
-  crosses the cap, is trimmed well below it, and regrows; the #333/#339 protection (the step in
-  flight and the recent read window) is the only overtake of the cap that is allowed.
+  continuation arm sets the anchor at `plan.cut + trimmed` — the post-trim head. (When
+  `dedup_tool_outputs` also removed rounds below the trim boundary on the same request, `trimmed`
+  does not count those, so the anchor is short by that many and the next slice still opens on a
+  dedup-doomed round; that edge is declared, not fixed, in the provenance fragment.) The tail
+  therefore crosses the cap, is trimmed well below it, and regrows; the #333/#339 protection (the
+  step in flight and the recent read window) is the only overtake of the cap that is allowed.
 
 ### §6.2 Recall never blocks a request
 
