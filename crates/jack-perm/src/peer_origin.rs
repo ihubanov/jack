@@ -208,7 +208,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Whether `token` is a glob or shell-expansion form rather than a literal path: it contains a
 /// glob metacharacter (`*`, `?`, `[`) or a `$` variable reference.
 fn is_glob_or_expansion(token: &str) -> bool {
-    token.contains(|c: char| matches!(c, '*' | '?' | '[' | '$'))
+    token.contains(['*', '?', '[', '$'])
 }
 
 /// Replace every `$VAR`, `${VAR}` and `$1` reference with `*`, so a shell-expansion token can be
@@ -255,7 +255,7 @@ fn shell_vars_to_stars(text: &str) -> String {
                     }
                 }
             }
-            Some(d) if matches!(d, '?' | '@' | '*' | '#' | '$' | '!' | '-') => {
+            Some('?' | '@' | '*' | '#' | '$' | '!' | '-') => {
                 chars.next();
             }
             _ => {}
@@ -338,9 +338,15 @@ fn compile_glob(pattern: &str) -> Vec<GlobUnit> {
     units
 }
 
+/// A character range inside a `[…]` glob class.
+type CharRange = (char, char);
+
+/// A parsed `[…]` class: the index just past it, whether it is negated, and its ranges.
+type CharClass = (usize, bool, Vec<CharRange>);
+
 /// Parse one `[…]` class starting at `chars[start] == '['`; returns the index after the class, the
 /// negation flag and the ranges, or `None` when the class is unterminated.
-fn class_ranges(chars: &[char], start: usize) -> Option<(usize, bool, Vec<(char, char)>)> {
+fn class_ranges(chars: &[char], start: usize) -> Option<CharClass> {
     let mut i = start + 1;
     let mut negate = false;
     if matches!(chars.get(i), Some('!') | Some('^')) {
