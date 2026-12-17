@@ -2198,6 +2198,17 @@ pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 /// carries this allowance and the count of consecutive silent turns that led to it.
 pub const EMPTY_EXHAUSTED_BUDGET: &str = "empty-reply escape rounds";
 
+/// #430: the allowance named on the outcome when a burst of TRANSPORT-empty rounds (a stream that
+/// ended with no stop reason at all) is what ended the turn. The gateway failed, the model never
+/// spoke and the refusal gate never judged anything, so the footer must not claim the refusal
+/// budget was spent.
+pub const EMPTY_TRANSPORT_BUDGET: &str = "transport failures";
+
+/// #430: the allowance named when the empty-reply silence ladder ended the turn before the gate's
+/// own refusal budget was spent — the reported run had used only 3 of 5 refusals while the footer
+/// said the refusal budget was spent.
+pub const EMPTY_SILENCE_BUDGET: &str = "empty-reply silence allowance";
+
 /// #169 §3.5: how many TERMINAL empty bursts in a row an unattended run may end on before it stops
 /// re-firing ([`EMPTY_REFIRE_CONSEQUENCE`]). One non-empty turn resets the count (E6).
 ///
@@ -2283,11 +2294,19 @@ fn escalated_empty_ending(
     } else {
         "re-firing the task"
     };
+    // #430: a burst of TRANSPORT-empty rounds (no stop reason) is the gateway failing, not the
+    // model declining and not a spent refusal or silence allowance. The ending must say which
+    // allowance actually stopped the run.
+    let budget = if last_turn.stop_reason.is_none() {
+        EMPTY_TRANSPORT_BUDGET
+    } else {
+        EMPTY_EXHAUSTED_BUDGET
+    };
     RunResult {
         messages,
         // The allowance is named, not merely "a budget": #821 is the same rule one ending over.
         outcome: TurnOutcome::BudgetExhausted {
-            budget: EMPTY_EXHAUSTED_BUDGET,
+            budget,
             unproven: None,
         },
         turns,
@@ -2672,7 +2691,9 @@ impl RunResult {
         // no-content turn fails loudly. Judged on the ALLOWANCE, so a refusal-budget stop keeps its
         // own story and this arm covers exactly this ending.
         if let TurnOutcome::BudgetExhausted { budget, .. } = &self.outcome {
-            if *budget == EMPTY_EXHAUSTED_BUDGET {
+            // #430: the transport-failure allowance is the same no-content ending arrived at
+            // through the gateway ladder, so it maps to the same verdict the escape ending does.
+            if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
             }
         }
@@ -7571,12 +7592,17 @@ impl Agent {
                 // (spec lane pid 2606629, rounds 41 and 145: `continue`, `wait=4001ms`, then the
                 // ending with the retry the trace had just called for never sent).
                 let transport_failure = last_turn.stop_reason.is_none();
+                // #430: a transport-empty (no stop reason) is the GATEWAY failing, not the model
+                // declining. It retries with backoff up to the ONE ladder bound
+                // ([`EMPTY_REPLY_RETRY_MAX`]) and spends neither the refusal nor the silence
+                // budget, so no arm here may arm a refusal-budget ending for it. The reported
+                // session lost turns to a burst of these that ended as "refusal budget".
                 let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
                 // it — so counting only steers would let the run exceed the bound by exactly the
                 // turn that earns the refusal.
-                if (steer || self.config.verify.gate) && !retried_here {
+                if (steer || self.config.verify.gate) && !transport_failure && !retried_here {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
@@ -7605,10 +7631,24 @@ impl Agent {
                 // arm is gated on the budget being spent").
                 let silence_bound =
                     silence_spent || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
-                let gate_silence_spent = silence_bound && refusals >= budget;
-                let unarmed_spent =
-                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
-                let would_end = gate_silence_spent || unarmed_spent;
+                // #430: a transport-empty burst is the GATEWAY failing — the model never spoke
+                // and the gate judged nothing — so once the fast ladder is spent it must not be
+                // mistaken for a spent refusal or silence budget. It keeps its own route: back
+                // off, re-fire, and only name the transport when the whole ladder is spent.
+                let transport_spent = transport_failure && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                // #430: only a run with NO READER gets this route. An attended turn keeps the
+                // shipped behaviour byte-for-byte (a reader is present to answer).
+                let transport_unattended =
+                    transport_spent && (self.config.unattended || self.config.dispatch.headless);
+                // #442: the silence bound ANDs in `refusals >= budget`, so an unspent refusal
+                // budget leaves the empty to fall through to the gate instead of ending the run.
+                let gate_silence_spent =
+                    !transport_failure && silence_bound && refusals >= budget;
+                let unarmed_spent = !transport_failure
+                    && !steer
+                    && !self.config.verify.gate
+                    && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent || transport_unattended;
                 // #169: the arms below would end the turn and this run has NO READER, so ending
                 // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
                 // the reported session idled 4h47m with a standing prompt and freshly injected
@@ -7670,6 +7710,46 @@ impl Agent {
                     }
                     self.backoff_sleep(wait).await;
                     continue;
+                }
+                // #430: the transport ladder (and, unattended, the escape ladder above it) is
+                // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
+                // failures, not the refusal gate's budget. Falls through for no reader either, so
+                // an attended burst still names itself rather than reading as a clean `EndTurn`.
+                if transport_spent {
+                    // #725: the ladder was spent with nothing back, so the turn is STRANDED —
+                    // counted beside the ending, as the `action=end` arm below does. #430 moves
+                    // the ending here, so the counter moves with it or a persistent transport
+                    // failure stops being tallied as stranded.
+                    self.empty_stream.note_stranded();
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — the gateway failed on every retry; stopping the turn"
+                        ));
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::BudgetExhausted {
+                            budget: EMPTY_TRANSPORT_BUDGET,
+                            unproven: None,
+                        },
+                        turns,
+                        verified: false,
+                        verified_reason: Some(
+                            "a transport-empty burst spent its retry ladder; the gateway never \
+                             returned a reply"
+                                .to_string(),
+                        ),
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
                 }
                 if gate_silence_spent {
                     jack_provider::debug::log(&format!(
@@ -13119,97 +13199,43 @@ impl Agent {
         fit_request_to_window(out, window, self.config.max_tokens, sess)
     }
 
-    /// #434 cause 2 (note 23337): move the run of synthesized blocks above the live ask.
+    /// #431: the synthesized run stays **appended at the tail**, after the newest user content.
     ///
-    /// The shaped request carries the transcript; the memory block, the mid-turn memo, the two
-    /// ledgers and the read nudge are pushed onto its end. In a tool loop that left the memo (and
-    /// anything after it) as the newest user text — the 23:11Z J3 request ended on
-    /// `<mid-turn-recall>` and the lane answered the previous task's question with "Nothing further
-    /// to run", dropping the brief it had just been given. Every one of these blocks is context,
-    /// so the user's own ask must read above them, not below.
+    /// It used to be lifted back up to the live ask's seat (`anchor = ask_pos + 1`) so the ask would
+    /// read above it (#434). Measured with a loopback capture proxy on a real `jack -p` session
+    /// (`/tmp/431-capture/run1`): body-2 → body-3 differed first at byte 8026 of 182590, exactly
+    /// where the `<mid-turn-recall>` message was spliced in at index 3 — ahead of the in-flight
+    /// `tool_use`/`tool_result` history. Every later byte shifted, so the provider's prompt-cache
+    /// prefix matched only to ~8 KB and each request re-uploaded ~41k cache-creation tokens
+    /// (`cache_creation_tokens=41344`, `cached_tokens=5248` on the first call; the debug line was
+    /// `jack-fold: synthetic-lifted sid=… blocks=1 anchor=3`). Pairs with no recall injection first
+    /// differ only at the true appended tail (~byte 36998) — the normal growth path.
     ///
-    /// The ask is the newest text-bearing, non-meta user turn of the **transcript**, never the
-    /// cue (a cached cue can be a turn stale). When it is in the shaped request the block run is
-    /// inserted directly under it, so the ask leads and the memory follows. When it is not (the
-    /// fold kept only a prefix), the run goes above the newest tool round instead — never between
-    /// an assistant `tool_use` and the `tool_result` that answers it, and never at the expense of
-    /// the last transcript row. In both arms `shaped` bounds the drain, so a meta row that came
-    /// from the transcript is never moved: only blocks this function's caller synthesized are.
+    /// The #434 contract is not lost: [`Self::reseat_live_ask`] runs after this and re-seats the
+    /// turn's opening request and every folded request to END on the live ask, with the synthesized
+    /// run above it. Only the *unfolded mid-turn* shape keeps the blocks where the transcript left
+    /// them — and that is the shape whose request IS the verbatim transcript, where moving rows
+    /// would break #201's byte-for-byte pin as well as the cache.
     ///
-    /// Only a **mid-turn** request reaches the lift. When the transcript's newest row is the
-    /// user's own text, the turn is opening and [`Self::reseat_live_ask`] owns that shape instead:
-    /// it moves the ask to the end, below the appended run. Lifting there as well would insert the
-    /// run under the fold-pinned head ask and the reseat would then move that ask down, leaving the
-    /// whole run at the head of the request — still ending on the ask, but with every positional
-    /// #201/#416 arm seeing the blocks first.
-    ///
-    /// On a mid-turn request the lift puts the ask above the synthesized run and
-    /// [`Self::reseat_live_ask`] then moves it below them, so the run ends up between the ask's
-    /// old seat and the request end while the ask is last — the #434 shape. The lift is not
-    /// redundant: it is what keeps the run off the newest tool round when the ask is absent.
+    /// Kept as a function (not deleted) so the tail placement is logged and witnessed: `--debug`
+    /// now reads `synthetic-tailed … anchor=<end>` for the same run that used to print `anchor=3`.
     fn lift_synthetic_blocks(
         &self,
-        transcript: &[Message],
+        _transcript: &[Message],
         sess: &str,
         shaped: usize,
-        out: &mut Vec<Message>,
+        out: &mut [Message],
     ) {
-        let opening = transcript.last().is_some_and(|newest| {
-            newest.is_user_turn()
-                && !newest.is_meta()
-                && newest.tool_result_ids().is_empty()
-                && !newest.user_text().trim().is_empty()
-        });
-        if opening || shaped == 0 || shaped > out.len() {
+        if shaped == 0 || shaped > out.len() {
             return;
         }
-        let blocks: Vec<Message> = out.drain(shaped..).collect();
-        if blocks.is_empty() {
+        let blocks = out.len() - shaped;
+        if blocks == 0 {
             return;
         }
-        let ask = jack_dynmem::live_ask_index(transcript)
-            .map(|idx| transcript[idx].user_text().trim().to_string())
-            .filter(|text| !text.is_empty());
-        let anchor = ask
-            .and_then(|ask| {
-                out.iter()
-                    .position(|m| {
-                        // #417: a results-bearing ask (a queued prompt appended to the newest user
-                        // message) is left where the fold put it — a block between its results and
-                        // the `tool_use` that answers them would split the pair. The fallback
-                        // below places the run above that whole round instead.
-                        m.is_user_turn()
-                            && !m.is_meta
-                            && m.tool_result_ids().is_empty()
-                            && m.user_text().trim() == ask.as_str()
-                    })
-                    .map(|pos| pos + 1)
-            })
-            .unwrap_or_else(|| {
-                let mut anchor = out.len();
-                while anchor > 0 {
-                    let row = &out[anchor - 1];
-                    let answers_a_call = row.is_user_turn() && !row.tool_result_ids().is_empty();
-                    let issues_a_call = row.role == Role::Assistant
-                        && row
-                            .content
-                            .iter()
-                            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
-                    if !answers_a_call && !issues_a_call {
-                        break;
-                    }
-                    anchor -= 1;
-                }
-                if anchor == out.len() {
-                    out.len().saturating_sub(1)
-                } else {
-                    anchor
-                }
-            });
-        let moved = blocks.len();
-        out.splice(anchor..anchor, blocks);
         jack_provider::debug::log(&format!(
-            "jack-fold: synthetic-lifted sid={sess} blocks={moved} anchor={anchor}"
+            "jack-fold: synthetic-tailed sid={sess} blocks={blocks} anchor={}",
+            out.len()
         ));
     }
 
@@ -20666,8 +20692,8 @@ mod tests {
     ///
     /// The `filter-branch` call is what makes axis A refuse: the run rewrote history and showed no
     /// later `fsck`/clone, so `coherence_gap` is a real surface finding and the refusal is the one
-    /// the operator's session hit. The stub has NO scripts, so every reply is an empty stream —
-    /// the live shape, without a hand-written script list to keep in step with the loop.
+    /// the operator's session hit. Every reply after it is a genuine empty (a stop reason, no
+    /// blocks), sized off the ladder's own constants so the fixture keeps step with the loop.
     #[tokio::test]
     async fn empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget() {
         fn rewrite_round() -> Vec<Event> {
@@ -20683,11 +20709,23 @@ mod tests {
             ]
         }
         let budget = crate::verify::DEFAULT_MAX_REFUSALS;
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(rewrite_round())
-                .with_script(Vec::new()),
-        );
+        // #430: the empties below are GENUINE empty replies (a stop reason, zero blocks). A script
+        // with no frames is a stop-reason-less TRANSPORT empty, which #430 routes down its own
+        // retry ladder and never through the refusal budget — so it cannot stand in for an empty
+        // reply the gate is meant to judge and refuse.
+        fn empty_round() -> Vec<Event> {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        }
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(rewrite_round());
+        // #430: a genuine empty walks the silence bound and then the unattended escape rungs
+        // before the ending fires; one extra round lets the last rung land on the ending rather
+        // than draining the stub into a stop-reason-less transport empty.
+        for _ in 0..(EMPTY_REPLY_SILENCES + EMPTY_ESCAPE_ROUNDS + 1) {
+            stub = stub.with_script(empty_round());
+        }
+        let provider = SharedStub::new(stub);
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -34283,9 +34321,19 @@ mod tests {
     async fn zero_content_turn_is_not_a_success_and_the_text_twin_is() {
         // (a) ZERO content blocks, a model IS configured -> NoContent: non-zero exit, non-success
         // subtype. This is the exact measured defect (assistant `content: []`, subtype success).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        // #430: every round is a GENUINE zero-block reply (a stop reason, zero blocks). A dry
+        // script is a stop-reason-less TRANSPORT empty, which #430 ends on its own allowance
+        // without ever pushing the assistant message this case is about.
+        let zero_block = || {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        };
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         assert_eq!(
             result.messages.last().unwrap().content,
@@ -34307,9 +34355,11 @@ mod tests {
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         let verdict = result.verdict("");
         assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));
@@ -38318,15 +38368,15 @@ mod tests {
             "the objective is still visible — verbatim in the transcript"
         );
         // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
-        // a raw row, not an attachment. #434 (note 23337) fixes the positional requirement that
-        // matters here: a mid-turn request rides the memo directly under the live ask — the ask is
-        // the newest user text the model reads, a round or two above the end — and the newest tool
-        // round stays below both, never between a call and the result that answers it. This shape
-        // did NOT fold, so the reseat deliberately leaves it in transcript order (see
-        // `reseat_live_ask`'s `unfolded-midturn` arm): the request is short enough that the ask is
-        // in the model's view, and moving it would reorder rows #201 pins byte-for-byte. The live
-        // ask here is the transcript's own row (ALPHA); a request in this fixture never contains
-        // "move on to the next topic", which belongs to the turn-boundary witness below.
+        // a raw row, not an attachment. #431: the mid-turn recall block is **appended at the
+        // tail, after the newest user content** — never lifted above the tool round. The live ask
+        // stays where the transcript put it (this shape did NOT fold, so the reseat leaves it in
+        // transcript order: `reseat_live_ask`'s `unfolded-midturn` arm), the newest tool round
+        // keeps its place in the transcript, and the memo rides below both. The request is short
+        // enough that the ask is in the model's view, and moving rows would rewrite the early
+        // prompt-cache prefix. The live ask here is the transcript's own row (ALPHA); a request in
+        // this fixture never contains "move on to the next topic", which belongs to the
+        // turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
@@ -38352,14 +38402,14 @@ mod tests {
             })
             .expect("the tool result is still in the request");
         assert!(
-            memo_at < tool_result_at,
-            "the memo must ride ABOVE the newest tool round (memo at {memo_at}, tool result at \
-             {tool_result_at})"
+            tool_result_at < memo_at,
+            "the memo is appended AFTER the newest tool round (tool result at {tool_result_at}, \
+             memo at {memo_at})"
         );
         assert_eq!(
-            tool_result_at,
+            memo_at,
             second.len() - 1,
-            "the newest transcript row owns this unfolded request's end"
+            "the appended memo owns this unfolded request's tail"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.

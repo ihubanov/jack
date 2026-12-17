@@ -18770,6 +18770,49 @@ fn gate127_ctrl_l_repaints_a_stray_write_away() {
     sess.quit();
 }
 
+/// GATE 414 (#414) — `Ctrl-L` clears the terminal's graphics LAYER, not only its cell grid.
+///
+/// Jack never paints an inline image: there is no kitty/sixel/iTerm emitter in the tree and no
+/// image decoder in `Cargo.lock` (recorded on the issue), so there is no image id of Jack's to
+/// delete. What is open is defensive: an image a FOREIGN writer painted into the terminal (the
+/// host terminal, a herdr pane, a child that escaped its sanitizer) lives on the graphics layer,
+/// which `Terminal::clear` (`ESC[2J`) never touches — so it survived `Ctrl-L` and every redraw.
+///
+/// The erase-and-repaint branch now also emits the kitty graphics "delete all images and
+/// placements" APC (`a=d,d=A`), into the SAME deferred writer as the cell clear and the frame
+/// (#442), so the whole erase-and-repaint is still ONE write. The child carries
+/// `KITTY_WINDOW_ID` — a terminal that REPORTS graphics support — and the gate asserts the DELETE
+/// on the pty stdout after the chord (Jack has nothing to place, so the delete is the contract).
+#[test]
+fn gate414_ctrl_l_clears_the_terminal_graphics_layer() {
+    let _serial = pty_lock();
+    let home = private_home("414-graphics");
+    let sess = boot_accept(&serve_sse("ok"), &home, &[("KITTY_WINDOW_ID", "1")], &[]);
+    let before = sess.raw_bytes().len();
+    sess.send(&[0x0c]); // Ctrl-L, the operator's redraw chord
+    await_or_block!(
+        sess.wait_until(|s| {
+            let raw = s.raw_bytes();
+            contains(&raw[before.min(raw.len())..], b"\x1b_Ga=d,d=A\x1b\\")
+        }),
+        "`Ctrl-L` did not clear the terminal's graphics layer (#414): no kitty graphics delete \
+         (`ESC _ G a=d,d=A ESC \\`) reached the pty after the chord, so an image a foreign writer \
+         painted survives the redraw"
+    );
+    // The delete travels with the cell erase: the `ESC[2J` of the same erase-and-repaint follows
+    // it in the stream, so the operator gets one repaint, not a delete then a separate clear.
+    let raw = sess.raw_bytes();
+    let tail = &raw[before.min(raw.len())..];
+    let del = find_bytes(tail, b"\x1b_Ga=d,d=A\x1b\\").expect("the delete was just awaited");
+    assert!(
+        find_bytes(&tail[del..], b"\x1b[2J").is_some(),
+        "#414: the graphics delete was emitted without the cell clear of the same repaint — \
+         bytes after the delete = {:?}",
+        String::from_utf8_lossy(&tail[del..tail.len().min(del + 200)])
+    );
+    sess.quit();
+}
+
 /// GATE 428 — a focus regain and a SIGWINCH repaint a surface that was dropped (#428).
 ///
 /// Reported from the operator's herdr session: switching away from the pane and back left it black
@@ -24502,14 +24545,36 @@ fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The live-notice span of the footer row: the bracketed `[background shell <id> ("…") update]`
+/// report, with its starting column so "stays put" means the same place as well as the same words.
+///
+/// #405: the fitting-notice gate samples the row twice a second apart and asks whether the notice
+/// moved. Comparing the whole [`notice_part`] row also compares the row's own animation: the
+/// spinner is stripped, but the status verb beside it still changes between two reads of a still
+/// notice (`Running` while a tool call is in flight, `Thinking` while the model works), so the gate
+/// failed on `jack  . Running` against `jack   Thinking`. Only the notice itself is the subject.
+///
+/// The column is a CHARACTER count, not a byte offset: the spinner's ring glyphs are multi-byte
+/// and differ in width between frames, so a byte offset would move under the notice on its own.
+fn notice_span(row: &str) -> Option<(usize, String)> {
+    let start = row.find("[background shell")?;
+    let end = row[start..].find(']')?;
+    let span = row[start..=start + end].to_string();
+    Some((row[..start].chars().count(), span))
+}
+
 #[test]
 fn accept_835_a_fitting_notice_stays_put() {
     let _serial = pty_lock();
     let home = private_home("835-fits");
-    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    // A description that leaves the whole live notice inside the marquee slice, so nothing may
+    // move. Byte math against the 58-cell slice at 120 cols: the bracketed report is
+    // `[background shell monitor-<11 hex>-<seq> ("<desc>") update]` = 52 + desc, so a 4-char
+    // description is 56 and fits with 2 cells to spare. The old `short watch` was 63 — it scrolled,
+    // and the gate's wait matched the `1 monitor (short watch)` chip before the notice was up.
     let monitor_input = serde_json::json!({
         "command": "echo READY-835; sleep 300",
-        "description": "short watch",
+        "description": "wait",
         "timeoutSeconds": 600,
     })
     .to_string();
@@ -24524,15 +24589,15 @@ fn accept_835_a_fitting_notice_stays_put() {
     submit(&sess, "watch that deploy for me");
 
     await_or_block!(
-        sess.wait_until(|s| s.status_row().contains("short watch")),
+        sess.wait_until(|s| notice_span(&s.status_row()).is_some()),
         "the live notice never reached the footer row; row = {:?}",
         sess.status_row()
     );
-    let first = notice_part(&sess.status_row());
+    let first = notice_span(&sess.status_row());
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
         first,
-        notice_part(&sess.status_row()),
+        notice_span(&sess.status_row()),
         "a notice that FITS must not scroll, but the notice moved"
     );
 

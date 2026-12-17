@@ -199,21 +199,23 @@ async fn a_persistent_transport_empty_still_ends_after_the_retries() {
         calls > 1,
         "even when every retry fails, the turn must have re-sent at least once under the gate"
     );
-    // The ladder is bounded, so a permanently empty stream still terminates. `EndTurn` is the RIGHT
-    // ending here and not a bug: the gate had nothing to judge (zero blocks, every round), so it
-    // never refused and nothing was left claimed-but-unproved. A clean end is exactly what an
-    // exhausted gate looks like when there was no claim in the first place.
+    // The ladder is bounded, so a permanently empty stream still terminates — and #430 requires it
+    // to end naming the allowance that actually stopped it: the gateway's transport failures, not
+    // a refusal or silence budget the gate never spent (it had zero blocks to judge).
     let ceiling = 1 + jack_core::EMPTY_REPLY_RETRY_MAX as usize;
     assert!(
         calls <= ceiling,
         "the retry ladder must stay bounded or the fix is a hang: {calls} model call(s) against a \
          ceiling of {ceiling}"
     );
-    // NOT `verified: false`. `verified` answers "was this turn a clean, non-handoff finish" and is
-    // computed from the turn SHAPE, not from the gate ever having judged anything — so an all-empty
-    // run that ends is still `verified: true` with `verified_reason: None`. Pinning that here would
-    // pin a verify-semantics question this row is not about; the bound below is what it is about.
-    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::BudgetExhausted {
+            budget: jack_core::EMPTY_TRANSPORT_BUDGET,
+            unproven: None,
+        },
+        "a spent transport ladder ends naming the transport failures, not the refusal budget"
+    );
 }
 
 // --- #232: the SAME fault when the empty answers a verify steer ------------------------------
@@ -288,7 +290,67 @@ async fn a_steered_transport_empty_still_ends_after_the_retries() {
         "the steer ladder is retried but still bounded: {calls} call(s) against a ceiling of \
          {ceiling}"
     );
-    // The gate had nothing to judge on any round (zero blocks), so a clean end with nothing proving
-    // the steer is the right ending and not a silent stop.
-    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    // The gate had nothing to judge on any round (zero blocks), so #430 ends naming the transport
+    // failures rather than a refusal budget, and not as a clean `EndTurn`.
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::BudgetExhausted {
+            budget: jack_core::EMPTY_TRANSPORT_BUDGET,
+            unproven: None,
+        },
+        "the steered transport ladder also ends naming the transport failures"
+    );
+}
+
+// --- #430: three transport-empty rounds in a row must not end the turn -------------------------
+
+/// The reported cell: rounds 19, 20 and 21 were each a transport-empty stream, the third ended the
+/// turn (`action=end-verif`), and the footer blamed the refusal budget while only 3 of 5 refusals
+/// had been used.
+///
+/// The contract pinned here is the first bug the issue names: a transport failure (no stop reason)
+/// retries with backoff and does NOT end the turn — so three in a row, then a normal answer, must
+/// reach the answer (four calls, ending `EndTurn`) rather than stopping on the third blip. And the
+/// ending must never be named after the refusal budget, because the gate judged nothing.
+#[tokio::test]
+async fn three_empty_transport_streams_in_a_row_continue_and_do_not_blame_the_refusal_budget() {
+    let (agent, calls) = agent_over([
+        EMPTY_NOREASON.to_string(),
+        EMPTY_NOREASON.to_string(),
+        EMPTY_NOREASON.to_string(),
+        TEXT_TURN.to_string(),
+    ]);
+
+    let result = agent
+        .run(vec![user("say something")])
+        .await
+        .expect("turn runs");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "each of the three transport-empty streams is re-sent and the fourth call's reply ends \
+         the turn — the blip burst must not stop the job"
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "three transport empties in a row continue and the turn ends on the answer that follows"
+    );
+    assert_eq!(
+        result.verdict("org/DeepSeek-V4.1-Flash"),
+        TurnVerdict::Success,
+        "the recovered answer is a real success, not an empty ending"
+    );
+    let detail = result.outcome.failure_detail(0);
+    assert!(
+        detail
+            .as_deref()
+            .is_none_or(|d| !d.contains("refusal budget"))
+            && !matches!(
+                &result.outcome,
+                TurnOutcome::BudgetExhausted { budget, .. } if *budget == "refusal budget"
+            ),
+        "a transport failure must never be reported as a spent refusal budget: {detail:?}"
+    );
 }
