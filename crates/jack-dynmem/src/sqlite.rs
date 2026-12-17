@@ -37,9 +37,12 @@
 //! `reindex`) and a reader never blocks behind a writer. A connection is opened per operation and
 //! dropped, so nothing is pinned and [`crate::vector::VectorStore`] stays cheaply `Clone`.
 //!
-//! A write that meets a lock held longer than `busy_timeout` (a rebuild, a reindex, a migration
-//! holding the file past 5 s) is retried with backoff until the holder lets go — see
-//! [`with_write_retry`] (#491). The wait is bounded only by the holder staying alive.
+//! A write that meets a `SQLITE_BUSY` lock held longer than `busy_timeout` (a rebuild, a reindex,
+//! a migration holding the file past 5 s) is retried with backoff until the holder lets go — see
+//! [`with_write_retry`] (#491). The wait is bounded only by the holder staying alive (there is no
+//! failure ceiling), and every 30 s it emits a `[store] waiting on the dynmem write lock (Ns, …)`
+//! debug line so a wedged holder is visible. `SQLITE_LOCKED` is the same-connection / shared-cache
+//! table lock and is returned at once, never retried: another process exiting does not clear it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -545,13 +548,16 @@ fn bad(db: &Path, err: rusqlite::Error) -> std::io::Error {
     })
 }
 
-/// Whether SQLite is telling us the file is briefly held by another writer.
+/// Whether SQLite is telling us the file is briefly held by another PROCESS.
+///
+/// Only `SQLITE_BUSY` (`DatabaseBusy`) is a lock a live holder will drop. `SQLITE_LOCKED`
+/// (`DatabaseLocked`, code 6) is the same-connection / shared-cache table lock: the busy handler
+/// is not invoked for it and another process exiting does not clear it, so there is nothing to
+/// wait out — it is returned at once.
 fn is_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
-        rusqlite::Error::SqliteFailure(e, _)
-            if e.code == rusqlite::ErrorCode::DatabaseBusy
-                || e.code == rusqlite::ErrorCode::DatabaseLocked
+        rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DatabaseBusy
     )
 }
 
@@ -567,21 +573,65 @@ fn is_busy_io(err: &std::io::Error) -> bool {
 const WRITE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(25);
 const WRITE_RETRY_CEILING: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Run a write, and if SQLite answers `SQLITE_BUSY` / `SQLITE_LOCKED`, wait for the holder to let
-/// go and try again — never giving up on a budget (#491).
+/// How often a still-waiting retry says so on the dynmem debug sink (#491).
+///
+/// A wait that never fails the write must not be invisible: a wedged holder is announced every
+/// 30 s, so an operator reading the session's debug file can see why a write is slow instead of
+/// guessing at a hang.
+const WRITE_WAIT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The waiting diagnostic: elapsed seconds on the write lock, and that the holder is unknown.
+///
+/// SQLite does not expose the write-lock holder's pid, and jack-dynmem keeps no holder-pid record
+/// of its own, so the line says `holder=unknown` rather than inventing an id (#491).
+fn write_wait_line(waited_secs: u64) -> String {
+    format!("[store] waiting on the dynmem write lock ({waited_secs}s, holder=unknown)")
+}
+
+/// Run a write, and if SQLite answers `SQLITE_BUSY`, wait for the holder to let go and try again —
+/// never giving up on a budget (#491).
 ///
 /// The wait is bounded by the HOLDER'S LIVENESS and nothing else. That is safe because SQLite's
 /// write lock is an OS advisory lock: the kernel drops it the instant the holding process exits or
 /// crashes, so a lock we can still observe is one a live process is holding. A fixed total budget
 /// would instead fail a live-but-slow holder — a rebuild, a reindex, a migration — which is exactly
-/// the "a budget never stops the job" rule this issue is about. A non-contention error is returned
-/// at once; only a busy answer is retried.
-fn with_write_retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+/// the "a budget never stops the job" rule this issue is about. There is deliberately **no**
+/// attempt count or elapsed ceiling that returns an error: a long wait is reported every 30 s on
+/// the dynmem debug sink ([`WRITE_WAIT_LOG_INTERVAL`]) and kept waiting.
+///
+/// Only `SQLITE_BUSY` is retried. `SQLITE_LOCKED` (code 6, [`rusqlite::ErrorCode::DatabaseLocked`])
+/// is the same-connection / shared-cache table lock: the busy handler is not invoked for it and
+/// another process exiting does not clear it, so there is nothing to wait out and it is returned
+/// at once. Equally, any other error is not contention and is returned at once.
+fn with_write_retry<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    with_write_retry_every(WRITE_WAIT_LOG_INTERVAL, crate::debug::sink().as_deref(), op)
+}
+
+/// The interval- and sink-parameterised core of [`with_write_retry`].
+///
+/// Split out so a test can assert the waiting diagnostic without waiting 30 s and without touching
+/// the process environment; the public wrapper fixes the interval at [`WRITE_WAIT_LOG_INTERVAL`]
+/// and resolves the sink from the environment.
+fn with_write_retry_every<T>(
+    wait_log_every: std::time::Duration,
+    sink: Option<&Path>,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let started = std::time::Instant::now();
+    let mut reported: u32 = 0;
     let mut delay = WRITE_RETRY_FIRST;
     loop {
         match op() {
             Ok(value) => return Ok(value),
             Err(err) if is_busy_io(&err) => {
+                let waited = started.elapsed();
+                // Report once per interval crossed: the due time of the next line is
+                // `wait_log_every * (reported + 1)`, saturating so a zero interval cannot hang.
+                let due = wait_log_every.saturating_mul(reported.saturating_add(1));
+                if waited >= due {
+                    crate::debug::emit(sink, &write_wait_line(waited.as_secs()));
+                    reported = reported.saturating_add(1);
+                }
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(WRITE_RETRY_CEILING);
             }
@@ -2096,6 +2146,109 @@ mod tests {
             Open::Ok(db) => assert!(db.contains("holder").unwrap()),
             Open::FellBack(n) => panic!("{n}"),
         }
+    }
+
+    /// A `SQLITE_BUSY` contention error the retry layer can classify, wrapped like a real one.
+    fn busy_err() -> std::io::Error {
+        bad(
+            Path::new("test-index.sqlite"),
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy,
+                    extended_code: 5,
+                },
+                Some("database is locked".into()),
+            ),
+        )
+    }
+
+    /// A `SQLITE_LOCKED` error: the same-connection / shared-cache table lock, code 6.
+    fn locked_err() -> std::io::Error {
+        bad(
+            Path::new("test-index.sqlite"),
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseLocked,
+                    extended_code: 6,
+                },
+                Some("database table is locked".into()),
+            ),
+        )
+    }
+
+    /// #491: only `SQLITE_BUSY` is a lock another PROCESS will release by exiting. `SQLITE_LOCKED`
+    /// (code 6) is the same-connection / shared-cache table lock — the busy handler is not invoked
+    /// for it and another process exiting does not clear it, so it is returned at once.
+    #[test]
+    fn a_locked_error_is_returned_at_once_and_never_retried() {
+        let mut calls = 0;
+        let err = with_write_retry(|| -> std::io::Result<()> {
+            calls += 1;
+            Err(locked_err())
+        })
+        .expect_err("a SQLITE_LOCKED answer is returned, not waited out");
+        assert_eq!(calls, 1, "SQLITE_LOCKED (code 6) must not be retried");
+        assert!(err.to_string().contains("locked"), "{err}");
+    }
+
+    /// #491: a `SQLITE_BUSY` answer IS retried, and the retry succeeds once the lock is free.
+    #[test]
+    fn a_busy_error_is_retried_until_the_write_lands() {
+        let mut calls = 0;
+        let value = with_write_retry(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(busy_err())
+            } else {
+                Ok(42u32)
+            }
+        })
+        .expect("SQLITE_BUSY is waited out until the holder lets go");
+        assert_eq!(value, 42);
+        assert!(
+            calls > 1,
+            "DatabaseBusy must be retried, saw {calls} call(s)"
+        );
+    }
+
+    /// #491: a wait longer than the log interval emits the waiting diagnostic on the dynmem sink,
+    /// naming the lock, the elapsed seconds and that the holder is unknown (SQLite does not expose
+    /// the write-lock holder's pid).
+    #[test]
+    fn a_long_wait_emits_a_debug_line_once_per_interval() {
+        let dir = tmpdir("wait-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = dir.join("debug.log");
+        let mut calls = 0;
+        let value =
+            with_write_retry_every(std::time::Duration::from_millis(5), Some(&sink), || {
+                calls += 1;
+                if calls < 3 {
+                    Err(busy_err())
+                } else {
+                    Ok(7u32)
+                }
+            })
+            .expect("the busy write lands");
+        assert_eq!(value, 7);
+        let body = std::fs::read_to_string(&sink).expect("the waiting line was written");
+        assert!(
+            body.contains("[store] waiting on the dynmem write lock ("),
+            "the waiting diagnostic must name the lock and the elapsed seconds: {body:?}"
+        );
+        assert!(body.contains("holder=unknown"), "{body:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The public wrapper's interval is the 30 s the supervisor asked for, and the line shape is
+    /// the exact one documented for it.
+    #[test]
+    fn the_wait_line_shape_and_interval_are_pinned() {
+        assert_eq!(WRITE_WAIT_LOG_INTERVAL, std::time::Duration::from_secs(30));
+        assert_eq!(
+            write_wait_line(30),
+            "[store] waiting on the dynmem write lock (30s, holder=unknown)"
+        );
     }
 
     /// The migration is idempotent AND resumable: a second run imports nothing and skips every row,
