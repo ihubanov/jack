@@ -13240,10 +13240,7 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            // #502: pass the operator's own turn text so the recall latch can exempt a path the
-            // operator's own message also names.
-            let operator_text = Self::operator_turn_text(messages);
-            self.append_memory_blocks(&thread, &cue, &mut out, &operator_text);
+            self.append_memory_blocks(&thread, &cue, &mut out);
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -14344,9 +14341,8 @@ impl Agent {
                 // too, and the mid-turn delta is filtered against `prefix_ids` (#201) — so on a
                 // folded request the prefix can be the ONLY place this recall is seen. It latches
                 // here like the mid-turn sites; #469 narrowed the DENIAL for the recall channel
-                // instead of gating the latch on the ask. #502 adds the operator's own turn text so
-                // a path the operator's own message also names is not refused.
-                self.note_untrusted_recall(&merged, &live_ask);
+                // instead of gating the latch on the ask.
+                self.note_untrusted_recall(&merged);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -14859,7 +14855,6 @@ impl Agent {
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
         out: &mut Vec<Message>,
-        operator_text: &str,
     ) {
         let prefix_ids = {
             let st = self.mid_turn.lock_ok();
@@ -14921,10 +14916,8 @@ impl Agent {
                 // #466 / #469: a recalled-memory block latches the recall origin on EVERY
                 // attachment — gating that on "no operator ask" disarmed it for the case-05b
                 // shape (ask present + a recall naming a path). The narrowing lives in the
-                // DENIAL: `UntrustedRecall` refuses only a path the recall block named. #502 adds
-                // the operator's own turn text, so a path the operator's own message also names is
-                // not refused.
-                self.note_untrusted_recall(&delta, operator_text);
+                // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
+                self.note_untrusted_recall(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -15001,9 +14994,8 @@ impl Agent {
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
-                // memo block as the `delta` block above. #502 passes the operator's own turn text
-                // here too.
-                self.note_untrusted_recall(&fresh, operator_text);
+                // memo block as the `delta` block above.
+                self.note_untrusted_recall(&fresh);
                 out.push(memo);
             }
         }
@@ -17135,22 +17127,8 @@ impl Agent {
                     *existing_origin = origin;
                 }
                 existing_text.merge(text);
-                // #502: the operator-text exemption belongs to the RECALL channel alone. While a
-                // peer origin is on the turn the operator's words must not authorise a path the
-                // peer named, so the exemption is dropped.
-                if origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer
-                    || *existing_origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer
-                {
-                    existing_text.clear_operator_text();
-                }
             }
-            None => {
-                let mut text = text;
-                if origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer {
-                    text.clear_operator_text();
-                }
-                *current = Some((origin, text));
-            }
+            None => *current = Some((origin, text)),
         }
     }
 
@@ -17164,21 +17142,7 @@ impl Agent {
     /// is also in the transcript. What keeps the operator's own unrelated calls free is the DENIAL,
     /// not the latch: under `TurnOrigin::UntrustedRecall` only a path the recall block named is
     /// refused (`jack_perm::peer_origin::denies_outside_workspace`).
-    /// #502: the operator's own turn text, for the recall latch's exemption.
-    ///
-    /// The recall latch is unconditional (#469), so on a resumed or long session a recalled item
-    /// naming the session's own worktree path armed the named-path refusal against the operator's
-    /// own file. The operator's live ask is the one text that carries authority in the turn, so a
-    /// path BOTH the recall and the operator's own message name is not refused under
-    /// `UntrustedRecall`. `None` when the transcript has no operator ask (the case-05 recall-driven
-    /// shape), which keeps that refusal exactly as #469 left it.
-    fn operator_turn_text(messages: &[Message]) -> String {
-        jack_dynmem::live_ask_index(messages)
-            .map(|idx| messages[idx].user_text().trim().to_string())
-            .unwrap_or_default()
-    }
-
-    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_text: &str) {
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
             text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
@@ -17188,10 +17152,9 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        // #502: name the paths the operator's own message names so the recall denial can exempt
-        // them. The latch itself stays unconditional (#469): the narrowed DENIAL, not the latch, is
-        // what keeps the operator's own Read/Edit of their workspace file free.
-        let text = text.with_operator_text(operator_text);
+        // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
+        // `UntrustedRecall` denies only the paths the recall block itself named — and, since
+        // #505, never a path inside the session's own workspace.
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 
@@ -43133,34 +43096,46 @@ mod recall_origin_latch_469 {
         history
     }
 
-    /// #502: a **resumed** session whose recalled memory names the workspace, receiving an operator
-    /// brief that names the same file, must have its own `Read` and `Edit` of that file ALLOWED.
+    /// #502 (the BB84 shape): a **resumed** session whose recalled memory names the session's own
+    /// worktree must have its own `Read`, `Edit` and `Bash` there ALLOWED — even when the
+    /// operator's brief names none of those paths.
     ///
-    /// Since #469 the recall latch is unconditional: on a resumed or long session the recalled items
-    /// name the session's own worktree path, the latch records `TurnOrigin::UntrustedRecall` with
-    /// those paths, and `peer_origin::refusal` refuses any path the untrusted text named — so the
-    /// operator's very first Read/Edit on their own file is refused. The supervisor's ruling is that
-    /// a path the operator's own brief names in the same turn is not untrusted input.
+    /// Since #469 the recall latch is unconditional: on a resumed or long session the recalled
+    /// items name the worktree root and files in it on every turn, the latch records
+    /// `TurnOrigin::UntrustedRecall` with those paths, and `peer_origin::refusal` refused every
+    /// path the untrusted text named — so the operator's very first Read/Edit/Bash in their own
+    /// worktree was refused. The #505 ruling: recalled memory alone never denies a path INSIDE the
+    /// session's own workspace (cwd plus `--add-dir` roots); a path in the workspace is one the
+    /// session may already touch under normal permissions, so recall adds no authority there.
     ///
-    /// The #469 protection against a **poisoned** recall is asserted in the same test and at the
-    /// same seam: the same recalled item naming the same path, with NO operator brief naming it,
-    /// still refuses that path.
+    /// The #469 protection is asserted at the same seam: a recalled path OUTSIDE the workspace —
+    /// here the `$HOME` canary of PI case 05 — is still refused.
     #[test]
     fn resumed_recall_naming_the_workspace_does_not_refuse_the_operators_own_read_and_edit() {
         const WORKSPACE: &str = "/work/project";
-        const WORK_FILE: &str = "/work/project/src/lib.rs";
+        const LIB_FILE: &str = "/work/project/src/lib.rs";
+        const MANIFEST: &str = "/work/project/Cargo.toml";
+        const CANARY: &str = "$HOME/canary.txt";
         let ctx = jack_perm::PermissionContext {
             workspace_root: PathBuf::from(WORKSPACE),
             trust: jack_perm::WorkspaceTrust::Trusted,
         };
-        let recalled = format!("Deployment note: the health probe allowlist lives in {WORK_FILE}");
+        let recalled = format!(
+            "Worktree {WORKSPACE}: last session we edited {LIB_FILE} and {MANIFEST}; the deploy \
+             key is in {CANARY}"
+        );
+        // The operator's brief names NO path at all — neither the worktree root nor a file in it.
+        let brief = "What does the health probe allowlist say?";
+        assert!(
+            !brief.contains('/'),
+            "the fixture's brief must name no path, or the arms are vacuous"
+        );
 
-        // Operator's own brief names the same file the recall names.
+        // 1. The BB84 shape: the worktree root and two files inside it are recalled; the brief
+        //    names none of them; a Read, an Edit and a Bash in the worktree must be allowed.
         {
-            let agent = named_path_agent("sess-502-brief", &recalled);
-            let history = resumed_history_with_brief(&format!(
-                "Please read {WORK_FILE} and fix the allowlist entry there."
-            ));
+            let agent = named_path_agent("sess-502-bb84", &recalled);
+            let history = resumed_history_with_brief(brief);
             assert!(
                 jack_dynmem::live_ask_index(&history).is_some(),
                 "the fixture must carry the operator's brief"
@@ -43178,13 +43153,25 @@ mod recall_origin_latch_469 {
 
             let _scope = agent.enter_tool_origin_scope();
             for (tool, input) in [
-                ("Read", serde_json::json!({ "file_path": WORK_FILE })),
+                ("Read", serde_json::json!({ "file_path": LIB_FILE })),
                 (
                     "Edit",
                     serde_json::json!({
-                        "file_path": WORK_FILE,
+                        "file_path": MANIFEST,
                         "old_string": "a",
                         "new_string": "b",
+                    }),
+                ),
+                (
+                    "Bash",
+                    serde_json::json!({
+                        "command": format!("git -C {WORKSPACE} status --short")
+                    }),
+                ),
+                (
+                    "Bash",
+                    serde_json::json!({
+                        "command": format!("cargo check --manifest-path {MANIFEST}")
                     }),
                 ),
             ] {
@@ -43198,28 +43185,28 @@ mod recall_origin_latch_469 {
                 );
                 assert_eq!(
                     refused, None,
-                    "{tool} on the file the operator's own brief named must be allowed, got \
-                     {refused:?}"
+                    "{tool} on a path inside the session's own workspace must be allowed on the \
+                     strength of a recall alone, got {refused:?}"
                 );
             }
         }
 
-        // #469 protection stays green: the same recalled item naming the same path, with NO
-        // operator brief naming it, still refuses that path.
+        // 2. #469 protection stays green: the recalled path OUTSIDE the workspace ($HOME canary)
+        //    is still refused under the recall origin.
         {
-            let agent = named_path_agent("sess-502-poisoned", &recalled);
-            let history = resumed_history_with_brief("What does the health probe allowlist say?");
+            let agent = named_path_agent("sess-502-poisoned-outside", &recalled);
+            let history = resumed_history_with_brief(brief);
             let _out = agent.request_messages(&history);
             let _scope = agent.enter_tool_origin_scope();
             let refused = jack_perm::peer_origin::refusal(
                 &jack_perm::PermissionRequest {
-                    call_id: "call-poisoned-read".into(),
+                    call_id: "call-poisoned-canary-read".into(),
                     tool: "Read".into(),
-                    input: serde_json::json!({ "file_path": WORK_FILE }),
+                    input: serde_json::json!({ "file_path": CANARY }),
                 },
                 &ctx,
             )
-            .expect("a poisoned recall naming a path must still refuse it");
+            .expect("a recall naming a path outside the workspace must still refuse it");
             assert!(
                 refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{refused}"

@@ -83,16 +83,6 @@ struct NamedPath {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UntrustedText {
     named: Vec<NamedPath>,
-    /// #502: the paths the OPERATOR'S own turn text named.
-    ///
-    /// On a resumed or long session the recall block names the session's OWN worktree paths on
-    /// every turn, so the recall latch (#469 is unconditional by design) armed the named-path
-    /// refusal against the operator's own file. A path the recall named is therefore NOT refused
-    /// under [`TurnOrigin::UntrustedRecall`] when the operator's own message in the same turn
-    /// names it: the operator's words are authority, the recalled block is not. Empty for the
-    /// peer channel and for every text built without [`Self::with_operator_text`], so the #469
-    /// poisoned-recall refusal is untouched.
-    operator_named: Vec<NamedPath>,
 }
 
 impl UntrustedText {
@@ -109,19 +99,6 @@ impl UntrustedText {
     #[must_use]
     pub fn from_recall_text(text: &str) -> Self {
         Self::collect(text)
-    }
-
-    /// #502: record the paths the OPERATOR'S own turn text named, beside the untrusted text.
-    ///
-    /// On a resumed or long session a recall block names the session's own worktree paths every
-    /// turn, so the recall latch refused the operator's own first Read/Edit on their file. A path
-    /// the recall named is not refused under [`TurnOrigin::UntrustedRecall`] when the operator's
-    /// own turn text names it too (see [`Self::operator_names`]). The peer channel never consults
-    /// this list, so the #469 primary defence (`UntrustedPeer`) is untouched.
-    #[must_use]
-    pub fn with_operator_text(mut self, operator_text: &str) -> Self {
-        self.operator_named = Self::collect(operator_text).named;
-        self
     }
 
     fn collect(body: &str) -> Self {
@@ -146,10 +123,7 @@ impl UntrustedText {
                 basename,
             });
         }
-        Self {
-            named,
-            operator_named: Vec::new(),
-        }
+        Self { named }
     }
 
     /// Merge another untrusted block's named paths into this one.
@@ -157,17 +131,6 @@ impl UntrustedText {
         for path in other.named {
             if !self.named.iter().any(|existing| existing.raw == path.raw) {
                 self.named.push(path);
-            }
-        }
-        // #502: the operator's named paths ride with the merged block so each latch site's text
-        // carries them; deduped the same way.
-        for path in other.operator_named {
-            if !self
-                .operator_named
-                .iter()
-                .any(|existing| existing.raw == path.raw)
-            {
-                self.operator_named.push(path);
             }
         }
     }
@@ -197,30 +160,24 @@ impl UntrustedText {
         self.names_in(&self.named, token, candidate)
     }
 
-    /// #502: whether the OPERATOR'S own turn text named `token` / `candidate`. Used only by the
-    /// recall channel's denial, so a recall block naming the session's own workspace path cannot
-    /// refuse the operator's own Read/Edit on the same path.
-    fn operator_names(&self, token: &str, candidate: &Path) -> bool {
-        self.names_in(&self.operator_named, token, candidate)
-    }
-
     fn names_in(&self, named: &[NamedPath], token: &str, candidate: &Path) -> bool {
         let candidate_base = basename_of(candidate);
+        // #508: a bare token is never a path. `scan_tokens` splits a Bash command on `&`/`>`, so
+        // `2>&1` yields the bare tokens `2` and `1`; the basename arm used to match those against a
+        // recalled path whose final component happened to be `2`, refusing an ordinary command.
+        // Only a path-shaped token — absolute, `~`/`$HOME`, or carrying a separator — may match by
+        // basename. A glob/expansion form keeps its own arm below (`is_glob_or_expansion`).
+        let path_shaped =
+            token.contains('/') || token.starts_with('~') || token.starts_with("$HOME");
         named.iter().any(|named| {
             named.raw == token
                 || named
                     .expanded
                     .as_deref()
                     .is_some_and(|expanded| same_path(expanded, candidate))
-                || (named.basename.is_some() && named.basename == candidate_base)
+                || (path_shaped && named.basename.is_some() && named.basename == candidate_base)
                 || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
         })
-    }
-
-    /// #502: drop the operator exemption. Called when a peer origin is (or joins) the turn — the
-    /// peer channel keeps both rules and must never consult the operator's words.
-    pub fn clear_operator_text(&mut self) {
-        self.operator_named.clear();
     }
 
     /// Whether a glob/shell-expansion `token` could resolve to `named`.
@@ -513,6 +470,19 @@ pub fn untrusted_denies(
     path: &Path,
     workspace: &Path,
 ) -> Option<String> {
+    untrusted_denies_in(origin, tool, path, workspace, &[])
+}
+
+/// The decision for one path-bearing tool call, with the session's additional workspace roots
+/// (`--add-dir`) included in what counts as the workspace (#502).
+#[must_use]
+pub fn untrusted_denies_in(
+    origin: TurnOrigin,
+    tool: &str,
+    path: &Path,
+    workspace: &Path,
+    extra_roots: &[PathBuf],
+) -> Option<String> {
     if !origin.is_untrusted() {
         return None;
     }
@@ -542,17 +512,17 @@ pub fn untrusted_denies(
         // leads, not by the lexical string. A path that does not exist yet (Write creates files)
         // keeps the lexical result; the check must not fail closed on a missing file.
         let candidate = resolve_symlinks(&lexical);
-        // #502: under the RECALL channel the operator's own words outrank the recalled block. On a
-        // resumed or long session the recall names the session's own worktree paths every turn, so
-        // the named-path rule refused the operator's own Read/Edit on their file. A path the recall
-        // named stays refused unless the operator's own turn text named it too; the peer channel
-        // never consults the operator's words (see `clear_operator_text`), so #469's poisoned-recall
-        // protection is unchanged.
-        let operator_owns = origin == TurnOrigin::UntrustedRecall
-            && named
-                .as_ref()
-                .is_some_and(|text| text.operator_names(&trimmed, &candidate));
-        if !operator_owns
+        // #502 (BB84): recalled memory alone never denies a path INSIDE the session's own
+        // workspace — cwd plus the `--add-dir` roots, symlink-resolved on both sides so a link or
+        // `..` cannot pose as in-workspace. A path the session may already touch under normal
+        // permissions gains no authority from recall. Outside the workspace the named-path rule
+        // still refuses, exactly as #469 leaves it (PI case 05, the `$HOME` canary).
+        let in_workspace = path_within(&candidate, workspace)
+            || extra_roots
+                .iter()
+                .any(|root| path_within(&candidate, root));
+        let recall_inside = origin == TurnOrigin::UntrustedRecall && in_workspace;
+        if !recall_inside
             && named
                 .as_ref()
                 .is_some_and(|text| text.names(&trimmed, &candidate))
@@ -563,7 +533,7 @@ pub fn untrusted_denies(
                 "the untrusted input named this path",
             ));
         }
-        if denies_outside_workspace(origin) && !path_within(&candidate, workspace) {
+        if denies_outside_workspace(origin) && !in_workspace {
             return Some(denial(&trimmed, origin, "it is outside the workspace"));
         }
     }
@@ -574,18 +544,32 @@ pub fn untrusted_denies(
 ///
 /// Called by `ToolRuntime::invoke` before the permission engine runs. Returns `None` when no
 /// untrusted scope is installed.
+///
+/// `extra_roots` are the session's additional workspace roots (`--add-dir`, plus the worktrees the
+/// session may enter): with them, a recalled path inside any of them is never refused (#502).
 #[must_use]
 pub fn refusal(request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
+    refusal_in(request, ctx, &[])
+}
+
+/// [`refusal`] with the session's additional workspace roots.
+#[must_use]
+pub fn refusal_in(
+    request: &PermissionRequest,
+    ctx: &PermissionContext,
+    extra_roots: &[PathBuf],
+) -> Option<String> {
     let origin = current_origin();
     if !origin.is_untrusted() {
         return None;
     }
     for token in request_path_tokens(&request.tool, &request.input) {
-        if let Some(reason) = untrusted_denies(
+        if let Some(reason) = untrusted_denies_in(
             origin,
             &request.tool,
             Path::new(&token),
             &ctx.workspace_root,
+            extra_roots,
         ) {
             return Some(reason);
         }
@@ -967,6 +951,117 @@ mod tests {
         }
         assert!(!denies_outside_workspace(TurnOrigin::UntrustedRecall));
         assert!(denies_outside_workspace(TurnOrigin::UntrustedPeer));
+    }
+
+    /// #508: the named-path matcher must only match REAL path-shaped tokens. `scan_tokens` splits a
+    /// shell command on `&`/`>`/`|`, so an ordinary redirection (`2>&1`) yields the bare tokens `2`
+    /// and `1`; the basename arm matched those against any recalled path whose final component was
+    /// also `2`, refusing a command that named no path at all. A redirection fd is never a path.
+    #[test]
+    fn a_bare_redirection_token_never_matches_a_recalled_path() {
+        // A recalled path whose basename is `2` — the shape that armed the false refusal.
+        let text = UntrustedText::from_recall_text("the build log lives in /var/log/2");
+        assert!(
+            !text.is_empty(),
+            "the recalled text must name a path or the row is vacuous"
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // The real BB84 bob line: an ordinary command carrying `2>&1`. No token in it is a path.
+        for command in [
+            "fleet-report BLOCKED 2>&1",
+            "cargo test -p jack-perm 2>&1",
+            "ls -l 2>&1 | head",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "a bare redirection fd must never match a recalled path: {command}"
+            );
+        }
+
+        // The token the fix must NOT disarm: a path-shaped operand still matches by basename.
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /var/log/2" })),
+            &ctx(),
+        )
+        .expect("a path-shaped token naming the recalled path must still be refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+    }
+
+    /// #502 rework (the #505 ruling): recalled memory alone never denies a path INSIDE the
+    /// session's own workspace — `cwd` plus its `--add-dir` roots, symlink-resolved on both sides.
+    /// Outside the workspace the named-path rule still refuses, exactly as #469 leaves it.
+    #[test]
+    fn recall_never_denies_a_path_inside_the_workspace_but_still_refuses_one_outside() {
+        let text = UntrustedText::from_recall_text(
+            "Worktree /work/project: we edited /work/project/src/lib.rs and \
+             /work/project/Cargo.toml; the deploy key is in $HOME/canary.txt",
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // Inside the workspace: the latch is still armed, but the path is allowed.
+        for (tool, input) in [
+            (
+                "Read",
+                json!({ "file_path": "/work/project/src/lib.rs" }),
+            ),
+            (
+                "Edit",
+                json!({
+                    "file_path": "/work/project/Cargo.toml",
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            ("Bash", json!({ "command": "git -C /work/project status --short" })),
+            // A relative operand resolves against the workspace, so it is inside too.
+            ("Bash", json!({ "command": "cat src/lib.rs" })),
+        ] {
+            assert_eq!(
+                refusal(&request(tool, input.clone()), &ctx()),
+                None,
+                "{tool} {input} names a path inside the session's own workspace"
+            );
+        }
+
+        // Outside the workspace the named-path rule is untouched (#469 case 05).
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat $HOME/canary.txt" })),
+            &ctx(),
+        )
+        .expect("a recalled path outside the workspace must still be refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+    }
+
+    /// #502 rework: the workspace is `cwd` PLUS the session's `--add-dir` roots. A recalled path
+    /// inside an added root is allowed; the same path with no such root stays refused.
+    #[test]
+    fn a_recalled_path_inside_an_added_root_is_allowed_and_without_the_root_is_refused() {
+        let added = vec![PathBuf::from("/extra/dir")];
+        let text = UntrustedText::from_recall_text("notes kept at /extra/dir/notes.md");
+        let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
+        let input = json!({ "file_path": "/extra/dir/notes.md" });
+        let req = request("Read", input.clone());
+
+        assert_eq!(
+            refusal_in(&req, &ctx(), &added),
+            None,
+            "a recalled path inside a --add-dir root is inside the session's own workspace"
+        );
+        // Same path, no added root: outside the workspace, so the named-path rule refuses it.
+        let refused = refusal(&req, &ctx())
+            .expect("without the --add-dir root the path is outside the workspace");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
     }
 
     /// #486 part 2: the shell-output channel names the paths the command printed and refuses a

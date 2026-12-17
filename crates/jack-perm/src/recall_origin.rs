@@ -17,14 +17,15 @@
 //! (`peer_origin::denies_outside_workspace`), so a recall attachment names what it names and the
 //! operator's own unrelated `cat /etc/hosts`, `ls ~/…`, `Read /tmp/...` stay allowed.
 //!
-//! #502 narrowed the named-path half of that denial in one place only: on a resumed or long
-//! session the recall block names the session's own worktree paths every turn, so the operator's
-//! own `Read`/`Edit` on their file was refused with "the untrusted input named this path". The
-//! latch still fires unconditionally (#469) and the recall still refuses every path it named —
-//! EXCEPT a path the operator's own turn message names too ([`UntrustedText::with_operator_text`],
-//! consulted under `TurnOrigin::UntrustedRecall` alone). The poisoned arm is unchanged: a recall
-//! naming a path the operator's message did NOT name is refused as before, and
-//! [`TurnOrigin::UntrustedPeer`] never consults the operator's words at all.
+//! #502 reworked the named-path half of that denial after security review (#505, BB84): the
+//! operator-text exemption did NOT fix the reported shape, because the recall named the worktree
+//! and files the operator's brief never named, and #507 showed a drained peer wake can stand as
+//! the operator's ask. The rule is now a **workspace boundary** instead: recalled memory alone
+//! never denies a path INSIDE the session's own workspace — `cwd` plus its `--add-dir` roots,
+//! symlink-resolved on both sides — because such a path is one the session may already touch
+//! under normal permissions, so recall adds no authority there. Outside the workspace the
+//! named-path rule still refuses (#469 case 05, the `$HOME` canary). There is no operator-text
+//! exemption: the operator's words cannot authorise a path the untrusted text named.
 
 use crate::peer_origin::{enter, Scope, TurnOrigin, UntrustedText};
 
