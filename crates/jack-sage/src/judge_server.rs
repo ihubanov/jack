@@ -2645,12 +2645,7 @@ mod tests {
     /// name the state rather than mistake it for a gate that is off or a judge that is down.
     #[test]
     fn an_asked_for_zero_judge_gate_is_reported_as_unjudged_and_not_as_held() {
-        let outcome = judge_outcome(
-            Some(GateReport::Unjudged),
-            true,
-            Ok(()),
-            JudgeHealth::Ready,
-        );
+        let outcome = judge_outcome(Some(GateReport::Unjudged), true, Ok(()), JudgeHealth::Ready);
         assert!(
             !outcome.active,
             "the inert zero-judge gate holds nothing (#368), so no held lane is surfaced"
