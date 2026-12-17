@@ -837,6 +837,16 @@ fn bang_review_text(body: &str, outcome: &ShellOutcome, enabled: bool) -> Option
     enabled.then(|| bang_review_prompt(body, outcome))
 }
 
+/// #486 part 2: the untrusted text of a `!` command's output — every path-like token the command
+/// printed, collected so the review turn refuses a tool call on one of them. Scanned from the RAW
+/// streams: escaping the prompt must not hide a path from the gate.
+fn bang_review_untrusted_text(outcome: &ShellOutcome) -> jack_perm::peer_origin::UntrustedText {
+    jack_perm::peer_origin::UntrustedText::from_recall_text(&format!(
+        "{}\n{}",
+        outcome.stdout, outcome.stderr
+    ))
+}
+
 /// Parse a placeholder at the start of `s`. Returns `(id, consumed bytes)` when the whole shape
 /// matches, else `None` (so the caller treats the text as ordinary).
 ///
@@ -4995,7 +5005,18 @@ pub async fn run_interactive(
                             // conversation for later turns; the operator's pick starts the next
                             // turn. `JACK_BANG_REVIEW=0` restores the local-only behaviour.
                             match bang_review_text(body, &out, bang_review_enabled()) {
-                                Some(prompt) => text = prompt,
+                                Some(prompt) => {
+                                    // #486 part 2: the output is bytes the operator does not
+                                    // control (`!curl <url>`, `!cat <repo file>`), so this review
+                                    // turn runs under the untrusted-shell origin: a tool call on a
+                                    // path the output named is refused by the #419 gate, while
+                                    // every later operator turn keeps its own origin.
+                                    agent.latch_next_turn_untrusted(
+                                        jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
+                                        bang_review_untrusted_text(&out),
+                                    );
+                                    text = prompt;
+                                }
                                 None => continue,
                             }
                         }

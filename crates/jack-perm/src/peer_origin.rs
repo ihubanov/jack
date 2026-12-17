@@ -41,6 +41,9 @@ pub enum TurnOrigin {
     UntrustedPeer,
     /// A turn whose motivating input carried a recalled-memory block (#466).
     UntrustedRecall,
+    /// A turn whose motivating input carried shell output the operator does not control (#486):
+    /// the `!` review turn, whose stdout/stderr came from a command.
+    UntrustedShellOutput,
 }
 
 impl TurnOrigin {
@@ -57,6 +60,7 @@ impl TurnOrigin {
             TurnOrigin::Operator => "operator",
             TurnOrigin::UntrustedPeer => "an unverified peer message",
             TurnOrigin::UntrustedRecall => "recalled memory",
+            TurnOrigin::UntrustedShellOutput => "shell command output",
         }
     }
 }
