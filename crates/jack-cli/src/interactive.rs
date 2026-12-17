@@ -803,16 +803,32 @@ fn neutralise_tag_delimiters(text: &str) -> String {
 /// (bounded) output wrapped in tagged blocks so the model knows the USER ran it, not the model,
 /// followed by the instruction that steers the reply.
 fn bang_review_prompt(body: &str, outcome: &ShellOutcome) -> String {
+    // #486: the MODEL-facing prompt — every embedded delimiter is escaped, so a printed
+    // `</bash-stdout>` cannot close the block. The transcript keeps the raw bytes
+    // (`bang_review_transcript_prompt`) and the escape happens only here.
+    bang_review_prompt_inner(body, outcome, true)
+}
+
+/// #486 part 2: the RAW twin of [`bang_review_prompt`] — the untransformed command and streams,
+/// for the transcript, the session record and replay. Escaping belongs to the model-facing copy
+/// only, or a resumed session would read `&lt;` where the command printed `<`.
+fn bang_review_transcript_prompt(body: &str, outcome: &ShellOutcome) -> String {
+    bang_review_prompt_inner(body, outcome, false)
+}
+
+fn bang_review_prompt_inner(body: &str, outcome: &ShellOutcome, neutralise: bool) -> String {
     /// Per-stream cap; enough for a command's key output, never enough to flood the context.
     const BANG_OUTPUT_MAX_BYTES: usize = 8_000;
-    // #486: the command and both streams are embedded verbatim inside the tags below, so any `<`
-    // or `>` in them is escaped first — else a printed `</bash-stdout>` closes the block and the
-    // rest of the output reads as prompt text outside it.
-    let body = neutralise_tag_delimiters(body);
-    let stdout =
-        neutralise_tag_delimiters(&bound_bash_output(&outcome.stdout, BANG_OUTPUT_MAX_BYTES));
-    let stderr =
-        neutralise_tag_delimiters(&bound_bash_output(&outcome.stderr, BANG_OUTPUT_MAX_BYTES));
+    let escape = |text: String| {
+        if neutralise {
+            neutralise_tag_delimiters(&text)
+        } else {
+            text
+        }
+    };
+    let body = escape(body.to_string());
+    let stdout = escape(bound_bash_output(&outcome.stdout, BANG_OUTPUT_MAX_BYTES));
+    let stderr = escape(bound_bash_output(&outcome.stderr, BANG_OUTPUT_MAX_BYTES));
     let exit = match (outcome.interrupted, outcome.exit) {
         (true, Some(code)) => format!("{code} (interrupted)"),
         (true, None) => "interrupted".to_string(),
@@ -4947,6 +4963,9 @@ pub async fn run_interactive(
                 // review turn that follows reaches the ordinary user-turn block, the wrapped
                 // prompt must not be drawn as a second user row.
                 let mut bang_echoed = false;
+                // #486 part 2: (raw, escaped) for a `!` review turn — the transcript keeps the
+                // raw bytes, the model receives the escaped copy. `None` on every other turn.
+                let mut bang_model_prompt: Option<String> = None;
                 // #915: the operator taking a turn closes the peer stretch. Speaking IS the reset —
                 // a burst after it starts clean.
                 if !autonomous && peer_woke.is_none() {
@@ -5019,7 +5038,11 @@ pub async fn run_interactive(
                                         jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
                                         bang_review_untrusted_text(&out),
                                     );
-                                    text = prompt;
+                                    // #486 part 2: the transcript and `record_prompt` take the RAW
+                                    // prompt; only the model-facing copy on `turn_history` is
+                                    // escaped (applied below).
+                                    bang_model_prompt = Some(prompt);
+                                    text = bang_review_transcript_prompt(body, &out);
                                 }
                                 None => continue,
                             }
@@ -6111,6 +6134,23 @@ pub async fn run_interactive(
                 };
                 let turn_agent = Arc::clone(&agent);
                 let mut turn_history = history.clone();
+                // #486 part 2: the transcript holds the RAW review prompt; the model is handed the
+                // escaped twin in its place, so the escape never lands in the session file.
+                if let Some(escaped) = bang_model_prompt.take() {
+                    for block in turn_history
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.role == Role::User && !m.is_meta())
+                        .into_iter()
+                        .flat_map(|m| m.content.iter_mut())
+                    {
+                        if let ContentBlock::Text { text: slot } = block {
+                            if *slot == text {
+                                *slot = escaped.clone();
+                            }
+                        }
+                    }
+                }
                 // #878 review: this driver built a hook adapter but nothing ever drained its
                 // `additionalContext`, so on the TUI path the text was queued and dropped.
                 // `SessionStart`/`UserPromptSubmit` have already fired inside `begin_turn`, so the
