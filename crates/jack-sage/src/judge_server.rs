@@ -492,15 +492,25 @@ pub fn gate_active() -> bool {
 
 /// The node's own answer about its memory gate, read from `GET /v1/dashboard/health`.
 ///
-/// The three arms are deliberately distinct: `Off` is the node saying "no gate", while `Absent`
-/// is a node whose report carries no `memory_gate` block at all (an older build). Treating those
-/// as one would turn a build that cannot answer into a claim that the gate is off.
+/// The arms are deliberately distinct: `Off` is the node saying "no gate", `Absent` is a node
+/// whose report carries no `memory_gate` block at all (an older build), and `Unjudged` is a node
+/// that says its gate is CONFIGURED with no judge behind it (#411). Treating any two of these as
+/// one turns a build that cannot answer, or a gate that cannot judge, into a claim that the gate
+/// is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateReport {
-    /// `memory_gate.enabled` is `true`.
+    /// `memory_gate.enabled` is `true` and a judge is behind it.
     On,
     /// `memory_gate.enabled` is `false`.
     Off,
+    /// `memory_gate.enabled` is `true` and the node reports ZERO judges behind it (#368/#411).
+    ///
+    /// Not `Off`: the node says the gate is BUILT, it just has nobody to ask. Reading it as `Off`
+    /// silenced every visibility signal Jack has about a configured gate — the judge probe, the
+    /// held-lane recall, the sentinel's `judge` record and the vitals rows all took the "no gate"
+    /// path (#411). It is also not `On`: no judge will answer, so no healthy gate banner is
+    /// emitted, no judge is warmed, and nothing claims the writes are being judged.
+    Unjudged,
     /// The body carries no readable `memory_gate.enabled` value.
     Absent,
 }
@@ -511,9 +521,13 @@ pub enum GateReport {
 /// #368: a gate with ZERO judges is not a running gate. The pinned v11.26.1 node reports a
 /// non-nil `fleet-policy-pin` gate with `enabled: true` and `judges: 0` even when Jack removed both
 /// judge env vars with `JACK_SAGE_MEMORY_GATE=off`; such a gate has no judge behind it, and a
-/// write made against the real node settled to `committed` with no judge verdict. Read the node's
-/// own `judges` count and call that OFF. An older report without the count cannot prove zero and
-/// keeps the old answer.
+/// write made against the real node settled to `committed` with no judge verdict.
+///
+/// #411: that state is [`GateReport::Unjudged`], NOT `Off`. Both the probe and the "no gate"
+/// visibility paths keyed on `On`, so calling it `Off` hid a configured gate that cannot judge —
+/// the judge health probe, the gate banner's absence and the vitals rows that should have named
+/// the state. `Unjudged` keeps it distinct: the node says the gate is BUILT, and Jack says it has
+/// no judge. An older report without the count cannot prove zero and keeps the `On` answer.
 #[must_use]
 pub fn gate_report(body: &Value) -> GateReport {
     let gate = body.get("memory_gate");
@@ -526,7 +540,7 @@ pub fn gate_report(body: &Value) -> GateReport {
                 .and_then(|gate| gate.get("judges"))
                 .and_then(Value::as_u64);
             if judges == Some(0) {
-                GateReport::Off
+                GateReport::Unjudged
             } else {
                 GateReport::On
             }
@@ -1556,6 +1570,15 @@ pub fn ensure_gpu_judge_model(base_url: &str, timeout: Duration) -> Result<bool,
     Ok(true)
 }
 
+/// The prefix the sentinel's `judge.runtime` carries when the node reports its gate CONFIGURED
+/// with ZERO judges behind it (`judge_outcome` writes it, #411).
+///
+/// A separate prefix from the `judge unavailable:` one on purpose: "the judge could not be asked"
+/// and "there is no judge behind the gate" are different states with different evidence and
+/// different fixes, and the vitals row must not tell an operator that writes are HELD by a judge
+/// that does not exist.
+pub const JUDGE_UNJUDGED_RUNTIME_PREFIX: &str = "judge unjudged: ";
+
 /// What the startup reconciliation must say and do about the memory gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeOutcome {
@@ -1619,6 +1642,37 @@ pub fn judge_outcome(
             unavailable: None,
         },
         Some(GateReport::Off) => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: None,
+            runtime: prepare_runtime,
+            unavailable: None,
+        },
+        // #411: the node says its gate is CONFIGURED with ZERO judges behind it. This is NOT the
+        // off arm: an operator who asked for the gate is told the writes are being stored
+        // UNJUDGED, and the sentinel carries the state so the vitals row can name it instead of
+        // SKIPping as "no gate". `active` stays false because the inert gate holds nothing — the
+        // pinned v11.26.1 node quorum-committed a write behind one (#368) — so there is no held
+        // lane to surface.
+        Some(GateReport::Unjudged) if asked => JudgeOutcome {
+            active: false,
+            banner: false,
+            notice: Some(
+                "Jack: the SAGE node reports its memory gate is CONFIGURED but has ZERO judges \
+                 behind it — nothing can judge, so facts are being stored UNJUDGED (nothing is \
+                 held for review either). Stop the node (`jack sage stop`) and start it again so \
+                 SAGE attaches its managed judge to the gate."
+                    .to_string(),
+            ),
+            runtime: Some(format!(
+                "{JUDGE_UNJUDGED_RUNTIME_PREFIX}the node reports memory_gate.enabled with zero \
+                 judges behind it"
+            )),
+            unavailable: None,
+        },
+        // An install that did NOT ask for the gate keeps the #368 reading: a fleet-pin gate with
+        // no judge is inert, so it is reported quietly rather than as a fault.
+        Some(GateReport::Unjudged) => JudgeOutcome {
             active: false,
             banner: false,
             notice: None,
@@ -2552,14 +2606,15 @@ mod tests {
         );
     }
 
-    /// #368: the pinned v11.26.1 node reports a non-nil `fleet-policy-pin` gate with ZERO judges
-    /// even when Jack removed both judge env vars for `JACK_SAGE_MEMORY_GATE=off`. The node then
-    /// reports `enabled: true, judges: 0`, which `gate_report` must read as OFF: a gate
-    /// with no judge behind it cannot judge and would only hold every write. A report with NO
-    /// `judges` field (an older node) keeps the previous `On` reading, because it cannot prove
-    /// zero.
+    /// #368/#411: the pinned v11.26.1 node reports a non-nil `fleet-policy-pin` gate with ZERO
+    /// judges even when Jack removed both judge env vars for `JACK_SAGE_MEMORY_GATE=off`. The node
+    /// then reports `enabled: true, judges: 0`, which `gate_report` reads as `Unjudged` — NOT
+    /// `Off`: the node says the gate is BUILT and Jack says it has no judge (#411), so the judge
+    /// probe, the sentinel and the vitals rows can name that state instead of taking the "no gate"
+    /// path. A report with NO `judges` field (an older node) keeps the previous `On` reading,
+    /// because it cannot prove zero.
     #[test]
-    fn a_gate_with_zero_judges_is_read_as_off() {
+    fn a_gate_with_zero_judges_is_unjudged_not_off() {
         assert_eq!(
             gate_report(&json!({
                 "memory_gate": {
@@ -2568,21 +2623,80 @@ mod tests {
                     "evidence_judges": 0
                 }
             })),
-            GateReport::Off,
-            "a judge-less gate is not a running gate"
+            GateReport::Unjudged,
+            "a configured gate with no judge behind it is UNJUDGED, never OFF"
         );
         // Control: a report carrying no count keeps the On reading.
         assert_eq!(
             gate_report(&json!({ "memory_gate": { "enabled": true } })),
             GateReport::On
         );
-        // Control: a gate WITH a judge stays On, so the zero-judge rule is not "always off".
+        // Control: a gate WITH a judge stays On, so the zero-judge rule is not "always unjudged".
         assert_eq!(
             gate_report(&json!({
                 "memory_gate": { "enabled": true, "judges": 1, "evidence_judges": 0 }
             })),
             GateReport::On
         );
+    }
+
+    /// #411: an ASKED-FOR gate with zero judges is loud — the operator is told the writes are
+    /// stored UNJUDGED — and the sentinel carries a separate runtime prefix so the vitals row can
+    /// name the state rather than mistake it for a gate that is off or a judge that is down.
+    #[test]
+    fn an_asked_for_zero_judge_gate_is_reported_as_unjudged_and_not_as_held() {
+        let outcome = judge_outcome(Some(GateReport::Unjudged), true, Ok(()), JudgeHealth::Ready);
+        assert!(
+            !outcome.active,
+            "the inert zero-judge gate holds nothing (#368), so no held lane is surfaced"
+        );
+        assert!(
+            !outcome.banner,
+            "no judge will answer, so no gate-ON banner may be printed"
+        );
+        let notice = outcome.notice.expect("an unjudged gate must be loud");
+        assert!(
+            notice.contains("ZERO judges"),
+            "the notice must name the defect: {notice}"
+        );
+        assert!(
+            notice.contains("UNJUDGED"),
+            "writes are stored unjudged: {notice}"
+        );
+        assert!(
+            !notice.contains("HELD for review"),
+            "nothing is held behind a zero-judge gate (#368): {notice}"
+        );
+        let runtime = outcome.runtime.expect("the sentinel must carry the state");
+        assert!(
+            runtime.starts_with(JUDGE_UNJUDGED_RUNTIME_PREFIX),
+            "unjudged has its own prefix, distinct from `judge unavailable: `: {runtime}"
+        );
+        assert!(
+            !runtime.starts_with("judge unavailable: "),
+            "a zero-judge gate is not an unavailable judge: {runtime}"
+        );
+        assert!(
+            outcome.unavailable.is_none(),
+            "no judge was asked, so there is no unavailable reason"
+        );
+    }
+
+    /// #411: an install that did NOT ask for the gate keeps the #368 reading — a fleet-pin gate
+    /// with no judge is inert and reported quietly, with no notice and no banner.
+    #[test]
+    fn an_unasked_zero_judge_gate_stays_quiet() {
+        let outcome = judge_outcome(
+            Some(GateReport::Unjudged),
+            false,
+            Ok(()),
+            JudgeHealth::Ready,
+        );
+        assert!(!outcome.active);
+        assert!(!outcome.banner);
+        assert_eq!(outcome.notice, None);
+        assert_eq!(outcome.runtime, None, "None is the sentinel's `prepare ok`");
+        assert_eq!(outcome.unavailable, None);
     }
 
     /// A full CEREBRUM-shaped report also carries `judge_version`; the witness is still `enabled`.
