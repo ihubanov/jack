@@ -112,7 +112,16 @@ disables it per device. When it is on, Jack:
    headers too, so it passes whichever way the node's router treats it). `On` sets
    `JACK_SAGE_GATE_ACTIVE` (which turns on the held-memory recall pass); `Off` while Jack asked
    for the gate, an `Absent` block (an older build), or an unreadable report each produce a loud
-   pre-screen line saying facts are being stored **without** judging. Jack never probes the model
+   pre-screen line saying facts are being stored **without** judging. The reading has **four**
+   arms, and `Off` is only one of them (#368, #411): a report whose `enabled` is `true` with a
+   `judges` count of **zero** is `Unjudged` — the gate is BUILT but has nobody to ask — never
+   `Off`. A judge-less gate is inert (the node's own auto-voter quorum-commits behind it, §2's
+   observed rows), so `Unjudged` holds nothing and sets no `GATE_ACTIVE_ENV`; but Jack still
+   neither warms nor probes a judge, and an operator who asked for the gate gets a loud line
+   saying facts are stored **unjudged**, with the sentinel's `judge.runtime` carrying the
+   `judge unjudged: ` prefix so `jack vitals` FAILs the managed-judge row and names the state
+   instead of SKIPping as "the gate is off". A report with no `judges` count at all (an older
+   node) cannot prove zero and keeps the `On` reading. Jack never probes the model
    itself and never assumes the env it supplied took effect. The node's verdict is merged into the
    sentinel under `judge` as `{mode: "managed-ollama", model, enabled, device, placement, reason,
    url, runtime}` — a report, never a pid. When the gate is on, `device`/`placement` name the
