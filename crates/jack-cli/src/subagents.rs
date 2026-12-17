@@ -302,7 +302,17 @@ impl BackgroundDispatcher for RuntimeDispatcher {
     /// `run_in_background` one once it lands.
     fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
         log_background_line("start", &job.handle, &job.agent_type, "adopted");
-        self.0.spawn(async move {
+        let id = job.handle.id.clone();
+        // #470: the spawned handle is the ONLY stop for a run parked where nothing polls its
+        // cancellation token, and `adopt` used to discard it — Ctrl-K set a flag no one read. Kept
+        // in a slot so the stopper takes it and the task itself clears it at exit, leaving an
+        // already-landed job nothing to abort.
+        let handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let tasks = job.tasks.clone();
+        let tree = job.tree.clone();
+        let slot = Arc::clone(&handle_slot);
+        let spawned = self.0.spawn(async move {
             // #462: the dispatcher now owns this entry's exit. The foreground path disarmed its own
             // guard before handing over, so this is the only thing that closes the row if the task
             // is dropped.
@@ -311,6 +321,8 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             });
             // #577: the child's typed result, read while its own `Agent` is still in scope.
             let (child, outcome) = job.run.await;
+            // The job landed on its own; clear the handle so a later `cancel` has nothing to abort.
+            *slot.lock().unwrap() = None;
             Completion {
                 handle: job.handle,
                 channel: job.channel,
@@ -322,6 +334,31 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             }
             .report(outcome);
         });
+        *handle_slot.lock().unwrap() = Some(spawned);
+        if let Some(tasks) = &tasks {
+            let stop_id = id.clone();
+            let slot = Arc::clone(&handle_slot);
+            tasks.set_stopper(
+                id,
+                Arc::new(move || {
+                    // `take`, so a second ^K finds nothing to abort.
+                    let Some(handle) = slot.lock().unwrap().take() else {
+                        return;
+                    };
+                    handle.abort();
+                    // #470: an aborted future never reaches `Completion::report`, so the tree row
+                    // the dispatcher opened would stay counted in the footer forever. Close it the
+                    // way the cancelled path does: `ok` with the cancelled marker in `detail`.
+                    if let Some(tree) = &tree {
+                        tree.subagent_finished(
+                            &stop_id,
+                            true,
+                            Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
+                        );
+                    }
+                }),
+            );
+        }
         Ok(())
     }
 }
