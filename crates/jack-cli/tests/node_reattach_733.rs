@@ -972,13 +972,13 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
 
     // The foreign listener and the sentinel rewrite, ordered BEFORE the first degraded recall.
     //
-    // `JACK_733_BAD_ORDER` is a test-only switch that reverses that order on purpose: it runs
+    // `JACK733_BAD_ORDER` is a test-only switch that reverses that order on purpose: it runs
     // round 1 — the first degraded recall, whose probe is FREE — with NOTHING bound on the old
     // address, drives the rest of the script, and only then stands the foreign up. So the free
     // probe is spent on a dead address, no later dial can witness, `foreign.probes()` stays 0,
     // and the arm fails on its real assertion. It exists to prove the fix and is never set in a
     // normal run.
-    let bad_order = std::env::var_os("JACK_733_BAD_ORDER").is_some();
+    let bad_order = std::env::var_os("JACK733_BAD_ORDER").is_some();
     let foreign;
     let run = if bad_order {
         write_sentinel(&home, old_pid, &old_addr);
