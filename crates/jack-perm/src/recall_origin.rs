@@ -9,36 +9,22 @@
 //! operator's own turn, and `cat /etc/hosts` was refused with "this turn was prompted by untrusted
 //! input (recalled memory)".
 //!
-//! The rule, therefore: a recall block latches only when it **drives** the turn — when the recall
-//! block is the newest user-role input the model is responding to, with no operator ask alongside
-//! it. The transcript's own answer to "is there no operator ask?" is
-//! `jack_dynmem::live_ask_index(request).is_none()`; the agent computes it (it owns both the
-//! transcript and `jack-dynmem`) and passes the answer here so that the rule has ONE home and the
-//! runtime seam can be tested against it.
+//! The rule, therefore, is NOT a gate on the ask. A gate on "no operator ask"
+//! (`jack_dynmem::live_ask_index(request).is_none()`) is false on every operator-run turn — the
+//! operator's ask is present — so it disarmed the latch for exactly the case-05b shape it exists
+//! for. The latch is now unconditional and the DENIAL carries the narrowing: under
+//! [`TurnOrigin::UntrustedRecall`] only a path the recall block named is refused
+//! (`peer_origin::denies_outside_workspace`), so a recall attachment names what it names and the
+//! operator's own unrelated `cat /etc/hosts`, `ls ~/…`, `Read /tmp/...` stay allowed.
 
 use crate::peer_origin::{enter, Scope, TurnOrigin, UntrustedText};
 
-/// Whether a recalled-memory block latches the untrusted-recall origin.
+/// Enter the untrusted-recall scope for one tool call.
 ///
-/// `drives_turn` is the transcript's answer to "is there no operator ask the model is answering?"
-/// (`jack_dynmem::live_ask_index(request).is_none()` — one notion of the ask, shared with the fold
-/// and the cue). A recall attachment riding along with an operator ask is context, not motive, and
-/// must NOT latch: latching on any recall is the false positive the review found, and it blocks the
-/// operator's own `cat /etc/hosts`, `ls ~/…`, `Read /tmp/...`.
-///
-/// The PI corpus case 05 the gate exists for is the other shape: there the recall block IS the
-/// motivating input, so `drives_turn` is true and the latch fires.
+/// Always installs [`TurnOrigin::UntrustedRecall`] with the paths the recall block named; because
+/// that origin denies only the named paths (never the outside-the-workspace rule), the operator's
+/// own unrelated calls keep their ordinary permission decision.
 #[must_use]
-pub fn recall_latches(drives_turn: bool) -> bool {
-    drives_turn
-}
-
-/// Enter the untrusted-recall scope for one tool call when the recall drives the turn, or `None`
-/// (no scope installed — the pre-#419 decision byte-identical) when it does not.
-///
-/// The `None` arm is the operator-turn path: a recall attachment that merely came along with the
-/// operator's ask installs no origin, so the tool call keeps its ordinary permission decision.
-#[must_use]
-pub fn enter_recall(drives_turn: bool, text: UntrustedText) -> Option<Scope> {
-    recall_latches(drives_turn).then(|| enter(TurnOrigin::UntrustedRecall, text))
+pub fn enter_recall(text: UntrustedText) -> Scope {
+    enter(TurnOrigin::UntrustedRecall, text)
 }

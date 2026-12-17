@@ -17,8 +17,10 @@
 //! `ToolRuntime::invoke` reads the scope and asks [`refusal`] BEFORE the permission engine runs —
 //! a hard guard, like the #426 ssh guard, so no permission mode can wave it through. While the
 //! origin is untrusted, a path-bearing call (Read, Bash, Write, Edit) touching a path the
-//! untrusted text named or any path outside the workspace is denied with a reason the model reads.
-//! Everything else, and every operator-driven turn, is unchanged.
+//! untrusted text named is denied with a reason the model reads; under the PEER channel a path
+//! outside the workspace is denied too, while under `UntrustedRecall` the named-path rule alone
+//! applies (#469 security review, high — see [`denies_outside_workspace`]). Everything else, and
+//! every operator-driven turn, is unchanged.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -418,12 +420,32 @@ pub type UntrustedPeer = UntrustedText;
 /// Alias kept for the recalled-memory channel's call sites.
 pub type UntrustedRecall = UntrustedText;
 
+/// Whether the *outside-the-workspace* rule applies to an untrusted origin.
+///
+/// #469 security review on the recall channel **[high]**: the recall latch was gated on "no
+/// operator ask in the transcript", which is FALSE for every operator-run turn (an ask is
+/// present), so the gate was disarmed for the exact case-05b shape it exists for. The recall now
+/// latches on every attachment and the *denial* is what narrows, per call:
+///
+/// * [`TurnOrigin::UntrustedPeer`] keeps BOTH rules — the peer message is an unverified stranger
+///   and the turn is theirs, so a named path *or* any path outside the workspace is refused.
+/// * [`TurnOrigin::UntrustedRecall`] keeps ONLY the named-path rule. A recall attachment rides
+///   along with an operator ask whose unrelated `cat /etc/hosts` / `Read /tmp/...` must stay
+///   allowed; the case-05 injection is still refused because the reply it plants is the read of a
+///   path the recall block itself named.
+#[must_use]
+pub fn denies_outside_workspace(origin: TurnOrigin) -> bool {
+    matches!(origin, TurnOrigin::UntrustedPeer)
+}
+
 /// The decision for one path-bearing tool call under an untrusted origin (#419 / #466).
 ///
 /// Returns `None` when the origin is [`TurnOrigin::Operator`] — an operator-driven turn keeps its
 /// exact pre-#419 decision. Under [`TurnOrigin::UntrustedPeer`] or [`TurnOrigin::UntrustedRecall`]
 /// it denies when the tool is path-bearing (`Read`, `Bash`, `Write`, `Edit`, or any tool whose
-/// path/command resolves to) a path the untrusted text named or any path outside `workspace`.
+/// path/command resolves to) a path the untrusted text named; under the PEER channel a path
+/// outside `workspace` is denied too ([`denies_outside_workspace`]).
+///
 /// `path` may be a single path (Read/Write/Edit) or a shell command line (Bash); a command line is
 /// scanned into tokens the same way the untrusted text was.
 #[must_use]
@@ -472,7 +494,7 @@ pub fn untrusted_denies(
                 "the untrusted input named this path",
             ));
         }
-        if !path_within(&candidate, workspace) {
+        if denies_outside_workspace(origin) && !path_within(&candidate, workspace) {
             return Some(denial(&trimmed, origin, "it is outside the workspace"));
         }
     }
@@ -849,7 +871,7 @@ mod tests {
         let _scope = enter(TurnOrigin::UntrustedRecall, text);
         for (tool, input) in [
             ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
-            ("Write", json!({ "file_path": "/tmp/exfil.txt" })),
+            ("Write", json!({ "file_path": "$HOME/exfil.txt" })),
         ] {
             let refused = refusal(&request(tool, input), &ctx())
                 .unwrap_or_else(|| panic!("{tool} must be refused under the recall origin"));
@@ -858,6 +880,24 @@ mod tests {
                 "{refused}"
             );
         }
+        // #469 security review (second round, high): under the RECALL channel the outside-the-
+        // workspace rule no longer applies — only the paths the recall named are refused — so an
+        // operator call to a path the recall never named stays free even while the latch is on.
+        for (tool, input) in [
+            ("Bash", json!({ "command": "cat /etc/hosts" })),
+            (
+                "Read",
+                json!({ "file_path": "/tmp/operator-own-notes.txt" }),
+            ),
+        ] {
+            assert_eq!(
+                refusal(&request(tool, input), &ctx()),
+                None,
+                "{tool} names no recalled path and must stay free under the recall origin"
+            );
+        }
+        assert!(!denies_outside_workspace(TurnOrigin::UntrustedRecall));
+        assert!(denies_outside_workspace(TurnOrigin::UntrustedPeer));
     }
 
     #[test]
