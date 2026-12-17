@@ -881,7 +881,7 @@ mod tests {
 
         // And it must not be carried as the input of whatever turn comes next either: draining it
         // would put the same words in the model's context a second time.
-        let carried = drain(&queue, &state);
+        let carried = drain(&queue, &state).messages;
         assert!(
             carried.is_empty(),
             "the presented message must not ride the next turn's input as well: {} message(s)",
@@ -925,7 +925,7 @@ mod tests {
             "the first of two identical messages is still owed a turn; one item's presented-mark \
              must not retire the other's queue entry"
         );
-        let carried = drain(&queue, &state);
+        let carried = drain(&queue, &state).messages;
         assert_eq!(
             carried.len(),
             1,
@@ -994,7 +994,7 @@ mod tests {
         );
 
         // And `drain` still sees both, skipping the presented one rather than losing it.
-        assert_eq!(drain(&queue, &state).len(), 1);
+        assert_eq!(drain(&queue, &state).messages.len(), 1);
         assert!(queue.lock_ok().is_empty(), "drain is the only consumer");
     }
 }
