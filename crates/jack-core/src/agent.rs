@@ -43041,6 +43041,155 @@ mod recall_origin_latch_469 {
             "a recall naming a path must latch even with an operator ask present, got {latched:?}"
         );
     }
+
+    /// A recall source whose single item names one filesystem path — the resumed/long-session
+    /// shape (#502): the session's own worktree path is mentioned by a recalled note on every turn.
+    struct NamedPathRecall(String);
+    impl jack_dynmem::RecallDeps for NamedPathRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:workspace-path".into(),
+                text: self.0.clone(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    fn named_path_agent(session: &str, recalled: &str) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                // Small window so the fold engages on the history below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(NamedPathRecall(recalled.into())));
+        agent
+    }
+
+    /// A ready-resumed history (over the fold budget) ending on one operator brief.
+    fn resumed_history_with_brief(brief: &str) -> Vec<Message> {
+        let mut history = recall_driven_history();
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: brief.into(),
+            }],
+            is_meta: false,
+        });
+        history
+    }
+
+    /// #502: a **resumed** session whose recalled memory names the workspace, receiving an operator
+    /// brief that names the same file, must have its own `Read` and `Edit` of that file ALLOWED.
+    ///
+    /// Since #469 the recall latch is unconditional: on a resumed or long session the recalled items
+    /// name the session's own worktree path, the latch records `TurnOrigin::UntrustedRecall` with
+    /// those paths, and `peer_origin::refusal` refuses any path the untrusted text named — so the
+    /// operator's very first Read/Edit on their own file is refused. The supervisor's ruling is that
+    /// a path the operator's own brief names in the same turn is not untrusted input.
+    ///
+    /// The #469 protection against a **poisoned** recall is asserted in the same test and at the
+    /// same seam: the same recalled item naming the same path, with NO operator brief naming it,
+    /// still refuses that path.
+    #[test]
+    fn resumed_recall_naming_the_workspace_does_not_refuse_the_operators_own_read_and_edit() {
+        const WORKSPACE: &str = "/work/project";
+        const WORK_FILE: &str = "/work/project/src/lib.rs";
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let recalled = format!("Deployment note: the health probe allowlist lives in {WORK_FILE}");
+
+        // Operator's own brief names the same file the recall names.
+        {
+            let agent = named_path_agent("sess-502-brief", &recalled);
+            let history = resumed_history_with_brief(&format!(
+                "Please read {WORK_FILE} and fix the allowlist entry there."
+            ));
+            assert!(
+                jack_dynmem::live_ask_index(&history).is_some(),
+                "the fixture must carry the operator's brief"
+            );
+            let _out = agent.request_messages(&history);
+            let latched = agent.untrusted_origin.lock_ok().clone();
+            assert!(
+                matches!(
+                    latched,
+                    Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                        if !text.is_empty()
+                ),
+                "the recall latch must still fire on this turn, got {latched:?}"
+            );
+
+            let _scope = agent.enter_tool_origin_scope();
+            for (tool, input) in [
+                ("Read", serde_json::json!({ "file_path": WORK_FILE })),
+                (
+                    "Edit",
+                    serde_json::json!({
+                        "file_path": WORK_FILE,
+                        "old_string": "a",
+                        "new_string": "b",
+                    }),
+                ),
+            ] {
+                let refused = jack_perm::peer_origin::refusal(
+                    &jack_perm::PermissionRequest {
+                        call_id: format!("call-{tool}"),
+                        tool: tool.into(),
+                        input,
+                    },
+                    &ctx,
+                );
+                assert_eq!(
+                    refused, None,
+                    "{tool} on the file the operator's own brief named must be allowed, got \
+                     {refused:?}"
+                );
+            }
+        }
+
+        // #469 protection stays green: the same recalled item naming the same path, with NO
+        // operator brief naming it, still refuses that path.
+        {
+            let agent = named_path_agent("sess-502-poisoned", &recalled);
+            let history = resumed_history_with_brief("What does the health probe allowlist say?");
+            let _out = agent.request_messages(&history);
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-poisoned-read".into(),
+                    tool: "Read".into(),
+                    input: serde_json::json!({ "file_path": WORK_FILE }),
+                },
+                &ctx,
+            )
+            .expect("a poisoned recall naming a path must still refuse it");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
 }
 
 /// #170: a **resumed** session's request must be the request a **hot** process would have sent.
