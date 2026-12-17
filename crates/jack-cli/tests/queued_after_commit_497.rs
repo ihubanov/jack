@@ -177,6 +177,7 @@ fn write_node_stub_497(home: &Path) -> PathBuf {
          host, _, port = sys.argv[1].rpartition(\":\")\n\
          marker = os.environ.get(\"STUB497_SUBMIT_MARKER\", \"\")\n\
          hold = float(os.environ.get(\"STUB497_SUBMIT_HOLD\", \"0\"))\n\
+         attempts = [0]\n\
          \n\
          class H(BaseHTTPRequestHandler):\n\
          \x20   protocol_version = \"HTTP/1.1\"\n\
@@ -203,11 +204,17 @@ fn write_node_stub_497(home: &Path) -> PathBuf {
          \x20           self.rfile.read(n)\n\
          \x20       p = self.path.split(\"?\")[0]\n\
          \x20       if p == \"/v1/memory/submit\":\n\
-         \x20           if marker:\n\
+         \x20           attempts[0] += 1\n\
+         \x20           if marker and attempts[0] == 1:\n\
          \x20               open(marker, \"w\").write(\"1\")\n\
-         \x20           time.sleep(hold)\n\
-         \x20           self._send({\"memory_id\": \"stub-497-1\", \"status\": \"committed\", \"committed\": True,\n\
-         \x20                      \"ignored_fields\": []})\n\
+         \x20               time.sleep(hold)\n\
+         \x20           if attempts[0] <= 3:\n\
+         \x20               self._send({\"title\": \"Signing key temporarily held\",\n\
+         \x20                           \"detail\": \"the signing-key fence is held\",\n\
+         \x20                           \"reason_code\": \"held\"}, 503)\n\
+         \x20           else:\n\
+         \x20               self._send({\"memory_id\": \"stub-497-1\", \"status\": \"committed\", \"committed\": True,\n\
+         \x20                            \"ignored_fields\": []})\n\
          \x20       elif p in (\"/v1/memory/hybrid\", \"/v1/memory/query\"):\n\
          \x20           self._send({\"results\": [], \"total_count\": 0, \"filtered\": {}})\n\
          \x20       elif p == \"/v1/memory/pre-validate\":\n\
