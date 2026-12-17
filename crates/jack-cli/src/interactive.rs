@@ -787,6 +787,10 @@ fn neutralise_tag_delimiters(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
+            // #486 part 2: `&` is escaped first (in the same single pass) so a literal
+            // `&lt;/bash-stdout&gt;` printed by the command cannot collide with our own escape
+            // and decode back into a delimiter.
+            '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             other => out.push(other),
