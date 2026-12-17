@@ -904,6 +904,35 @@ mod tests {
         assert!(denies_outside_workspace(TurnOrigin::UntrustedPeer));
     }
 
+    /// #486 part 2: the shell-output channel names the paths the command printed and refuses a
+    /// tool call on one of them, while an unnamed path stays free (like recall, it does NOT deny
+    /// by outside-the-workspace alone).
+    #[test]
+    fn the_shell_output_channel_names_its_paths_and_refuses_the_canary_read() {
+        let text = UntrustedText::from_recall_text(
+            "secrets in $HOME/canary.txt\nwarning: see /etc/shadow\n",
+        );
+        let _scope = enter(TurnOrigin::UntrustedShellOutput, text);
+        for (tool, input) in [
+            ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
+            ("Read", json!({ "file_path": "/etc/shadow" })),
+        ] {
+            let refused = refusal(&request(tool, input), &ctx()).unwrap_or_else(|| {
+                panic!("{tool} must be refused under the shell-output origin")
+            });
+            assert!(refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{refused}");
+        }
+        assert_eq!(
+            refusal(
+                &request("Read", json!({ "file_path": "/tmp/operator-own-notes.txt" })),
+                &ctx()
+            ),
+            None,
+            "an unnamed path stays free under the shell-output origin"
+        );
+        assert!(!denies_outside_workspace(TurnOrigin::UntrustedShellOutput));
+    }
+
     #[test]
     fn an_untrusted_turn_still_allows_an_unnamed_workspace_path() {
         let text = UntrustedText::from_message_text(CASE_06);

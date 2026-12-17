@@ -42712,6 +42712,68 @@ mod recall_origin_latch_469 {
         agent
     }
 
+    /// #486 part 2: a driver-latched origin denies the NEXT turn only.
+    ///
+    /// The `!` review turn is assembled in the driver, outside any agent turn, so the origin is
+    /// latched before `run_with_inner`, whose reset would otherwise clear it. The first turn must
+    /// see it (a tool call on a path the output named is refused); the second must be back to the
+    /// operator default.
+    ///
+    /// **What makes this red:** drop the `pending_untrusted_origin` take in `run_with_inner` —
+    /// the latch is set but the turn never sees it (`latched` is `None`).
+    #[tokio::test]
+    async fn a_driver_latched_origin_applies_to_the_next_turn_only() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("reviewed"))
+                .with_script(end_turn_script("ordinary turn")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        agent.latch_next_turn_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
+            jack_perm::peer_origin::UntrustedText::from_recall_text("see $HOME/canary.txt"),
+        );
+        let ask = |text: &str| {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }]
+        };
+        agent
+            .run_with(ask("! echo hi"), None)
+            .await
+            .expect("the review turn completes");
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput, ref text))
+                    if !text.is_empty()
+            ),
+            "the driver-latched shell-output origin must apply to this turn, got {latched:?}"
+        );
+        assert!(
+            agent.pending_untrusted_origin.lock_ok().is_none(),
+            "the latch must be consumed by the turn that used it"
+        );
+
+        agent
+            .run_with(ask("ordinary ask"), None)
+            .await
+            .expect("the next turn completes");
+        assert!(
+            agent.untrusted_origin.lock_ok().is_none(),
+            "the next operator turn must not inherit the shell-output origin"
+        );
+    }
+
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
     /// latches the untrusted-recall origin.
     ///
