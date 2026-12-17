@@ -4761,7 +4761,9 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
         });
-        let token = tasks.cancellation(id).expect("a registered entry has a token");
+        let token = tasks
+            .cancellation(id)
+            .expect("a registered entry has a token");
         let child = Agent::new(Box::new(provider.clone()), AgentConfig::default())
             .with_cancel(token)
             .with_tools(
