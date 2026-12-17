@@ -2747,6 +2747,7 @@ impl HttpSageTransport {
                     new_present: Some(false),
                     new_held: None,
                     old_deprecated: None,
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2776,6 +2777,7 @@ impl HttpSageTransport {
                     new_present: Some(true),
                     new_held: Some(false),
                     old_deprecated: None,
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2803,6 +2805,7 @@ impl HttpSageTransport {
                     new_present: Some(true),
                     new_held: Some(false),
                     old_deprecated: Some(true),
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2819,6 +2822,7 @@ impl HttpSageTransport {
                 new_present: Some(true),
                 new_held: Some(false),
                 old_deprecated: if measured { Some(false) } else { None },
+                ..crate::write_audit::Readback::default()
             },
         })
     }
@@ -3254,7 +3258,12 @@ impl HttpSageTransport {
             })
         };
         let Ok((embedding, space)) = self.recall_embed(&query) else {
-            return readback;
+            // #485: the embed call failed (an embedder outage — 31 of 32 debug-log occurrences
+            // were HTTP 504). The store is not unreachable: the node accepted this write moments
+            // ago, so verify by a lookup that needs NO embedding — `GET /v1/memory/{accepted_id}`
+            // — rather than reporting a landed write as missing and telling the model to re-send
+            // it (87 of the 87 accepted ids behind `readback.ran == false` were in the store).
+            return self.readback_by_id(accepted_id);
         };
         // The confidence floor is a RECALL ranking device, not a visibility one (#436 S3): a write
         // whose submitted confidence sits under the floor still LANDED, so a floored read-back
@@ -3287,6 +3296,86 @@ impl HttpSageTransport {
             }
         }
         readback
+    }
+
+    /// #485: verify an accepted write **without an embedding** — `GET /v1/memory/{id}` — used when
+    /// the embed call the recall read-back depends on fails.
+    ///
+    /// Classification:
+    ///
+    /// * 200 whose body names **our** `memory_id` + `committed` → `new_present` (present/Committed);
+    /// * 200 + our id + `proposed` → `new_held` (held/Held);
+    /// * 200 + our id + `deprecated` → `new_superseded` (confirmed): a `deprecated` record landed
+    ///   and was later superseded — it is **not** missing, and the model must not re-send it;
+    /// * **404 only** → `ran = true`, `new_present = Some(false)` → **Missing**: the node answered
+    ///   definitively that this id is not there, which is a measured absence;
+    /// * a 200 that names another id (or none), any other non-200 (`5xx`, `401`, `403` — a node
+    ///   error is not an absence), a transport error, an unclassifiable status, or **no accepted
+    ///   id at all** → the lookup could not verify the write → `accepted_unverified` ("accepted by
+    ///   the node, not verified") — never Missing and never "not stored" (#492 review).
+    fn readback_by_id(&self, accepted_id: Option<&str>) -> crate::write_audit::Readback {
+        let Some(id) = accepted_id.filter(|id| !id.trim().is_empty()) else {
+            // 24 of the 111 `readback.ran == false` writes carried no accepted id: there is
+            // nothing to look up, so the honest outcome is "accepted, not verified".
+            return crate::write_audit::Readback {
+                accepted_unverified: true,
+                ..Default::default()
+            };
+        };
+        let unverified = crate::write_audit::Readback {
+            accepted_unverified: true,
+            ..Default::default()
+        };
+        match self.get_memory(id) {
+            Ok((200, record)) => {
+                // #492 security review: a 200 confirms the record WE asked for, nothing else. A
+                // body naming some other `memory_id` (or none) is a misrouted or foreign record
+                // and must never confirm this write.
+                let name_matches = record
+                    .get("memory_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|name| name == id.trim());
+                if !name_matches {
+                    return unverified;
+                }
+                match record.get("status").and_then(Value::as_str).unwrap_or("") {
+                    OBSERVED_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(true),
+                        new_held: Some(false),
+                        ..Default::default()
+                    },
+                    HELD_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(false),
+                        new_held: Some(true),
+                        ..Default::default()
+                    },
+                    DEPRECATED_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(false),
+                        new_superseded: Some(true),
+                        ..Default::default()
+                    },
+                    // A record answered 200 but carries a status this read-back cannot map:
+                    // measured as "found", classified as unverified rather than missing.
+                    _ => unverified,
+                }
+            }
+            // #492 security review: ONLY a 404 is a measured absence. A 5xx (or 401/403) from the
+            // node is the node failing to answer, not the record being gone — treating it as
+            // Missing would tell the model "not stored … re-send it", the exact wording #485
+            // exists to kill.
+            Ok((404, _)) => crate::write_audit::Readback {
+                ran: true,
+                new_present: Some(false),
+                new_held: Some(false),
+                ..Default::default()
+            },
+            Ok((_status, _)) => unverified,
+            Err(_) => unverified,
+        }
     }
 
     /// `sage_reflect` (#461): record a per-task fitness reflection on the observed write wire.
@@ -4108,10 +4197,14 @@ impl SageTransport for HttpSageTransport {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
+                    // #485: accepted by the node, not verified — its own count, never folded into
+                    // `committed` (it is not proven durable) and never a refusal.
+                    crate::write_audit::Confirmation::AcceptedUnverified => counts.unverified += 1,
                     // #487 refuses a write it could not confirm, so these arms are unreachable from
                     // a successful `commit_now`. Counting them as committed is still the honest
                     // default for a store that reported the record present.
                     crate::write_audit::Confirmation::Committed
+                    | crate::write_audit::Confirmation::Superseded
                     | crate::write_audit::Confirmation::Missing
                     | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
                 },
@@ -4172,6 +4265,7 @@ impl SageTransport for HttpSageTransport {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
+                    crate::write_audit::Confirmation::AcceptedUnverified => counts.unverified += 1,
                     _ => counts.committed += 1,
                 },
                 Err(err) => {
@@ -7103,6 +7197,147 @@ mod egress_tests {
         );
     }
 
+    /// #485 (RED on main, GREEN after the fix): when the embed call the read-back needs fails
+    /// (the measured outage — 31 of 32 debug-log cases were HTTP 504 from the embedder), the node
+    /// has still ACCEPTED the write. The transport must verify it by the embedding-free
+    /// `GET /v1/memory/{id}` and report the write as accepted, NOT as a failed write.
+    ///
+    /// On the pre-fix tree `write_readback` returned the default `Readback` the moment
+    /// `recall_embed` failed, so `unconfirmed_reason()` said "not stored … re-send it" and
+    /// `commit_now` returned `Err` — this test fails there on that `expect`.
+    #[test]
+    fn a_write_the_embedder_outage_hides_is_verified_by_id_not_reported_failed() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response("200 OK", r#"{"memory_id":"m1","status":"committed"}"#),
+            ),
+        ];
+        let (endpoint, seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let msg = "an embed outage must not turn a write the node ACCEPTED into a failed write \
+                   (the id lookup is embedding-free and must verify it)";
+        let readback = t.commit_now(&RememberRequest::new("a fact")).expect(msg);
+        assert_eq!(
+            readback.new_present,
+            Some(true),
+            "the id lookup observed it committed: {readback:?}"
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| request_path(raw))
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "/v1/memory/m1"),
+            "the fallback must be the embedding-free id lookup: {paths:?}"
+        );
+    }
+
+    /// #485: the fallback must not launder a genuinely missing record. An embed outage plus an id
+    /// lookup that answers non-200 (404) is still **Missing** — the node said the record is not
+    /// there, which is a measured absence.
+    #[test]
+    fn a_write_whose_id_lookup_misses_is_still_reported_missing() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response("404 Not Found", r#"{"detail":"no such memory"}"#),
+            ),
+        ];
+        let (endpoint, _seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let err = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect_err("a record the id lookup did not find is NOT a written record");
+        let detail = err.to_string();
+        assert!(
+            detail.contains("did not find the record"),
+            "an id lookup that misses must be reported as Missing: {detail}"
+        );
+    }
+
+    /// #492 security review (medium): only a **404** is a measured absence. A 5xx (or 401/403)
+    /// from the node is the node failing to answer, not the record being gone — so it is
+    /// "accepted by the node, not verified", never Missing and never the "not stored … re-send
+    /// it" wording #485 exists to kill.
+    #[test]
+    fn a_node_error_on_the_id_lookup_is_not_reported_missing() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response("503 Service Unavailable", r#"{"detail":"node overloaded"}"#),
+            ),
+        ];
+        let (endpoint, _seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let readback = t.commit_now(&RememberRequest::new("a fact")).expect(
+            "a node error is not an absence: an accepted write must not be reported as missing",
+        );
+        assert_eq!(
+            readback.confirmation(),
+            crate::write_audit::Confirmation::AcceptedUnverified,
+            "a 503 on the id lookup can neither confirm nor deny the write: {readback:?}"
+        );
+        assert_ne!(
+            readback.new_present,
+            Some(true),
+            "a node error must never confirm the write: {readback:?}"
+        );
+    }
+
+    /// #492 security review (medium): a 200 only confirms the record we asked for. A body that
+    /// names some other `memory_id` (or none at all) is not our record and can never confirm
+    /// this write.
+    #[test]
+    fn a_200_that_names_a_foreign_id_does_not_confirm_the_write() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response(
+                    "200 OK",
+                    r#"{"memory_id":"someone-elses","status":"committed"}"#,
+                ),
+            ),
+        ];
+        let (endpoint, _seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let readback = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect("a foreign-id 200 must not turn an accepted write into a failed one");
+        assert_eq!(
+            readback.confirmation(),
+            crate::write_audit::Confirmation::AcceptedUnverified,
+            "a record naming another id is not the write we made: {readback:?}"
+        );
+        assert_ne!(
+            readback.new_present,
+            Some(true),
+            "a foreign record must never confirm our write: {readback:?}"
+        );
+    }
+
     /// #461 (RED before the change, GREEN after): `sage_reflect` is **on** the observed write wire.
     ///
     /// This is the regression test, and it goes through [`SageTransport::call`] — the dispatch the
@@ -7658,20 +7893,34 @@ mod egress_tests {
     }
 
     /// #487: "not measured" is not "written". A read-back that could not run leaves the write
-    /// **unconfirmed**, which is a failure — an unobserved write is never rounded up to success.
-    /// The gate above proves "asked and absent"; this proves "could not ask at all", a distinct
-    /// path (`ran=false`) that must not fall through to `Ok`.
+    /// **unconfirmed** — an unobserved write is never rounded up to success.
+    ///
+    /// #485 retargeted this: when the node ACCEPTED the submit and the read-back could not run
+    /// (embed outage and no id lookup possible either), the honest outcome is "accepted by the
+    /// node, not verified" — an `Ok` whose `confirmation()` is `AcceptedUnverified`, **not** a
+    /// failed write and never a `Committed` one. This test still pins the #487 half: the write is
+    /// not reported as written (`new_present != Some(true)`) and nothing counts it as durable.
+    /// It asserts the *absence of a committed verdict*, not a `Rejected`.
     #[test]
-    fn an_unmeasurable_read_back_reports_failed_not_written() {
+    fn an_unmeasurable_read_back_is_accepted_unverified_never_reported_written() {
         let submit = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        // Nothing answers the embed, so the read-back cannot run at all.
+        // Nothing answers the embed (and the node is gone before the id lookup), so the
+        // read-back cannot verify the write by any route.
         let (endpoint, _) = serve_scripted(vec![submit]);
         let t = transport(&endpoint);
-        let err = t
+        let readback = t
             .commit_now(&RememberRequest::new("a fact"))
-            .expect_err("an unmeasured read-back must not report the write as written");
-        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
-        assert!(err.to_string().contains("could not run"), "{err}");
+            .expect("an accepted write we cannot verify is not a failed write (#485)");
+        assert_eq!(
+            readback.confirmation(),
+            crate::write_audit::Confirmation::AcceptedUnverified,
+            "the node accepted it; only the proof is missing: {readback:?}"
+        );
+        assert_ne!(
+            readback.new_present,
+            Some(true),
+            "an unmeasured read-back must never report the write as written: {readback:?}"
+        );
     }
 
     /// #487 + #456: a replacement whose WITNESS read fails is **still a confirmed write**. The

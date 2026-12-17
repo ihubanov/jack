@@ -88,6 +88,7 @@ impl MemorySink for FactStagingSink {
             held: 0,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         })
     }
 }
