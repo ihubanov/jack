@@ -6420,8 +6420,17 @@ fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, 
         ),
         // #821: the named sentence, so a bench row and the pane say WHICH allowance went and what
         // was left unproven rather than the generic footer.
-        TurnOutcome::BudgetExhausted { .. } => (
-            "refusal_budget",
+        //
+        // #430: the ending token is derived from the allowance too. A transport-empty burst used to
+        // read `refusal_budget`, which told the operator the gate had refused as often as it was
+        // allowed when the run had used only 3 of its 5 refusals and was cut by the gateway.
+        TurnOutcome::BudgetExhausted { budget, .. } => (
+            match *budget {
+                jack_core::EMPTY_EXHAUSTED_BUDGET => "empty_reply_escape",
+                jack_core::EMPTY_TRANSPORT_BUDGET => "transport_failure",
+                jack_core::EMPTY_SILENCE_BUDGET => "empty_reply_silence",
+                _ => "refusal_budget",
+            },
             // `stop_gate_ending` has no turn count and this sentence never quotes one.
             outcome.failure_detail(0),
         ),
