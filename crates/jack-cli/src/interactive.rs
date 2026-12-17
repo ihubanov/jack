@@ -510,6 +510,156 @@ async fn settle_relay_burst(
     }
 }
 
+/// #497: the character cap on a prompt preview written to the `--debug` sink.
+///
+/// A preview is a legibility aid, never the record: the line's `chars=` field carries the truth
+/// about size. Sixty keeps a short prompt readable in one greppable row and bounds what a single
+/// submit can add to the log.
+const INPUT_PREVIEW_CAP: usize = 60;
+
+/// #497: a prompt preview that is safe to write to the `--debug` sink.
+///
+/// Bounded to [`INPUT_PREVIEW_CAP`] characters and masked wherever the text looks like something
+/// the log must not carry: a credential shape (through `jack_core::redact::redact_secrets`), or a
+/// token that looks like an address, a URL or a dotted hostname. Over-masking is deliberate — the
+/// log is a file the operator, and any log shipper, can read, and a preview that loses a word of
+/// legibility costs far less than a LAN address or a token in a report.
+///
+/// **Declared limit:** a bare hostname with no dot (`mybox`) is indistinguishable from an ordinary
+/// word and is not masked; a secret carrying no recognizable shape is not masked either. The
+/// caller logs the character count regardless, so the line is still complete when the preview is
+/// useless.
+fn input_preview(text: &str) -> String {
+    let scrubbed = jack_core::redact::redact_secrets(text);
+    let masked: Vec<String> = scrubbed
+        .split_whitespace()
+        .map(|token| {
+            if looks_like_network(token) {
+                "[REDACTED]".to_string()
+            } else {
+                token.to_string()
+            }
+        })
+        .collect();
+    let joined = masked.join(" ");
+    let mut out: String = joined
+        .chars()
+        .take(INPUT_PREVIEW_CAP.saturating_sub(1))
+        .collect();
+    if joined.chars().count() > INPUT_PREVIEW_CAP {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// #497: whether a token looks like an address, a URL or a hostname — anything a prompt preview
+/// must not put in a debug log.
+///
+/// The bias is toward masking: a false positive costs a word of a preview, a false negative puts
+/// a LAN address or an internal hostname in a file that outlives the session.
+fn looks_like_network(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | '.' | ';' | ':' | ')' | '(' | '"' | '\'' | '!' | '?' | ']' | '['
+        )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    // A URL, or `user@host`.
+    if trimmed.contains("://") || trimmed.contains('@') {
+        return true;
+    }
+    // An IPv4-ish dotted quad: four non-empty dot-separated numeric groups.
+    let groups: Vec<&str> = trimmed.split('.').collect();
+    if groups.len() == 4
+        && groups
+            .iter()
+            .all(|g| !g.is_empty() && g.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // An IPv6-ish literal: two or more colons and nothing but hex digits, dots and colons.
+    if trimmed.matches(':').count() >= 2
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+    {
+        return true;
+    }
+    // A dotted hostname (`box.internal`, `api.example.com`). A path (`src/main.rs`) carries a
+    // separator and is left alone.
+    if !trimmed.contains('/') && trimmed.contains('.') {
+        return trimmed.rsplit_once('.').is_some_and(|(_, last)| {
+            last.len() >= 2 && last.chars().all(|c| c.is_ascii_alphabetic())
+        });
+    }
+    false
+}
+
+/// #497: the `preview=` field of an input-path debug line.
+///
+/// Quoted so a reader (and a test) can see exactly what was previewed; `<empty>` when the prompt
+/// had no text, so the field is never a dangling `=`.
+fn preview_field(text: &str) -> String {
+    let preview = input_preview(text);
+    if preview.is_empty() {
+        "<empty>".to_string()
+    } else {
+        format!("\"{preview}\"")
+    }
+}
+
+/// #497: the `--debug` line for one `InputEvent::Submit`, naming the path it took.
+///
+/// `path` is `turn` when the submit opened a turn and `queued` when it was deposited on the queue
+/// mid-turn. That is the first fact a "lost brief" report needs: did the prompt arrive at all, and
+/// where did it go?
+fn input_submit_line(path: &str, turn: u64, text: &str) -> String {
+    format!(
+        "input-submit: path={path} turn={turn} chars={} preview={}",
+        text.chars().count(),
+        preview_field(text)
+    )
+}
+
+/// #497: the `--debug` line for the mid-turn queue push — the prompt is on `queued_prompts` with
+/// this `seq`, so the drain line can be paired with it by seq.
+///
+/// No preview: the submit line that preceded it already carries the screened text.
+fn input_queue_push_line(seq: u64, turn: u64, chars: usize, pending: usize) -> String {
+    format!("input-queue-push: seq={seq} turn={turn} chars={chars} pending={pending}")
+}
+
+/// #497: the `--debug` line for the drain/promote — which turn carries the queued prompt(s).
+///
+/// Emitted where the turn number is known (`promote_seqs` at the turn start), so the `turn=` here
+/// is the turn that actually carried the brief. A drained `/slash` or `!shell` line is handled by
+/// the intercept before a turn opens and is therefore not carried by any turn.
+fn input_drain_line(turn: u64, seqs: &[u64], text: &str) -> String {
+    let joined = seqs
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "input-drain: turn={turn} count={} seqs=[{joined}] chars={} preview={}",
+        seqs.len(),
+        text.chars().count(),
+        preview_field(text)
+    )
+}
+
+/// #497: the `--debug` line for a discard — a prompt folded into a turn whose delivered mark is
+/// now forgotten (`clear_delivered`) or dropped (`discard_delivered`).
+///
+/// `arm` names the branch that discarded it (`cancelled`, `empty-reply`, `settled`, `error`) and
+/// `call` names the queue operation, so a lost brief can be attributed from the log alone.
+fn input_discard_line(turn: u64, arm: &str, call: &str, queued: usize) -> String {
+    format!("input-discard: turn={turn} arm={arm} call={call} queued={queued}")
+}
+
 /// #469: pick the queued prompts the next turn consumes. Two or more **plain** operator prompts
 /// already waiting are delivered as ONE combined brief, in order and with each message marked — the
 /// operator typed them quickly and expects a single answer, not one turn per keystroke. A single
@@ -5884,6 +6034,10 @@ pub async fn run_interactive(
                     }
                 }
                 turn += 1;
+                // #497: this submit opened a turn rather than being queued — the other half of
+                // the input-path record. `chars=` is the size the model will receive (pastes
+                // already expanded above), and the preview is screened and capped.
+                jack_provider::debug::log(&input_submit_line("turn", turn, &text));
                 // #232: open the file-edit turn before the tools run, so each Edit/Write snapshots
                 // against it; it is closed (scanned for external changes) once the turn settles.
                 if let Some(h) = file_history.as_ref() {
@@ -5927,6 +6081,9 @@ pub async fn run_interactive(
                 // they did reach the model, just not on a row of their own.
                 let promoted = !promote_seqs.is_empty();
                 if promoted {
+                    // #497: the drain/promote is on the record, naming the turn that CARRIED the
+                    // queued prompt(s) and the seqs it took — the pairing the queue push left.
+                    jack_provider::debug::log(&input_drain_line(turn, &promote_seqs, &text));
                     let last = promote_seqs.pop();
                     for seq in promote_seqs.drain(..) {
                         ui.emit(UiEvent::QueuedDropped {
@@ -6671,9 +6828,24 @@ pub async fn run_interactive(
                             // row to keep in step with the first.
                             Some(InputEvent::Submit { text, .. }) => {
                                 if !text.trim().is_empty() {
+                                    // #497: the submit arrived mid-turn, so it took the QUEUED
+                                    // path rather than opening a turn — the first question a
+                                    // "lost brief" report asks.
+                                    jack_provider::debug::log(&input_submit_line(
+                                        "queued", turn, &text,
+                                    ));
                                     let prompt = jack_core::QueuedPrompt::new(text.clone());
                                     let seq = prompt.seq();
                                     queued_prompts.enqueue(prompt);
+                                    // #497: the mid-turn push is on the record, with the same
+                                    // `seq` the drain line will name, so a queued prompt that
+                                    // never reached a turn can be told from one never queued.
+                                    jack_provider::debug::log(&input_queue_push_line(
+                                        seq,
+                                        turn,
+                                        text.chars().count(),
+                                        queued_prompts.len(),
+                                    ));
                                     ui.emit(jack_tui::UiEvent::QueuedPending {
                                         turn,
                                         seq,
@@ -6830,6 +7002,12 @@ pub async fn run_interactive(
                         // #332: the turn was torn down. Any prompt it folded into its context may
                         // have gone down with it (the history above is re-read from disk), so it
                         // must not be treated as delivered — it stays queued and gets its own turn.
+                        jack_provider::debug::log(&input_discard_line(
+                            turn,
+                            "cancelled",
+                            "clear_delivered",
+                            queued_prompts.len(),
+                        ));
                         queued_prompts.clear_delivered();
                         // #891: this turn was torn down, so anything it had not yet folded in is
                         // not going to arrive. Mark those rows rather than letting the text vanish
@@ -6883,8 +7061,22 @@ pub async fn run_interactive(
                         let empty_reply =
                             matches!(result.verdict(&model), jack_core::TurnVerdict::Empty(_));
                         if empty_reply && queued_prompts.has_delivered() {
+                            // #497: the marks were forgotten rather than the prompt dropped.
+                            jack_provider::debug::log(&input_discard_line(
+                                turn,
+                                "empty-reply",
+                                "clear_delivered",
+                                queued_prompts.len(),
+                            ));
                             queued_prompts.clear_delivered();
                         } else {
+                            // #497: the settled turn's marked prompts are dropped here.
+                            jack_provider::debug::log(&input_discard_line(
+                                turn,
+                                "settled",
+                                "discard_delivered",
+                                queued_prompts.len(),
+                            ));
                             queued_prompts.discard_delivered();
                         }
                         // #290: the specific cause of a non-normal end, in plain English. It is
@@ -7036,6 +7228,12 @@ pub async fn run_interactive(
                     Some(Err(err)) => {
                         // #332: the turn errored, so a prompt it folded in may not have reached
                         // the model — forget the marks; it stays queued for its own turn.
+                        jack_provider::debug::log(&input_discard_line(
+                            turn,
+                            "error",
+                            "clear_delivered",
+                            queued_prompts.len(),
+                        ));
                         queued_prompts.clear_delivered();
                         // The provider path already renders `[error] provider: …` in the TUI
                         // (crates/jack-tui/src/tui.rs). #290 second finding: the dogfood report
