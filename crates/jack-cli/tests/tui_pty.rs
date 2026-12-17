@@ -1971,9 +1971,15 @@ impl Session {
     ///    simply measured nothing.
     fn submit_prompt(&self, text: &str) {
         self.send(text.as_bytes());
-        if !self.wait_until(|s| s.composer_row().contains(text)) {
+        // #354: in shell mode the composer paints the shell-form prompt `user〄host:~/cwd$ ` and
+        // DROPS the mode-switching `!` from the command line it echoes (tui.rs
+        // `shell_composer_display`). Await what the screen actually paints, not the raw bytes —
+        // otherwise every `!` command typed through this helper waits forever for a `!` the
+        // contract says is not shown.
+        let echoed = text.strip_prefix('!').unwrap_or(text);
+        if !self.wait_until(|s| s.composer_row().contains(echoed)) {
             fail_blocked(&format!(
-                "the composer never echoed {text:?}, so the prompt was never submitted — the key \
+                "the composer never echoed {echoed:?}, so the prompt was never submitted — the key \
                  reader was not live for these bytes (a composer PAINTED is not a reader ARMED; \
                  see submit_prompt); composer row = {:?}",
                 self.composer_row()
