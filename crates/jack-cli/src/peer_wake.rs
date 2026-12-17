@@ -458,6 +458,39 @@ pub(crate) fn pending_count(
     queue.iter().filter(|msg| !msg.already_shown(state)).count()
 }
 
+/// What one drain hands the driver: the turn's input, and the untrusted text the drained bodies
+/// named (#507).
+///
+/// #507: a peer body drained into a turn is untrusted input for THAT turn, exactly as a body
+/// `fold_peer_inbox` folds is (it arms `TurnOrigin::UntrustedPeer` with the merged text). Because
+/// the drivers assemble the turn outside the agent, the text is handed back here and latched for
+/// the turn about to run via [`Drained::latch`] rather than left to stand as the operator's ask.
+pub(crate) struct Drained {
+    /// The drained bodies as model messages, in arrival order.
+    pub messages: Vec<Message>,
+    /// The path tokens the drained bodies named, merged across them. `None` when nothing was
+    /// drained — an idle inbox arms no origin at all, so the operator's turn stays byte-identical.
+    pub untrusted: Option<jack_perm::peer_origin::UntrustedText>,
+}
+
+impl Drained {
+    /// #507: arm `TurnOrigin::UntrustedPeer` for the turn that is about to run.
+    ///
+    /// The same origin `fold_peer_inbox` records (`agent.rs`, `note_untrusted`) for a folded peer
+    /// block, latched through the #486 part 2 slot: `run_with_inner` merges it into the per-turn
+    /// latch just after its reset and `take`s it there, so it denies the paths this peer text named
+    /// for THIS turn and leaves every later operator turn byte-identical. A drain that took nothing
+    /// arms nothing.
+    pub(crate) fn latch(&self, agent: &jack_core::Agent) {
+        if let Some(text) = &self.untrusted {
+            agent.latch_next_turn_untrusted(
+                jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                text.clone(),
+            );
+        }
+    }
+}
+
 /// Take every queued arrival as model messages, in arrival order.
 ///
 /// The fold's half of #464/#799: a message that woke the turn is still in the queue, so the turn
@@ -469,13 +502,18 @@ pub(crate) fn pending_count(
 /// turn's input AND leaving the item unpresented would put the same words in one request twice,
 /// so each body drained is marked presented — the block the fold would have rendered has already
 /// been stated, once, as this message.
+///
+/// #507: the drained bodies are untrusted input for this turn — the same `UntrustedPeer` origin
+/// `fold_peer_inbox` arms — returned as `untrusted` so the driver can latch it for the turn about
+/// to run instead of letting the peer text stand as the operator's live ask.
 pub(crate) fn drain(
     inbox: &std::sync::Mutex<Vec<PeerMsg>>,
     state: &jack_core::peer_inbox::PeerInboxState,
-) -> Vec<Message> {
+) -> Drained {
     let taken = std::mem::take(&mut *inbox.lock_ok());
     let mut messages = Vec::new();
     let mut ids = Vec::new();
+    let mut untrusted = jack_perm::peer_origin::UntrustedText::default();
     for msg in &taken {
         // Presented already (the fold got there first): it was delivered once and owes nothing.
         if msg.already_shown(state) {
@@ -484,10 +522,21 @@ pub(crate) fn drain(
         if let Some(id) = msg.item_id {
             ids.push(id);
         }
+        untrusted.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
+            &msg.body,
+        ));
         messages.push(msg.as_message());
     }
     state.mark_presented(&ids);
-    messages
+    let untrusted = if messages.is_empty() {
+        None
+    } else {
+        Some(untrusted)
+    };
+    Drained {
+        messages,
+        untrusted,
+    }
 }
 
 /// The status-row marker for a held message (§3): `✉ 1 peer msg`, pluralised.
