@@ -162,7 +162,13 @@ impl ToolRuntime {
         // message or a recalled-memory block, or any path outside the workspace, into a granted
         // action. `None` on every operator-driven turn (no scope installed) keeps the pre-#419
         // decision byte-identical.
-        if let Some(reason) = jack_perm::peer_origin::refusal(&request, &perm_ctx) {
+        //
+        // #505: the session's own workspace is `cwd` plus its `--add-dir` roots
+        // (`ctx.allowed_roots`). Recalled memory alone never denies a path inside any of them, so
+        // the roots travel with the guard alongside `workspace_root`.
+        if let Some(reason) =
+            jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &ctx.allowed_roots)
+        {
             return Outcome::Denied { reason };
         }
 
