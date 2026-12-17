@@ -3184,6 +3184,7 @@ impl SageMemorySink {
                         held,
                         held_verdicts,
                         unjudged,
+                        unverified: counts.unverified,
                     }
                 })
                 // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
@@ -3204,6 +3205,7 @@ impl SageMemorySink {
                     held: counts.held,
                     held_verdicts: Vec::new(),
                     unjudged: 0,
+                    unverified: counts.unverified,
                 }),
                 // A failed grounded commit must SAY so rather than report a bare drop count: the
                 // grounded facts the model believes it kept are the ones at risk.

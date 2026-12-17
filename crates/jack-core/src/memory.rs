@@ -126,6 +126,11 @@ pub struct TurnCommit {
     /// consensus" — SAGE does not re-ask the judge for it, and only `/review accept|reject` (or a
     /// judge-version change) resolves it. Always `<= held`.
     pub unjudged: usize,
+    /// #485: staged records the node **accepted** but this turn could not verify — the embedder
+    /// was unavailable and there was no accepted id to look up (or the lookup failed too). They
+    /// are NOT failures and NOT proven durable: the receipt says "accepted by the node, not
+    /// verified" and never "not stored" or "re-send".
+    pub unverified: usize,
 }
 
 impl TurnCommit {
@@ -219,6 +224,19 @@ impl TurnCommit {
                     self.dropped
                 ),
             });
+        }
+        if self.unverified > 0 {
+            // #485: the node ACCEPTED these writes; only the proof is missing (the embedding
+            // service failed and there was no id — or the id lookup failed too). This is not a
+            // failed write and the model must not write them again: the wording deliberately says
+            // neither "not stored" nor "re-send".
+            return Some(format!(
+                "memory: {} fact(s) were accepted by the node but NOT verified — the embedding \
+                 service was unavailable and there was no memory id to look up (or that lookup \
+                 failed too). They are accepted by the node, not verified: a later recall will \
+                 find them if they landed, and no further write is needed.",
+                self.unverified
+            ));
         }
         if self.committed > 0 {
             return Some(format!(
@@ -1182,6 +1200,7 @@ mod tests {
             held: 2,
             held_verdicts: vec!["lasting-memory uncertain (p=0.66)".into()],
             unjudged: 0,
+            unverified: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1231,6 +1250,7 @@ mod tests {
             held: 0,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));
@@ -1249,6 +1269,7 @@ mod tests {
                 "judge unavailable: HTTP 404: model 'sage-memory-judge:v17b' not found".into(),
             ],
             unjudged: 2,
+            unverified: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1291,6 +1312,7 @@ mod tests {
                 "held for review: lasting-memory uncertain (p=0.66)".into(),
             ],
             unjudged: 1,
+            unverified: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1324,6 +1346,7 @@ mod tests {
             held: 1,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         };
         let receipt = held
             .receipt(true, None)
@@ -1350,6 +1373,7 @@ mod tests {
             held: 0,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         };
         let receipt = dropped
             .receipt(false, None)
@@ -1370,6 +1394,7 @@ mod tests {
             held: 0,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         };
         let receipt = mixed
             .receipt(false, None)
