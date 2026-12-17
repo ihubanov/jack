@@ -303,65 +303,136 @@ impl BackgroundDispatcher for RuntimeDispatcher {
     fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
         log_background_line("start", &job.handle, &job.agent_type, "adopted");
         let id = job.handle.id.clone();
-        // #470: the spawned handle is the ONLY stop for a run parked where nothing polls its
-        // cancellation token, and `adopt` used to discard it — Ctrl-K set a flag no one read. Kept
-        // in a slot so the stopper takes it and the task itself clears it at exit, leaving an
-        // already-landed job nothing to abort.
-        let handle_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
+        // #470: the spawned handle is the only stop for a run parked where nothing polls its
+        // cancellation token, and `adopt` used to discard it — Ctrl-K set a flag no one read.
+        // Parked in a `StopSlot` whose `store` and `retire` are serialized, so a task that
+        // finishes on its FIRST poll cannot leave a stale handle behind: it retires before the
+        // parent's store, and the store is then refused.
+        let slot = StopSlot::new();
         let tasks = job.tasks.clone();
         let tree = job.tree.clone();
-        let slot = Arc::clone(&handle_slot);
-        let spawned = self.0.spawn(async move {
-            // #462: the dispatcher now owns this entry's exit. The foreground path disarmed its own
-            // guard before handing over, so this is the only thing that closes the row if the task
-            // is dropped.
-            let _exit = job.tasks.as_ref().map(|tasks| {
-                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
-            });
-            // #577: the child's typed result, read while its own `Agent` is still in scope.
-            let (child, outcome) = job.run.await;
-            // The job landed on its own; clear the handle so a later `cancel` has nothing to abort.
-            *slot.lock().unwrap() = None;
-            Completion {
-                handle: job.handle,
-                channel: job.channel,
-                hooks: job.hooks,
-                agent_type: job.agent_type,
-                tasks: job.tasks,
-                tree: job.tree,
-                brief: child.brief(),
+        // #470 review (1): the token `Bash` polls. Signalled BEFORE the abort, so a blocking tool
+        // can kill its own process group instead of being dropped mid-wait.
+        let token = tasks.as_ref().and_then(|tasks| tasks.cancellation(&id));
+        let spawned = self.0.spawn({
+            let slot = Arc::clone(&slot);
+            async move {
+                // #462: the dispatcher now owns this entry's exit. The foreground path disarmed
+                // its own guard before handing over, so this is the only thing that closes the
+                // row if the task is dropped.
+                let _exit = job.tasks.as_ref().map(|tasks| {
+                    jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+                });
+                // #577: the child's typed result, read while its own `Agent` is still in scope.
+                let (child, outcome) = job.run.await;
+                // The job landed on its own; retire the slot so a later cancel has nothing to
+                // abort (and a store that has not run yet cannot write a dead handle back).
+                slot.retire();
+                Completion {
+                    handle: job.handle,
+                    channel: job.channel,
+                    hooks: job.hooks,
+                    agent_type: job.agent_type,
+                    tasks: job.tasks,
+                    tree: job.tree,
+                    brief: child.brief(),
+                }
+                .report(outcome);
             }
-            .report(outcome);
         });
-        *handle_slot.lock().unwrap() = Some(spawned);
+        slot.store(spawned);
         if let Some(tasks) = &tasks {
             let stop_id = id.clone();
-            let slot = Arc::clone(&handle_slot);
+            let slot = Arc::clone(&slot);
+            let rt = self.0.clone();
             tasks.set_stopper(
                 id,
                 Arc::new(move || {
-                    // `take`, so a second ^K finds nothing to abort.
-                    let Some(handle) = slot.lock().unwrap().take() else {
-                        return;
-                    };
-                    handle.abort();
-                    // #470: an aborted future never reaches `Completion::report`, so the tree row
-                    // the dispatcher opened would stay counted in the footer forever. Close it the
-                    // way the cancelled path does: `ok` with the cancelled marker in `detail`.
-                    if let Some(tree) = &tree {
-                        tree.subagent_finished(
-                            &stop_id,
-                            true,
-                            Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
-                        );
+                    // #470 review (1): signal the SAME token Ctrl-C uses first, then abort only
+                    // after a short grace. `Bash` blocks its thread and kills its own process
+                    // group when it polls cancellation (bash.rs:2423); aborting the task at once
+                    // dropped the future before the shell observed the stop and orphaned the
+                    // child process.
+                    if let Some(token) = &token {
+                        token.cancel();
                     }
+                    let slot = Arc::clone(&slot);
+                    let tree = tree.clone();
+                    let stop_id = stop_id.clone();
+                    rt.spawn(async move {
+                        tokio::time::sleep(ADOPT_ABORT_GRACE).await;
+                        // `take` is `None` once the task retired (it landed on its own inside the
+                        // grace), so a finished run is never touched.
+                        if let Some(handle) = slot.take() {
+                            handle.abort();
+                            // #470: an aborted future never reaches `Completion::report`, so the
+                            // tree row the dispatcher opened would stay counted in the footer
+                            // forever. Close it the way the cancelled path does: `ok` with the
+                            // cancelled marker in `detail`.
+                            if let Some(tree) = &tree {
+                                tree.subagent_finished(
+                                    &stop_id,
+                                    true,
+                                    Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
+                                );
+                            }
+                        }
+                    });
                 }),
             );
         }
         Ok(())
     }
 }
+
+/// #470: the slot an adopted task's `JoinHandle` is parked in, so a stopper can abort it and the
+/// task's own exit can retire it.
+///
+/// `store` (parent, after spawning) and `retire` (task, at its exit) are serialized by the mutex,
+/// and `store` refuses once retired. Without that, a task that finishes on its first poll retires
+/// before the parent stores, and the parent then writes a dead handle back — a stale entry that a
+/// later cancel would abort (and whose tree row it would close a second time).
+struct StopSlot {
+    state: std::sync::Mutex<StopSlotState>,
+}
+
+#[derive(Default)]
+struct StopSlotState {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    retired: bool,
+}
+
+impl StopSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(StopSlotState::default()),
+        })
+    }
+
+    /// Park `handle` unless the job already retired — a finished task has nothing to stop.
+    fn store(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.retired {
+            state.handle = Some(handle);
+        }
+    }
+
+    /// The task's own exit: retire the slot so no later `store` can write a dead handle back.
+    fn retire(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.retired = true;
+        state.handle = None;
+    }
+
+    /// Take the parked handle, if any (`None` once the task retired).
+    fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.state.lock().unwrap().handle.take()
+    }
+}
+
+/// #470: how long a cancelled adopted helper is given to observe cancellation — and let a blocking
+/// `Bash` call kill its own process group — before the task is aborted outright.
+const ADOPT_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The join half of a background spawn: everything a completed run needs in order to be reported,
 /// closed and settled.
@@ -4617,6 +4688,166 @@ mod tests {
             provider.requests().len(),
             1,
             "the helper must still be in its parked first round, never reaching a second"
+        );
+    }
+
+    /// A blocking tool that behaves like `Bash`: its first poll blocks the thread and it polls the
+    /// ambient #480 cancellation scope itself.
+    struct BlockingCancelRunner {
+        observed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl jack_core::ToolRunner for BlockingCancelRunner {
+        async fn run(
+            &self,
+            _call_id: &str,
+            _tool: &str,
+            _input: &serde_json::Value,
+        ) -> jack_core::ToolOutput {
+            for _ in 0..600 {
+                if jack_core::tool_cancel::is_cancelled() {
+                    self.observed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            jack_core::ToolOutput {
+                content: "saw cancel".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #470 review (1) — the stopper signals the cancellation token BEFORE aborting, so a blocking
+    /// tool can observe it and clean up (kill its own process group) instead of being dropped
+    /// mid-wait; and a retired slot is never aborted, so the tree row closes exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_reaches_the_token_before_the_abort_so_the_run_reports() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let observed = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": "sleep 300" }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+        );
+        // The token the foreground spawn wires onto the child (`with_cancel`) — the one `Bash`
+        // reads through the ambient scope.
+        let tasks = Arc::new(jack_core::tasks::TaskRegistry::new());
+        let id = "adopt-470-grace";
+        tasks.register(jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "help".into(),
+            description: Some("long helper".into()),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        let token = tasks.cancellation(id).expect("a registered entry has a token");
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default())
+            .with_cancel(token)
+            .with_tools(
+                vec![jack_provider::ToolDefinition {
+                    name: "Bash".into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                Box::new(BlockingCancelRunner {
+                    observed: Arc::clone(&observed),
+                }),
+            );
+
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        let tree = RecordingTree::new();
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new(id, "long helper"),
+                run,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: Some(Arc::clone(&tasks)),
+                tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Let the adopted task reach its blocking first poll.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(tasks.cancel(id), "the adopted entry must be cancellable");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while (tasks.running() > 0 || channel.is_empty()) && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the blocking tool never saw the cancellation token — the stopper aborted before \
+             signalling it"
+        );
+        assert!(
+            !channel.is_empty(),
+            "the cancelled run must still report: the token let it return and close cleanly \
+             instead of being dropped mid-wait"
+        );
+        assert_eq!(
+            tree.rows()
+                .iter()
+                .filter(|row| row.starts_with(&format!("finish:{id}:")))
+                .count(),
+            1,
+            "the tree row must close exactly once — a retired slot must never be aborted and \
+             closed a second time; recorded rows: {:?}",
+            tree.rows()
+        );
+    }
+
+    /// #470 review (2) — a task that retires before the parent's `store` leaves no handle behind,
+    /// so a later cancel aborts nothing (and cannot close its row twice).
+    #[tokio::test]
+    async fn a_retired_slot_refuses_a_later_store() {
+        let slot = StopSlot::new();
+        slot.retire();
+        let handle = tokio::spawn(async {});
+        slot.store(handle);
+        assert!(
+            slot.take().is_none(),
+            "a retired slot must refuse a store that raced its exit"
         );
     }
 }
