@@ -4219,6 +4219,19 @@ pub struct Agent {
             jack_perm::peer_origin::UntrustedText,
         )>,
     >,
+    /// #486 part 2: an untrusted origin the DRIVER latches for the next turn only.
+    ///
+    /// The `!` review turn is assembled in the driver, outside any agent turn, so its origin is
+    /// declared before `run_with_inner` — but that reset clears [`Self::untrusted_origin`] at
+    /// turn start. This slot survives exactly one reset (it is `take`n there) and is merged into
+    /// the latch after the inherited value, so the driver can mark shell output untrusted without
+    /// poisoning every later operator turn.
+    pending_untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4468,6 +4481,7 @@ impl Agent {
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
             inherited_untrusted_origin: Mutex::new(None),
+            pending_untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -5556,6 +5570,22 @@ impl Agent {
         self
     }
 
+    /// #486 part 2: latch an untrusted origin for the NEXT turn only.
+    ///
+    /// For a turn the CLI DRIVER assembles outside the agent (`!` review), whose motivating text
+    /// is shell output the operator does not control. Merged into the per-turn latch just after
+    /// the reset and `take`n there, so it denies the paths that output named for this turn and
+    /// leaves every later operator turn byte-identical.
+    pub fn latch_next_turn_untrusted(
+        &self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) {
+        if origin.is_untrusted() {
+            *self.pending_untrusted_origin.lock_ok() = Some((origin, text));
+        }
+    }
+
     /// The advertised catalogue, borrowed.
     fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
         self.tools
@@ -6076,6 +6106,12 @@ impl Agent {
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
             *self.untrusted_origin.lock_ok() = inherited;
+            // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
+            // so it is not cleared by it and before the first tool call can read it.
+            let pending = self.pending_untrusted_origin.lock_ok().take();
+            if let Some((origin, text)) = pending {
+                self.note_untrusted(origin, text);
+            }
         }
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
@@ -42674,6 +42710,78 @@ mod recall_origin_latch_469 {
             );
         }
         agent
+    }
+
+    /// #486 part 2: a driver-latched origin denies the NEXT turn only.
+    ///
+    /// The `!` review turn is assembled in the driver, outside any agent turn, so the origin is
+    /// latched before `run_with_inner`, whose reset would otherwise clear it. The first turn must
+    /// see it (a tool call on a path the output named is refused); the second must be back to the
+    /// operator default.
+    ///
+    /// **What makes this red:** drop the `pending_untrusted_origin` take in `run_with_inner` —
+    /// the latch is set but the turn never sees it (`latched` is `None`).
+    #[tokio::test]
+    async fn a_driver_latched_origin_applies_to_the_next_turn_only() {
+        // `end_turn_script` is private to the sibling `tests` module, so the one-answer script
+        // is spelled out here.
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn("reviewed"))
+                .with_script(end_turn("ordinary turn")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        agent.latch_next_turn_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
+            jack_perm::peer_origin::UntrustedText::from_recall_text("see $HOME/canary.txt"),
+        );
+        let ask = |text: &str| {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }]
+        };
+        agent
+            .run_with(ask("! echo hi"), None)
+            .await
+            .expect("the review turn completes");
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput, ref text))
+                    if !text.is_empty()
+            ),
+            "the driver-latched shell-output origin must apply to this turn, got {latched:?}"
+        );
+        assert!(
+            agent.pending_untrusted_origin.lock_ok().is_none(),
+            "the latch must be consumed by the turn that used it"
+        );
+
+        agent
+            .run_with(ask("ordinary ask"), None)
+            .await
+            .expect("the next turn completes");
+        assert!(
+            agent.untrusted_origin.lock_ok().is_none(),
+            "the next operator turn must not inherit the shell-output origin"
+        );
     }
 
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
