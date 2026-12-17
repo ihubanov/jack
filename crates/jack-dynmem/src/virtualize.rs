@@ -2892,6 +2892,128 @@ mod tests {
         );
     }
 
+    /// #483: the **Folded** arm anchors at a history index too. The Continued arm's test above
+    /// covers `plan.cut + pre_dedup_index(&doomed, trimmed)`; this arm is the one that **re-cuts**
+    /// (`older.len()` after `split_at_safe`), and it carries the same `pre_dedup_index` mapping.
+    /// `trimmed` counts front evictions in the *post-dedup* tail while dedup removed rounds from
+    /// the settled region below that boundary, so `older.len() + trimmed` lands short by the
+    /// deduped count: the next slice `history[cut..]` re-admits the round the trim released and
+    /// the prompt-cache prefix breaks. The anchor must name the history index the emitted tail
+    /// starts at, and a following fold must continue from it — the slice's head does not move.
+    #[test]
+    fn the_folded_anchor_is_a_history_index_when_dedup_and_trim_both_fire() {
+        // 6_500: the count floor (16 items) decides the cut, the post-dedup 7 rounds (7_007
+        // tokens) cross the cap so the trim fires and releases the two oldest rounds, and the
+        // next fold's 6 rounds (6_006) sit back under the cap so its head stands still.
+        const CAP: usize = 6_500;
+        const ASK: &str = "read the reports, then write the summary";
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_, _) => 1_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 16_000,
+            tail_count: 16,
+            tail_token_cap: CAP,
+        };
+        let ids = ids();
+        let thread = main_thread();
+        let mut history = vec![TItem::UserText(ASK)];
+        // 20 settled rounds: the history is over the 16_000 budget, the token cap allows a 14-item
+        // suffix and the 16-item count floor cuts earlier, so the tail is the last 8 rounds
+        // (history index 25 = round 12's `tool_use`). Round 13 repeats round 12's payload under a
+        // fresh call id — the settled-region repeat the dedup drops, below the #339 protected
+        // window (the newest 5 rounds) so its surviving twin sits on the same side of that floor.
+        for (i, &id) in ids.iter().take(20).enumerate() {
+            let payload = if i == 13 { ids[12] } else { id };
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id, payload));
+        }
+        let n = history.len();
+        let tokens: usize = history.iter().map(&estimate).sum();
+        assert!(
+            tokens > limits.budget,
+            "the fixture must be over the fold budget"
+        );
+        // A fresh cache: no anchor, so `compute_plan` re-cuts and this is the **Folded** arm.
+        let mut cache = FoldCache::default();
+        let outcome = fold_history(
+            &thread,
+            &history,
+            tokens,
+            limits,
+            estimate,
+            Some(TItem::AssistantText("recalled attachment")),
+            &mut cache,
+        );
+        let (tail, deduped) = match outcome {
+            FoldOutcome::Folded { tail, deduped, .. } => (tail, deduped),
+            other => panic!("expected a Folded fold, got {other:?}"),
+        };
+        assert!(deduped > 0, "the fixture must dedup a settled repeat round");
+        // The emitted tail opens with the pinned ask (#337); the item after it is the verbatim
+        // head the anchor names.
+        let head = tail
+            .iter()
+            .find(|m| **m != TItem::UserText(ASK))
+            .cloned()
+            .expect("the tail carries a surviving head");
+        let head_index = history
+            .iter()
+            .position(|m| *m == head)
+            .expect("the head is a history item");
+        let (anchor, anchor_len) = cache
+            .tail_anchor(&thread)
+            .expect("the fold anchors the thread");
+        assert_eq!(anchor_len, n);
+        assert_eq!(
+            head_index, 31,
+            "the trim releases the two rounds before the head (history indices 25..31 once the \
+             deduped round 13 is counted), so the emitted head is round 15's tool_use at history \
+             index 31"
+        );
+        assert_eq!(
+            anchor, head_index,
+            "the anchor must be the HISTORY index of the emitted tail's head ({head_index}), not \
+             a list position ({anchor}): with dedup={deduped} and the trim both fired, \
+             `older.len() + trimmed` lands short by the deduped count (29, not 31) and the next \
+             slice re-admits the round the trim released"
+        );
+        // Append one round and fold again: the boundary the anchor names must hold, so the slice's
+        // head stands still and the round the trim released does not come back.
+        history.push(TItem::ToolUse(ids[20]));
+        history.push(TItem::ToolResult(ids[20], ids[20]));
+        let tokens: usize = history.iter().map(&estimate).sum();
+        let outcome = fold_history(
+            &thread,
+            &history,
+            tokens,
+            limits,
+            estimate,
+            Some(TItem::AssistantText("recalled attachment")),
+            &mut cache,
+        );
+        let next_tail = match outcome {
+            FoldOutcome::Continued { tail, .. } | FoldOutcome::Folded { tail, .. } => tail,
+            FoldOutcome::Unchanged(messages) => {
+                panic!(
+                    "expected a fold, got Unchanged({} messages)",
+                    messages.len()
+                )
+            }
+        };
+        let next_head = next_tail
+            .iter()
+            .find(|m| **m != TItem::UserText(ASK))
+            .cloned()
+            .expect("the tail carries a surviving head");
+        assert_eq!(
+            next_head, head,
+            "the head must stand still across the continuation — the anchor re-admitted the \
+             round the trim released"
+        );
+    }
+
     /// #407/#431: hysteresis may not raise the cap. Whatever the trim releases, it does so to a
     /// target **below** the cap: after the trim the tail fits the cap whenever the protected read
     /// window fits it, a tail already inside the cap is left byte-identical (that is what keeps the
