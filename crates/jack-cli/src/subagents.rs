@@ -886,6 +886,19 @@ impl ChildAgentFactory for ChildFactory {
         // still answers with that same rule text — the `DenyRunner` below is outermost.
         disallowed.extend(self.denied.removed().iter().cloned());
         disallowed.extend(self.denied.env_denied().iter().cloned());
+        // #489 (2): a graph subtask is spawned with `subagent_type: None`, so a declared reader's
+        // allowlist resolves to `All` and the `allows` filter above removed NO write tool — the
+        // `read_only` classification had no teeth on the surface. `has_write_tool(&self.tools())`
+        // stayed true, so the read budget refused the auditing reader's reads and
+        // `exhausted_without_edits` ended its row `Exhausted`. Remove the write tools the
+        // classification itself names, so "read-only" is a fact about the tool set, not a label.
+        if read_only {
+            disallowed.extend(
+                jack_core::agents::READ_ONLY_WRITE_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_string()),
+            );
+        }
         set.disallow(&disallowed);
         // #466: a child may report to its lead mid-run. `SendMessage` is a launcher-level tool, not
         // a `jack_tools` built-in, so it is admitted by the same allowlist/denial rule every other
