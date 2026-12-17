@@ -157,6 +157,15 @@ impl ToolRuntime {
             trust: self.trust,
         };
 
+        // #419 / #466: the untrusted-origin guard is a hard guard, consulted BEFORE policy. A
+        // `bypassPermissions` engine (allow-all) must not turn a path named by an unverified peer
+        // message or a recalled-memory block, or any path outside the workspace, into a granted
+        // action. `None` on every operator-driven turn (no scope installed) keeps the pre-#419
+        // decision byte-identical.
+        if let Some(reason) = jack_perm::peer_origin::refusal(&request, &perm_ctx) {
+            return Outcome::Denied { reason };
+        }
+
         // #646: a command that names a verification-gate switch in a WRITE position cannot actually
         // move the gate — the gate was resolved when the agent was built, and this command runs in
         // a child shell — so the call is NOT refused. It is answered with one plain scope line on
