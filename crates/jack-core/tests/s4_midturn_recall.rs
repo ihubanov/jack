@@ -282,7 +282,16 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         "the memo is appended AFTER the newest tool result (tool at {newest_tool}, memo at \
          {memo_at})"
     );
-    // #465: the ask — not the memo — is the final user-role text on the unfolded mid-turn request.
+    // #465: the ask — not the memo — is the final user-role text on the request.
+    // #496: the #470 already-delivered frame rides directly above the ask. TWO shapes are correct
+    // and this assertion tolerates both, because they belong to different `reseat_live_ask` arms:
+    //   * the FOLDED arm (this fixture's shape) pushes the frame as its own `is_meta` message and
+    //     then the bare ask — untouched by #496;
+    //   * the UNFOLDED mid-turn arm pushes ONE merged message (frame block first, verbatim ask
+    //     last), so a round relocates exactly one message and `prefix_cache_661`'s one-message
+    //     floor holds.
+    // What is asserted is the order and the text: the ask is the request's final user-role text,
+    // and the frame sits immediately above it — never below, never separated.
     let last = memo_request
         .messages
         .last()
@@ -291,19 +300,43 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         last.role == Role::User && !last.is_meta,
         "#465: the final message is the ask, not a harness block: {last:?}"
     );
+    let blocks: Vec<&str> = last
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        message_text(last),
-        REQUEST,
-        "#465: the final user-role text on an unfolded mid-turn request is the operator's ask"
+        blocks.last().copied(),
+        Some(REQUEST),
+        "#465: the final user-role text on the request is the operator's ask: {last:?}"
+    );
+    let frame_above = if blocks.len() == 1 {
+        // The folded arm: the frame is the message directly above the ask.
+        let above = &memo_request.messages[memo_request.messages.len() - 2];
+        assert!(
+            above.is_meta && message_text(above).starts_with("[harness]"),
+            "the #470 already-delivered frame rides directly above the ask: {above:?}"
+        );
+        above
+    } else {
+        // The #496 unfolded arm: the frame and the ask are ONE message, frame block first.
+        assert!(
+            blocks[0].starts_with("[harness]"),
+            "the #470 already-delivered frame rides directly above the ask, in block order: {last:?}"
+        );
+        &memo_request.messages[memo_request.messages.len() - 1]
+    };
+    assert!(
+        message_text(frame_above).starts_with("[harness]")
+            && message_text(frame_above).contains("re-seated by the harness"),
+        "the frame above the ask is the #470 already-delivered frame: {frame_above:?}"
     );
     assert!(
         memo_at < memo_request.messages.len() - 1,
         "#465: the mid-turn memo may not own the request's tail"
-    );
-    let frame = &memo_request.messages[memo_request.messages.len() - 2];
-    assert!(
-        frame.is_meta && message_text(frame).starts_with("[harness]"),
-        "the #470 already-delivered frame rides directly above the re-shown ask: {frame:?}"
     );
 
     // Universal arm: wherever a request carries both a tool result and the memo, the memo must sit
@@ -330,9 +363,17 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
                 last.role == Role::User && !last.is_meta,
                 "#465: request ends on the live ask, not on a harness row: {last:?}"
             );
+            let texts: Vec<&str> = last
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(
-                message_text(last),
-                REQUEST,
+                texts.last().copied(),
+                Some(REQUEST),
                 "#465: request's final user-role text is the operator's ask"
             );
         }

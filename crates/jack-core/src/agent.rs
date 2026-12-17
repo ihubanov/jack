@@ -13531,8 +13531,8 @@ impl Agent {
                 })
                 .cloned()
                 .unwrap_or_else(|| newest.clone());
-            out.push(reseat_already_delivered_frame());
-            out.push(ask_message);
+            let merged = reshown_ask_with_frame(ask_message);
+            out.push(merged);
             jack_provider::debug::log(&format!(
                 "jack-fold: #465 ask-reshown sid={sess} reason=unfolded-midturn \
                  already_delivered=true blocks_above={}",
@@ -19095,6 +19095,30 @@ fn reseat_already_delivered_frame() -> Message {
             text: RESEAT_ALREADY_DELIVERED_FRAME.to_string(),
         }],
         is_meta: true,
+    }
+}
+
+/// #496 — the unfolded mid-turn re-show as ONE message: the #470 frame above the verbatim ask.
+///
+/// The #465 arm appended the frame and the re-shown ask as TWO messages, and `prefix_cache_661`
+/// caught what that costs: on the next round the transcript grows by a tool round, so BOTH
+/// appended messages shift down and two earlier messages differ between consecutive requests.
+/// The floor is one relocated message — the live ask — so a two-message tail rewrites one message
+/// more than the code documents, and every byte after it is lost from the server's prefix cache.
+///
+/// Merging them keeps the contract the frame exists for: the frame still reads immediately above
+/// the operator's words (blocks render in order), and the ask stays byte-identical and last
+/// (#337/#470), with the message still the final user-role text the model reads. Nothing else in
+/// the tail moves, so the pair diverges at exactly one message — the appended ask itself.
+fn reshown_ask_with_frame(ask: Message) -> Message {
+    let mut content = vec![ContentBlock::Text {
+        text: RESEAT_ALREADY_DELIVERED_FRAME.to_string(),
+    }];
+    content.extend(ask.content);
+    Message {
+        role: ask.role,
+        content,
+        is_meta: false,
     }
 }
 
@@ -38595,9 +38619,11 @@ mod tests {
             "the memo is appended AFTER the newest tool round (tool result at {tool_result_at}, \
              memo at {memo_at})"
         );
-        // #465: the appended memo no longer owns this unfolded request's tail. The request must
-        // END on the operator's ask, re-shown behind the #470 already-delivered frame so the
-        // re-show does not read as a new delivery; the memo stays where #431 appended it.
+        // #465/#496: the appended memo no longer owns this unfolded request's tail. The request
+        // must END on the operator's ask, re-shown behind the #470 already-delivered frame so the
+        // re-show does not read as a new delivery; the memo stays where #431 appended it. #496:
+        // the frame and the ask ride as ONE message — frame block first, the verbatim ask last —
+        // so the next round relocates exactly one message (the ask) instead of two.
         assert_ne!(
             memo_at,
             second.len() - 1,
@@ -38613,21 +38639,29 @@ mod tests {
             !last.is_meta,
             "the re-shown ask is the operator's own words, not harness memory"
         );
+        let ask = "objective ALPHA: ship the read path";
+        let texts: Vec<&str> = last
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            last.user_text().trim(),
-            "objective ALPHA: ship the read path",
-            "#465: the final user-role text on an unfolded mid-turn request is the live ask"
-        );
-        assert!(
-            second[second.len() - 2].is_meta,
-            "the #470 already-delivered frame rides directly above the re-shown ask"
+            texts,
+            vec![RESEAT_ALREADY_DELIVERED_FRAME, ask],
+            "#465/#496: the tail re-show is ONE message — the #470 already-delivered frame above \
+             the verbatim live ask, in block order — so only the ask itself relocates"
         );
         let ask_copies = second
             .iter()
             .filter(|m| {
                 m.is_user_turn()
                     && !m.is_meta
-                    && m.user_text().trim() == "objective ALPHA: ship the read path"
+                    && m.content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { text } if text == ask))
             })
             .count();
         assert_eq!(
@@ -38719,19 +38753,32 @@ mod tests {
             last.is_user_turn() && !last.is_meta,
             "#465: the final message is the operator's ask, not a harness block: {last:?}"
         );
+        // #496: the frame and the re-shown ask are ONE message — the frame block first, the
+        // verbatim ask last — so between consecutive rounds only the ask itself relocates.
+        let texts: Vec<&str> = last
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            last.user_text().trim(),
-            ask,
-            "#465: the final user-role text on an unfolded mid-turn request is the live ask"
+            texts,
+            vec![RESEAT_ALREADY_DELIVERED_FRAME, ask],
+            "#465/#496: the tail re-show is ONE message — the #470 frame above the verbatim live \
+             ask, in block order: {last:?}"
         );
         assert!(
             !message_text(last).contains("<mid-turn-recall>"),
             "#465: the memo is no longer the newest user-role text: {last:?}"
         );
-        let frame = &second[second.len() - 2];
         assert!(
-            frame.is_meta && message_text(frame) == RESEAT_ALREADY_DELIVERED_FRAME,
-            "the #470 already-delivered frame rides directly above the re-shown ask: {frame:?}"
+            !second
+                .iter()
+                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
+            "#496: the frame rides INSIDE the re-shown ask message — no standalone frame message, \
+             so a round relocates exactly one message: {second:#?}"
         );
         // The transcript row is untouched: the ask is re-shown (appended), never MOVED out of its
         // own seat (#201), so the request still opens on the user's own words.
@@ -38742,7 +38789,13 @@ mod tests {
         assert_eq!(
             second
                 .iter()
-                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == ask)
+                .filter(|m| {
+                    m.is_user_turn()
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |block| matches!(block, ContentBlock::Text { text } if text == ask),
+                        )
+                })
                 .count(),
             2,
             "the transcript row plus the tail re-show — the ask is appended, never moved (#431)"
