@@ -7642,8 +7642,7 @@ impl Agent {
                     transport_spent && (self.config.unattended || self.config.dispatch.headless);
                 // #442: the silence bound ANDs in `refusals >= budget`, so an unspent refusal
                 // budget leaves the empty to fall through to the gate instead of ending the run.
-                let gate_silence_spent =
-                    !transport_failure && silence_bound && refusals >= budget;
+                let gate_silence_spent = !transport_failure && silence_bound && refusals >= budget;
                 let unarmed_spent = !transport_failure
                     && !steer
                     && !self.config.verify.gate
