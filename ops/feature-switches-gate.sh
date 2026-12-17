@@ -162,7 +162,17 @@ case "${1:-}" in
             echo "self-test: an over-setting doc went RED for the WRONG reason:" >&2
             printf '%s\n' "$out" >&2; exit 1; }
 
-        echo "self-test: green baseline; RED on a missing row, a stale row, a stale profile, a doc omitting a shipped switch and a doc setting an unshipped one (all in the CI mode)"
+        # RED 6 — a curated default that the code's own definition comment contradicts (#403).
+        # This is the defect the issue names: a default-ON switch curated as `off`.
+        sed 's/^JACK_FORWARD_INTENT_CONTINUE\texperimental\t\ton\t/JACK_FORWARD_INTENT_CONTINUE\texperimental\t\toff\t/' \
+            "$tsv" > "$work/contra.tsv"
+        out="$(check "$work/contra.tsv" "" "$st" 2>&1)" && {
+            echo "self-test: a curated default the code contradicts stayed green" >&2; exit 1; }
+        printf '%s\n' "$out" | grep -q 'JACK_FORWARD_INTENT_CONTINUE' || {
+            echo "self-test: a contradicted default went RED for the WRONG reason:" >&2
+            printf '%s\n' "$out" >&2; exit 1; }
+
+        echo "self-test: green baseline; RED on a missing row, a stale row, a contested default, a stale profile, a doc omitting a shipped switch and a doc setting an unshipped one (all in the CI mode)"
         exit 0
         ;;
 esac
