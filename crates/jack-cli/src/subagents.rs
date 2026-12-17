@@ -4427,4 +4427,190 @@ mod tests {
             notifications[0].report
         );
     }
+
+    /// A tree sink that records only the sub-agent closes an adopted run can fire.
+    struct RecordingTree(std::sync::Mutex<Vec<String>>);
+
+    impl RecordingTree {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+        }
+        fn rows(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl jack_core::TurnObserver for RecordingTree {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &serde_json::Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &serde_json::Value,
+            _outcome: Option<&serde_json::Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("finish:{id}:{ok}:{detail:?}"));
+        }
+    }
+
+    /// #470 — Ctrl-K must stop an ADOPTED helper, and stop counting it.
+    ///
+    /// `adopt` used to discard the spawned `JoinHandle` and register no stopper, so a helper
+    /// parked where its cancellation token is never polled (the reported 28-minute silence)
+    /// could not be stopped at all: Ctrl-K set a token nobody read, the footer kept counting
+    /// the row, and the registry kept the entry `Running` forever.
+    ///
+    /// The helper here is parked INSIDE a tool call on a gate that never opens, so it cannot
+    /// observe a token — only an abort can end it. `tasks.cancel` is the exact primitive
+    /// `stop_running_agents` (interactive.rs) calls once per live entry for Ctrl-K.
+    #[tokio::test]
+    async fn ctrl_k_aborts_a_parked_adopted_helper_and_uncounts_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gate = Gate::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": "sleep 300" }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+        );
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default()).with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(ParkedRunner {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        let suspended = std::thread::spawn(move || {
+            let turn_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a turn runtime");
+            let raced = turn_rt.block_on(jack_core::promotion::race_with_hint(
+                run,
+                jack_core::promotion::Thresholds {
+                    promote: Duration::from_millis(50),
+                    hint: None,
+                },
+                || {},
+            ));
+            drop(turn_rt);
+            raced
+        })
+        .join()
+        .expect("the turn thread must not panic");
+        let suspended = match suspended {
+            Err(suspended) => suspended,
+            Ok(_) => panic!("the helper finished inside the budget instead of suspending"),
+        };
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the helper must be parked INSIDE its tool call — the condition a token cannot reach"
+        );
+
+        // The entry the foreground spawn opened, exactly as `register_task(…, false)` registers it.
+        let tasks = Arc::new(jack_core::tasks::TaskRegistry::new());
+        let id = "adopt-470-ctrl-k";
+        tasks.register(jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "help".into(),
+            description: Some("long helper".into()),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        let tree = RecordingTree::new();
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new(id, "long helper"),
+                run: suspended,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: Some(Arc::clone(&tasks)),
+                tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Let the adopted task poll once, so its exit guard is armed and the run is parked.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks.running(), 1, "the adopted helper must be counted before ^K");
+
+        // Ctrl-K: `stop_running_agents` loops the live entries and calls this for each one.
+        assert!(
+            tasks.cancel(id),
+            "the adopted entry must be cancellable by the key"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tasks.running() > 0 && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tasks.running(),
+            0,
+            "Ctrl-K left the adopted helper counted — the entry is still live after the key"
+        );
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|row| row == &format!("finish:{id}:true:Some(\"stopped by Esc\")")),
+            "the aborted helper's tree row was never closed, so the footer would keep counting \
+             it; recorded rows: {:?}",
+            tree.rows()
+        );
+        assert!(
+            channel.is_empty(),
+            "the aborted helper must not report — its future was dropped mid-park, not joined"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "the helper must still be in its parked first round, never reaching a second"
+        );
+    }
 }
