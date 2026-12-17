@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "live-transport"))]
+#![cfg(all(unix, feature = "live-transport", feature = "tui"))]
 //! #497 — a message submitted while the post-turn SAGE submit runs is queued as mid-turn and must
 //! still be delivered once that work ends.
 //!
