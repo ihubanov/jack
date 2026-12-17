@@ -151,7 +151,7 @@ async fn a_consumed_watch_id_never_drops_the_next_watch_verdict() {
                 .any(|n| n.terminal && n.handle.id == watch_id);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
         registry.live().len(),
