@@ -2353,8 +2353,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             }
             // #464: the same body goes into the next turn's model context. Queued whether or not
             // the transcript write succeeded — a lost journal line must not also blind the model.
-            // #474: queued as a `PeerMsg`, which keeps the sender's own bytes alongside the
-            // rendered body so `drain` can recognise the item the inbox state recorded for it.
+            // #474: queued as a `PeerMsg`, which carries the inbox item id the listener recorded
+            // for this arrival, so `drain` can recognise the item the inbox state already holds.
             peer_turn_inbox
                 .lock_ok()
                 .push(crate::peer_wake::PeerMsg::new(

@@ -370,8 +370,6 @@ impl SenderLimit {
 #[derive(Debug, Clone)]
 pub(crate) struct PeerMsg {
     pub from: String,
-    /// The sender's own bytes — the body the model reads, rendered by [`PeerMsg::new`].
-    pub text: String,
     pub body: String,
     /// #474: the inbox item id this arrival was recorded as, when the session kept inbox state.
     ///
@@ -390,7 +388,6 @@ impl PeerMsg {
     pub(crate) fn new(from: &str, text: &str, reply_to: &str, item_id: Option<u64>) -> Self {
         Self {
             from: from.to_string(),
-            text: text.to_string(),
             body: jack_core::session::peer_message_text(from, text, reply_to),
             item_id,
         }
