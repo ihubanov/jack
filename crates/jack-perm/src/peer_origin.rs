@@ -193,10 +193,6 @@ pub fn untrusted_denies(
         if trimmed.is_empty() || trimmed.starts_with('-') {
             continue;
         }
-        let looks_pathlike = trimmed.contains('/')
-            || trimmed.starts_with('~')
-            || trimmed.starts_with("$HOME")
-            || trimmed.starts_with("${HOME}");
         let expanded = expand_home(&trimmed, home.as_deref());
         let candidate = match &expanded {
             Some(path) => normalize(path),
@@ -395,7 +391,7 @@ pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
     let active = origin
         .is_untrusted()
         .then_some(ActiveOrigin { origin, text });
-    let previous = CURRENT.with(|current| current.borrow_mut().replace(active));
+    let previous = CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), active));
     Scope(previous)
 }
 
