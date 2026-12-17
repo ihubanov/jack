@@ -42723,10 +42723,20 @@ mod recall_origin_latch_469 {
     /// the latch is set but the turn never sees it (`latched` is `None`).
     #[tokio::test]
     async fn a_driver_latched_origin_applies_to_the_next_turn_only() {
+        // `end_turn_script` is private to the sibling `tests` module, so the one-answer script
+        // is spelled out here.
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_script(end_turn_script("reviewed"))
-                .with_script(end_turn_script("ordinary turn")),
+                .with_script(end_turn("reviewed"))
+                .with_script(end_turn("ordinary turn")),
         );
         let agent = Agent::new(
             Box::new(provider.clone()),

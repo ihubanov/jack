@@ -6140,7 +6140,7 @@ pub async fn run_interactive(
                     for block in turn_history
                         .iter_mut()
                         .rev()
-                        .find(|m| m.role == Role::User && !m.is_meta())
+                        .find(|m| m.role == Role::User && !m.is_meta)
                         .into_iter()
                         .flat_map(|m| m.content.iter_mut())
                     {
