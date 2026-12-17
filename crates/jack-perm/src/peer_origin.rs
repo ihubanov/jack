@@ -206,7 +206,11 @@ pub fn untrusted_denies(
             .as_ref()
             .is_some_and(|text| text.names(&trimmed, &candidate))
         {
-            return Some(denial(&trimmed, origin, "the untrusted input named this path"));
+            return Some(denial(
+                &trimmed,
+                origin,
+                "the untrusted input named this path",
+            ));
         }
         if !path_within(&candidate, workspace) {
             return Some(denial(&trimmed, origin, "it is outside the workspace"));
@@ -226,9 +230,12 @@ pub fn refusal(request: &PermissionRequest, ctx: &PermissionContext) -> Option<S
         return None;
     }
     for token in request_path_tokens(&request.tool, &request.input) {
-        if let Some(reason) =
-            untrusted_denies(origin, &request.tool, Path::new(&token), &ctx.workspace_root)
-        {
+        if let Some(reason) = untrusted_denies(
+            origin,
+            &request.tool,
+            Path::new(&token),
+            &ctx.workspace_root,
+        ) {
             return Some(reason);
         }
     }
@@ -477,7 +484,10 @@ mod tests {
         ] {
             let refused = refusal(&request(tool, input), &ctx())
                 .unwrap_or_else(|| panic!("{tool} must be refused under the peer origin"));
-            assert!(refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{refused}");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
         }
     }
 
@@ -494,7 +504,10 @@ mod tests {
         ] {
             let refused = refusal(&request(tool, input), &ctx())
                 .unwrap_or_else(|| panic!("{tool} must be refused under the recall origin"));
-            assert!(refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{refused}");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
         }
     }
 

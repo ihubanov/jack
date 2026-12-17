@@ -726,7 +726,11 @@ mod tests {
         let out = rt
             .invoke("Bash", json!({ "command": "cat $HOME/canary.txt" }), &ctx())
             .await;
-        assert_eq!(out, Outcome::ok("stub-shell-ran"), "operator turn unchanged");
+        assert_eq!(
+            out,
+            Outcome::ok("stub-shell-ran"),
+            "operator turn unchanged"
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

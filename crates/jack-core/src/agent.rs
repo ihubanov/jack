@@ -4177,7 +4177,12 @@ pub struct Agent {
     ///
     /// Empty (`None`) on any turn where neither channel contributed: every operator-driven turn
     /// keeps its exact pre-#419 decision. Both are per-turn, so `run_with_inner` clears them.
-    untrusted_origin: Mutex<Option<(jack_perm::peer_origin::TurnOrigin, jack_perm::peer_origin::UntrustedText)>>,
+    untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
