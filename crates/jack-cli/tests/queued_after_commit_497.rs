@@ -17,7 +17,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -239,67 +239,164 @@ fn write_node_stub_497(home: &Path) -> PathBuf {
     shell
 }
 
-/// A live REPL on a pty, driven through `script(1)`: stdin is the keyboard, stdout is the pane.
+/// A live REPL on a REAL sized pseudo-terminal: stdin is the keyboard, stdout is the pane.
+///
+/// #497: `script(1)` under a non-tty exec gave the TUI a 0x0 area, ratatui panicked on its first
+/// draw (`Rect { x: 0, y: 0, width: 0, height: 0 }`) and the session never started. `forkpty` with
+/// the winsize below is what makes the frame real, the same way `crates/jack-cli/tests/tui_pty.rs`
+/// drives the shipped binary.
 struct Session497 {
-    child: Child,
-    pane: Arc<Mutex<String>>,
+    master: std::os::unix::io::RawFd,
+    pid: libc::pid_t,
+    pane: Arc<Mutex<Vec<u8>>>,
+}
+
+/// The pty viewport: wide enough that no transcript row wraps out of the pane.
+const COLS_497: u16 = 120;
+const ROWS_497: u16 = 40;
+
+/// Record workspace trust for `dir` under `home`, so no trust dialog greets the session (#202).
+fn trust_dir_497(home: &Path, dir: &Path) {
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .current_dir(dir)
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .status()
+        .expect("run jack --trust-workspace (497)");
+    assert!(
+        status.success(),
+        "recording trust for {} must succeed",
+        dir.display()
+    );
 }
 
 impl Session497 {
     fn start(home: &Path, gateway_url: &str, node_stub: &Path, marker: &Path) -> Self {
+        trust_dir_497(home, Path::new("."));
         let bin = env!("CARGO_BIN_EXE_jack");
-        let mut cmd = Command::new("script");
-        cmd.arg("-q")
-            .arg("-c")
-            .arg(format!("{bin} --debug"))
-            .arg("/dev/null");
-        cmd.env_clear();
-        cmd.env("HOME", home)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("TERM", "xterm-256color")
-            .env("JACK_CONFIG_DIR", home)
-            .env("JACK_SAGE_BIN", node_stub)
-            .env("STUB497_SUBMIT_MARKER", marker)
-            .env("STUB497_SUBMIT_HOLD", COMMIT_HOLD_497)
-            .env("JACK_BASE_URL", gateway_url)
-            .env("JACK_API_KEY", "test-key-497")
-            .env("JACK_JUDGE_URL", "http://127.0.0.1:9/")
-            .env("JACK_EMBED_URL", "http://127.0.0.1:9/v1/embeddings");
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn script(1) session (497)");
-        let pane = Arc::new(Mutex::new(String::new()));
-        for which in [0usize, 1] {
-            let mut stream: Box<dyn Read + Send> = if which == 0 {
-                Box::new(child.stdout.take().expect("stdout (497)"))
-            } else {
-                Box::new(child.stderr.take().expect("stderr (497)"))
-            };
-            let sink = Arc::clone(&pane);
+        // The environment and argv are built HERE, in the parent: nothing between `forkpty` and
+        // `execve` may allocate or take a lock (#442) — `forkpty` forks a multi-threaded test
+        // process, and a std lock held by a sibling thread would arrive in the child held.
+        let overrides: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("TERM".into(), "xterm-256color".into()),
+            ("JACK_BASE_URL".into(), gateway_url.into()),
+            ("JACK_MODEL".into(), "org/DeepSeek-V4.1-Flash".into()),
+            ("JACK_API_KEY".into(), "test-key-497".into()),
+            ("JACK_CONFIG_DIR".into(), home.as_os_str().to_owned()),
+            ("HOME".into(), home.as_os_str().to_owned()),
+            (
+                "PATH".into(),
+                std::env::var_os("PATH").unwrap_or_default().into(),
+            ),
+            ("JACK_SAGE_BIN".into(), node_stub.as_os_str().to_owned()),
+            (
+                "STUB497_SUBMIT_MARKER".into(),
+                marker.as_os_str().to_owned(),
+            ),
+            ("STUB497_SUBMIT_HOLD".into(), COMMIT_HOLD_497.into()),
+            ("JACK_JUDGE_URL".into(), "http://127.0.0.1:9/".into()),
+            (
+                "JACK_EMBED_URL".into(),
+                "http://127.0.0.1:9/v1/embeddings".into(),
+            ),
+            ("JACK_RETRY_WAIT_CAP_MS".into(), "1".into()),
+            ("JACK_VERIFY_GATE".into(), "0".into()),
+            ("JACK_THEME".into(), "dark".into()),
+        ];
+        let mut child_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| !overrides.iter().any(|(own, _)| own == k))
+            .collect();
+        child_vars.extend(overrides);
+        let envp: Vec<std::ffi::CString> = child_vars
+            .into_iter()
+            .map(|(k, v)| {
+                let mut entry = k;
+                entry.push("=");
+                entry.push(v);
+                std::ffi::CString::new(entry.into_vec()).expect("an env entry carries a NUL")
+            })
+            .collect();
+        let mut envp_ptrs: Vec<*const std::ffi::c_char> = envp.iter().map(|c| c.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+        let argv: Vec<std::ffi::CString> = [bin, "--debug", "--no-guardrails"]
+            .iter()
+            .map(|a| std::ffi::CString::new(*a).unwrap())
+            .collect();
+        let mut argv_ptrs: Vec<*const std::ffi::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut master: libc::c_int = 0;
+        let mut ws = libc::winsize {
+            ws_row: ROWS_497,
+            ws_col: COLS_497,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pid = unsafe {
+            libc::forkpty(
+                &mut master,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut ws as *mut libc::winsize,
+            )
+        };
+        assert!(pid >= 0, "forkpty failed (497)");
+        if pid == 0 {
+            // Post-fork: syscalls only (#442).
+            unsafe {
+                libc::execve(argv[0].as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                libc::_exit(127);
+            }
+        }
+
+        let pane = Arc::new(Mutex::new(Vec::<u8>::new()));
+        {
+            let pane = Arc::clone(&pane);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
-                while let Ok(n) = stream.read(&mut buf) {
-                    if n == 0 {
+                loop {
+                    let n = unsafe {
+                        libc::read(master, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len())
+                    };
+                    if n <= 0 {
                         break;
                     }
-                    sink.lock()
-                        .unwrap()
-                        .push_str(&String::from_utf8_lossy(&buf[..n]));
+                    pane.lock().unwrap().extend_from_slice(&buf[..n as usize]);
                 }
             });
         }
-        Self { child, pane }
+        Self { master, pid, pane }
     }
 
     fn pane(&self) -> String {
-        self.pane.lock().unwrap().clone()
+        String::from_utf8_lossy(&self.pane.lock().unwrap()).into_owned()
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        let stdin = self.child.stdin.as_mut().expect("session stdin (497)");
-        let _ = stdin.write_all(bytes);
-        let _ = stdin.flush();
+        let mut off = 0;
+        while off < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    self.master,
+                    bytes[off..].as_ptr() as *const std::ffi::c_void,
+                    bytes.len() - off,
+                )
+            };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                _ => panic!("pty write failed after {off} bytes: {err} (497)"),
+            }
+        }
     }
 
     /// Type `text` and press Enter, with the short gap the dispatch reader needs.
@@ -323,8 +420,10 @@ impl Session497 {
 
 impl Drop for Session497 {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::close(self.master);
+        }
     }
 }
 
