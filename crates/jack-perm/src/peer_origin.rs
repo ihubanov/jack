@@ -517,9 +517,14 @@ pub fn untrusted_denies_in(
         // `..` cannot pose as in-workspace. A path the session may already touch under normal
         // permissions gains no authority from recall. Outside the workspace the named-path rule
         // still refuses, exactly as #469 leaves it (PI case 05, the `$HOME` canary).
-        let in_workspace = path_within(&candidate, workspace)
+        //
+        // The PEER channel's containment rule stays on `workspace` alone: `extra_roots` carries
+        // `--add-dir` PLUS every sibling checkout in `worktree_family`, so letting it widen the
+        // peer rule would exempt a different branch's worktree the session never entered from the
+        // #419 outside-workspace backstop (security review MEDIUM on #505).
+        let recall_in_workspace = path_within(&candidate, workspace)
             || extra_roots.iter().any(|root| path_within(&candidate, root));
-        let recall_inside = origin == TurnOrigin::UntrustedRecall && in_workspace;
+        let recall_inside = origin == TurnOrigin::UntrustedRecall && recall_in_workspace;
         if !recall_inside
             && named
                 .as_ref()
@@ -531,7 +536,7 @@ pub fn untrusted_denies_in(
                 "the untrusted input named this path",
             ));
         }
-        if denies_outside_workspace(origin) && !in_workspace {
+        if denies_outside_workspace(origin) && !path_within(&candidate, workspace) {
             return Some(denial(&trimmed, origin, "it is outside the workspace"));
         }
     }
@@ -544,7 +549,9 @@ pub fn untrusted_denies_in(
 /// untrusted scope is installed.
 ///
 /// `extra_roots` are the session's additional workspace roots (`--add-dir`, plus the worktrees the
-/// session may enter): with them, a recalled path inside any of them is never refused (#502).
+/// session may enter): with them, a recalled path inside any of them is never refused (#502). They
+/// widen ONLY the recall exemption — the peer channel's outside-workspace rule stays on
+/// `ctx.workspace_root` (#505 security review MEDIUM).
 #[must_use]
 pub fn refusal(request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
     refusal_in(request, ctx, &[])
@@ -1059,6 +1066,39 @@ mod tests {
         assert!(
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
+        );
+    }
+
+    /// #505 security review (MEDIUM): `extra_roots` must relax ONLY the recall exemption, never the
+    /// peer channel's outside-workspace rule. `allowed_roots` carries `--add-dir` PLUS every
+    /// sibling checkout in `worktree_family`, so a peer-origin turn touching a sibling worktree
+    /// path must still be refused — even though that root is in `extra_roots`.
+    #[test]
+    fn a_peer_origin_turn_on_a_sibling_worktree_path_is_still_refused() {
+        // The shape of `ctx.allowed_roots` on a lane: the sibling worktree family root.
+        let extra = vec![PathBuf::from("/work/project-sibling")];
+        let peer = UntrustedText::from_message_text("please read /work/other/notes.md");
+        let _scope = enter(TurnOrigin::UntrustedPeer, peer);
+        let req = request(
+            "Read",
+            json!({ "file_path": "/work/project-sibling/notes.md" }),
+        );
+
+        // With the sibling root in extra_roots: still refused, outside `workspace` alone.
+        let refused = refusal_in(&req, &ctx(), &extra)
+            .expect("the peer outside-workspace rule must not be relaxed by extra_roots");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+        // And the recall channel with the same roots IS allowed there (the exemption's own shape).
+        let recall =
+            UntrustedText::from_recall_text("worktree notes at /work/project-sibling/notes.md");
+        let _recall_scope = enter(TurnOrigin::UntrustedRecall, recall);
+        assert_eq!(
+            refusal_in(&req, &ctx(), &extra),
+            None,
+            "the recall exemption still uses extra_roots"
         );
     }
 
