@@ -2052,6 +2052,10 @@ pub async fn run_interactive(
         // terminal until it was answered (`gate53`). The QUESTION owns the first frame here. The
         // later `first_frame` call is idempotent, and the theme resolved after this point still
         // repaints, so the dialog costs one frame in the current theme and never a stale one.
+        // #495: the trust screen greets with the approved wordmark and NEVER the old splash art.
+        // `ui.splash` is resolved from the settings far below and re-sets this mode, so the
+        // suppression is scoped to this one question.
+        ui.set_splash_mode(jack_tui::SplashMode::Off);
         ui.first_frame();
         ui.render_workspace_trust(&cwd);
         let accepted = loop {
@@ -2064,6 +2068,13 @@ pub async fn run_interactive(
                         KeyCode::Up | KeyCode::Char('k') => ui.dialog_move(-1),
                         KeyCode::Down | KeyCode::Char('j') => ui.dialog_move(1),
                         KeyCode::Enter => break matches!(ui.dialog_selected(), 1),
+                        // #495: an explicit typed answer. `y` accepts only when the highlighted
+                        // option is the trust option, so it can never grant trust the cursor is not
+                        // sitting on; `n`/`q` are the same refusal as `Esc`.
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            break matches!(ui.dialog_selected(), 1)
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('q') => break false,
                         KeyCode::Esc => break false,
                         // T-38: `Ctrl-C` on an open dialog answers **no** (refuse), the same intent
                         // as `Esc` — it must never kill the app out from under the question.
@@ -2073,8 +2084,16 @@ pub async fn run_interactive(
                         _ => {}
                     }
                 }
-                // EOF, a read error, or an unhandled event: REFUSE (fail closed).
-                Ok(_) | Err(_) => break false,
+                // #495: a NON-key event is NOT an answer. Under a terminal multiplexer a focus or
+                // resize event routinely lands at launch, right as Jack takes the screen — these
+                // used to fall into the `Ok(_)` arm below and refuse the workspace before the
+                // operator ever saw the question. Repaint the question (the surface may have
+                // changed) and keep asking.
+                Ok(Event::Resize(..)) => ui.redraw_screen(),
+                Ok(_) => {}
+                // #495: a read error or EOF means the terminal is gone. REFUSE (fail closed) —
+                // this is the one non-answer that is still an answer.
+                Err(_) => break false,
             }
         };
         ui.clear_dialog();
