@@ -2784,23 +2784,18 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
         );
     }
     // #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
-    // must FAIL rather than fall through to the "no recorded endpoint" SKIP or a debug line. The
-    // sentinel's `judge.runtime` carries `judge unavailable: <reason>` when the reconcile pass
-    // found the engine down (and `judge.report` carries the same notice as a sentence).
-    if let Some(reason) = judge
-        .and_then(|j| {
-            j.get("unavailable")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    j.get("runtime")
-                        .and_then(Value::as_str)
-                        .and_then(|r| r.strip_prefix("judge unavailable: "))
-                        .map(str::to_string)
-                })
-        })
-        .filter(|reason| !reason.trim().is_empty())
-    {
+    // must FAIL rather than fall through to the "no recorded endpoint" SKIP or a debug line.
+    // `write_judge_report` records the unreachable reason as the `judge.runtime` prefix
+    // `judge unavailable: <reason>`; the prefix is the writer's own constant
+    // (`judge_server::JUDGE_UNAVAILABLE_RUNTIME_PREFIX`), so the two cannot drift apart. There is
+    // no separate `judge.unavailable` field: nothing writes one, so an arm keyed on it is dead
+    // code (#412).
+    let unavailable = judge
+        .and_then(|j| j.get("runtime"))
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix(judge_server::JUDGE_UNAVAILABLE_RUNTIME_PREFIX))
+        .filter(|reason| !reason.trim().is_empty());
+    if let Some(reason) = unavailable {
         return Check::fail(
             expectation,
             format!(
@@ -4953,10 +4948,17 @@ mod tests {
 
     /// #368: a gate the node CONFIGURED whose judge cannot answer holds every write, so the row
     /// must FAIL rather than fall through to the "a start never happened" SKIP. Driven from the
-    /// sentinel alone: both shapes the reconcile pass records (`judge.unavailable` and the
-    /// `judge.runtime` `judge unavailable: <reason>` prefix) must trip the same FAIL, and a
-    /// configured judge with a healthy runtime must still reach the endpoint arm (SKIP here,
-    /// because no endpoint was recorded) so the FAIL is not a catch-all.
+    /// sentinel alone, with the ONE shape the reconcile pass actually records: the
+    /// `judge.runtime` prefix `judge unavailable: <reason>` (`judge_outcome`,
+    /// `judge_server::JUDGE_UNAVAILABLE_RUNTIME_PREFIX`). A configured judge with a healthy
+    /// runtime must still reach the endpoint arm (SKIP here, because no endpoint was recorded) so
+    /// the FAIL is not a catch-all.
+    ///
+    /// #412: the old `judge.unavailable` field never had a writer — `write_judge_report` records
+    /// only `mode/model/enabled/device/placement/reason/url/report/runtime` — so that arm was dead
+    /// code and was removed. The negative arm below pins the removal: a sentinel carrying a
+    /// `judge.unavailable` key and no `judge unavailable:` runtime is NOT an unavailable judge, so
+    /// the row falls through to its normal SKIP rather than failing on a field nothing writes.
     #[test]
     fn a_configured_gate_with_an_unavailable_judge_fails_the_row() {
         let home = std::env::temp_dir().join(format!("jack-vitals-368-{}", std::process::id()));
@@ -4964,36 +4966,30 @@ mod tests {
         std::fs::create_dir_all(&sage).expect("sage dir");
         let sentinel = sage.join("jack-node.json");
 
-        for body in [
-            serde_json::json!({
-                "judge": {
-                    "enabled": true,
-                    "unavailable": "connect 127.0.0.1:11434 refused"
-                }
-            }),
-            serde_json::json!({
-                "judge": {
-                    "enabled": true,
-                    "runtime": "judge unavailable: connect 127.0.0.1:11434 refused"
-                }
-            }),
-        ] {
-            std::fs::write(&sentinel, body.to_string()).expect("sentinel");
-            let check = check_managed_judge(Some(&home));
-            assert_eq!(check.level, Level::Fail, "{}", check.evidence);
-            assert!(
-                check.evidence.contains("UNAVAILABLE") && check.evidence.contains("HELD"),
-                "{}",
-                check.evidence
-            );
-            assert!(
-                check.evidence.contains("connect 127.0.0.1:11434 refused"),
-                "the reason is carried: {}",
-                check.evidence
-            );
-        }
+        // The reachable shape: the `judge.runtime` prefix the reconcile pass writes.
+        let runtime = format!(
+            "{}connect 127.0.0.1:11434 refused",
+            judge_server::JUDGE_UNAVAILABLE_RUNTIME_PREFIX
+        );
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({"judge": {"enabled": true, "runtime": runtime}}).to_string(),
+        )
+        .expect("sentinel");
+        let check = check_managed_judge(Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("UNAVAILABLE") && check.evidence.contains("HELD"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("connect 127.0.0.1:11434 refused"),
+            "the reason is carried: {}",
+            check.evidence
+        );
 
-        // Control: a healthy runtime with no recorded endpoint still takes the not-yet-started
+        // Control 1: a healthy runtime with no recorded endpoint still takes the not-yet-started
         // SKIP, so the FAIL above is keyed on the unavailable state and not on every gate-ON row.
         std::fs::write(
             &sentinel,
@@ -5007,6 +5003,28 @@ mod tests {
             control.evidence.contains("no judge endpoint"),
             "{}",
             control.evidence
+        );
+
+        // Control 2 (#412): the removed `judge.unavailable` field is not a second writer shape.
+        // Nothing in the tree records it, so it must NOT be enough to trip the FAIL — the row has
+        // to reach the same endpoint SKIP the healthy-runtime arm above reaches.
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({
+                "judge": {
+                    "enabled": true,
+                    "unavailable": "connect 127.0.0.1:11434 refused"
+                }
+            })
+            .to_string(),
+        )
+        .expect("sentinel");
+        let dead_field = check_managed_judge(Some(&home));
+        assert_eq!(dead_field.level, Level::Skip, "{}", dead_field.evidence);
+        assert!(
+            dead_field.evidence.contains("no judge endpoint"),
+            "{}",
+            dead_field.evidence
         );
         let _ = std::fs::remove_dir_all(&home);
     }
