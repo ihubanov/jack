@@ -314,8 +314,7 @@ pub use agent::{
     SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput, ToolRunner, TurnObserver,
     TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS, EMPTY_EXHAUSTED_BUDGET,
     EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX, EMPTY_REPLY_RETRY_MAX,
-    EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET, FOLD_MARKER, JACK_SYSTEM_PROMPT,
-    SHELL_REPORT_MARKER,
+    FOLD_MARKER, JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,
