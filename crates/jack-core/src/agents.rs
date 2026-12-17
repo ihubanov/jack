@@ -626,7 +626,11 @@ pub fn ensure_agent_types_reminder_with_capped(
 
 /// The named write tools a **read-only** sub-agent may not use. A type is read-only exactly when
 /// its allowlist excludes all of these (see [`is_read_only_subagent`]).
-const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+///
+/// #489 (2): `pub` because a caller that knows a child must not write for another reason — a
+/// subtask that declared an EMPTY write set, spawned with `subagent_type: None` — has to remove
+/// exactly this set. It is the one list of "what writes"; a second copy in the caller would drift.
+pub const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 /// The write-tool names a subtask's declared write set is enforced against (#609 (3)).
 ///
