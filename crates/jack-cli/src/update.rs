@@ -740,7 +740,7 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
 /// Test-only seam (#498): hold the FIRST `unpack` in this process so a test can force the exact
 /// cross-launch ordering WITHOUT a sleep.
 ///
-/// When `JACK_UPDATE_TEST_HOLD_UNPACK` names a directory, the first `unpack` call in this process
+/// When `JACK498_HOLD_UNPACK` names a directory, the first `unpack` call in this process
 /// writes `<dir>/unpack-ready` (whose contents name the staging directory it paused on) and then
 /// blocks until `<dir>/unpack-go` exists, or the 60 s bound expires. The hold fires AFTER the root
 /// `create_dir_all` and BEFORE `tar` writes any member, so the staging tree is on disk and this
@@ -753,7 +753,7 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
 fn hold_unpack_for_test(dest: &Path) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static HELD: AtomicBool = AtomicBool::new(false);
-    let Ok(dir) = std::env::var("JACK_UPDATE_TEST_HOLD_UNPACK") else {
+    let Ok(dir) = std::env::var("JACK498_HOLD_UNPACK") else {
         return Ok(());
     };
     if dir.is_empty() || HELD.swap(true, Ordering::SeqCst) {

@@ -669,7 +669,7 @@ fn a_failed_smoke_rolls_back_to_the_version_that_ran_before() {
 /// neither may leave a dangling link or a half-written tree.
 ///
 /// #498: the ORDERING is forced, not hoped for. The first launch is held by the `unpack` test seam
-/// (`JACK_UPDATE_TEST_HOLD_UNPACK`) right after its per-process staging directory exists and
+/// (`JACK498_HOLD_UNPACK`) right after its per-process staging directory exists and
 /// before any tar member is written, and the test waits for the seam's `unpack-ready` sentinel —
 /// a real condition, no sleep. Only then does the second launch run to completion, which takes the
 /// flip and runs `gc()`. With the race present, that `gc()` collected the first launch's staging
@@ -696,7 +696,7 @@ fn two_launches_leave_one_untorn_current() {
         .env("HOME", home.path())
         .env("JACK_UPDATE_PUBLIC_KEY", fixture_public_key())
         .env("JACK_UPDATE_URL", &url)
-        .env("JACK_UPDATE_TEST_HOLD_UNPACK", &hold)
+        .env("JACK498_HOLD_UNPACK", &hold)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
