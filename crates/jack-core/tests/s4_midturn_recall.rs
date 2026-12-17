@@ -269,9 +269,9 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         "the memo carries at most 4 items"
     );
     // #431: the memo is appended at the TAIL, after the newest user content — never lifted above
-    // the tool round. It must not be the final message only when a later row (the re-seated live
-    // ask) follows it; on the unfolded mid-turn shape the appended memo IS the tail, and that is
-    // the point (#431: the early prompt-cache prefix stays byte-identical).
+    // the tool round. #465: it may NOT be the request's final message either — the newest
+    // user-role text the model reads must be the operator's ask, re-shown behind the #470
+    // already-delivered frame when this request did not fold.
     let newest_tool = memo_request
         .messages
         .iter()
@@ -282,10 +282,33 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         "the memo is appended AFTER the newest tool result (tool at {newest_tool}, memo at \
          {memo_at})"
     );
+    // #465: the ask — not the memo — is the final user-role text on the unfolded mid-turn request.
+    let last = memo_request
+        .messages
+        .last()
+        .expect("the selected request is never empty");
+    assert!(
+        last.role == Role::User && !last.is_meta,
+        "#465: the final message is the ask, not a harness block: {last:?}"
+    );
+    assert_eq!(
+        message_text(last),
+        REQUEST,
+        "#465: the final user-role text on an unfolded mid-turn request is the operator's ask"
+    );
+    assert!(
+        memo_at < memo_request.messages.len() - 1,
+        "#465: the mid-turn memo may not own the request's tail"
+    );
+    let frame = &memo_request.messages[memo_request.messages.len() - 2];
+    assert!(
+        frame.is_meta && message_text(frame).starts_with("[harness]"),
+        "the #470 already-delivered frame rides directly above the re-shown ask: {frame:?}"
+    );
 
     // Universal arm: wherever a request carries both a tool result and the memo, the memo must sit
     // AFTER the last tool result — the synthesized run is appended at the tail, never spliced back
-    // above the history (#431).
+    // above the history (#431) — and the request must still END on the live ask (#465).
     for request in &requests {
         let messages = &request.messages;
         let memo_at = messages
@@ -296,6 +319,21 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
             assert!(
                 tool_at < memo_at,
                 "request {memo_at}/{tool_at}: the mid-turn memo sits before a tool result"
+            );
+            assert_ne!(
+                memo_at,
+                messages.len() - 1,
+                "#465: the mid-turn memo is never the newest user-role text"
+            );
+            let last = messages.last().expect("a request is never empty");
+            assert!(
+                last.role == Role::User && !last.is_meta,
+                "#465: request ends on the live ask, not on a harness row: {last:?}"
+            );
+            assert_eq!(
+                message_text(last),
+                REQUEST,
+                "#465: request's final user-role text is the operator's ask"
             );
         }
     }

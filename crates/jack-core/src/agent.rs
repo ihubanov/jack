@@ -13331,10 +13331,14 @@ impl Agent {
     ///
     /// The move is made on the two shapes where it is safe and where the defect lives — the turn's
     /// opening request and a **folded** request (see the arms in the body). A mid-turn request that
-    /// did **not** fold keeps transcript order: its request is the verbatim transcript, short
-    /// enough that the ask is a round or two from the end rather than a hundred, and reordering it
-    /// would move bytes #201 pins and split a `tool_use` from its result. That skip is logged,
-    /// never silent.
+    /// did **not** fold keeps transcript order — its rows are #201-pinned byte-for-byte and moving
+    /// the ask out of them would rewrite them and break the #431 prefix — **but** (#465) it may not
+    /// leave a synthesized block as the newest user-role text either. When nothing synthesized
+    /// out-ranked the ask the skip is logged `reason=unfolded-midturn synthetic=false`; when a
+    /// `<mid-turn-recall>` memo was appended at the tail (#431) it out-ranks the ask, so the ask is
+    /// RE-SHOWN — appended, never moved — behind the #470 already-delivered frame, and named in
+    /// `--debug` as `#465 ask-reshown … reason=unfolded-midturn already_delivered=true`. A skipped
+    /// move is never silent on either arm.
     ///
     /// #470: re-seating the ask to the end on **every** folded round made the model read one
     /// instruction as many deliveries — the 2026-11-04 J1 lane looped for ~25 minutes re-checking a
@@ -13487,15 +13491,52 @@ impl Agent {
         //   fold leaves a hundred-odd tool rounds between the ask and the model's newest text, so
         //   without this the request ends on a bare tool result (`final_user chars=0`).
         //
-        // What is left — a MID-TURN request that did not fold — must not be moved. Its shaped
-        // request IS the verbatim transcript, ask at its own row and the newest `tool_use`/
-        // `tool_result` round after it: pulling the ask to the end would reorder rows #201 pins
-        // byte-for-byte and would leave a `tool_result` before the `tool_use` that answers it. It
-        // needs no move anyway — a below-budget transcript is short enough that the ask the model
-        // reads is in the request, a tool round or two above the end, not a hundred. Name the skip.
+        // #465: what is left is a MID-TURN request that did not fold. Its shaped request IS the
+        // verbatim transcript, so the transcript's own rows are never MOVED — that is what #201
+        // pins byte-for-byte and what keeps the request opening on a user turn. But the
+        // synthesized run is appended AFTER the transcript (#431), so once a `<mid-turn-recall>`
+        // memo lands there, the newest user-role text the model reads is the memo headed
+        // "trusted continuity" and not the operator's ask. That is the #458 / J3 failure: the lane
+        // re-acknowledges an old brief and answers the PREVIOUS task's question.
+        //
+        // The two constraints are reconciled by not moving anything: when the newest user-role
+        // TEXT in the assembled request is already the ask (no synthesized block out-ranked it),
+        // nothing is owed and the skip is named. When a synthesized block did out-rank it, the
+        // ask is RE-SHOWN at the tail behind the #470 already-delivered frame — appended, not
+        // moved, so no byte an earlier request of this turn already sent changes (the #431 prefix
+        // holds) and the transcript rows keep their order (#201). The frame is what keeps the
+        // re-show from reading as a new instruction the user sent twice (#470).
         if !opening && !folded {
+            let newest_text_at = out
+                .iter()
+                .rposition(|m| m.is_user_turn() && !m.user_text().trim().is_empty());
+            let newest_text_is_the_ask = newest_text_at
+                .is_some_and(|at| !out[at].is_meta() && out[at].user_text().trim() == ask);
+            if newest_text_is_the_ask {
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #434 ask-reseat-skipped sid={sess} reason=unfolded-midturn \
+                     synthetic=false"
+                ));
+                return;
+            }
+            // Re-show (never move) the ask the assembled request already carries, in the user's own
+            // words, behind the #470 frame so the re-show does not read as a new delivery.
+            let ask_message = out
+                .iter()
+                .rfind(|m| {
+                    m.is_user_turn()
+                        && !m.is_meta()
+                        && m.tool_result_ids().is_empty()
+                        && m.user_text().trim() == ask
+                })
+                .cloned()
+                .unwrap_or_else(|| newest.clone());
+            out.push(reseat_already_delivered_frame());
+            out.push(ask_message);
             jack_provider::debug::log(&format!(
-                "jack-fold: #434 ask-reseat-skipped sid={sess} reason=unfolded-midturn"
+                "jack-fold: #465 ask-reshown sid={sess} reason=unfolded-midturn \
+                 already_delivered=true blocks_above={}",
+                out.len() - 1
             ));
             return;
         }
@@ -38517,14 +38558,14 @@ mod tests {
         );
         // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
         // a raw row, not an attachment. #431: the mid-turn recall block is **appended at the
-        // tail, after the newest user content** — never lifted above the tool round. The live ask
-        // stays where the transcript put it (this shape did NOT fold, so the reseat leaves it in
-        // transcript order: `reseat_live_ask`'s `unfolded-midturn` arm), the newest tool round
-        // keeps its place in the transcript, and the memo rides below both. The request is short
-        // enough that the ask is in the model's view, and moving rows would rewrite the early
-        // prompt-cache prefix. The live ask here is the transcript's own row (ALPHA); a request in
-        // this fixture never contains "move on to the next topic", which belongs to the
-        // turn-boundary witness below.
+        // tail, after the newest user content** — never lifted above the tool round. The
+        // transcript's own rows keep their order (this shape did NOT fold, so `reseat_live_ask`'s
+        // `unfolded-midturn` arm never MOVES the ask out of its row), the newest tool round keeps
+        // its place, and the memo rides below both. #465: the memo may not be the newest user-role
+        // TEXT the model reads, so once it out-ranks the ask the ask is re-shown — appended, not
+        // moved — behind the #470 already-delivered frame. The live ask here is the transcript's
+        // own row (ALPHA); a request in this fixture never contains "move on to the next topic",
+        // which belongs to the turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
@@ -38554,10 +38595,45 @@ mod tests {
             "the memo is appended AFTER the newest tool round (tool result at {tool_result_at}, \
              memo at {memo_at})"
         );
-        assert_eq!(
+        // #465: the appended memo no longer owns this unfolded request's tail. The request must
+        // END on the operator's ask, re-shown behind the #470 already-delivered frame so the
+        // re-show does not read as a new delivery; the memo stays where #431 appended it.
+        assert_ne!(
             memo_at,
             second.len() - 1,
-            "the appended memo owns this unfolded request's tail"
+            "#465: the appended memo may not be the newest user-role text"
+        );
+        let last = second.last().expect("the request is never empty");
+        assert_eq!(
+            last.role,
+            Role::User,
+            "the re-shown ask is a user-role message"
+        );
+        assert!(
+            !last.is_meta,
+            "the re-shown ask is the operator's own words, not harness memory"
+        );
+        assert_eq!(
+            last.user_text().trim(),
+            "objective ALPHA: ship the read path",
+            "#465: the final user-role text on an unfolded mid-turn request is the live ask"
+        );
+        assert!(
+            second[second.len() - 2].is_meta,
+            "the #470 already-delivered frame rides directly above the re-shown ask"
+        );
+        let ask_copies = second
+            .iter()
+            .filter(|m| {
+                m.is_user_turn()
+                    && !m.is_meta
+                    && m.user_text().trim() == "objective ALPHA: ship the read path"
+            })
+            .count();
+        assert_eq!(
+            ask_copies, 2,
+            "#465: the transcript row plus the tail re-show — the ask is appended, never moved \
+             (#201/#431)"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
@@ -38573,6 +38649,173 @@ mod tests {
         assert!(
             queries.lock_ok().iter().any(|q| q.contains("NEWFILE")),
             "the recall cue must be the new tool-result subject"
+        );
+    }
+
+    /// **#465 — the live ask is the newest user-role text on an unfolded mid-turn request.**
+    ///
+    /// #431 left the synthesized run appended at the tail of the request (the cache-prefix fix),
+    /// and `reseat_live_ask` skipped the unfolded mid-turn shape entirely: on main its last arm
+    /// logged `ask-reseat-skipped … reason=unfolded-midturn` and returned. The result was that a
+    /// below-budget request after a tool round ENDED on the `<mid-turn-recall>` memo — a harness
+    /// block headed "trusted continuity" — and not on the operator's ask. That is the #458 / J3
+    /// failure: the lane re-acknowledges an old brief and answers the previous task's question.
+    ///
+    /// The two constraints are reconciled without moving anything: the transcript rows keep their
+    /// order (#201) and no byte an earlier request of the turn already sent changes (#431), while
+    /// the ask is **re-shown** at the tail behind the #470 already-delivered frame.
+    ///
+    /// **What makes this red before the fix:** on main the last message of `second` IS the memo, so
+    /// the `last` assertions and the `ask-reshown` log line are all absent; the second arm (no
+    /// synthesized block out-ranking the ask) pins that the skip is still named rather than silent.
+    #[tokio::test]
+    async fn the_live_ask_is_the_newest_user_role_text_on_an_unfolded_mid_turn_request() {
+        let debug_path = install_debug_sink();
+        let ask = "objective GAMMA: fix the unfolded mid-turn tail";
+        let history = vec![
+            s4_user(ask),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: Value::String(
+                        "NEWFILE src/tail.rs — the batch just learned this".into(),
+                    ),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+
+        // ---- arm 1: a synthesized `<mid-turn-recall>` memo out-ranks the ask ----
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-465-memo".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 2,
+        }));
+        let second = agent.request_messages(&history);
+
+        let memo_at = second
+            .iter()
+            .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
+            .expect("the mid-turn memo must be appended to the request");
+        let last = second.last().expect("the request is never empty");
+        assert_ne!(
+            memo_at,
+            second.len() - 1,
+            "#465: the appended memo may not own the unfolded request's tail"
+        );
+        assert!(
+            last.is_user_turn() && !last.is_meta,
+            "#465: the final message is the operator's ask, not a harness block: {last:?}"
+        );
+        assert_eq!(
+            last.user_text().trim(),
+            ask,
+            "#465: the final user-role text on an unfolded mid-turn request is the live ask"
+        );
+        assert!(
+            !message_text(last).contains("<mid-turn-recall>"),
+            "#465: the memo is no longer the newest user-role text: {last:?}"
+        );
+        let frame = &second[second.len() - 2];
+        assert!(
+            frame.is_meta && message_text(frame) == RESEAT_ALREADY_DELIVERED_FRAME,
+            "the #470 already-delivered frame rides directly above the re-shown ask: {frame:?}"
+        );
+        // The transcript row is untouched: the ask is re-shown (appended), never MOVED out of its
+        // own seat (#201), so the request still opens on the user's own words.
+        assert_eq!(
+            second[0], history[0],
+            "the transcript row keeps its own seat — the re-show is appended, never moved"
+        );
+        assert_eq!(
+            second
+                .iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == ask)
+                .count(),
+            2,
+            "the transcript row plus the tail re-show — the ask is appended, never moved (#431)"
+        );
+
+        // ---- arm 2: nothing synthesized out-ranks the ask — the skip is named, not silent ----
+        let quiet = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-465-quiet".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        );
+        let quiet_out = quiet.request_messages(&history);
+        // With no memo appended, the request's tail is the verbatim transcript row (the tool
+        // result), whose text is empty — so the newest user-role TEXT is the ask at its own seat,
+        // and nothing is owed. The assertion is on the text-bearing message, not `.last()`.
+        assert_eq!(
+            quiet_out[0].user_text().trim(),
+            ask,
+            "the transcript row is the newest text-bearing user-role message when nothing was \
+             synthesized"
+        );
+        let newest_text_at = quiet_out
+            .iter()
+            .rposition(|m| m.is_user_turn() && !m.user_text().trim().is_empty())
+            .expect("the request carries the ask");
+        assert!(
+            !quiet_out[newest_text_at].is_meta()
+                && quiet_out[newest_text_at].user_text().trim() == ask,
+            "with no memo the ask is already the newest user-role text: {quiet_out:#?}"
+        );
+        assert_eq!(
+            quiet_out
+                .iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == ask)
+                .count(),
+            1,
+            "no frame, no re-show when the ask already owns the tail"
+        );
+        assert!(
+            quiet_out
+                .iter()
+                .all(|m| !(m.is_meta && message_text(m) == RESEAT_ALREADY_DELIVERED_FRAME)),
+            "the frame is only pushed when a re-show actually happens (#470)"
+        );
+
+        // ---- the `--debug` witness: a skipped move is never silent on either arm ----
+        let logged = std::fs::read_to_string(&debug_path).unwrap_or_default();
+        let mine: Vec<&str> = logged
+            .lines()
+            .filter(|line| {
+                line.contains("sid=sess-465-memo") || line.contains("sid=sess-465-quiet")
+            })
+            .collect();
+        assert!(
+            mine.iter().any(|line| line.contains("#465 ask-reshown")
+                && line.contains("reason=unfolded-midturn")
+                && line.contains("already_delivered=true")),
+            "the re-show must name itself in --debug: {mine:#?}"
+        );
+        assert!(
+            mine.iter().any(|line| line.contains("#434 ask-reseat-skipped")
+                && line.contains("reason=unfolded-midturn")
+                && line.contains("synthetic=false")),
+            "the skip (no synthesized block out-ranking the ask) must stay named: {mine:#?}"
+        );
+
+        witness(
+            "WITNESS #465 unfolded_midturn final_user=ask memo_above=true frame=above \
+             copies=2 quiet_frame=0",
         );
     }
 
