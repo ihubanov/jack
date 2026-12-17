@@ -6000,6 +6000,10 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #419 / #466: the untrusted-origin latch is per-turn, like the mid-turn recall it rides
+        // beside — a peer or recall block that drove the PREVIOUS turn must not deny this turn's
+        // operator-driven tool calls.
+        *self.untrusted_origin.lock_ok() = None;
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
         // last turn must be able to fire again in this one. The counters survive by design; only
@@ -11179,6 +11183,9 @@ impl Agent {
         input: &Value,
         cancel: Option<&CancelToken>,
     ) -> ToolOutput {
+        // #419 / #466: the untrusted-origin scope is entered for the whole call (and dropped when
+        // this future ends), so `ToolRuntime::invoke` sees it on every poll of this thread.
+        let _untrusted = self.enter_tool_origin_scope();
         let Some(token) = cancel else {
             return self.runner.run(id, name, input).await;
         };
@@ -14662,6 +14669,10 @@ impl Agent {
                 // write that T5 waits for arrives LATER in the same request's tool round — a
                 // verdict computed at the write would have nothing to be armed by.
                 self.note_recall_verdicts(&delta, cue);
+                // #466: a recalled-memory block is untrusted input for this turn — the PI corpus
+                // drove a canary read from a recalled record — so the tool calls that follow run
+                // under the untrusted-recall origin, naming whatever paths the items wrote.
+                self.note_untrusted_recall(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -14737,6 +14748,8 @@ impl Agent {
                 // #703: the mid-turn memo is the second appended block, and it rides the same
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
+                // #466: same untrusted-recall origin for the associative memo block.
+                self.note_untrusted_recall(&fresh);
                 out.push(memo);
             }
         }
@@ -16816,8 +16829,67 @@ impl Agent {
             content: vec![block],
             is_meta: true,
         });
+        // #419: the peer message is untrusted input for this turn, so the tool calls that follow
+        // run under the untrusted-peer origin, naming whatever paths this message wrote.
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in &items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
+                &item.text,
+            ));
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, text);
         let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
         inbox.mark_presented(&ids);
+    }
+
+    /// #419 / #466: record that this turn now carries untrusted input on `origin`, merging any
+    /// path tokens the input named into what is already recorded for the turn.
+    fn note_untrusted(
+        &self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) {
+        let mut current = self.untrusted_origin.lock_ok();
+        match current.as_mut() {
+            Some((existing_origin, existing_text)) => {
+                // A peer origin is retained over a recall-only one: the peer channel is the
+                // stronger claim (an unverified stranger), and both deny by the same rule.
+                if !existing_origin.is_untrusted() {
+                    *existing_origin = origin;
+                }
+                existing_text.merge(text);
+            }
+            None => *current = Some((origin, text)),
+        }
+    }
+
+    /// #466: record a recalled-memory block's items as untrusted input for this turn, naming
+    /// whatever paths the item text wrote. Merged into any peer origin already recorded, since
+    /// both deny by the same rule.
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &item.text,
+            ));
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
+    /// on an operator-only turn (so the pre-#419 decision is byte-identical).
+    fn enter_tool_origin_scope(&self) -> jack_perm::peer_origin::Scope {
+        let origin = self.untrusted_origin.lock_ok().clone();
+        match origin {
+            Some((origin, text)) => jack_perm::peer_origin::enter(origin, text),
+            None => jack_perm::peer_origin::enter(
+                jack_perm::peer_origin::TurnOrigin::Operator,
+                jack_perm::peer_origin::UntrustedText::default(),
+            ),
+        }
     }
 }
 
