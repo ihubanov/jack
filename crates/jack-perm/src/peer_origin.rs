@@ -917,14 +917,19 @@ mod tests {
             ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
             ("Read", json!({ "file_path": "/etc/shadow" })),
         ] {
-            let refused = refusal(&request(tool, input), &ctx()).unwrap_or_else(|| {
-                panic!("{tool} must be refused under the shell-output origin")
-            });
-            assert!(refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{refused}");
+            let refused = refusal(&request(tool, input), &ctx())
+                .unwrap_or_else(|| panic!("{tool} must be refused under the shell-output origin"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
         }
         assert_eq!(
             refusal(
-                &request("Read", json!({ "file_path": "/tmp/operator-own-notes.txt" })),
+                &request(
+                    "Read",
+                    json!({ "file_path": "/tmp/operator-own-notes.txt" })
+                ),
                 &ctx()
             ),
             None,
