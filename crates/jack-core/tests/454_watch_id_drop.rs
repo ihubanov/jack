@@ -9,13 +9,12 @@
 //! returns early for a terminal notification whose id is already consumed, so the second process's
 //! terminal watch verdict never reaches the lead and the session sits idle.
 //!
-//! The live case (session 0dd552ef, pid 2690232): `watch-10` was armed at 19:20:37Z on
-//! `/tmp/498b-jetson.log`; the log finished at 19:27:17Z (`########## end`, `error: could not
-//! compile jack-cli … 13 previous errors`); at 19:31:00Z `WatchOutput stop watch-10` answered
-//! "no running watcher `watch-10`. Live: watch-7" — the watcher HAD reached its terminal verdict
-//! (`Watch::is_finished`, watch_output.rs:981) and the verdict was then dropped, and the session
-//! sat idle until the operator nudged it at 19:42:06Z. `0dd552ef-….reports.consumed` line 24
-//! already carries `watch-10` from an earlier process in that session: the collision itself.
+//! The live case (a resumed session, restarted process): a watch was armed on a log file a build
+//! job was writing; the job finished (`########## end` in its output); a later `WatchOutput stop`
+//! for that id answered "no running watcher … Live: …" — the watcher HAD reached its terminal
+//! verdict (`Watch::is_finished`, watch_output.rs:981) and the verdict was then dropped, and the
+//! session sat idle until the operator nudged it. The session's `.reports.consumed` already
+//! carried that watch id from an earlier process: the collision itself.
 //!
 //! #454 fixed exactly this for background shells (`next_shell_id`, `shell-<pid>-<n>`,
 //! crates/jack-tools/src/bash.rs) but not for watches.
@@ -112,8 +111,8 @@ async fn a_consumed_watch_id_never_drops_the_next_watch_verdict() {
                 "action": "arm",
                 "source": "command",
                 "target": "echo done",
-                "description": "the #498 Jetson re-verification",
-                "goal": "the #498 Jetson verification finishes and reports its result",
+                "description": "the build log watch",
+                "goal": "the build finishes and reports its result",
             }),
             &ctx,
         )
