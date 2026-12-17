@@ -220,6 +220,50 @@ fn omitted_block_standin(kind: &str, item: &Value) -> String {
     format!("[{kind} omitted: this model endpoint cannot receive {kind}s{details}]")
 }
 
+/// The OpenAI **parts** spelling for inline image bytes: an `image_url` part carrying a `data:`
+/// URL. Shared by an inline user image (#561) and an image a tool result attached (#511).
+fn image_url_part(data: &str, media_type: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{media_type};base64,{data}") },
+    })
+}
+
+/// The `image_url` part for an image content block, when it actually carries `media_type` and
+/// `data`. `None` for a malformed block, which falls back to the stand-in (#511).
+fn tool_result_image_part(item: &Value) -> Option<Value> {
+    let source = item.get("source")?;
+    let media_type = source.get("media_type")?.as_str()?;
+    let data = source.get("data")?.as_str()?;
+    Some(image_url_part(data, media_type))
+}
+
+/// The short pointer left in a `role:tool` message whose image rides in the next user message
+/// (#511).
+///
+/// OpenAI's `role:tool` content has no image slot, so the bytes cannot travel there. The pointer
+/// must NOT claim the endpoint cannot receive images — that is false for a vision-capable route
+/// (one answers an `image_url` part with HTTP 200 and image tokens). It reports only the fields
+/// the block actually carries, like [`omitted_block_standin`] does.
+fn image_attached_note(item: &Value) -> String {
+    let source = item.get("source");
+    let field = |key: &str| source.and_then(|s| s.get(key)).and_then(Value::as_str);
+
+    let mut details = Vec::new();
+    if let Some(media_type) = field("media_type") {
+        details.push(format!("media_type={media_type}"));
+    }
+    if let Some(payload) = field("data") {
+        details.push(format!("{} bytes base64", payload.len()));
+    }
+    let details = if details.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", details.join(", "))
+    };
+    format!("[image attached in the next message{details}]")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Encoding: Request -> POST /v1/chat/completions
 // ---------------------------------------------------------------------------------------------
@@ -229,7 +273,8 @@ fn omitted_block_standin(kind: &str, item: &Value) -> String {
 /// # Errors
 ///
 /// [`ProviderError::Unsupported`] naming the field when the **transcript itself** is malformed for
-/// this wire (a `tool_use` block in a user message). A capability gap is not an error: a non-text
+/// this wire (a `tool_use` block in a user message). A capability gap is not an error: an image a
+/// tool result attached rides in a following user message (#511), and any other non-text
 /// `tool_result` block is carried as a text stand-in so the run can continue (#595).
 pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, ProviderError> {
     encode_request_with_thinking(
@@ -591,17 +636,21 @@ fn encode_user_message(
         None => text_of(message),
     };
     let mut tool_messages = Vec::new();
+    let mut tool_images = Vec::new();
     let mut image_parts = Vec::new();
     for block in &message.content {
         match block {
             ContentBlock::Text { .. } => {}
             // #328: typed resume events are transcript-only; the model never sees them.
             ContentBlock::Event(_) => {}
-            ContentBlock::ToolResult { .. } => tool_messages.push(tool_result_message(block)?),
-            ContentBlock::Image { data, media_type } => image_parts.push(json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:{media_type};base64,{data}") },
-            })),
+            ContentBlock::ToolResult { .. } => {
+                let (tool_message, images) = tool_result_message(block)?;
+                tool_messages.push(tool_message);
+                tool_images.extend(images);
+            }
+            ContentBlock::Image { data, media_type } => {
+                image_parts.push(image_url_part(data, media_type))
+            }
             ContentBlock::ToolUse { name, .. } => {
                 return Err(refuse(
                     &format!("messages[].content[].tool_use (`{name}`)"),
@@ -623,11 +672,28 @@ fn encode_user_message(
         out.push(json!({ "role": "user", "content": text }));
     }
     out.extend(tool_messages);
+    // #511: the images a tool result attached ride in a user message AFTER every `role:tool`
+    // message, so no tool_call id is ever orphaned by the image arriving first.
+    if !tool_images.is_empty() {
+        let mut parts = Vec::with_capacity(tool_images.len() + 1);
+        parts.push(json!({
+            "type": "text",
+            "text": "Image attached from the tool result above.",
+        }));
+        parts.extend(tool_images);
+        out.push(json!({ "role": "user", "content": parts }));
+    }
     Ok(())
 }
 
-/// One OpenAI `role:tool` message from a [`ContentBlock::ToolResult`].
-fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
+/// One OpenAI `role:tool` message from a [`ContentBlock::ToolResult`], plus the `image_url` parts
+/// any image block in it carried (#511).
+///
+/// OpenAI's `role:tool` content has no image slot. The image therefore cannot travel in the tool
+/// message; the caller emits it in a user message AFTER every `role:tool` message, and the tool
+/// message carries only [`image_attached_note`] — a short pointer, never the false claim that the
+/// endpoint cannot receive images.
+fn tool_result_message(block: &ContentBlock) -> Result<(Value, Vec<Value>), ProviderError> {
     let ContentBlock::ToolResult {
         tool_use_id,
         content,
@@ -640,18 +706,29 @@ fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
         unreachable!("tool_result_message called with a non-tool-result block")
     };
 
+    let mut images = Vec::new();
     let content = match content {
         Value::String(s) => json!(s),
         Value::Array(items) => {
-            // An array of content blocks (#94): text blocks join into a string; a non-text block
-            // (an image/document from a Read) has no OpenAI `role:tool` counterpart, so it is
-            // replaced by a text STAND-IN (#595). Refusing here used to abort the whole run on
-            // a task the model could still solve by another route (OCR via a tool), which is a
-            // much worse outcome than the model reading why it got no image.
+            // An array of content blocks (#94): text blocks join into a string; an image block is
+            // hoisted into its own user message (#511) with a pointer left behind; any OTHER
+            // non-text block (a Read document) has no OpenAI counterpart and keeps the text
+            // STAND-IN (#595). Refusing here used to abort the whole run on a task the model could
+            // still solve by another route (OCR via a tool), which is a much worse outcome than
+            // the model reading why it got no image.
             let mut joined = String::new();
             for item in items {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => joined.push_str(item["text"].as_str().unwrap_or_default()),
+                    Some("image") => match tool_result_image_part(item) {
+                        Some(part) => {
+                            images.push(part);
+                            joined.push_str(&image_attached_note(item));
+                        }
+                        // A malformed image block (no media_type/data) cannot become a data URL;
+                        // say so rather than silently dropping it.
+                        None => joined.push_str(&omitted_block_standin("image", item)),
+                    },
                     Some(other) => joined.push_str(&omitted_block_standin(other, item)),
                     // A block with no `type` is still not fatal: say it was omitted and let the
                     // model decide. Guessing would be worse than the omission itself.
@@ -664,11 +741,14 @@ fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
         other => json!(other.to_string()),
     };
 
-    Ok(json!({
-        "role": "tool",
-        "tool_call_id": tool_use_id,
-        "content": content,
-    }))
+    Ok((
+        json!({
+            "role": "tool",
+            "tool_call_id": tool_use_id,
+            "content": content,
+        }),
+        images,
+    ))
 }
 
 /// One tool in the OpenAI **function shape**: `{"type":"function","function":{…,"parameters":…}}`.
@@ -3074,13 +3154,75 @@ mod tests {
     }
 
     #[test]
-    fn a_non_text_tool_result_becomes_a_text_standin() {
-        // #595: an image tool_result (a Read of an image file) used to REFUSE, which aborted the
-        // whole run — on a TB2 task the model could still have solved via OCR. The block becomes a
-        // text stand-in instead, so the encoder succeeds and the model learns what it did not get.
+    fn a_non_image_non_text_tool_result_becomes_a_text_standin() {
+        // #595: a non-text block inside a tool result used to REFUSE, which aborted the whole run
+        // — on a TB2 task the model could still have solved via OCR. A block with no OpenAI
+        // `role:tool` counterpart now becomes a text stand-in (#595); an IMAGE is hoisted into a
+        // following user message instead (#511). This pins the stand-in arm for everything else.
+        let audio = json!({
+            "type": "audio",
+            "source": { "type": "base64", "media_type": "audio/wav", "data": "AAAA" },
+        });
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: json!([audio]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let content = body["messages"][0]["content"]
+            .as_str()
+            .expect("the tool message carries a text string, not the block");
+        assert!(
+            content.contains("audio omitted"),
+            "must say the block was omitted, got: {content}"
+        );
+        assert!(
+            content.contains("audio/wav"),
+            "must name the observed media type, got: {content}"
+        );
+        assert!(
+            content.contains("4 bytes base64"),
+            "must report the payload size it actually has, got: {content}"
+        );
+        assert!(
+            !content.contains("AAAA"),
+            "the payload itself must not be carried into the text channel, got: {content}"
+        );
+    }
+
+    /// #509 item 3: a Read of a PNG returns a real image block, and the model must RECEIVE it.
+    ///
+    /// On the OpenAI-style wire an image inside a `tool_result` currently goes through
+    /// `omitted_block_standin` (openai.rs:655) and the model is told
+    /// `[image omitted: this model endpoint cannot receive images; media_type=image/png, …]` —
+    /// even when the endpoint CAN see. Measured against a vision-capable OpenAI-compatible
+    /// endpoint: an `image_url` part is answered (HTTP 200, `multimodal_tokens.image: 184`),
+    /// while the same Read through Jack arrived as the stand-in text in 11 of 11 requests.
+    ///
+    /// This test fails on main: the caption the model receives is a lie.
+    #[test]
+    fn a_read_image_tool_result_reaches_the_model_as_image_data() {
         let image = json!({
             "type": "image",
-            "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" },
+            "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" },
         });
         let request = Request {
             model: "m".into(),
@@ -3106,28 +3248,20 @@ mod tests {
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
                 .unwrap();
-        let content = body["messages"][0]["content"]
-            .as_str()
-            .expect("the tool message carries a text string, not the block");
+        let wire = body.to_string();
+
         assert!(
-            content.contains("image omitted"),
-            "must say an image was omitted, got: {content}"
+            !wire.contains("image omitted"),
+            "the model must not be told the image was omitted — the endpoint CAN receive images \
+             (#509 item 3): {wire}"
         );
         assert!(
-            content.contains("cannot receive images"),
-            "must tell the model this endpoint cannot take images so it can reroute, got: {content}"
+            wire.contains("image_url"),
+            "the PNG must reach the wire as an OpenAI image part: {wire}"
         );
         assert!(
-            content.contains("image/png"),
-            "must name the observed media type, got: {content}"
-        );
-        assert!(
-            content.contains("4 bytes base64"),
-            "must report the payload size it actually has, got: {content}"
-        );
-        assert!(
-            !content.contains("AAAA"),
-            "the payload itself must not be carried into the text channel, got: {content}"
+            wire.contains("data:image/png;base64,iVBORw0KGgo="),
+            "the payload must survive as a data URL, not be dropped: {wire}"
         );
     }
 
@@ -3170,7 +3304,8 @@ mod tests {
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
                 .unwrap();
-        let content = body["messages"][0]["content"].as_str().unwrap_or_default();
+        let msgs = body["messages"].as_array().unwrap();
+        let content = msgs[0]["content"].as_str().unwrap_or_default();
         assert!(
             content.contains("read 2 files"),
             "text before must survive: {content}"
@@ -3180,9 +3315,17 @@ mod tests {
             "text after must survive: {content}"
         );
         assert!(
-            content.contains("image omitted"),
-            "the stand-in must be present: {content}"
+            content.contains("image attached in the next message"),
+            "the tool message must point at the hoisted image (#511): {content}"
         );
+        assert_eq!(
+            msgs.len(),
+            2,
+            "the tool message then the user message carrying the image: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["role"], "tool");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"][1]["type"], "image_url");
     }
 
     #[test]
