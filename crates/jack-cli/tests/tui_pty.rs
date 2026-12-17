@@ -11299,6 +11299,131 @@ fn a_prompt_queued_at_cancel_time_is_delivered_at_the_next_turn() {
 }
 
 // ---------------------------------------------------------------------------
+// #497 — the prompt input path is observable in the `--debug` sink.
+//
+// The reported shape: a brief submitted mid-turn, then `Esc`, and the operator found the session
+// had not seen it. Nothing on the input path wrote a debug line, so "was it queued, which turn
+// drained it, or which arm discarded it?" could not be settled from the log alone. This gate
+// drives the real shipped binary through all four events and asserts each line.
+#[test]
+fn the_input_path_is_observable_in_the_debug_sink() {
+    let _serial = pty_lock();
+    const STEER: &str = "OBSERVE_497_QUEUED_BRIEF";
+    let home = private_home("497-input-path");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let read_debug = || std::fs::read_to_string(&debug).unwrap_or_default();
+
+    // Long enough that the turn is mid-tool while the operator types, and that the queued brief
+    // is still queued when `Esc` cancels it.
+    let (base, _captured) = serve_slow_tool_capturing("sleep 8");
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_VERIFY_GATE", "0"),
+            ("JACK_VERIFY_DONE_CHECK", "0"),
+        ],
+        &["--debug-file", debug_s.as_str()],
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("$ sleep 8")),
+        "the tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    // (1a) The submit that OPENED a turn names that path and the prompt's size.
+    await_or_block!(
+        sess.wait_until(|_| read_debug().contains("input-submit: path=turn turn=1 chars=2")),
+        "the submit that started turn 1 emitted no `input-submit: path=turn` line:\n{}",
+        read_debug()
+    );
+    // Mid-turn: type a brief and submit it while the slow tool still runs.
+    for ch in STEER.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    // (1b)/(2) The mid-turn submit names the QUEUED path, and the queue push names its seq.
+    await_or_block!(
+        sess.wait_until(|_| {
+            let d = read_debug();
+            d.contains("input-submit: path=queued") && d.contains("input-queue-push: seq=")
+        }),
+        "the mid-turn submit emitted no queued-path or queue-push line:\n{}",
+        read_debug()
+    );
+    // Cancel the turn while the brief is still only queued.
+    sess.send(&[0x1b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("[turn cancelled by the user]")),
+        "`Esc` did not cancel the turn:\n{}",
+        sess.grid_text()
+    );
+    // (4) The cancel discards the delivered marks — and the line names the arm that did it.
+    await_or_block!(
+        sess.wait_until(|_| {
+            read_debug().contains("input-discard: turn=1 arm=cancelled call=clear_delivered")
+        }),
+        "the cancel emitted no `input-discard` line naming its arm:\n{}",
+        read_debug()
+    );
+    // (3) The queued brief is drained into its own turn, and the drain names the carrying turn.
+    await_or_block!(
+        sess.wait_until(|_| read_debug().contains("input-drain: turn=2 count=1 seqs=[")),
+        "the queued brief was never drained into a carrying turn:\n{}",
+        read_debug()
+    );
+    sess.quit();
+
+    let text = read_debug();
+    // The submit line: the true char count, and a preview bounded by the 60-char cap.
+    let submit_q = text
+        .lines()
+        .find(|l| l.contains("input-submit: path=queued"))
+        .unwrap_or_else(|| panic!("no `input-submit: path=queued` line in the debug log:\n{text}"));
+    assert!(
+        submit_q.contains(&format!("turn=1 chars={}", STEER.len())),
+        "the queued submit line must carry the turn and the prompt's true char count: {submit_q}"
+    );
+    let preview = submit_q
+        .split("preview=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap_or_else(|| panic!("the submit line carries no quoted preview: {submit_q}"));
+    assert!(
+        preview.chars().count() <= 60,
+        "the preview must stay within the 60-char cap ({} chars): {preview:?}",
+        preview.chars().count()
+    );
+    assert!(
+        preview.contains("OBSERVE_497"),
+        "a short prompt is previewed rather than replaced: {preview:?}"
+    );
+    // The drain pairs with the push by seq — the fact that settles "which turn carried it".
+    let push_line = text
+        .lines()
+        .find(|l| l.contains("input-queue-push: seq="))
+        .unwrap_or_else(|| panic!("no `input-queue-push` line in the debug log:\n{text}"));
+    let seq = push_line
+        .split("seq=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the queue-push line carries no seq: {push_line}"));
+    assert!(
+        text.contains(&format!("input-drain: turn=2 count=1 seqs=[{seq}]")),
+        "the drain line must name the carrying turn and the pushed seq ({seq}):\n{text}"
+    );
+    // The drained prompt opens its own turn, so it also gets a `path=turn` submit line.
+    assert!(
+        text.lines()
+            .any(|l| l.contains("input-submit: path=turn turn=2")),
+        "the turn that drained the queued brief emitted no `input-submit: path=turn` line:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // #306 (b) — a background Bash job that exits WAKES an idle session.
 //
 // Spec hit this live: a background test run finished under an idle lane, the footer dropped its
