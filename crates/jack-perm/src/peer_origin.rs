@@ -364,7 +364,9 @@ fn path_within(candidate: &Path, root: &Path) -> bool {
 /// The origin active for the tool call on this thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveOrigin {
+    /// The provenance of the motivating input for this turn.
     pub origin: TurnOrigin,
+    /// The paths the untrusted input named.
     pub text: UntrustedText,
 }
 
