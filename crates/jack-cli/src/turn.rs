@@ -4283,7 +4283,8 @@ async fn prepare(
         Some(inbound) => Arc::new(inbound.hitl(policy.clone())),
         None => policy.clone(),
     };
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust)
+        .with_workspace_roots(add_dir.to_vec());
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
     let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =

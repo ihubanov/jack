@@ -1052,7 +1052,8 @@ impl ChildAgentFactory for ChildFactory {
         let cwd = worktree
             .as_ref()
             .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
-        let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust);
+        let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust)
+            .with_workspace_roots(self.allowed_roots.clone());
         // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
         // tool is refused by NAME at the child's dispatch — consistently worded ("No such tool
         // available" for a removal, the engine's rule text for `JACK_PERM_DENY`) even though the
