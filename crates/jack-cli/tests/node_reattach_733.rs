@@ -53,8 +53,10 @@ const RUN_DEADLINE: Duration = Duration::from_secs(240);
 const RECALL_ROUNDS: usize = 3;
 
 /// The foreign-node arm's own round budget: recalls `0..FOREIGN_ROUNDS`, then the closing text round
-/// AT `FOREIGN_ROUNDS`. It is wider than [`RECALL_ROUNDS`] because that arm drives rounds to wait
-/// out a product backoff and must not run past the end of the recall script (#160).
+/// AT `FOREIGN_ROUNDS`. Kept wider than [`RECALL_ROUNDS`] so the arm still has scripted recalls to
+/// drain after the re-probe witness appears (#160, #498). The probe itself is no longer waited out
+/// by pacing rounds — the arm now binds the listener before the free first probe and waits on the
+/// stub's own record — so this is a drain ceiling, not a clock.
 const FOREIGN_ROUNDS: usize = 11;
 
 /// The content each node answers with. Distinct per node on purpose — the recalled text is what
