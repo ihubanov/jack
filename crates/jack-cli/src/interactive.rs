@@ -3387,7 +3387,8 @@ pub async fn run_interactive(
         engine.clone(),
         cwd.clone(),
         trust,
-    );
+    )
+    .with_workspace_roots(add_dir.to_vec());
 
     let mut agent_config = AgentConfig {
         // Cloned, not moved: the `prompt` hook transport below names this same resolved model
