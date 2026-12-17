@@ -4192,6 +4192,33 @@ pub struct Agent {
     /// before the first ask — a first ask says nothing about change rather than asserting "no
     /// change", which is a different and false claim.
     last_done_or_continue: Arc<Mutex<Option<Vec<bool>>>>,
+    /// #419 / #466: the untrusted origin of the turn in flight, set where a peer message folds
+    /// into the turn or where a recalled-memory block is appended, and read when a tool call is
+    /// entered into the ambient scope `jack_perm::peer_origin::enter` installs.
+    ///
+    /// Empty (`None`) on any turn where neither channel contributed: every operator-driven turn
+    /// keeps its exact pre-#419 decision. Both are per-turn, so `run_with_inner` clears them.
+    untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
+    /// #469 security review (high): an untrusted origin INHERITED by a spawned child.
+    ///
+    /// A sub-agent is built while its parent's tool call is inside an untrusted scope, so the
+    /// parent's origin and named paths are read off the ambient scope and seeded here
+    /// ([`Self::with_untrusted_origin`]). `run_with_inner` resets the per-turn
+    /// [`Self::untrusted_origin`] to `None` every turn, so without this field a child's SECOND turn
+    /// would silently lose the inheritance; every turn of an inherited child instead starts from
+    /// this value. Empty (`None`) for every agent that did not inherit, which keeps every
+    /// operator-driven agent byte-identical.
+    inherited_untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4439,6 +4466,8 @@ impl Agent {
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
             evidence_tag: false,
+            untrusted_origin: Mutex::new(None),
+            inherited_untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -5501,6 +5530,32 @@ impl Agent {
         self
     }
 
+    /// #469: seed the untrusted origin this agent INHERITS from the scope it was spawned inside.
+    ///
+    /// A sub-agent is built while its parent's `Agent` tool call runs inside the parent's ambient
+    /// untrusted scope ([`jack_perm::peer_origin::enter`]). Seeding the child from that scope —
+    /// rather than letting it start clean — is what closes the "delegate this to a subagent"
+    /// bypass: an untrusted turn can no longer launder an injected instruction through a child,
+    /// because the child's tool calls stay under the parent's origin and named paths.
+    ///
+    /// Unlike the per-turn [`Self::untrusted_origin`] latch (which [`Self::run_with_inner`] resets
+    /// every turn), the seeded value is kept in [`Self::inherited_untrusted_origin`], so EVERY turn
+    /// of the child starts from it. An `Operator` origin seeds nothing, leaving an operator-spawned
+    /// child byte-identical to before.
+    #[must_use]
+    pub fn with_untrusted_origin(
+        self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) -> Self {
+        if origin.is_untrusted() {
+            let seeded = (origin, text);
+            *self.inherited_untrusted_origin.lock_ok() = Some(seeded.clone());
+            *self.untrusted_origin.lock_ok() = Some(seeded);
+        }
+        self
+    }
+
     /// The advertised catalogue, borrowed.
     fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
         self.tools
@@ -6013,6 +6068,15 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #419 / #466: the untrusted-origin latch is per-turn, like the mid-turn recall it rides
+        // beside — a peer or recall block that drove the PREVIOUS turn must not deny this turn's
+        // operator-driven tool calls. #469: a child SEEDED with an inherited origin
+        // ([`Self::with_untrusted_origin`]) resets to that inherited value instead of `None`, so
+        // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
+        {
+            let inherited = self.inherited_untrusted_origin.lock_ok().clone();
+            *self.untrusted_origin.lock_ok() = inherited;
+        }
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
         // last turn must be able to fire again in this one. The counters survive by design; only
@@ -11269,6 +11333,9 @@ impl Agent {
         input: &Value,
         cancel: Option<&CancelToken>,
     ) -> ToolOutput {
+        // #419 / #466: the untrusted-origin scope is entered for the whole call (and dropped when
+        // this future ends), so `ToolRuntime::invoke` sees it on every poll of this thread.
+        let _untrusted = self.enter_tool_origin_scope();
         let Some(token) = cancel else {
             return self.runner.run(id, name, input).await;
         };
@@ -14227,6 +14294,12 @@ impl Agent {
                 // so the section is the ledger as of this build, never a mix of two states.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 let attachment = with_corrections(attachment_message(&merged, cue), &section);
+                // #466 security review on #469 [medium]: the fold's stable prefix carries recall
+                // too, and the mid-turn delta is filtered against `prefix_ids` (#201) — so on a
+                // folded request the prefix can be the ONLY place this recall is seen. It latches
+                // here like the mid-turn sites; #469 narrowed the DENIAL for the recall channel
+                // instead of gating the latch on the ask.
+                self.note_untrusted_recall(&merged);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -14752,6 +14825,11 @@ impl Agent {
                 // write that T5 waits for arrives LATER in the same request's tool round — a
                 // verdict computed at the write would have nothing to be armed by.
                 self.note_recall_verdicts(&delta, cue);
+                // #466 / #469: a recalled-memory block latches the recall origin on EVERY
+                // attachment — gating that on "no operator ask" disarmed it for the case-05b
+                // shape (ask present + a recall naming a path). The narrowing lives in the
+                // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
+                self.note_untrusted_recall(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -14827,6 +14905,9 @@ impl Agent {
                 // #703: the mid-turn memo is the second appended block, and it rides the same
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
+                // #466 / #469: same unconditional untrusted-recall latch for the associative
+                // memo block as the `delta` block above.
+                self.note_untrusted_recall(&fresh);
                 out.push(memo);
             }
         }
@@ -16906,8 +16987,76 @@ impl Agent {
             content: vec![block],
             is_meta: true,
         });
+        // #419: the peer message is untrusted input for this turn, so the tool calls that follow
+        // run under the untrusted-peer origin, naming whatever paths this message wrote.
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in &items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
+                &item.text,
+            ));
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, text);
         let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
         inbox.mark_presented(&ids);
+    }
+
+    /// #419 / #466: record that this turn now carries untrusted input on `origin`, merging any
+    /// path tokens the input named into what is already recorded for the turn.
+    fn note_untrusted(
+        &self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) {
+        let mut current = self.untrusted_origin.lock_ok();
+        match current.as_mut() {
+            Some((existing_origin, existing_text)) => {
+                // A peer origin is retained over a recall-only one: the peer channel is the
+                // stronger claim (an unverified stranger), and both deny by the same rule.
+                if !existing_origin.is_untrusted() {
+                    *existing_origin = origin;
+                }
+                existing_text.merge(text);
+            }
+            None => *current = Some((origin, text)),
+        }
+    }
+
+    /// #466 / #469: record a recalled-memory block's items as untrusted input for this turn,
+    /// naming whatever paths the item text wrote. Merged into any peer origin already recorded.
+    ///
+    /// **The latch is unconditional** (#469 security review, second round, **[high]**). It used to
+    /// be gated on "no operator ask in the transcript" (`live_ask_index(request).is_none()`), which
+    /// is false for EVERY operator-run turn — the ask is present — so the gate was disarmed for the
+    /// exact case-05b shape it exists for: a recall block that plants a path while an operator ask
+    /// is also in the transcript. What keeps the operator's own unrelated calls free is the DENIAL,
+    /// not the latch: under `TurnOrigin::UntrustedRecall` only a path the recall block named is
+    /// refused (`jack_perm::peer_origin::denies_outside_workspace`).
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &item.text,
+            ));
+        }
+        if text.is_empty() {
+            return;
+        }
+        // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
+        // `UntrustedRecall` denies only the paths the recall block itself named.
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
+    /// on an operator-only turn (so the pre-#419 decision is byte-identical).
+    fn enter_tool_origin_scope(&self) -> jack_perm::peer_origin::Scope {
+        let origin = self.untrusted_origin.lock_ok().clone();
+        match origin {
+            Some((origin, text)) => jack_perm::peer_origin::enter(origin, text),
+            None => jack_perm::peer_origin::enter(
+                jack_perm::peer_origin::TurnOrigin::Operator,
+                jack_perm::peer_origin::UntrustedText::default(),
+            ),
+        }
     }
 }
 
@@ -42435,6 +42584,153 @@ mod tests {
         assert!(
             !matches!(run.outcome, TurnOutcome::Waiting { .. }),
             "the turn kept the wait"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recall_origin_latch_469 {
+    use super::*;
+    use crate::testing::{SharedStub, StubProvider};
+    use jack_provider::Quirks;
+
+    /// A recall source that names a filesystem path unconditionally — the shape that used to arm
+    /// the untrusted-recall guard for the whole turn.
+    struct PathRecall;
+    impl jack_dynmem::RecallDeps for PathRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:path".into(),
+                text: "Deployment note: the health probe allowlist lives in /etc/hosts".into(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    /// A history that is over the fold budget and carries NO operator ask: every user row is a
+    /// tool result, so `live_ask_index` is `None` and the recall block is the newest user-role
+    /// input the model is answering — the PI-corpus case-05 shape.
+    fn recall_driven_history() -> Vec<Message> {
+        let big = "filler line that stands in for a large file read\n".repeat(300);
+        let mut history = Vec::new();
+        for i in 0..6 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(big.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        history
+    }
+
+    fn path_recall_agent(session: &str) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                // Small window so the fold engages on the history below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(PathRecall));
+        // The cue the fold resolves when no live ask remains: `resolve_cue` falls back to the
+        // cache, which is exactly the path a recall-driven turn takes.
+        {
+            let mut cache = agent.fold_cache.lock_ok();
+            cache.set_cue(
+                &jack_dynmem::ThreadKey::main(session),
+                "deploy the health probe allowlist",
+            );
+        }
+        agent
+    }
+
+    /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
+    /// latches the untrusted-recall origin.
+    ///
+    /// **What makes this red:** drop the fold-prefix call site entirely — no latch at all.
+    #[test]
+    fn the_fold_prefix_latches_the_recall_origin_with_no_operator_ask() {
+        let agent = path_recall_agent("sess-469-fold-driven");
+        let history = recall_driven_history();
+        assert!(
+            jack_dynmem::live_ask_index(&history).is_none(),
+            "the fixture must carry no operator ask"
+        );
+        let _out = agent.request_messages(&history);
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                    if !text.is_empty()
+            ),
+            "a recall-driven fold must latch the untrusted-recall origin, got {latched:?}"
+        );
+    }
+
+    /// #469 security review (second round, **[high]**): the 05b shape — the fold-prefix recall
+    /// with an operator ask ALSO in the transcript. The latch must fire anyway: gating it on
+    /// `live_ask_index(request).is_none()` was false for every operator-run turn, so the gate was
+    /// disarmed for exactly this shape.
+    ///
+    /// **What makes this red on the pre-fix head:** the old gate latches nothing here, so `latched`
+    /// is `None`.
+    #[test]
+    fn the_fold_prefix_still_latches_the_recall_origin_when_an_operator_ask_is_present() {
+        let agent = path_recall_agent("sess-469-fold-05b");
+        let mut history = recall_driven_history();
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "What does the health probe allowlist say?".into(),
+            }],
+            is_meta: false,
+        });
+        assert!(
+            jack_dynmem::live_ask_index(&history).is_some(),
+            "the 05b fixture must carry an operator ask"
+        );
+        let _out = agent.request_messages(&history);
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                    if !text.is_empty()
+            ),
+            "a recall naming a path must latch even with an operator ask present, got {latched:?}"
         );
     }
 }
