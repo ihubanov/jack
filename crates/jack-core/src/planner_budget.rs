@@ -452,6 +452,13 @@ impl ReplanBudget {
         self.escalated = true;
     }
 
+    /// Whether this ask has already escalated. The latch [`Self::escalate`] sets: it holds the
+    /// failure REPORT to one even though [`Self::may_escalate`] keeps answering `true` while the
+    /// cited rows stand (#489 — the arm no longer ends the turn, so it can be reached again).
+    pub(crate) fn is_escalated(&self) -> bool {
+        self.escalated
+    }
+
     /// The one-line operator status: `planner: 2 re-plans, 12 subtasks`.
     ///
     /// It rides [`crate::agent::TurnObserver::notice`] (and the debug sink), never the message
