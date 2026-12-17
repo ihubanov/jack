@@ -43089,9 +43089,7 @@ mod recall_origin_latch_469 {
         let mut history = recall_driven_history();
         history.push(Message {
             role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: brief.into(),
-            }],
+            content: vec![ContentBlock::Text { text: brief.into() }],
             is_meta: false,
         });
         history
