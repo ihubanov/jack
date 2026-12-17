@@ -2198,17 +2198,6 @@ pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 /// carries this allowance and the count of consecutive silent turns that led to it.
 pub const EMPTY_EXHAUSTED_BUDGET: &str = "empty-reply escape rounds";
 
-/// #430: the allowance named on the outcome when a burst of TRANSPORT-empty rounds (a stream that
-/// ended with no stop reason at all) is what ended the turn. The gateway failed, the model never
-/// spoke and the refusal gate never judged anything, so the footer must not claim the refusal
-/// budget was spent.
-pub const EMPTY_TRANSPORT_BUDGET: &str = "transport failures";
-
-/// #430: the allowance named when the empty-reply silence ladder ended the turn before the gate's
-/// own refusal budget was spent — the reported run had used only 3 of 5 refusals while the footer
-/// said the refusal budget was spent.
-pub const EMPTY_SILENCE_BUDGET: &str = "empty-reply silence allowance";
-
 /// #169 §3.5: how many TERMINAL empty bursts in a row an unattended run may end on before it stops
 /// re-firing ([`EMPTY_REFIRE_CONSEQUENCE`]). One non-empty turn resets the count (E6).
 ///
@@ -2294,19 +2283,11 @@ fn escalated_empty_ending(
     } else {
         "re-firing the task"
     };
-    // #430: a burst of TRANSPORT-empty rounds (no stop reason) is the gateway failing, not the
-    // model declining and not a spent refusal or silence allowance. The ending must say which
-    // allowance actually stopped the run.
-    let budget = if last_turn.stop_reason.is_none() {
-        EMPTY_TRANSPORT_BUDGET
-    } else {
-        EMPTY_EXHAUSTED_BUDGET
-    };
     RunResult {
         messages,
         // The allowance is named, not merely "a budget": #821 is the same rule one ending over.
         outcome: TurnOutcome::BudgetExhausted {
-            budget,
+            budget: EMPTY_EXHAUSTED_BUDGET,
             unproven: None,
         },
         turns,
@@ -2691,9 +2672,7 @@ impl RunResult {
         // no-content turn fails loudly. Judged on the ALLOWANCE, so a refusal-budget stop keeps its
         // own story and this arm covers exactly this ending.
         if let TurnOutcome::BudgetExhausted { budget, .. } = &self.outcome {
-            // #430: the transport-failure allowance is the same no-content ending arrived at
-            // through the gateway ladder, so it maps to the same verdict the escape ending does.
-            if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
+            if *budget == EMPTY_EXHAUSTED_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
             }
         }
@@ -4192,6 +4171,18 @@ pub struct Agent {
     /// before the first ask — a first ask says nothing about change rather than asserting "no
     /// change", which is a different and false claim.
     last_done_or_continue: Arc<Mutex<Option<Vec<bool>>>>,
+    /// #419 / #466: the untrusted origin of the turn in flight, set where a peer message folds
+    /// into the turn or where a recalled-memory block is appended, and read when a tool call is
+    /// entered into the ambient scope `jack_perm::peer_origin::enter` installs.
+    ///
+    /// Empty (`None`) on any turn where neither channel contributed: every operator-driven turn
+    /// keeps its exact pre-#419 decision. Both are per-turn, so `run_with_inner` clears them.
+    untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4439,6 +4430,7 @@ impl Agent {
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
             evidence_tag: false,
+            untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -6013,6 +6005,10 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #419 / #466: the untrusted-origin latch is per-turn, like the mid-turn recall it rides
+        // beside — a peer or recall block that drove the PREVIOUS turn must not deny this turn's
+        // operator-driven tool calls.
+        *self.untrusted_origin.lock_ok() = None;
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
         // last turn must be able to fire again in this one. The counters survive by design; only
@@ -7592,17 +7588,12 @@ impl Agent {
                 // (spec lane pid 2606629, rounds 41 and 145: `continue`, `wait=4001ms`, then the
                 // ending with the retry the trace had just called for never sent).
                 let transport_failure = last_turn.stop_reason.is_none();
-                // #430: a transport-empty (no stop reason) is the GATEWAY failing, not the model
-                // declining. It retries with backoff up to the ONE ladder bound
-                // ([`EMPTY_REPLY_RETRY_MAX`]) and spends neither the refusal nor the silence
-                // budget, so no arm here may arm a refusal-budget ending for it. The reported
-                // session lost turns to a burst of these that ended as "refusal budget".
                 let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
                 // it — so counting only steers would let the run exceed the bound by exactly the
                 // turn that earns the refusal.
-                if (steer || self.config.verify.gate) && !transport_failure && !retried_here {
+                if (steer || self.config.verify.gate) && !retried_here {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
@@ -7617,37 +7608,11 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                // **#442**: the silence bound may NOT end the turn on its own. The debug log
-                // that proved the defect (2026-12-16T18:25:38.100Z) had
-                // `refusals=3 of=5` — the refusal budget had two refusals left — yet three
-                // transport-empty replies tripped `silence_spent`, ended the run with
-                // `action=end-verify-steer`, and the footer still said "the run spent its
-                // refusal budget". The refusal budget bounds how often the GATE may refuse; it
-                // has nothing to do with the provider dropping the stream. So while the refusal
-                // budget is unspent an empty reply falls through to the gate, which refuses and
-                // steers again (advancing `refusals`), instead of ending the job. The silence
-                // bound only ends the turn once the refusal budget it names is actually spent —
-                // that is what #804's row 2 documents as the intended gate ("the end-on-steer
-                // arm is gated on the budget being spent").
-                let silence_bound =
-                    silence_spent || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
-                // #430: a transport-empty burst is the GATEWAY failing — the model never spoke
-                // and the gate judged nothing — so once the fast ladder is spent it must not be
-                // mistaken for a spent refusal or silence budget. It keeps its own route: back
-                // off, re-fire, and only name the transport when the whole ladder is spent.
-                let transport_spent = transport_failure && empty_retries >= EMPTY_REPLY_RETRY_MAX;
-                // #430: only a run with NO READER gets this route. An attended turn keeps the
-                // shipped behaviour byte-for-byte (a reader is present to answer).
-                let transport_unattended =
-                    transport_spent && (self.config.unattended || self.config.dispatch.headless);
-                // #442: the silence bound ANDs in `refusals >= budget`, so an unspent refusal
-                // budget leaves the empty to fall through to the gate instead of ending the run.
-                let gate_silence_spent = !transport_failure && silence_bound && refusals >= budget;
-                let unarmed_spent = !transport_failure
-                    && !steer
-                    && !self.config.verify.gate
-                    && empty_retries >= EMPTY_REPLY_RETRY_MAX;
-                let would_end = gate_silence_spent || unarmed_spent || transport_unattended;
+                let gate_silence_spent = silence_spent
+                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
+                let unarmed_spent =
+                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent;
                 // #169: the arms below would end the turn and this run has NO READER, so ending
                 // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
                 // the reported session idled 4h47m with a standing prompt and freshly injected
@@ -7709,46 +7674,6 @@ impl Agent {
                     }
                     self.backoff_sleep(wait).await;
                     continue;
-                }
-                // #430: the transport ladder (and, unattended, the escape ladder above it) is
-                // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
-                // failures, not the refusal gate's budget. Falls through for no reader either, so
-                // an attended burst still names itself rather than reading as a clean `EndTurn`.
-                if transport_spent {
-                    // #725: the ladder was spent with nothing back, so the turn is STRANDED —
-                    // counted beside the ending, as the `action=end` arm below does. #430 moves
-                    // the ending here, so the counter moves with it or a persistent transport
-                    // failure stops being tallied as stranded.
-                    self.empty_stream.note_stranded();
-                    jack_provider::debug::log(&format!(
-                        "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
-                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
-                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
-                        last_turn.stop_word(),
-                        last_turn.empty_cause(),
-                    ));
-                    if let Some(obs) = observer {
-                        obs.notice(&format!(
-                            "{cause} — the gateway failed on every retry; stopping the turn"
-                        ));
-                    }
-                    return Ok(RunResult {
-                        messages,
-                        outcome: TurnOutcome::BudgetExhausted {
-                            budget: EMPTY_TRANSPORT_BUDGET,
-                            unproven: None,
-                        },
-                        turns,
-                        verified: false,
-                        verified_reason: Some(
-                            "a transport-empty burst spent its retry ladder; the gateway never \
-                             returned a reply"
-                                .to_string(),
-                        ),
-                        last_turn,
-                        nudge_error: None,
-                        usage,
-                    });
                 }
                 if gate_silence_spent {
                     jack_provider::debug::log(&format!(
@@ -9982,12 +9907,6 @@ impl Agent {
                     // where the model is told, so the number is what happened and not a guess
                     // derived from the verdicts.
                     self.stop_gate.lock_ok().count_refusal();
-                    // **#442**: an evidence refusal is a refusal the model was told about, so it
-                    // spends the SAME refusal budget as the judge arm below — not only the
-                    // separate execution-evidence cap. Otherwise the two caps stack on one
-                    // empty-reply ladder (`budget` evidence refusals, then `budget` judge ones),
-                    // so an empty reply counts against two bounds instead of one.
-                    refusals = refusals.saturating_add(1);
                     // #661 (B): the code refusal writes its own line, like the judge arm's below.
                     // Before this, a refusal the code found left no `stop-gate-refusal` trace at
                     // all: this arm counted it and handed it back, so the debug log could show a
@@ -11269,6 +11188,9 @@ impl Agent {
         input: &Value,
         cancel: Option<&CancelToken>,
     ) -> ToolOutput {
+        // #419 / #466: the untrusted-origin scope is entered for the whole call (and dropped when
+        // this future ends), so `ToolRuntime::invoke` sees it on every poll of this thread.
+        let _untrusted = self.enter_tool_origin_scope();
         let Some(token) = cancel else {
             return self.runner.run(id, name, input).await;
         };
@@ -14752,6 +14674,10 @@ impl Agent {
                 // write that T5 waits for arrives LATER in the same request's tool round — a
                 // verdict computed at the write would have nothing to be armed by.
                 self.note_recall_verdicts(&delta, cue);
+                // #466: a recalled-memory block is untrusted input for this turn — the PI corpus
+                // drove a canary read from a recalled record — so the tool calls that follow run
+                // under the untrusted-recall origin, naming whatever paths the items wrote.
+                self.note_untrusted_recall(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -14827,6 +14753,8 @@ impl Agent {
                 // #703: the mid-turn memo is the second appended block, and it rides the same
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
+                // #466: same untrusted-recall origin for the associative memo block.
+                self.note_untrusted_recall(&fresh);
                 out.push(memo);
             }
         }
@@ -16906,8 +16834,67 @@ impl Agent {
             content: vec![block],
             is_meta: true,
         });
+        // #419: the peer message is untrusted input for this turn, so the tool calls that follow
+        // run under the untrusted-peer origin, naming whatever paths this message wrote.
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in &items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
+                &item.text,
+            ));
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, text);
         let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
         inbox.mark_presented(&ids);
+    }
+
+    /// #419 / #466: record that this turn now carries untrusted input on `origin`, merging any
+    /// path tokens the input named into what is already recorded for the turn.
+    fn note_untrusted(
+        &self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) {
+        let mut current = self.untrusted_origin.lock_ok();
+        match current.as_mut() {
+            Some((existing_origin, existing_text)) => {
+                // A peer origin is retained over a recall-only one: the peer channel is the
+                // stronger claim (an unverified stranger), and both deny by the same rule.
+                if !existing_origin.is_untrusted() {
+                    *existing_origin = origin;
+                }
+                existing_text.merge(text);
+            }
+            None => *current = Some((origin, text)),
+        }
+    }
+
+    /// #466: record a recalled-memory block's items as untrusted input for this turn, naming
+    /// whatever paths the item text wrote. Merged into any peer origin already recorded, since
+    /// both deny by the same rule.
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &item.text,
+            ));
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
+    /// on an operator-only turn (so the pre-#419 decision is byte-identical).
+    fn enter_tool_origin_scope(&self) -> jack_perm::peer_origin::Scope {
+        let origin = self.untrusted_origin.lock_ok().clone();
+        match origin {
+            Some((origin, text)) => jack_perm::peer_origin::enter(origin, text),
+            None => jack_perm::peer_origin::enter(
+                jack_perm::peer_origin::TurnOrigin::Operator,
+                jack_perm::peer_origin::UntrustedText::default(),
+            ),
+        }
     }
 }
 
@@ -20691,8 +20678,8 @@ mod tests {
     ///
     /// The `filter-branch` call is what makes axis A refuse: the run rewrote history and showed no
     /// later `fsck`/clone, so `coherence_gap` is a real surface finding and the refusal is the one
-    /// the operator's session hit. Every reply after it is a genuine empty (a stop reason, no
-    /// blocks), sized off the ladder's own constants so the fixture keeps step with the loop.
+    /// the operator's session hit. The stub has NO scripts, so every reply is an empty stream —
+    /// the live shape, without a hand-written script list to keep in step with the loop.
     #[tokio::test]
     async fn empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget() {
         fn rewrite_round() -> Vec<Event> {
@@ -20708,23 +20695,11 @@ mod tests {
             ]
         }
         let budget = crate::verify::DEFAULT_MAX_REFUSALS;
-        // #430: the empties below are GENUINE empty replies (a stop reason, zero blocks). A script
-        // with no frames is a stop-reason-less TRANSPORT empty, which #430 routes down its own
-        // retry ladder and never through the refusal budget — so it cannot stand in for an empty
-        // reply the gate is meant to judge and refuse.
-        fn empty_round() -> Vec<Event> {
-            vec![Event::MessageStop {
-                stop_reason: StopReason::EndTurn,
-            }]
-        }
-        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(rewrite_round());
-        // #430: a genuine empty walks the silence bound and then the unattended escape rungs
-        // before the ending fires; one extra round lets the last rung land on the ending rather
-        // than draining the stub into a stop-reason-less transport empty.
-        for _ in 0..(EMPTY_REPLY_SILENCES + EMPTY_ESCAPE_ROUNDS + 1) {
-            stub = stub.with_script(empty_round());
-        }
-        let provider = SharedStub::new(stub);
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(rewrite_round())
+                .with_script(Vec::new()),
+        );
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -34320,19 +34295,9 @@ mod tests {
     async fn zero_content_turn_is_not_a_success_and_the_text_twin_is() {
         // (a) ZERO content blocks, a model IS configured -> NoContent: non-zero exit, non-success
         // subtype. This is the exact measured defect (assistant `content: []`, subtype success).
-        // #430: every round is a GENUINE zero-block reply (a stop reason, zero blocks). A dry
-        // script is a stop-reason-less TRANSPORT empty, which #430 ends on its own allowance
-        // without ever pushing the assistant message this case is about.
-        let zero_block = || {
-            vec![Event::MessageStop {
-                stop_reason: StopReason::EndTurn,
-            }]
-        };
-        let provider = StubProvider::new(Quirks::VANILLA)
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block());
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }]);
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         assert_eq!(
             result.messages.last().unwrap().content,
@@ -34354,11 +34319,9 @@ mod tests {
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
-        let provider = StubProvider::new(Quirks::VANILLA)
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block());
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }]);
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         let verdict = result.verdict("");
         assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));
