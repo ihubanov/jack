@@ -11379,6 +11379,130 @@ mod tests {
         );
     }
 
+    /// #497: the four input-path debug lines carry the fields a "lost brief" report needs — which
+    /// path the submit took, the queue push's seq, the turn that drained it, and which arm
+    /// discarded it. Asserted on the built line TEXT, because that is what reaches the log.
+    #[test]
+    fn the_input_path_debug_lines_name_submit_push_drain_and_discard() {
+        // 1. Submit: the path it took and the prompt's char count.
+        let started = input_submit_line("turn", 7, "fix the flaky gate");
+        assert!(
+            started.starts_with("input-submit: path=turn turn=7 chars=18 "),
+            "the started-turn submit line names its path, turn and size: {started}"
+        );
+        let queued = input_submit_line("queued", 7, "also do this");
+        assert!(
+            queued.starts_with("input-submit: path=queued turn=7 chars=13 "),
+            "the queued submit line names the OTHER path: {queued}"
+        );
+        assert_ne!(
+            started.split_whitespace().nth(1),
+            queued.split_whitespace().nth(1),
+            "queued and started must be distinguishable from the line alone"
+        );
+
+        // 2. The mid-turn queue push: the seq the drain can be paired with.
+        let push = input_queue_push_line(42, 7, 13, 2);
+        assert_eq!(
+            push, "input-queue-push: seq=42 turn=7 chars=13 pending=2",
+            "the queue push line carries the seq, turn, size and queue depth"
+        );
+
+        // 3. The drain/promote: which turn carried the queued prompt(s), and the seqs it took.
+        let drain = input_drain_line(8, &[42, 43], "part one\n--- message 2/2 ---\npart two");
+        assert!(
+            drain.starts_with("input-drain: turn=8 count=2 seqs=[42,43] "),
+            "the drain line names the carrying turn and the seqs: {drain}"
+        );
+
+        // 4. A discard: the arm and the queue operation, so a lost brief is attributable.
+        let discard = input_discard_line(8, "cancelled", "clear_delivered", 2);
+        assert_eq!(
+            discard, "input-discard: turn=8 arm=cancelled call=clear_delivered queued=2",
+            "the discard line names the arm that dropped it"
+        );
+    }
+
+    /// #497: the preview is bounded at the 60-char cap and never carries a credential, a hostname
+    /// or an address — the hard constraint on what may reach the debug file.
+    #[test]
+    fn the_input_preview_is_capped_and_never_leaks_a_secret() {
+        // The cap: a long prompt yields at most INPUT_PREVIEW_CAP chars, ellipsis included.
+        let long = "the quick brown fox jumps over the lazy dog and keeps on running well past \
+                    the sixty character cap for a preview";
+        let preview = input_preview(long);
+        assert!(
+            preview.chars().count() <= INPUT_PREVIEW_CAP,
+            "a preview must never exceed {INPUT_PREVIEW_CAP} chars, got {}: {preview:?}",
+            preview.chars().count()
+        );
+        assert!(
+            preview.ends_with('\u{2026}'),
+            "an over-long preview is visibly truncated: {preview:?}"
+        );
+        // A short prompt is left intact (no needless ellipsis).
+        let short = input_preview("a short prompt");
+        assert_eq!(short, "a short prompt");
+
+        // The redaction. Each of these must be ABSENT from the preview text.
+        let secrets = [
+            ("a lan address", "connect to 192.168.1.42 now", "192.168.1.42"),
+            ("an internal host", "ssh into box.internal please", "box.internal"),
+            ("a url", "curl https://api.example.com/v1/x", "api.example.com"),
+            (
+                "an sk- key",
+                "use sk-1234567890abcdefghijklmnop please",
+                "sk-1234567890abcdefghijklmnop",
+            ),
+            (
+                "a password assignment",
+                "password=hunter2xyz let me in",
+                "hunter2xyz",
+            ),
+            (
+                "a token assignment",
+                "access_token=tok-abcdef123 end",
+                "tok-abcdef123",
+            ),
+        ];
+        for (what, prompt, secret) in secrets {
+            let out = input_preview(prompt);
+            assert!(
+                !out.contains(secret),
+                "the preview leaked {what} ({secret}) to the debug sink: {out:?}"
+            );
+            assert!(
+                out.chars().count() <= INPUT_PREVIEW_CAP,
+                "the masked preview still obeys the cap: {out:?}"
+            );
+        }
+
+        // A prompt that is only a secret previews as the mask, never the value.
+        let only_ip = input_preview("192.168.1.42");
+        assert_eq!(only_ip, "[REDACTED]", "a bare address is masked outright");
+
+        // An empty prompt yields the placeholder, never a dangling `preview=`.
+        assert_eq!(preview_field(""), "<empty>");
+        assert!(
+            input_submit_line("turn", 1, "   ").contains("preview=<empty>"),
+            "whitespace-only text previews as <empty>"
+        );
+
+        // The char count is the TRUE size, independent of the preview's truncation.
+        let line = input_submit_line("turn", 1, long);
+        let counted: usize = line
+            .split("chars=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .expect("the submit line carries a numeric chars=");
+        assert_eq!(
+            counted,
+            long.chars().count(),
+            "chars= is the prompt's real length, not the preview's: {line}"
+        );
+    }
+
     /// #469: a burst of plain prompts waiting when a turn is taken becomes ONE coalesced turn
     /// string (order preserved, each message marked), and the queue is emptied so no prompt gets a
     /// duplicate follow-up turn.
