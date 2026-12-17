@@ -27,6 +27,12 @@ allowance still in hand.
   silence_spent || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX)`. While the refusal budget
   is unspent, an empty reply falls through to the gate, which refuses and steers again (advancing
   `refusals`), instead of ending the turn.
+- An evidence refusal handed back by the loop now also advances the run's shared `refusals`
+  counter (`refusals = refusals.saturating_add(1)` at the `decision.evidence_refusal` arm), so
+  empty replies count against ONE refusal bound (plus the separate execution-evidence cap)
+  instead of two stacked ones — evidence refusals and judge refusals no longer each get a full
+  `max_refusals` allowance on the same ladder (14 calls against the 10-call ceiling of
+  `agent::tests::empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget`).
 - The unarmed-gate `unarmed_spent` arm is untouched, so a run with no gate keeps its existing
   bound.
 - The ending still names `refusal budget` only after the budget is actually spent.

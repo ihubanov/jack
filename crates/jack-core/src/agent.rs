@@ -9903,6 +9903,12 @@ impl Agent {
                     // where the model is told, so the number is what happened and not a guess
                     // derived from the verdicts.
                     self.stop_gate.lock_ok().count_refusal();
+                    // **#442**: an evidence refusal is a refusal the model was told about, so it
+                    // spends the SAME refusal budget as the judge arm below — not only the
+                    // separate execution-evidence cap. Otherwise the two caps stack on one
+                    // empty-reply ladder (`budget` evidence refusals, then `budget` judge ones),
+                    // so an empty reply counts against two bounds instead of one.
+                    refusals = refusals.saturating_add(1);
                     // #661 (B): the code refusal writes its own line, like the judge arm's below.
                     // Before this, a refusal the code found left no `stop-gate-refusal` trace at
                     // all: this arm counted it and handed it back, so the debug log could show a
