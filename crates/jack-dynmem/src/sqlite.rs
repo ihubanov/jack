@@ -36,6 +36,10 @@
 //! WAL, `busy_timeout`, and `synchronous=NORMAL`: several processes share the file (a session and a
 //! `reindex`) and a reader never blocks behind a writer. A connection is opened per operation and
 //! dropped, so nothing is pinned and [`crate::vector::VectorStore`] stays cheaply `Clone`.
+//!
+//! A write that meets a lock held longer than `busy_timeout` (a rebuild, a reindex, a migration
+//! holding the file past 5 s) is retried with backoff until the holder lets go — see
+//! [`with_write_retry`] (#491). The wait is bounded only by the holder staying alive.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -483,27 +487,107 @@ pub fn open(dir: impl AsRef<Path>) -> Open {
 }
 
 /// Create or migrate the schema, refusing a file from a newer build.
-fn prepare(path: &Path) -> rusqlite::Result<()> {
-    let conn = connect(path, true)?;
-    // `user_version` is SQLite's own slot, so no bootstrap table is needed to read the version of a
-    // file that may not have one yet.
-    let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if found > SCHEMA_VERSION {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-            Some(format!(
+///
+/// #491: the schema statements here WRITE (`execute_batch(SCHEMA)`, the `user_version` pragma
+/// update), so a foreign process holding the SQLite write lock past the 5 s `busy_timeout` would
+/// otherwise make `open()` answer [`Open::FellBack`] rather than wait — the same "a budget stops
+/// the job" defect, on the open path. The whole sequence is run through [`with_write_retry`], so a
+/// live holder is waited out; a newer-schema refusal is not a busy answer and returns at once.
+fn prepare(path: &Path) -> std::io::Result<()> {
+    with_write_retry(|| {
+        let conn = connect(path, true).map_err(|e| bad(path, e))?;
+        // `user_version` is SQLite's own slot, so no bootstrap table is needed to read the version
+        // of a file that may not have one yet.
+        let found: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| bad(path, e))?;
+        if found > SCHEMA_VERSION {
+            return Err(std::io::Error::other(format!(
                 "schema v{found} is newer than this build's v{SCHEMA_VERSION}"
-            )),
-        ));
+            )));
+        }
+        conn.execute_batch(SCHEMA).map_err(|e| bad(path, e))?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| bad(path, e))?;
+        Ok(())
+    })
+}
+
+/// A database failure that keeps the `rusqlite` error reachable underneath the `io::Error`.
+///
+/// `std::io::Error` stays the store's public error type (#491), but the write retry has to tell a
+/// brief lock contention from a fatal failure. Carrying the `rusqlite` error as the `io::Error`'s
+/// source (rather than flattening it into a string) lets the retry classify it without parsing a
+/// message, and keeps `Display` byte-for-byte what it was.
+#[derive(Debug)]
+struct DbError {
+    path: PathBuf,
+    source: rusqlite::Error,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
     }
-    conn.execute_batch(SCHEMA)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// The error for "this file is not an index this build can use".
 fn bad(db: &Path, err: rusqlite::Error) -> std::io::Error {
-    std::io::Error::other(format!("{}: {err}", db.display()))
+    std::io::Error::other(DbError {
+        path: db.to_path_buf(),
+        source: err,
+    })
+}
+
+/// Whether SQLite is telling us the file is briefly held by another writer.
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == rusqlite::ErrorCode::DatabaseBusy
+                || e.code == rusqlite::ErrorCode::DatabaseLocked
+    )
+}
+
+/// Classify an `io::Error` from this module: is the database briefly held by a live writer?
+fn is_busy_io(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<DbError>())
+        .is_some_and(|e| is_busy(&e.source))
+}
+
+/// How long a contended write sleeps before trying the lock again, and the ceiling its backoff
+/// ramps to.
+const WRITE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(25);
+const WRITE_RETRY_CEILING: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Run a write, and if SQLite answers `SQLITE_BUSY` / `SQLITE_LOCKED`, wait for the holder to let
+/// go and try again — never giving up on a budget (#491).
+///
+/// The wait is bounded by the HOLDER'S LIVENESS and nothing else. That is safe because SQLite's
+/// write lock is an OS advisory lock: the kernel drops it the instant the holding process exits or
+/// crashes, so a lock we can still observe is one a live process is holding. A fixed total budget
+/// would instead fail a live-but-slow holder — a rebuild, a reindex, a migration — which is exactly
+/// the "a budget never stops the job" rule this issue is about. A non-contention error is returned
+/// at once; only a busy answer is retried.
+fn with_write_retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delay = WRITE_RETRY_FIRST;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_busy_io(&err) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(WRITE_RETRY_CEILING);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 impl Database {
@@ -592,6 +676,11 @@ impl Database {
     /// the turn path should treat that as fail-open: the rows and their text are untouched, so the
     /// only loss is that those rows rank on text alone until the next attempt.
     pub fn ensure_indexed(&self) -> std::io::Result<usize> {
+        with_write_retry(|| self.ensure_indexed_once())
+    }
+
+    /// One attempt at [`Self::ensure_indexed`], repeated by the retry loop on contention.
+    fn ensure_indexed_once(&self) -> std::io::Result<usize> {
         let mut conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         // IMMEDIATE for the same reason `insert` takes it: this reads (the id lookups) and then
         // writes, and a DEFERRED transaction starting on a read is answered SQLITE_BUSY at once
@@ -699,6 +788,11 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn prune_stale_vec_tables(&self) -> std::io::Result<Vec<usize>> {
+        with_write_retry(|| self.prune_stale_vec_tables_once())
+    }
+
+    /// One attempt at [`Self::prune_stale_vec_tables`], repeated by the retry loop on contention.
+    fn prune_stale_vec_tables_once(&self) -> std::io::Result<Vec<usize>> {
         let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         let mut dropped = Vec::new();
         for table in vec_tables(&conn).map_err(|e| bad(&self.path, e))? {
@@ -740,8 +834,10 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn create_vec_table(&self, dim: usize) -> std::io::Result<()> {
-        let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
-        ensure_vec_table(&conn, dim).map_err(|e| bad(&self.path, e))
+        with_write_retry(|| {
+            let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
+            ensure_vec_table(&conn, dim).map_err(|e| bad(&self.path, e))
+        })
     }
 
     /// The `vec0` shadow tables belonging to `parent`, which a plain `DROP` of the parent leaves.
@@ -987,6 +1083,13 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn insert(&self, row: &Row) -> std::io::Result<u64> {
+        // #491: a writer that holds the file longer than `busy_timeout` (a rebuild, a reindex, a
+        // migration) is waited out rather than failed — see [`with_write_retry`].
+        with_write_retry(|| self.insert_once(row))
+    }
+
+    /// One attempt at [`Self::insert`] — the body the retry loop repeats until the lock is free.
+    fn insert_once(&self, row: &Row) -> std::io::Result<u64> {
         let mut conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         // IMMEDIATE, not the default DEFERRED: this transaction reads (the id lookup) and then writes,
         // and a deferred one that starts on a read takes its write lock only at the upgrade — where
@@ -1051,6 +1154,11 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn delete(&self, id: &str) -> std::io::Result<bool> {
+        with_write_retry(|| self.delete_once(id))
+    }
+
+    /// One attempt at [`Self::delete`], repeated by the retry loop on contention.
+    fn delete_once(&self, id: &str) -> std::io::Result<bool> {
         let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         let found: Option<(i64, Option<i64>)> = conn
             .query_row(
@@ -1129,6 +1237,11 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn replace(&self, row: &Row) -> std::io::Result<bool> {
+        with_write_retry(|| self.replace_once(row))
+    }
+
+    /// One attempt at [`Self::replace`], repeated by the retry loop on contention.
+    fn replace_once(&self, row: &Row) -> std::io::Result<bool> {
         let conn = connect(&self.path, true).map_err(|e| bad(&self.path, e))?;
         // `vec` is nullable (a sparse row has none), so the old value is an `Option` too.
         let existing: Option<(i64, Option<Vec<u8>>, Option<i64>)> = conn
@@ -1208,6 +1321,17 @@ impl Database {
     /// # Errors
     /// Propagates a database failure.
     pub fn set_vector(
+        &self,
+        id: &str,
+        vec: &[f32],
+        model: &str,
+        producer: &str,
+    ) -> std::io::Result<bool> {
+        with_write_retry(|| self.set_vector_once(id, vec, model, producer))
+    }
+
+    /// One attempt at [`Self::set_vector`], repeated by the retry loop on contention.
+    fn set_vector_once(
         &self,
         id: &str,
         vec: &[f32],
@@ -1859,6 +1983,119 @@ mod tests {
             w.join().unwrap();
         }
         assert_eq!(db.len().unwrap(), 40);
+    }
+
+    /// #491 REPRODUCTION: a write that outlives the 5 s `busy_timeout` must not fail the turn.
+    ///
+    /// One connection holds the SQLite write lock (an `IMMEDIATE` transaction left open) for 6 s —
+    /// the shape of a rebuild, a reindex or a migration running beside a live session. A second
+    /// connection then calls the store's ordinary write path, `Database::insert`. On unmodified main
+    /// the 5 s busy budget expires first and this fails with "database is locked"; the fix makes it
+    /// wait out the live holder and land.
+    #[test]
+    fn a_write_survives_a_lock_held_past_the_busy_timeout() {
+        use std::sync::mpsc;
+        let db = db("busy-lock-6s");
+        let path = db.path().to_path_buf();
+
+        // The holder: a raw connection on the same file takes the write lock and keeps it for 6 s.
+        // A channel tells the test when the lock is actually held, so there is no sleep race.
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.execute(
+                "INSERT INTO chunks(id, text, created_at) VALUES ('holder','holder',0)",
+                [],
+            )
+            .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder took the write lock");
+
+        // The contested write: the store's own path, a second connection, exactly what a session
+        // calls while a rebuild/migration holds the file.
+        let started = std::time::Instant::now();
+        let res = db.insert(&row("contended", "written during a held lock", None));
+        let waited = started.elapsed();
+
+        holder.join().unwrap();
+        assert!(
+            res.is_ok(),
+            "a write must wait out a live lock holder, not fail it (waited {waited:?}): {:?}",
+            res.err()
+        );
+        assert_eq!(
+            res.unwrap(),
+            db.insert(&row("contended", "written during a held lock", None))
+                .unwrap(),
+            "the contended write landed and a repeat is idempotent"
+        );
+        assert!(db.contains("contended").unwrap());
+    }
+
+    /// #491 REPRODUCTION (open path): `open()` must wait out a live lock holder rather than
+    /// falling back to the JSONL store.
+    ///
+    /// The schema statements in `prepare()` — `execute_batch(SCHEMA)` and the `user_version`
+    /// pragma update — are writes, so a foreign process holding the SQLite write lock past the 5 s
+    /// `busy_timeout` made `open()` answer `Open::FellBack` after 5 s: the same "a budget stops the
+    /// job" defect, on the open path. With the retry in `prepare()` it waits out the holder and
+    /// returns `Open::Ok`.
+    #[test]
+    fn open_survives_a_lock_held_past_the_busy_timeout() {
+        use std::sync::mpsc;
+        let dir = tmpdir("open-busy-lock-6s");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Build the index once so the file, WAL mode and schema exist before the lock is taken.
+        let path = index_path(&dir);
+        match open(&dir) {
+            Open::Ok(_) => {}
+            Open::FellBack(n) => panic!("{n}"),
+        }
+
+        // A raw connection on the same file holds the write lock for 6 s.
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            conn.execute(
+                "INSERT INTO chunks(id, text, created_at) VALUES ('holder','holder',0)",
+                [],
+            )
+            .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder took the write lock");
+
+        let started = std::time::Instant::now();
+        let opened = open(&dir);
+        let waited = started.elapsed();
+
+        holder.join().unwrap();
+        match opened {
+            Open::Ok(_) => {}
+            Open::FellBack(notice) => panic!(
+                "open() must wait out a live lock holder, not fall back (waited {waited:?}): {notice}"
+            ),
+        }
+        // The index the open returns is usable — the holder's row and the schema are both there.
+        match open(&dir) {
+            Open::Ok(db) => assert!(db.contains("holder").unwrap()),
+            Open::FellBack(n) => panic!("{n}"),
+        }
     }
 
     /// The migration is idempotent AND resumable: a second run imports nothing and skips every row,
