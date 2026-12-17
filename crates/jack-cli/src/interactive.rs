@@ -11392,7 +11392,7 @@ mod tests {
         );
         let queued = input_submit_line("queued", 7, "also do this");
         assert!(
-            queued.starts_with("input-submit: path=queued turn=7 chars=13 "),
+            queued.starts_with("input-submit: path=queued turn=7 chars=12 "),
             "the queued submit line names the OTHER path: {queued}"
         );
         assert_ne!(
@@ -11402,9 +11402,9 @@ mod tests {
         );
 
         // 2. The mid-turn queue push: the seq the drain can be paired with.
-        let push = input_queue_push_line(42, 7, 13, 2);
+        let push = input_queue_push_line(42, 7, 12, 2);
         assert_eq!(
-            push, "input-queue-push: seq=42 turn=7 chars=13 pending=2",
+            push, "input-queue-push: seq=42 turn=7 chars=12 pending=2",
             "the queue push line carries the seq, turn, size and queue depth"
         );
 
