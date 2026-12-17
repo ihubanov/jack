@@ -43,6 +43,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jack_config::is_local_or_private_host;
 use jack_sage::judge_server;
 use jack_sage::rerank_server::RerankLocation;
 use serde_json::{json, Value};
@@ -4598,50 +4599,6 @@ fn is_loopback(url: &str) -> bool {
         }
         Err(_) => false,
     }
-}
-
-/// Whether a host may receive an API key over cleartext `http://`: loopback, or a private
-/// (RFC1918 / link-local / CGNAT / IPv6 unique-local) address — the VPN-only gateway this probe
-/// is built for.
-///
-/// #434: [`http_call`] speaks `http://` only ([`parse_url`] refuses `https://`), so any
-/// `Authorization` header attached to a probe is on the wire in cleartext. A hostname cannot be
-/// classified without resolving it; DNS names count as public except the loopback spellings.
-fn is_local_or_private_host(host: &str) -> bool {
-    let host = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => is_private_v4(v4),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_v4(v4);
-            }
-            let first = v6.segments()[0];
-            v6.is_loopback()
-                // fc00::/7 unique local
-                || (first & 0xfe00) == 0xfc00
-                // fe80::/10 link-local
-                || (first & 0xffc0) == 0xfe80
-        }
-        Err(_) => false,
-    }
-}
-
-/// Loopback, RFC1918 private, link-local, or carrier-grade NAT — the IPv4 ranges that never leave
-/// the machine or tunnel. `Ipv4Addr::is_private` covers 10/8, 172.16/12 and 192.168/16; CGNAT
-/// (100.64.0.0/10) is written out because `is_shared` is still unstable.
-fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
 /// The first line of a body, trimmed — enough of an error page to name the cause.
