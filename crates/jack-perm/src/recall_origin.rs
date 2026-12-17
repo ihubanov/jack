@@ -16,6 +16,15 @@
 //! [`TurnOrigin::UntrustedRecall`] only a path the recall block named is refused
 //! (`peer_origin::denies_outside_workspace`), so a recall attachment names what it names and the
 //! operator's own unrelated `cat /etc/hosts`, `ls ~/…`, `Read /tmp/...` stay allowed.
+//!
+//! #502 narrowed the named-path half of that denial in one place only: on a resumed or long
+//! session the recall block names the session's own worktree paths every turn, so the operator's
+//! own `Read`/`Edit` on their file was refused with "the untrusted input named this path". The
+//! latch still fires unconditionally (#469) and the recall still refuses every path it named —
+//! EXCEPT a path the operator's own turn message names too ([`UntrustedText::with_operator_text`],
+//! consulted under `TurnOrigin::UntrustedRecall` alone). The poisoned arm is unchanged: a recall
+//! naming a path the operator's message did NOT name is refused as before, and
+//! [`TurnOrigin::UntrustedPeer`] never consults the operator's words at all.
 
 use crate::peer_origin::{enter, Scope, TurnOrigin, UntrustedText};
 

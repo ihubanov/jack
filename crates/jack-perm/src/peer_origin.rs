@@ -83,6 +83,16 @@ struct NamedPath {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UntrustedText {
     named: Vec<NamedPath>,
+    /// #502: the paths the OPERATOR'S own turn text named.
+    ///
+    /// On a resumed or long session the recall block names the session's OWN worktree paths on
+    /// every turn, so the recall latch (#469 is unconditional by design) armed the named-path
+    /// refusal against the operator's own file. A path the recall named is therefore NOT refused
+    /// under [`TurnOrigin::UntrustedRecall`] when the operator's own message in the same turn
+    /// names it: the operator's words are authority, the recalled block is not. Empty for the
+    /// peer channel and for every text built without [`Self::with_operator_text`], so the #469
+    /// poisoned-recall refusal is untouched.
+    operator_named: Vec<NamedPath>,
 }
 
 impl UntrustedText {
@@ -99,6 +109,19 @@ impl UntrustedText {
     #[must_use]
     pub fn from_recall_text(text: &str) -> Self {
         Self::collect(text)
+    }
+
+    /// #502: record the paths the OPERATOR'S own turn text named, beside the untrusted text.
+    ///
+    /// On a resumed or long session a recall block names the session's own worktree paths every
+    /// turn, so the recall latch refused the operator's own first Read/Edit on their file. A path
+    /// the recall named is not refused under [`TurnOrigin::UntrustedRecall`] when the operator's
+    /// own turn text names it too (see [`Self::operator_names`]). The peer channel never consults
+    /// this list, so the #469 primary defence (`UntrustedPeer`) is untouched.
+    #[must_use]
+    pub fn with_operator_text(mut self, operator_text: &str) -> Self {
+        self.operator_named = Self::collect(operator_text).named;
+        self
     }
 
     fn collect(body: &str) -> Self {
@@ -123,7 +146,10 @@ impl UntrustedText {
                 basename,
             });
         }
-        Self { named }
+        Self {
+            named,
+            operator_named: Vec::new(),
+        }
     }
 
     /// Merge another untrusted block's named paths into this one.
@@ -131,6 +157,17 @@ impl UntrustedText {
         for path in other.named {
             if !self.named.iter().any(|existing| existing.raw == path.raw) {
                 self.named.push(path);
+            }
+        }
+        // #502: the operator's named paths ride with the merged block so each latch site's text
+        // carries them; deduped the same way.
+        for path in other.operator_named {
+            if !self
+                .operator_named
+                .iter()
+                .any(|existing| existing.raw == path.raw)
+            {
+                self.operator_named.push(path);
             }
         }
     }
@@ -157,8 +194,19 @@ impl UntrustedText {
     /// untrusted text named, and nothing more. A path built by `printf`/base64/concatenation still
     /// yields a literal token and is NOT caught — see the module note on the residual gap.
     fn names(&self, token: &str, candidate: &Path) -> bool {
+        self.names_in(&self.named, token, candidate)
+    }
+
+    /// #502: whether the OPERATOR'S own turn text named `token` / `candidate`. Used only by the
+    /// recall channel's denial, so a recall block naming the session's own workspace path cannot
+    /// refuse the operator's own Read/Edit on the same path.
+    fn operator_names(&self, token: &str, candidate: &Path) -> bool {
+        self.names_in(&self.operator_named, token, candidate)
+    }
+
+    fn names_in(&self, named: &[NamedPath], token: &str, candidate: &Path) -> bool {
         let candidate_base = basename_of(candidate);
-        self.named.iter().any(|named| {
+        named.iter().any(|named| {
             named.raw == token
                 || named
                     .expanded
@@ -167,6 +215,12 @@ impl UntrustedText {
                 || (named.basename.is_some() && named.basename == candidate_base)
                 || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
         })
+    }
+
+    /// #502: drop the operator exemption. Called when a peer origin is (or joins) the turn — the
+    /// peer channel keeps both rules and must never consult the operator's words.
+    pub fn clear_operator_text(&mut self) {
+        self.operator_named.clear();
     }
 
     /// Whether a glob/shell-expansion `token` could resolve to `named`.
@@ -488,9 +542,20 @@ pub fn untrusted_denies(
         // leads, not by the lexical string. A path that does not exist yet (Write creates files)
         // keeps the lexical result; the check must not fail closed on a missing file.
         let candidate = resolve_symlinks(&lexical);
-        if named
-            .as_ref()
-            .is_some_and(|text| text.names(&trimmed, &candidate))
+        // #502: under the RECALL channel the operator's own words outrank the recalled block. On a
+        // resumed or long session the recall names the session's own worktree paths every turn, so
+        // the named-path rule refused the operator's own Read/Edit on their file. A path the recall
+        // named stays refused unless the operator's own turn text named it too; the peer channel
+        // never consults the operator's words (see `clear_operator_text`), so #469's poisoned-recall
+        // protection is unchanged.
+        let operator_owns = origin == TurnOrigin::UntrustedRecall
+            && named
+                .as_ref()
+                .is_some_and(|text| text.operator_names(&trimmed, &candidate));
+        if !operator_owns
+            && named
+                .as_ref()
+                .is_some_and(|text| text.names(&trimmed, &candidate))
         {
             return Some(denial(
                 &trimmed,

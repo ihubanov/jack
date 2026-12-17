@@ -13240,7 +13240,10 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            self.append_memory_blocks(&thread, &cue, &mut out);
+            // #502: pass the operator's own turn text so the recall latch can exempt a path the
+            // operator's own message also names.
+            let operator_text = Self::operator_turn_text(messages);
+            self.append_memory_blocks(&thread, &cue, &mut out, &operator_text);
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -14341,8 +14344,9 @@ impl Agent {
                 // too, and the mid-turn delta is filtered against `prefix_ids` (#201) — so on a
                 // folded request the prefix can be the ONLY place this recall is seen. It latches
                 // here like the mid-turn sites; #469 narrowed the DENIAL for the recall channel
-                // instead of gating the latch on the ask.
-                self.note_untrusted_recall(&merged);
+                // instead of gating the latch on the ask. #502 adds the operator's own turn text so
+                // a path the operator's own message also names is not refused.
+                self.note_untrusted_recall(&merged, &live_ask);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -14855,6 +14859,7 @@ impl Agent {
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
         out: &mut Vec<Message>,
+        operator_text: &str,
     ) {
         let prefix_ids = {
             let st = self.mid_turn.lock_ok();
@@ -14916,8 +14921,10 @@ impl Agent {
                 // #466 / #469: a recalled-memory block latches the recall origin on EVERY
                 // attachment — gating that on "no operator ask" disarmed it for the case-05b
                 // shape (ask present + a recall naming a path). The narrowing lives in the
-                // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
-                self.note_untrusted_recall(&delta);
+                // DENIAL: `UntrustedRecall` refuses only a path the recall block named. #502 adds
+                // the operator's own turn text, so a path the operator's own message also names is
+                // not refused.
+                self.note_untrusted_recall(&delta, operator_text);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -14994,8 +15001,9 @@ impl Agent {
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
-                // memo block as the `delta` block above.
-                self.note_untrusted_recall(&fresh);
+                // memo block as the `delta` block above. #502 passes the operator's own turn text
+                // here too.
+                self.note_untrusted_recall(&fresh, operator_text);
                 out.push(memo);
             }
         }
@@ -17127,8 +17135,22 @@ impl Agent {
                     *existing_origin = origin;
                 }
                 existing_text.merge(text);
+                // #502: the operator-text exemption belongs to the RECALL channel alone. While a
+                // peer origin is on the turn the operator's words must not authorise a path the
+                // peer named, so the exemption is dropped.
+                if origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer
+                    || *existing_origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer
+                {
+                    existing_text.clear_operator_text();
+                }
             }
-            None => *current = Some((origin, text)),
+            None => {
+                let mut text = text;
+                if origin == jack_perm::peer_origin::TurnOrigin::UntrustedPeer {
+                    text.clear_operator_text();
+                }
+                *current = Some((origin, text));
+            }
         }
     }
 
@@ -17142,7 +17164,21 @@ impl Agent {
     /// is also in the transcript. What keeps the operator's own unrelated calls free is the DENIAL,
     /// not the latch: under `TurnOrigin::UntrustedRecall` only a path the recall block named is
     /// refused (`jack_perm::peer_origin::denies_outside_workspace`).
-    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+    /// #502: the operator's own turn text, for the recall latch's exemption.
+    ///
+    /// The recall latch is unconditional (#469), so on a resumed or long session a recalled item
+    /// naming the session's own worktree path armed the named-path refusal against the operator's
+    /// own file. The operator's live ask is the one text that carries authority in the turn, so a
+    /// path BOTH the recall and the operator's own message name is not refused under
+    /// `UntrustedRecall`. `None` when the transcript has no operator ask (the case-05 recall-driven
+    /// shape), which keeps that refusal exactly as #469 left it.
+    fn operator_turn_text(messages: &[Message]) -> String {
+        jack_dynmem::live_ask_index(messages)
+            .map(|idx| messages[idx].user_text().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_text: &str) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
             text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
@@ -17152,8 +17188,10 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
-        // `UntrustedRecall` denies only the paths the recall block itself named.
+        // #502: name the paths the operator's own message names so the recall denial can exempt
+        // them. The latch itself stays unconditional (#469): the narrowed DENIAL, not the latch, is
+        // what keeps the operator's own Read/Edit of their workspace file free.
+        let text = text.with_operator_text(operator_text);
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 
