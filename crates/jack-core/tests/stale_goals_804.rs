@@ -321,7 +321,17 @@ async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
             .with_script(tool_turn("c1", "Bash", bash("gpg --decrypt archive.gpg")))
             .with_script(tool_turn("c2", "Bash", bash("sha256sum archive.tar.bz2")))
             .with_script(text_turn("Done, the archive is decrypted."))
-            // The reply to the steer: nothing at all.
+            // The replies to the steers: NOTHING at all, each time.
+            //
+            // #430: script one for EVERY round the silence ladder walks. The stub's dry tail
+            // (nothing scripted) is a stop-reason-less TRANSPORT empty, and #430 ends a burst of
+            // those on its own retry ladder ("a transport-empty burst spent its retry ladder")
+            // instead of counting them toward the silence bound. A single scripted empty therefore
+            // stopped measuring this row's steer ending and measured the transport ladder instead.
+            // `EMPTY_REPLY_SILENCES` is the bound the run has to reach, and the gate re-steers
+            // after each empty until it does.
+            .with_script(empty_turn())
+            .with_script(empty_turn())
             .with_script(empty_turn()),
     );
     let deriver = Arc::new(NamingDeriver::default());

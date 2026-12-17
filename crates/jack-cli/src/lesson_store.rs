@@ -1,0 +1,927 @@
+//! #397: SAGE-backed [`LessonStorage`].
+//!
+//! Issue #369 left lessons living only in `~/.jack/lessons/*.lessons.jsonl` under positional
+//! labels (`l0`, `l3`), so an outcome report had no SAGE memory id to name and outcome ranking
+//! could never act. Spec `docs/spec/dynmem/reasoning-agent.md` §6.2 already fixes the namespace:
+//! lessons are stored in SAGE under `jack-lessons/<project>/<role>/<domain>`, deliberately
+//! **outside** the memory gate's facts domain (`LessonScope::lesson_domain`).
+//!
+//! This module is the node-backed half. It lives in `jack-cli` (not `jack-core`) because
+//! `jack-core` has no `jack-sage` dependency and `jack-sage` has no `jack-core` dependency, so
+//! the crate that already depends on both is the one where the two traits meet.
+//!
+//! ## How a generation maps onto the node
+//!
+//! Every record is one SAGE memory in the scope's own `jack-lessons/...` domain, whose content is
+//! the record's own JSON:
+//!
+//! * one **lesson** memory per lesson (`{"record":"lesson", ...}`), the write returning the
+//!   node's `memory_id`; that id replaces the positional `Lesson::id`, so the id a match carries
+//!   into the outcome report (`outcome_wiring::resolution_from_record`) is the node's real id;
+//! * one **generation** memory holding the whole set with those real ids (`Generation::to_value`);
+//! * one **pointer** memory (the single commit point, §6.3);
+//! * last-write-wins **trial** and **status** memories, folded in storage order on read-back,
+//!   exactly as the file store folds its own last-line-wins records.
+//!
+//! ## Offline fallback
+//!
+//! The node is authoritative; a [`LessonFileStore`] beside it is the offline fallback and mirror.
+//! [`open_lesson_store`] returns the file store alone when there is no live node (including the
+//! memory-off switch), so the no-node path is byte-identical to before. The reasoning gate is
+//! passed in as `gate_on`: when it is false the node store is NOT built and the one-time migration
+//! is NOT attempted, so the "no store call when the gate is off" contract holds by construction —
+//! the window's store is the same file store it always had, and a gate-off session performs no
+//! node reads or uploads.
+//!
+//! ## One-time migration
+//!
+//! `NodeLessonStore::migrate_from_file` runs once per scope at session start. It is skipped when
+//! the node already has a pointer (idempotent), and a partial failure leaves generation memories
+//! written but inert (no pointer yet) so the next session resumes from the missing numbers.
+
+// The node half's only production caller is the `live-transport`-gated driver (`turn::prepare`),
+// so without the feature the module compiles with no production user; its tests still exercise it.
+#![cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use jack_core::reasoning::{
+    Generation, GenerationStatus, Lesson, LessonFileStore, LessonPointer, LessonScope,
+    LessonStorage, PairedOutcome, StoreError, Trial,
+};
+use serde_json::{json, Value};
+
+/// The node seam the store writes through.
+///
+/// It is a trait so the store's rules are testable over an in-memory double, and so the wire
+/// adapter is one small implementation in `sage.rs` rather than protocol code inside the store.
+/// A transport failure is [`StoreError::Io`]: that is what makes "no node, fall back to the file
+/// store" distinguishable from "the node answered a malformed record".
+pub trait LessonNode: Send + Sync {
+    /// Write one memory in `domain` and return the node's `memory_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the node is unreachable or refuses the write.
+    fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError>;
+
+    /// Every memory in `domain`, in storage order, as `(memory_id, content)`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the node is unreachable or refuses the read.
+    fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError>;
+}
+
+/// The lesson record as one node memory payload: the existing `lessons.jsonl` lesson shape plus
+/// the `record` tag so one domain can hold lessons and generations without ambiguity.
+fn lesson_to_value(lesson: &Lesson) -> Value {
+    json!({
+        "record": "lesson",
+        "id": lesson.id,
+        "when": lesson.cue,
+        "lesson": lesson.instruction,
+        "prefer": lesson.prefer,
+        "avoid": lesson.avoid,
+        "stored_rank": lesson.stored_rank,
+    })
+}
+
+/// The node-backed store: node first, [`LessonFileStore`] as the offline fallback and mirror.
+pub struct NodeLessonStore {
+    node: Arc<dyn LessonNode>,
+    fallback: Arc<LessonFileStore>,
+    /// Serialises `append_generation` within this process: the node has no compare-and-set append,
+    /// so the `max + 1` read and the write are kept under one lock here.
+    write_lock: Mutex<()>,
+}
+
+impl NodeLessonStore {
+    /// Wrap a node and the file store that mirrors it.
+    #[must_use]
+    pub fn new(node: Arc<dyn LessonNode>, fallback: Arc<LessonFileStore>) -> Self {
+        Self {
+            node,
+            fallback,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Every record in `scope`'s node domain, parsed.
+    fn rows(&self, scope: &LessonScope) -> Result<Vec<Value>, StoreError> {
+        let rows = self.node.list_memories(&scope.lesson_domain())?;
+        let mut values = Vec::with_capacity(rows.len());
+        for (_memory_id, content) in rows {
+            let value: Value = serde_json::from_str(&content).map_err(|err| {
+                StoreError::Malformed(format!("a lesson memory is not JSON: {err}"))
+            })?;
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    /// The generations stored on the node, in number order.
+    fn node_generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+        let mut generations: Vec<Generation> = Vec::new();
+        for value in self.rows(scope)? {
+            if value.get("record").and_then(Value::as_str) == Some("generation") {
+                generations.push(Generation::from_value(&value)?);
+            }
+        }
+        generations.sort_by_key(|generation| generation.gen);
+        Ok(generations)
+    }
+
+    /// The last pointer written on the node, if any.
+    fn node_pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+        let mut pointer = None;
+        for value in self.rows(scope)? {
+            if value.get("record").and_then(Value::as_str) == Some("pointer") {
+                pointer = Some(LessonPointer::from_value(&value)?);
+            }
+        }
+        Ok(pointer)
+    }
+
+    /// The folded trial for `generation` (last write wins), or an all-zero trial.
+    fn node_trial(&self, scope: &LessonScope, generation: u64) -> Result<Trial, StoreError> {
+        let mut trial = Trial::default();
+        for value in self.rows(scope)? {
+            if value.get("record").and_then(Value::as_str) == Some("trial")
+                && value.get("gen").and_then(Value::as_u64) == Some(generation)
+            {
+                trial = Trial::from_value(&value);
+            }
+        }
+        Ok(trial)
+    }
+
+    /// The folded status and paired outcome for `generation` (last write wins).
+    fn node_status(
+        &self,
+        scope: &LessonScope,
+        generation: u64,
+    ) -> Result<(GenerationStatus, Option<PairedOutcome>), StoreError> {
+        let mut status = GenerationStatus::Candidate;
+        let mut paired = None;
+        for value in self.rows(scope)? {
+            if value.get("record").and_then(Value::as_str) == Some("status")
+                && value.get("gen").and_then(Value::as_u64) == Some(generation)
+            {
+                let word = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| StoreError::Malformed("a status needs a status word".into()))?;
+                status = GenerationStatus::from_stored(word)?;
+                paired = match value.get("paired") {
+                    Some(paired) if !paired.is_null() => Some(PairedOutcome::from_value(paired)?),
+                    _ => None,
+                };
+            }
+        }
+        Ok((status, paired))
+    }
+
+    /// Write each lesson as its own node memory, take the node's real `memory_id` as the lesson's
+    /// id, then write the whole generation record carrying those ids. Returns the stored
+    /// generation so the caller and the file mirror both see the id-bearing record.
+    fn write_generation_to_node(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<Generation, StoreError> {
+        let domain = scope.lesson_domain();
+        let mut lessons = Vec::with_capacity(generation.lessons.len());
+        for lesson in &generation.lessons {
+            let memory_id = self
+                .node
+                .write_memory(&domain, &lesson_to_value(lesson).to_string())?;
+            let mut stored = lesson.clone();
+            stored.id = memory_id;
+            lessons.push(stored);
+        }
+        let stored = Generation {
+            gen: generation.gen,
+            lessons,
+            from_failure: generation.from_failure.clone(),
+            trial: generation.trial,
+        };
+        self.node
+            .write_memory(&domain, &stored.to_value().to_string())?;
+        Ok(stored)
+    }
+
+    /// Write a record memory, mirroring it into the file store best-effort (the node is
+    /// authoritative; the mirror only serves offline reads).
+    fn write_record(&self, scope: &LessonScope, record: &Value) -> Result<(), StoreError> {
+        self.node
+            .write_memory(&scope.lesson_domain(), &record.to_string())?;
+        Ok(())
+    }
+
+    /// Copy every generation (and its trial/status) and then the pointer from the file store to
+    /// the node, once.
+    ///
+    /// Idempotent: skipped entirely when the node already has a pointer for `scope`; skipped per
+    /// generation number otherwise. A failure part-way leaves the written generations inert (no
+    /// pointer has moved, §6.3 A.8), so the next run resumes from the missing numbers.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the node or the file store could not be read or written; a malformed
+    /// record is returned as such.
+    pub fn migrate_from_file(&self, scope: &LessonScope) -> Result<usize, StoreError> {
+        if self.node_pointer(scope)?.is_some() {
+            return Ok(0);
+        }
+        let Some(pointer) = self.fallback.pointer(scope)? else {
+            return Ok(0);
+        };
+        let file_generations = self.fallback.generations(scope)?;
+        let node_generations = self.node_generations(scope)?;
+        let mut migrated = 0usize;
+        for generation in file_generations {
+            if node_generations
+                .iter()
+                .any(|stored| stored.gen == generation.gen)
+            {
+                continue;
+            }
+            self.write_generation_to_node(scope, &generation)?;
+            // Trials and statuses are carried too, so a migrated generation keeps its score.
+            let trial = self.fallback.trial_of(scope, generation.gen)?;
+            if trial != Trial::default() {
+                self.put_trial(scope, generation.gen, trial)?;
+            }
+            let status = self.fallback.status_of(scope, generation.gen)?;
+            let paired = self.fallback.paired_of(scope, generation.gen)?;
+            if status != GenerationStatus::Candidate || paired.is_some() {
+                self.put_status(scope, generation.gen, status, paired)?;
+            }
+            migrated += 1;
+        }
+        self.put_pointer(&pointer)?;
+        Ok(migrated)
+    }
+}
+
+impl LessonStorage for NodeLessonStore {
+    fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+        match self.node_generations(scope) {
+            Ok(generations) => Ok(generations),
+            Err(StoreError::Io(_)) => self.fallback.generations(scope),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+        match self.node_pointer(scope) {
+            Ok(pointer) => Ok(pointer),
+            Err(StoreError::Io(_)) => self.fallback.pointer(scope),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn put_generation(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<(), StoreError> {
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_generation(scope, generation),
+            other => other?,
+        };
+        if existing.iter().any(|stored| stored.gen == generation.gen) {
+            return Err(StoreError::NumberTaken {
+                scope: scope.lesson_domain(),
+                gen: generation.gen,
+            });
+        }
+        let stored = self.write_generation_to_node(scope, generation)?;
+        // Best effort: the node is authoritative and the mirror only serves offline reads — and a
+        // migrated generation already exists in the file it came from.
+        let _ = self.fallback.put_generation(scope, &stored);
+        Ok(())
+    }
+
+    fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+        let scope = &pointer.scope;
+        let generations = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_pointer(pointer),
+            other => other?,
+        };
+        if !generations.iter().any(|stored| stored.gen == pointer.live) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen: pointer.live,
+            });
+        }
+        if !generations.iter().any(|stored| stored.gen == pointer.best) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen: pointer.best,
+            });
+        }
+        self.write_record(scope, &pointer.to_value())?;
+        let _ = self.fallback.put_pointer(pointer);
+        Ok(())
+    }
+
+    fn commit_pointer(
+        &self,
+        pointer: &LessonPointer,
+        expected_live: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let scope = &pointer.scope;
+        let current = match self.node_pointer(scope) {
+            Err(StoreError::Io(_)) => {
+                return self.fallback.commit_pointer(pointer, expected_live);
+            }
+            other => other?,
+        };
+        let found = current.as_ref().map(|pointer| pointer.live);
+        if found != expected_live {
+            return Err(StoreError::Stale {
+                scope: scope.lesson_domain(),
+                expected: expected_live,
+                found,
+            });
+        }
+        self.put_pointer(pointer)
+    }
+
+    fn append_generation(
+        &self,
+        scope: &LessonScope,
+        lessons: Vec<Lesson>,
+        from_failure: Option<String>,
+        cap: usize,
+    ) -> Result<Generation, StoreError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self
+                    .fallback
+                    .append_generation(scope, lessons, from_failure, cap);
+            }
+            other => other?,
+        };
+        let next = existing.iter().map(|stored| stored.gen).max().unwrap_or(0) + 1;
+        let generation = Generation::new(next, lessons, from_failure, cap)?;
+        let stored = self.write_generation_to_node(scope, &generation)?;
+        let _ = self.fallback.put_generation(scope, &stored);
+        Ok(stored)
+    }
+
+    fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+        match self.node_trial(scope, gen) {
+            Ok(trial) => Ok(trial),
+            Err(StoreError::Io(_)) => self.fallback.trial_of(scope, gen),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_trial(scope, gen, trial),
+            other => other?,
+        };
+        if !existing.iter().any(|stored| stored.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let record = json!({
+            "record": "trial",
+            "gen": gen,
+            "successes": trial.successes,
+            "tasks": trial.tasks,
+            "matched_tasks": trial.matched_tasks,
+        });
+        self.write_record(scope, &record)?;
+        let _ = self.fallback.put_trial(scope, gen, trial);
+        Ok(())
+    }
+
+    fn bump_trial(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        successes: u64,
+        tasks: u64,
+        matched_tasks: u64,
+    ) -> Result<Trial, StoreError> {
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self
+                    .fallback
+                    .bump_trial(scope, gen, successes, tasks, matched_tasks);
+            }
+            other => other?,
+        };
+        if !existing.iter().any(|stored| stored.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let current = self.node_trial(scope, gen)?;
+        let next = Trial {
+            successes: current.successes.saturating_add(successes),
+            tasks: current.tasks.saturating_add(tasks),
+            matched_tasks: current.matched_tasks.saturating_add(matched_tasks),
+        };
+        self.write_record(
+            scope,
+            &json!({
+                "record": "trial",
+                "gen": gen,
+                "successes": next.successes,
+                "tasks": next.tasks,
+                "matched_tasks": next.matched_tasks,
+            }),
+        )?;
+        let _ = self.fallback.put_trial(scope, gen, next);
+        Ok(next)
+    }
+
+    fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+        match self.node_status(scope, gen) {
+            Ok((status, _)) => Ok(status),
+            Err(StoreError::Io(_)) => self.fallback.status_of(scope, gen),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn paired_of(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+    ) -> Result<Option<PairedOutcome>, StoreError> {
+        match self.node_status(scope, gen) {
+            Ok((_, paired)) => Ok(paired),
+            Err(StoreError::Io(_)) => self.fallback.paired_of(scope, gen),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn put_status(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        status: GenerationStatus,
+        paired: Option<PairedOutcome>,
+    ) -> Result<(), StoreError> {
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self.fallback.put_status(scope, gen, status, paired);
+            }
+            other => other?,
+        };
+        if !existing.iter().any(|stored| stored.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let record = json!({
+            "record": "status",
+            "gen": gen,
+            "status": status.as_str(),
+            "paired": paired.map(PairedOutcome::to_value),
+        });
+        self.write_record(scope, &record)?;
+        let _ = self.fallback.put_status(scope, gen, status, paired);
+        Ok(())
+    }
+}
+
+/// #397: the live-node [`LessonNode`] adapter — the SAGE wire's domain-memory routes.
+///
+/// TODO(#397): the read route is `GET /v1/memory/list` (spec sage-client.md §7); the lesson
+/// domain is read whole and folded in storage order by [`NodeLessonStore`], so one read of the
+/// domain is what the adapter asks for.
+#[cfg(feature = "live-transport")]
+pub(crate) struct SageLessonNode {
+    surface: crate::sage::SageSurface,
+}
+
+#[cfg(feature = "live-transport")]
+impl LessonNode for SageLessonNode {
+    fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
+        match self.surface.write_domain_memory(domain, content) {
+            Some(Ok(id)) => Ok(id),
+            Some(Err(err)) => Err(StoreError::Io(err.to_string())),
+            None => Err(StoreError::Io("this session has no live SAGE node".into())),
+        }
+    }
+
+    fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+        match self.surface.list_domain_memories(domain) {
+            Some(Ok(rows)) => Ok(rows),
+            Some(Err(err)) => Err(StoreError::Io(err.to_string())),
+            None => Err(StoreError::Io("this session has no live SAGE node".into())),
+        }
+    }
+}
+
+/// #397: the node adapter for a session surface — `None` when the surface has no live wire, so
+/// the caller falls back to the file store exactly as it did before.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub(crate) fn lesson_node_for(surface: &crate::sage::SageSurface) -> Option<Arc<dyn LessonNode>> {
+    surface.is_live().then(|| {
+        Arc::new(SageLessonNode {
+            surface: surface.clone(),
+        }) as Arc<dyn LessonNode>
+    })
+}
+
+/// #397: without the live transport feature there is no wire to adapt, so the caller keeps the
+/// file store.
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub(crate) fn lesson_node_for(_surface: &crate::sage::SageSurface) -> Option<Arc<dyn LessonNode>> {
+    None
+}
+
+/// #397: the `-p` driver's node adapter: the session's own surface when it has a live wire.
+#[must_use]
+pub(crate) fn live_session_lesson_node() -> Option<Arc<dyn LessonNode>> {
+    #[cfg(feature = "live-transport")]
+    {
+        lesson_node_for(&crate::sage::session_surface())
+    }
+    #[cfg(not(feature = "live-transport"))]
+    {
+        None
+    }
+}
+
+#[must_use]
+pub(crate) fn open_lesson_store(
+    dir: std::path::PathBuf,
+    node: Option<Arc<dyn LessonNode>>,
+    scope: &LessonScope,
+    gate_on: bool,
+) -> Arc<dyn LessonStorage> {
+    let fallback = Arc::new(LessonFileStore::open(dir));
+    // #433: the reasoning gate is answered BEFORE the node is touched. A gate-off session must
+    // perform zero node reads and upload nothing, so the node store (and the one-time migration
+    // that would read and upload every local lesson) is not built at all.
+    if !gate_on {
+        return fallback;
+    }
+    match node {
+        None => fallback,
+        Some(node) => {
+            let store = Arc::new(NodeLessonStore::new(node, Arc::clone(&fallback)));
+            if let Err(err) = store.migrate_from_file(scope) {
+                jack_provider::debug::log(&format!(
+                    "#397: lesson migration from the file store did not complete: {err}"
+                ));
+            }
+            store
+        }
+    }
+}
+
+/// An in-memory [`LessonNode`] for tests: returns increasing `mem-N` ids, keeps rows in order,
+/// and records every outcome report it is handed (so the id the store mints is proven usable).
+#[cfg(test)]
+pub(crate) struct MemoryLessonNode {
+    rows: Mutex<Vec<(String, String)>>,
+    outcomes: Mutex<Vec<(String, String)>>,
+    next: AtomicU64,
+}
+
+#[cfg(test)]
+impl MemoryLessonNode {
+    pub(crate) fn new() -> Self {
+        Self {
+            rows: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(Vec::new()),
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// Accept an outcome report for a minted memory id (the node's `POST
+    /// /v1/memory/{id}/outcome`): `false` for an id the node never wrote.
+    pub(crate) fn report_outcome(&self, memory_id: &str, outcome: &str) -> bool {
+        let known = self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(id, _)| id == memory_id);
+        if !known {
+            return false;
+        }
+        self.outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((memory_id.to_string(), outcome.to_string()));
+        true
+    }
+
+    pub(crate) fn rows(&self) -> Vec<(String, String)> {
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The outcome reports the node accepted, as `(memory_id, outcome)` pairs.
+    pub(crate) fn outcomes(&self) -> Vec<(String, String)> {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[cfg(test)]
+impl LessonNode for MemoryLessonNode {
+    fn write_memory(&self, _domain: &str, content: &str) -> Result<String, StoreError> {
+        let id = format!("mem-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        self.rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id.clone(), content.to_string()));
+        Ok(id)
+    }
+
+    fn list_memories(&self, _domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(self.rows())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> LessonScope {
+        LessonScope {
+            project: "jack".into(),
+            role: "dev".into(),
+            domain: "recovery".into(),
+        }
+    }
+
+    fn lesson() -> Lesson {
+        Lesson {
+            id: "l0".into(),
+            cue: "when the prompt is too long".into(),
+            instruction: "PREFER narrow".into(),
+            prefer: Some("narrow".into()),
+            avoid: None,
+            stored_rank: 0,
+        }
+    }
+
+    fn store(node: Arc<MemoryLessonNode>, dir: &std::path::Path) -> NodeLessonStore {
+        NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
+    }
+
+    #[test]
+    fn a_generation_round_trips_with_node_memory_ids() {
+        let dir = tempdir::TempDir::new("lessons-node-roundtrip").unwrap();
+        let node = Arc::new(MemoryLessonNode::new());
+        let store = store(Arc::clone(&node), dir.path());
+        let scope = scope();
+
+        let stored = store
+            .append_generation(&scope, vec![lesson()], None, 8)
+            .unwrap();
+        assert_eq!(stored.gen, 1);
+        assert_eq!(stored.lessons.len(), 1);
+        assert!(
+            stored.lessons[0].id.starts_with("mem-"),
+            "the lesson id must be the node memory id, got {}",
+            stored.lessons[0].id
+        );
+
+        let read = store.generations(&scope).unwrap();
+        assert_eq!(read, vec![stored.clone()]);
+        assert_eq!(read[0].lessons[0].id, stored.lessons[0].id);
+        assert!(
+            node.rows().iter().any(|(id, content)| {
+                id == &stored.lessons[0].id && content.contains("\"record\":\"lesson\"")
+            }),
+            "the lesson must be a real memory row in the lesson domain"
+        );
+
+        let pointer = LessonPointer {
+            scope: scope.clone(),
+            live: 1,
+            best: 1,
+        };
+        store.commit_pointer(&pointer, None).unwrap();
+        assert_eq!(store.pointer(&scope).unwrap(), Some(pointer));
+    }
+
+    #[test]
+    fn trial_and_status_fold_last_write_wins_on_the_node() {
+        let dir = tempdir::TempDir::new("lessons-node-fold").unwrap();
+        let node = Arc::new(MemoryLessonNode::new());
+        let store = store(Arc::clone(&node), dir.path());
+        let scope = scope();
+
+        store
+            .append_generation(&scope, vec![lesson()], None, 8)
+            .unwrap();
+        let trial = store.bump_trial(&scope, 1, 1, 2, 1).unwrap();
+        assert_eq!(trial.tasks, 2);
+        let trial = store.bump_trial(&scope, 1, 1, 1, 1).unwrap();
+        assert_eq!(trial.successes, 2);
+        assert_eq!(trial.tasks, 3);
+        assert_eq!(store.trial_of(&scope, 1).unwrap(), trial);
+
+        let paired = PairedOutcome {
+            incumbent_gen: None,
+            incumbent: None,
+            candidate: jack_core::reasoning::Attempt {
+                outcome: jack_graph::choice::Outcome::Completed,
+                steps: 3,
+            },
+        };
+        store
+            .put_status(&scope, 1, GenerationStatus::Adopted, Some(paired))
+            .unwrap();
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Adopted
+        );
+        assert_eq!(store.paired_of(&scope, 1).unwrap(), Some(paired));
+    }
+
+    #[test]
+    fn migrate_from_file_copies_existing_jsonl_once() {
+        let dir = tempdir::TempDir::new("lessons-node-migrate").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &generation).unwrap();
+        let pointer = LessonPointer {
+            scope: scope.clone(),
+            live: 1,
+            best: 1,
+        };
+        file_only.put_pointer(&pointer).unwrap();
+
+        let node = Arc::new(MemoryLessonNode::new());
+        let store = store(Arc::clone(&node), dir.path());
+        assert_eq!(store.migrate_from_file(&scope).unwrap(), 1);
+        let migrated = store.generations(&scope).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert!(migrated[0].lessons[0].id.starts_with("mem-"));
+        assert_eq!(store.pointer(&scope).unwrap(), Some(pointer));
+
+        // Second run finds the pointer already on the node and does nothing.
+        assert_eq!(store.migrate_from_file(&scope).unwrap(), 0);
+        assert_eq!(store.generations(&scope).unwrap(), migrated);
+    }
+
+    #[test]
+    fn open_lesson_store_without_a_node_is_the_file_store() {
+        let dir = tempdir::TempDir::new("lessons-node-offline").unwrap();
+        let scope = scope();
+        let store = open_lesson_store(dir.path().to_path_buf(), None, &scope, true);
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        store.put_generation(&scope, &generation).unwrap();
+        assert_eq!(store.generations(&scope).unwrap(), vec![generation]);
+    }
+
+    /// A node that RECORDS every request it is handed, so "no lesson request" is measured rather
+    /// than assumed (the #433 contract).
+    #[derive(Default)]
+    struct RecordingNode {
+        requests: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl RecordingNode {
+        fn requests(&self) -> Vec<(&'static str, String)> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl LessonNode for RecordingNode {
+        fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("write", format!("{domain} {content}")));
+            Ok("mem-1".to_string())
+        }
+
+        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("list", domain.to_string()));
+            Ok(Vec::new())
+        }
+    }
+
+    /// #433: with the reasoning gate OFF a local file store that has generations AND a pointer
+    /// (the exact shape `migrate_from_file` uploads) must open as the file store alone and make
+    /// ZERO node requests — no pointer read, no generation write, no upload.
+    #[test]
+    fn a_gate_off_open_makes_no_node_request() {
+        let dir = tempdir::TempDir::new("lessons-node-gate-off").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &generation).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let node = Arc::new(RecordingNode::default());
+        let store = open_lesson_store(dir.path().to_path_buf(), Some(node.clone()), &scope, false);
+        assert!(
+            node.requests().is_empty(),
+            "a gate-off open must make no node request, got {:?}",
+            node.requests()
+        );
+        assert_eq!(
+            store.generations(&scope).unwrap(),
+            vec![generation],
+            "the file store is still the store a gate-off session reads"
+        );
+        assert!(
+            node.requests().is_empty(),
+            "reading lessons through the gate-off store touches the file store only, got {:?}",
+            node.requests()
+        );
+    }
+
+    /// #433 non-vacuity: the SAME shape with the gate ON does upload (the migration runs), so the
+    /// zero-request assertion above is proven able to fail.
+    #[test]
+    fn a_gate_on_open_migrates_and_requests_the_node() {
+        let dir = tempdir::TempDir::new("lessons-node-gate-on").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &generation).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let node = Arc::new(RecordingNode::default());
+        let _store = open_lesson_store(dir.path().to_path_buf(), Some(node.clone()), &scope, true);
+        assert!(
+            !node.requests().is_empty(),
+            "a gate-on open must migrate and request the node — otherwise the gate-off test is \
+             vacuous"
+        );
+        assert!(
+            node.requests().iter().any(|(kind, _)| *kind == "write"),
+            "the gate-on migration writes the local lessons to the node, got {:?}",
+            node.requests()
+        );
+    }
+
+    /// #397: the node id a lesson carries is the id an outcome report can name — the node accepts
+    /// the report (2xx) and records a row against it.
+    #[test]
+    fn a_node_minted_lesson_id_takes_an_outcome_report() {
+        let dir = tempdir::TempDir::new("lessons-node-outcome").unwrap();
+        let node = Arc::new(MemoryLessonNode::new());
+        let store = store(Arc::clone(&node), dir.path());
+        let scope = scope();
+
+        let stored = store
+            .append_generation(&scope, vec![lesson()], None, 8)
+            .unwrap();
+        let id = stored.lessons[0].id.clone();
+
+        assert!(
+            node.report_outcome(&id, "helped"),
+            "an outcome report against the lesson's node id must be accepted, got {id}"
+        );
+        assert_eq!(
+            node.outcomes(),
+            vec![(id.clone(), "helped".to_string())],
+            "the accepted report must land as a memory_outcomes row"
+        );
+    }
+}

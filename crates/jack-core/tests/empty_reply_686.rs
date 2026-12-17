@@ -642,18 +642,24 @@ async fn an_answered_turn_resets_the_refire_bound() {
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
     std::env::remove_var("JACK_STALL_NOTIFY_CMD");
 
-    let per_burst = 1 + TRIES as u32;
+    // #430: one TERMINAL burst of genuine empties costs the fast ladder AND the unattended escape
+    // rungs after it: the transport serves an empty body once the queue runs dry, and a dry body
+    // is a stop-reason-less TRANSPORT empty, which #430 ends on its own ladder instead of counting
+    // toward the strike. Scripting only `1 + TRIES` bodies left the last escapes dry, so the
+    // terminal turn took the transport ending and never reached `empty_strike`.
+    let burst = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
     // A turn's script must cover what that turn really spends. A turn arriving UNDER the bound spends
     // one burst and ends. A turn arriving with the streak spent does not end: it spends every reseed
-    // (EMPTY_RECOVER_ROUNDS) and then one more burst to end. So the two empty turns before the answer
-    // cost 1 + (EMPTY_RECOVER_ROUNDS + 1) bursts, and the fresh burst after it costs one again.
-    let before_answer = per_burst * (1 + jack_core::EMPTY_RECOVER_ROUNDS + 1);
+    // (EMPTY_RECOVER_ROUNDS, one call each) and then one more burst to end. So the two empty turns
+    // before the answer cost one burst, then one burst plus the recoveries, and the fresh burst
+    // after the answer costs one burst again.
+    let before_answer = burst + (burst + jack_core::EMPTY_RECOVER_ROUNDS);
     let mut bodies: Vec<String> = (0..before_answer)
         .map(|_| EMPTY_REPLY.to_string())
         .collect();
     // The answer sits after the two bursts and must clear the streak they built.
     bodies.push(TEXT_TURN.to_string());
-    bodies.extend((0..per_burst).map(|_| EMPTY_REPLY.to_string()));
+    bodies.extend((0..burst).map(|_| EMPTY_REPLY.to_string()));
     let (agent, _calls) = agent_over_config(
         bodies,
         AgentConfig {

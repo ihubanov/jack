@@ -184,6 +184,8 @@ pub enum UpdateError {
     Fetch(String),
     /// Unpacking failed.
     Unpack(String),
+    /// The manifest named a version that is not a safe single path component (#439).
+    InvalidVersion(String),
     /// The smoke test after the flip failed; the swap has already been undone.
     Smoke(String),
     /// A filesystem step failed.
@@ -202,6 +204,7 @@ impl std::fmt::Display for UpdateError {
             Self::BadAssetSignature(e) => write!(f, "tarball signature did not verify: {e}"),
             Self::Fetch(e) => write!(f, "download failed: {e}"),
             Self::Unpack(e) => write!(f, "unpack failed: {e}"),
+            Self::InvalidVersion(e) => write!(f, "invalid version: {e}"),
             Self::Smoke(e) => write!(f, "the new build failed its smoke test: {e}"),
             Self::Io(e) => write!(f, "filesystem: {e}"),
         }
@@ -215,6 +218,51 @@ impl From<io::Error> for UpdateError {
 }
 
 type Result<T> = std::result::Result<T, UpdateError>;
+
+/// Whether `version` is a safe single path component (#439).
+///
+/// Only ASCII alphanumerics plus `.`, `-` and `+`, non-empty, with no `/`, `\`, `..`, or
+/// leading/trailing `.`. This is the check both [`checked_version`] (after stripping the optional
+/// release-tag `v`) and the on-disk directory-name checks use, so a name read back from disk is
+/// never normalised into a different directory.
+fn is_valid_version_component(version: &str) -> bool {
+    !version.is_empty()
+        && version != "."
+        && version != ".."
+        && !version.contains("..")
+        && !version.contains('/')
+        && !version.contains('\\')
+        && !version.starts_with('.')
+        && !version.ends_with('.')
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// Validate a version string before it is ever used as a path component (#439).
+///
+/// The manifest is signed, but a signed manifest can still carry `"version": ".."`, and
+/// [`install_and_flip`] removes `<versions>/<version>` before renaming the staging tree into
+/// place — so a malformed version would delete or write outside the version tree. The same string
+/// also becomes the `current` symlink target and is read back from `.previous` during rollback.
+///
+/// One optional leading `v` is stripped (the release tag form `v0.2.999`); the remainder must be a
+/// single safe path component ([`is_valid_version_component`]): ASCII alphanumerics plus `.`, `-`
+/// and `+`, with no `/`, `\`, `..`, or leading/trailing `.`. That accepts the release forms
+/// (`0.2.999`, `main-<hex>`) and RC/build forms (`0.2.1-rc.1+build`) while refusing anything that
+/// could name another directory.
+fn checked_version(raw: &str) -> Result<String> {
+    let version = raw.strip_prefix('v').unwrap_or(raw);
+    if !is_valid_version_component(version) {
+        return Err(UpdateError::InvalidVersion(format!(
+            "{raw:?} is not a single safe path component (ASCII letters, digits and '.', '-', '+' only; no '/', '\\', '..', or leading/trailing '.')"
+        )));
+    }
+    Ok(version.to_owned())
+}
+
+/// The contained placeholder [`Layout::version_dir`] addresses when handed an invalid version.
+const INVALID_VERSION_DIR: &str = ".invalid-version";
 
 // ---------------------------------------------------------------------------------------------
 // Layout
@@ -263,9 +311,17 @@ impl Layout {
     }
 
     /// One version's directory.
+    ///
+    /// Defensively contained: a version that is not a safe single path component never escapes
+    /// `versions/`, even if a caller forgot the entry-point check (#439). Entry points validate
+    /// first and report the invalid value themselves.
     #[must_use]
     pub fn version_dir(&self, version: &str) -> PathBuf {
-        self.versions().join(version)
+        if is_valid_version_component(version) {
+            self.versions().join(version)
+        } else {
+            self.versions().join(INVALID_VERSION_DIR)
+        }
     }
 
     /// The launcher the user types, `bin/jack` under the prefix.
@@ -283,11 +339,12 @@ impl Layout {
         Ok(())
     }
 
-    /// The version `current` names, if any.
+    /// The version `current` names, if any — only when it is a safe version component (#439).
     #[must_use]
     pub fn current_version(&self) -> Option<String> {
         let target = fs::read_link(self.current()).ok()?;
-        target.file_name().map(|n| n.to_string_lossy().into_owned())
+        let name = target.file_name()?.to_str()?;
+        is_valid_version_component(name).then(|| name.to_owned())
     }
 }
 
@@ -306,34 +363,100 @@ pub enum Migrated {
     NothingToDo,
 }
 
-/// Every prefix entry a version has to carry: the sibling payload in `bin/` and the judge's
-/// `lib/jack`. Anything else in the prefix (`etc/`, `share/`, a user's own files) is not
-/// version-scoped and stays where it is; `etc/jack` is per-install state that
-/// [`shape_version_tree`] copies forward on each update instead.
+/// Every entry under Jack's OWN root (`<prefix>/opt/jack`) that a flat version has to carry:
+/// the sibling payload in `bin/` and the judge's `lib/jack`. The shared `<prefix>/bin` is the
+/// user's XDG bin directory, not Jack's, so nothing there is ever moved or renamed (#427).
+/// Anything else in the prefix (`etc/`, `share/`, a user's own files) is not version-scoped and
+/// stays where it is; `etc/jack` is per-install state that [`shape_version_tree`] copies forward
+/// on each update instead.
 const MOVED_ENTRIES: [&str; 2] = ["bin", "lib/jack"];
+
+/// The relative target `bin/jack` must have for the launcher to follow `current`.
+fn expected_launcher_target() -> PathBuf {
+    Path::new("..")
+        .join("opt")
+        .join("jack")
+        .join("current")
+        .join("bin")
+        .join("jack")
+}
+
+/// Whether a regular file is a Jack ELF — never execute it to find out, because a user-owned
+/// file at `bin/jack` may be a wrapper script and running it would run arbitrary code.
+///
+/// The check is static: ELF magic plus Jack's own embedded strings (`jack ` and either the
+/// running version or the updater's `jack update` prefix), which every Jack binary carries and a
+/// shell wrapper, a random tool, or a copy of another program does not. This identifies a Jack
+/// ELF across versions, so an older flat launcher is still adopted by a newer build (#427).
+fn is_jack_elf(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if !bytes.starts_with(b"\x7fELF") || !bytes.windows(5).any(|w| w == b"jack ") {
+        return false;
+    }
+    let version = running_version();
+    let has_version = !version.is_empty()
+        && bytes
+            .windows(version.len())
+            .any(|w| w == version.as_bytes());
+    let has_updater_marker = bytes.windows(11).any(|w| w == b"jack update");
+    has_version || has_updater_marker
+}
+
+/// Whether `<prefix>/bin/jack` may be replaced or linked by Jack.
+///
+/// Absent is fine (a fresh prefix), an already-correct symlink is fine, and a regular file is
+/// fine only when it is a Jack ELF. Anything else — notably a user's shell-script wrapper — is
+/// left completely untouched (#427).
+fn launcher_is_safe(layout: &Layout) -> bool {
+    let launcher = layout.launcher();
+    match fs::symlink_metadata(&launcher) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::read_link(&launcher).is_ok_and(|t| t == expected_launcher_target())
+        }
+        Ok(meta) if meta.file_type().is_file() => is_jack_elf(&launcher),
+        Ok(_) => false,
+    }
+}
 
 /// Migrate a flat install to the versioned layout ONCE, then repoint the launcher through
 /// `current`.
 ///
 /// The move is a RENAME within one prefix, so it is atomic per entry and preserves modes, symlinks
 /// and the payload's identity; a copy would double a ~100 MB Python runtime and silently diverge
-/// from the flat tree the user has been running. `bin/` is moved wholesale — `sage-gui` and the
-/// `jack-hunch` shim included — because a version torn down to the launcher alone loses the node
-/// and the judge.
+/// from the flat tree the user has been running. Only Jack's OWN root (`<prefix>/opt/jack/bin`
+/// and `<prefix>/opt/jack/lib/jack`) is adopted: the shared `<prefix>/bin` holds unrelated user
+/// tools and is never touched (#427).
 ///
-/// Ordering is the whole safety argument. `bin/jack` is LINKED into the version first — same
+/// Ordering is the whole safety argument. The binary first is hard links into the version — same
 /// inode, no copy of the binary — so the version is complete before anything points at it, and the
 /// two steps that follow (`current`, then the launcher) are each a single rename over a name that
 /// still resolves. The prefix therefore never has a moment without a working `bin/jack`.
 ///
 /// A prefix that already carries `current` is left alone: the migration is one-shot, and re-running
-/// it against a half-converted tree would move `bin/` out from under a live launcher.
+/// it against a half-converted tree would move `bin/` out from under a live launcher. A launcher
+/// that is not a Jack ELF (e.g. the operator's wrapper script) also stops the migration before
+/// anything moves, leaving the whole prefix untouched.
 pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
+    let version = checked_version(version)?;
+    let version = version.as_str();
     layout.ensure()?;
     if layout.current().exists() {
         return Ok(Migrated::AlreadyVersioned);
     }
-    let flat = layout.launcher();
+    if !launcher_is_safe(layout) {
+        eprintln!(
+            "jack update: {} was not created by Jack (not a Jack ELF); leaving the flat install untouched",
+            layout.launcher().display()
+        );
+        return Ok(Migrated::NothingToDo);
+    }
+    // The payload lives under Jack's own root, never in the shared `<prefix>/bin`.
+    let flat_root = layout.root();
+    let flat = flat_root.join("bin").join("jack");
     // A symlink here means a previous migration already ran; `current` is the authority and it
     // exists by this point only if that migration completed, so nothing is owed.
     if !flat.is_file() || flat.is_symlink() {
@@ -344,7 +467,7 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
     let dest_bin = dest.join("bin");
     fs::create_dir_all(&dest_bin)?;
 
-    let lock = FlipLock::acquire(&layout.root());
+    let lock = FlipLock::acquire(&flat_root);
     if lock.is_none() {
         eprintln!("jack update: the flip lock is held during the migration; continuing without it");
     }
@@ -355,9 +478,9 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
         fs::copy(&flat, dest_bin.join("jack"))?;
     }
 
-    // The payload, `bin/jack` excluded: it is already in place.
+    // The payload, `bin/jack` excluded: it is already in place. Only Jack's OWN root is read.
     for entry in MOVED_ENTRIES {
-        let from = layout.prefix.join(entry);
+        let from = flat_root.join(entry);
         if !from.exists() {
             continue;
         }
@@ -381,6 +504,8 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
             fs::rename(&from, &to)?;
         }
     }
+    let _ = fs::remove_file(&flat);
+    let _ = fs::remove_dir(flat_root.join("bin"));
 
     // The version resolves the judge's managed config relative to ITSELF (`<exe_dir>/../etc`), so
     // the migrated tree needs the same snapshot `shape_version_tree` writes for a downloaded one.
@@ -396,26 +521,88 @@ pub fn migrate_flat(layout: &Layout, version: &str) -> Result<Migrated> {
 }
 
 /// Repoint `bin/jack` at the `current` symlink, so the launcher follows every flip.
+///
+/// Only a launcher Jack may own is replaced: absent, already the expected symlink, or a Jack ELF.
+/// A user's wrapper script (or any other non-Jack file) is refused and left exactly as it was
+/// (#427) — overwriting it would destroy the user's own configuration.
 pub fn link_launcher(layout: &Layout) -> Result<()> {
     let launcher = layout.launcher();
-    let target = Path::new("..")
-        .join("opt")
-        .join("jack")
-        .join("current")
-        .join("bin")
-        .join("jack");
+    let target = expected_launcher_target();
     // Already correct: rewriting it would only risk a window with no launcher.
     if fs::read_link(&launcher).is_ok_and(|t| t == target) {
         return Ok(());
     }
-    let tmp = launcher.parent().map_or_else(
-        || launcher.with_file_name("jack.new"),
-        |p| p.join("jack.new"),
-    );
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(&target, &tmp)?;
-    fs::rename(&tmp, &launcher)?;
+    if !launcher_is_safe(layout) {
+        eprintln!(
+            "jack update: refusing to replace {} because Jack did not create it",
+            launcher.display()
+        );
+        return Err(UpdateError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to replace {} because Jack did not create it",
+                launcher.display()
+            ),
+        )));
+    }
+    if let Some(parent) = launcher.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = launcher.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = create_unique_symlink(parent, "jack", &target)?;
+    if let Err(err) = fs::rename(&tmp, &launcher) {
+        // Only the temp path THIS call created is removed — a pre-existing `jack.new` belongs to
+        // whoever wrote it and is never named here (#440).
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+/// Create a symlink to `target` at a **unique** temp name beside the target file, returning the
+/// path it was created at.
+///
+/// The name is claimed exclusively (`create_new` / `O_EXCL`) under a fresh pid+seq suffix, and the
+/// symlink is created only after that claim, so two writers never share one temp path and this
+/// process never removes a file it did not itself create. A pre-existing fixed name such as
+/// `jack.new` or `current.new` is simply not a candidate: it is left exactly as it was (#440).
+///
+/// A racing claim on the same generated name retries with the next sequence number; the loop is
+/// bounded so a hostile directory cannot spin forever.
+fn create_unique_symlink(parent: &Path, stem: &str, target: &Path) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                // `symlink` refuses an existing path (`EEXIST`), so the empty placeholder this
+                // call just claimed is removed first; a race for this exact name retries.
+                let created = fs::remove_file(&candidate)
+                    .and_then(|()| std::os::unix::fs::symlink(target, &candidate));
+                match created {
+                    Ok(()) => return Ok(candidate),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create a unique temp link for {}",
+            parent.join(stem).display()
+        ),
+    ))
 }
 
 /// Atomically point `current` at `version`.
@@ -423,10 +610,14 @@ pub fn link_launcher(layout: &Layout) -> Result<()> {
 /// The symlink is created under a temporary name and renamed over `current`, so a reader sees
 /// either the old target or the new one and never a missing link. The caller holds the flip lock.
 fn point_current(layout: &Layout, version: &str) -> Result<()> {
-    let tmp = layout.root().join("current.new");
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(Path::new("versions").join(version), &tmp)?;
-    fs::rename(&tmp, layout.current())?;
+    let version = checked_version(version)?;
+    let root = layout.root();
+    let tmp = create_unique_symlink(&root, "current", &Path::new("versions").join(&version))?;
+    if let Err(err) = fs::rename(&tmp, layout.current()) {
+        // Only the temp path THIS call created is removed (#440).
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -502,16 +693,22 @@ pub fn fetch(url: &str, dest: &Path) -> Result<()> {
 /// here — the stall case is an ESTABLISHED connection that stops moving, which only `--max-time`
 /// bounds.
 fn fetch_within(url: &str, dest: &Path, timeout: Option<Duration>) -> Result<()> {
-    let out = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
-        .arg(dest)
-        .args(timeout.map(|t| format!("--max-time={}", t.as_secs())))
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--output",
+    ])
+    .arg(dest);
+    // `--max-time` and its value as SEPARATE argv entries: a curl patched to accept only the
+    // space-separated form (seen on Ubuntu 22.04 aarch64, curl 7.81) rejects `--max-time=5` as
+    // "is unknown", while both forms accept the two-argument shape.
+    if let Some(t) = timeout {
+        cmd.args(["--max-time", &t.as_secs().to_string()]);
+    }
+    let out = cmd
         .arg(url)
         .output()
         .map_err(|e| UpdateError::Fetch(format!("could not run curl: {e}")))?;
@@ -533,7 +730,125 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<()> {
     archive
         .unpack(dest)
         .map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    refuse_escaping_symlinks(dest)?;
     Ok(())
+}
+
+/// Refuse any symlink in the just-unpacked tree whose target leaves `dest` (#441).
+///
+/// `tar` validates member PATHS (so a member cannot traverse a symlink to write outside), but it
+/// deliberately allows a symlink entry whose TARGET points anywhere — the link itself is created
+/// inside `dest`. The shaping step that follows (`shape_version_tree`, `copy_managed_etc`) then
+/// follows those links and writes outside the tree: a `bin -> /outside` link makes every rename
+/// and the shim write escape, and a `lib/jack -> /outside` link makes the inner
+/// `python-runtime.tar.gz` unpack outside.
+///
+/// The walk never follows symlinks (cycles are impossible): `fs::read_dir` lists entries and
+/// `fs::symlink_metadata` reports a link without resolving it. Every link target is resolved
+/// relative to the link's parent (absolute targets used as-is), normalized lexically, and required
+/// to stay inside the canonicalised root. A link whose target stays inside the tree is allowed,
+/// since release artifacts may carry relative internal links.
+fn refuse_escaping_symlinks(dest: &Path) -> Result<()> {
+    let root = fs::canonicalize(dest).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    refuse_escaping_symlinks_under(&root, &root)
+}
+
+/// Recursive worker for [`refuse_escaping_symlinks`]: walk `dir` without following symlinks.
+///
+/// `dir` is always rooted at the canonical `root`, so relative targets join correctly even when
+/// the caller's `dest` path traverses a symlink (e.g. `/var` -> `/private/var`).
+fn refuse_escaping_symlinks_under(root: &Path, dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| UpdateError::Unpack(e.to_string()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+            let link_display = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let resolved = resolve_link_target(root, &path, &target);
+            if !resolved.starts_with(root) {
+                return Err(UpdateError::Unpack(format!(
+                    "refusing unsafe symlink {link_display} -> {}: target leaves the staging tree",
+                    target.display()
+                )));
+            }
+        } else if file_type.is_dir() {
+            refuse_escaping_symlinks_under(root, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `target` as a symlink at `link_path` would resolve, lexically and WITHOUT touching the
+/// filesystem beyond `root`, so both existing and dangling targets are covered (#441).
+///
+/// An absolute target is used as-is; a relative one is joined to the link's parent. `.` components
+/// are dropped and `..` pops a component (never past the filesystem root), then the result is
+/// compared against the canonical root. The path is resolved through the deepest existing
+/// ancestor's `canonicalize`, so a chain of symlinks or `..` cannot smuggle a resolution out of the
+/// tree even when the final component is dangling.
+fn resolve_link_target(root: &Path, link_path: &Path, target: &Path) -> PathBuf {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(target)
+    };
+    let normalized = normalize_lexically(&joined);
+    if !normalized.starts_with(root) {
+        return normalized;
+    }
+    // Canonicalize the deepest EXISTING ancestor (following any symlinks along the way) and append
+    // the remaining (possibly dangling) components. If no ancestor exists at all, the normalized
+    // path is already vetted against the root.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(existing) {
+            let mut out = canonical;
+            for component in tail.iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        existing = parent;
+    }
+}
+
+/// Lexically resolve `.` and `..` in `path` without touching the filesystem.
+///
+/// Used for dangling symlink targets (where `canonicalize` fails): a `..` pops the previous
+/// component, but never above the root (`/`), so an escaping target still starts outside `root`.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Past the filesystem root: keep the `..` so containment still fails.
+                    out.push(Component::ParentDir);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The `jack-hunch` shim `install.sh` writes, reproduced for a version the updater installs.
@@ -755,13 +1070,18 @@ fn record_previous(layout: &Layout, version: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The recorded rollback target, if one survives.
+/// The recorded rollback target, if one survives, validated with [`checked_version`] (#439).
+///
+/// A `.previous` file is operator-visible state, so `--rollback` must not trust it as a path
+/// component: a corrupted or hostile value must read as "no valid rollback target", never address a
+/// directory outside `versions/`.
 #[must_use]
 pub fn recorded_previous(layout: &Layout) -> Option<String> {
-    fs::read_to_string(previous_record(layout))
+    let recorded = fs::read_to_string(previous_record(layout))
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    checked_version(&recorded).ok()
 }
 
 /// Mark a version bad so it is skipped until a newer one appears.
@@ -782,12 +1102,24 @@ pub fn is_bad(version_dir: &Path) -> bool {
 /// tree is kept rather than deleted out from under a running session.
 #[must_use]
 pub fn live_versions(layout: &Layout) -> Vec<String> {
+    live_versions_except(layout, None)
+}
+
+/// [`live_versions`] ignoring one pid — the launch asking about its OWN version directory.
+///
+/// A launch running `versions/<v>/bin/jack` must not count itself as another session holding
+/// `<v>`, or the unattended flip on every launch from `<v>` would refuse forever.
+fn live_versions_except(layout: &Layout, exclude_pid: Option<u32>) -> Vec<String> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return installed_versions(layout);
     };
+    let exclude = exclude_pid.map(|p| p.to_string());
     let root = layout.versions();
     let mut live = Vec::new();
     for entry in entries.flatten() {
+        if exclude.as_deref() == Some(entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
         let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
             continue;
         };
@@ -831,6 +1163,10 @@ pub fn gc(layout: &Layout, keep: &[&str]) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for version in installed_versions(layout) {
         if protected.contains(&version) {
+            continue;
+        }
+        // A directory whose name is not a safe version is never addressed through version_dir.
+        if checked_version(&version).is_err() {
             continue;
         }
         fs::remove_dir_all(layout.version_dir(&version))?;
@@ -893,7 +1229,9 @@ pub fn install_and_flip(
     verify_manifest(manifest_bytes, manifest_signature)?;
     let manifest: Manifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| UpdateError::Fetch(format!("manifest is not valid JSON: {e}")))?;
-    let version = manifest.version.trim_start_matches('v').to_owned();
+    // #439: validate BEFORE any filesystem use (scratch names, `is_bad`, `version_dir`) so an
+    // escaped version can never name a directory outside `versions/`.
+    let version = checked_version(&manifest.version)?;
     let slug = platform_slug();
     let asset = manifest
         .asset(slug)
@@ -925,6 +1263,17 @@ pub fn install_and_flip(
     }
 
     layout.ensure()?;
+    // Never update over a launcher Jack did not create (#427): an explicit `jack update` must
+    // leave a user's wrapper script (and everything around it) untouched, not half-flip.
+    if !launcher_is_safe(layout) {
+        return Err(UpdateError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to update: {} was not created by Jack",
+                layout.launcher().display()
+            ),
+        )));
+    }
 
     // Everything below up to the flip runs OUTSIDE the lock, so TWO launches of the same version
     // can be here at once: every scratch path is therefore per-process. A shared `.tmp` would let
@@ -1005,6 +1354,337 @@ pub fn install_and_flip(
     })
 }
 
+/// The version of the build that is RUNNING.
+///
+/// #700/#299 gap 3: the manifest literal `CARGO_PKG_VERSION` sat at `0.2.0` for thousands of
+/// commits, so a binary that reported it called itself `0.2.0` on `0.2.3899`. The stamped build
+/// version is the derived `MAJOR.MINOR.PATCH` `jack --version` prints
+/// ([`jack_tui::build_stamp::version`]), falling back to the manifest literal only when the build
+/// could not derive one. Everything the updater names as "the running version" — the `--check`
+/// report, the flat-install migration, the newer-than comparison, the background notice — reads
+/// it from here.
+#[must_use]
+fn running_version() -> &'static str {
+    jack_tui::build_stamp::version()
+}
+
+/// The version a manifest offers, as the installer records it: the leading `v` stripped, so
+/// `v0.2.999` compares and prints as `0.2.999`.
+///
+/// The strip matters for [`is_newer`]: its numeric fields parse a leading `v` as `u64::MAX`, so
+/// comparing the raw manifest string would make even `v0.0.1` look newer than any running build.
+/// The version is validated with [`checked_version`] (#439): the comparison entry points must not
+/// treat a hostile `version` as a real release, so it returns the error for [`verdict_for`] to
+/// report `Unavailable` instead of comparing it.
+fn offered_version(manifest: &Manifest) -> Result<String> {
+    checked_version(&manifest.version)
+}
+
+// ---------------------------------------------------------------------------------------------
+// #299 gap 4: the unattended update — stage in the background, flip at the NEXT launch
+// ---------------------------------------------------------------------------------------------
+//
+// Compiled with the background check it serves: the staging half is reached only from
+// `background_pass` (called by the TUI and `-p` launches), and the flip half only from the
+// launch seam in `main.rs`, both gated on the same features. The default build starts no
+// session at all, so nothing here has a caller there. `jack update` / `--check` / `--rollback`
+// stay ungated: they are a subcommand, not a launch.
+
+/// `JACK_AUTO_UPDATE=0` is the operator's off switch for the unattended stage+flip.
+///
+/// This and the once-a-day REMINDER switch (`policy.background_update_check` /
+/// `JACK_BACKGROUND_UPDATE_CHECK`, see [`check_enabled`]) are separate gates: the reminder switch
+/// decides whether the background pass runs at all, and therefore whether a newer release is
+/// noticed and downloaded into a staged version directory; this switch is the hard "do not install
+/// unattended" gate — a launch neither stages nor flips a staged version while it is `0`. An
+/// explicit `jack update` still installs, and `--now` overrides it for that command (see [`run`]).
+///
+/// UNGATED: the explicit `jack update` subcommand reads it in the default build too.
+pub const AUTO_UPDATE_ENV: &str = "JACK_AUTO_UPDATE";
+
+/// Whether unattended stage+flip is allowed (`JACK_AUTO_UPDATE=0` disables it).
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn unattended_enabled() -> bool {
+    !std::env::var(AUTO_UPDATE_ENV).is_ok_and(|v| v.trim() == "0")
+}
+
+/// One greppable line from the unattended path.
+///
+/// Always on stderr — a headless `-p` launch or a pre-TUI launch has no footer to put it in — and
+/// mirrored into the `JACK_DEBUG` log, so the debug lines the issue asks for are visible either way.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn unattended_line(msg: &str) {
+    eprintln!("jack update: {msg}");
+    jack_provider::debug::log(&format!("jack-update: {msg}"));
+}
+
+/// Marker inside a version directory that says a background pass staged it and it has not been
+/// flipped yet. It carries the manifest's `sha`, which is what [`smoke`] binds the build to.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn staged_marker(version_dir: &Path) -> PathBuf {
+    version_dir.join(".staged")
+}
+
+/// Whether `version_dir` holds a staged, not-yet-flipped build.
+#[must_use]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn is_staged(version_dir: &Path) -> bool {
+    staged_marker(version_dir).is_file()
+}
+
+/// The manifest sha a staged version recorded, empty when it did not.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn staged_sha(version_dir: &Path) -> String {
+    fs::read_to_string(staged_marker(version_dir))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// What one background staging pass did, for the greppable debug line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub enum StageOutcome {
+    /// Downloaded, verified, unpacked and published into `versions/<version>`, not yet flipped.
+    Staged { version: String, sha: String },
+    /// `versions/<version>` already held a complete staged tree.
+    AlreadyStaged { version: String },
+    /// The version is already what `current` (or a flat install) runs.
+    Current { version: String },
+    /// The offered version is not newer than what is installed.
+    NotNewer { version: String, installed: String },
+    /// The version previously failed its smoke test and is marked bad.
+    Bad { version: String },
+}
+
+/// Download, verify and stage `manifest`'s build into `versions/<v>`, WITHOUT flipping `current`.
+///
+/// Everything runs outside the flip lock: a staged version directory is not `current`, so nothing
+/// reads it until the next launch's flip decides to point `current` at it. The manifest itself has
+/// already been signature-verified by the caller ([`verified_manifest`]); the tarball is checked
+/// against the manifest's declared length, sha256 and its own minisign signature by
+/// [`verify_asset`], and only then unpacked and shaped exactly the way [`install_and_flip`] does.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn stage_manifest(layout: &Layout, manifest: &Manifest) -> Result<StageOutcome> {
+    // #439: validate before ANY filesystem use (is_bad/version_dir/scratch names) in the
+    // unattended staging path too.
+    let version = checked_version(&manifest.version)?;
+    let installed = layout
+        .current_version()
+        .unwrap_or_else(|| running_version().to_owned());
+    if installed == version {
+        return Ok(StageOutcome::Current { version });
+    }
+    if !is_newer(&version, &installed) {
+        return Ok(StageOutcome::NotNewer { version, installed });
+    }
+    let final_dir = layout.version_dir(&version);
+    if is_bad(&final_dir) {
+        return Ok(StageOutcome::Bad { version });
+    }
+    if is_staged(&final_dir) && final_dir.join("bin/jack").is_file() {
+        return Ok(StageOutcome::AlreadyStaged { version });
+    }
+    let slug = platform_slug();
+    let asset = manifest
+        .asset(slug)
+        .ok_or_else(|| UpdateError::Fetch(format!("the manifest has no {slug} artifact")))?;
+
+    layout.ensure()?;
+    // Per-process scratch, as in `install_and_flip`: two launches staging at once must not share a
+    // download path or an unpack tree.
+    let pid = std::process::id();
+    let tarball = layout.versions().join(format!(".{version}.{pid}.download"));
+    fetch(&asset.url, &tarball)?;
+    let bytes = fs::read(&tarball)?;
+    let verified = verify_asset(&bytes, asset);
+    let _ = fs::remove_file(&tarball);
+    verified?;
+
+    let staging = layout.versions().join(format!(".{version}.{pid}.stage"));
+    let _ = fs::remove_dir_all(&staging);
+    unpack(&bytes, &staging)?;
+    shape_version_tree(layout, &staging)?;
+
+    // PUBLISH by rename. A leftover directory that is not a complete staged tree (a crashed
+    // unpack from an earlier attempt) is replaced; a concurrent launch that finished first wins
+    // and its tree is adopted instead of overwritten.
+    if final_dir.exists() && !is_staged(&final_dir) {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    if fs::rename(&staging, &final_dir).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        if is_staged(&final_dir) && final_dir.join("bin/jack").is_file() {
+            return Ok(StageOutcome::AlreadyStaged { version });
+        }
+        return Err(UpdateError::Unpack(format!(
+            "could not publish the staged tree to {}",
+            final_dir.display()
+        )));
+    }
+    fs::write(staged_marker(&final_dir), &manifest.sha)?;
+    Ok(StageOutcome::Staged {
+        version,
+        sha: manifest.sha.clone(),
+    })
+}
+
+/// The newest staged, non-bad version that is newer than what is installed, if one exists.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn next_staged(layout: &Layout) -> Option<(String, String)> {
+    let installed = layout
+        .current_version()
+        .unwrap_or_else(|| running_version().to_owned());
+    let mut best: Option<String> = None;
+    for version in installed_versions(layout) {
+        // Never address a directory name that is not a safe version component (#439).
+        if checked_version(&version).is_err() {
+            continue;
+        }
+        let dir = layout.version_dir(&version);
+        if !is_staged(&dir) || is_bad(&dir) || !is_newer(&version, &installed) {
+            continue;
+        }
+        if best
+            .as_deref()
+            .is_none_or(|current_best| is_newer(&version, current_best))
+        {
+            best = Some(version);
+        }
+    }
+    best.map(|version| {
+        let sha = staged_sha(&layout.version_dir(&version));
+        (version, sha)
+    })
+}
+
+/// Flip the version a previous launch staged: the unattended update's NEXT-LAUNCH half.
+///
+/// Runs on every real launch (interactive and `-p`), BEFORE the session starts, and does only the
+/// fast local work — no network. A staged version is otherwise left alone: `JACK_AUTO_UPDATE=0`,
+/// another jack process still running from the version directory `current` points at, or a held
+/// flip lock each skip the flip and leave the staged tree for a later launch.
+///
+/// On success `current` is swapped atomically under [`FlipLock`], the previous version is recorded
+/// for `jack update --rollback`, the new build is smoke-tested (rolling back and marking it bad on
+/// failure, exactly like [`install_and_flip`]) and old versions are garbage-collected.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn flip_staged_on_launch(layout: &Layout) -> Result<Option<Applied>> {
+    let Some((version, _)) = next_staged(layout) else {
+        return Ok(None);
+    };
+    if !unattended_enabled() {
+        unattended_line(&format!(
+            "flip skipped: {version} is staged, but JACK_AUTO_UPDATE=0"
+        ));
+        return Ok(None);
+    }
+    // Refuse to flip while another jack process still runs from the version directory this flip
+    // would move `current` away from: a live session must keep executing the tree it started on.
+    // Our own pid is excluded — this launch runs from that very directory.
+    if let Some(current) = layout.current_version() {
+        if live_versions_except(layout, Some(std::process::id())).contains(&current) {
+            unattended_line(&format!(
+                "flip skipped: {version} is staged, but another jack process still runs {current}"
+            ));
+            return Ok(None);
+        }
+    }
+    // A flat install has no `current` yet: adopt it first so the flip has a rollback target and
+    // the launcher follows `current` afterwards.
+    if layout.current_version().is_none() {
+        match migrate_flat(layout, running_version()) {
+            Ok(Migrated::Moved { version: adopted }) => {
+                unattended_line(&format!("adopted the flat install as {adopted}"));
+            }
+            Ok(_) => {}
+            Err(e) => unattended_line(&format!("could not adopt the flat install first: {e}")),
+        }
+    }
+    // A launcher Jack did not create (e.g. the operator's wrapper script) is never replaced or
+    // adopted from (#427): refuse, leave it untouched, and leave the flip to the user.
+    if !launcher_is_safe(layout) {
+        unattended_line(&format!(
+            "flip skipped: {} was not created by Jack; leaving the flip to the user",
+            layout.launcher().display()
+        ));
+        return Ok(None);
+    }
+
+    let lock = FlipLock::acquire(&layout.root());
+    if lock.is_none() {
+        unattended_line(&format!(
+            "flip skipped: the flip lock is held; {version} stays staged"
+        ));
+        return Ok(None);
+    }
+    // Re-read under the lock: a racing launch may already have flipped this version.
+    let Some((version, sha)) = next_staged(layout) else {
+        return Ok(None);
+    };
+    let previous = layout.current_version();
+    let final_dir = layout.version_dir(&version);
+    // Every step that can fail BEFORE the smoke test is guarded the same way the smoke failure is:
+    // a half-done flip must never leave `current` moved without its rollback target recorded and
+    // the launcher linked. Without this, an error from `record_previous`/`point_current`/
+    // `link_launcher` propagated while `current` already pointed at the un-smoke-tested tree.
+    let moved = record_previous(layout, previous.as_deref())
+        .and_then(|()| point_current(layout, &version))
+        .and_then(|()| link_launcher(layout));
+    if let Err(e) = moved {
+        if let Some(prev) = &previous {
+            let _ = point_current(layout, prev);
+        } else {
+            let _ = fs::remove_file(layout.current());
+        }
+        let _ = link_launcher(layout);
+        let _ = fs::remove_file(staged_marker(&final_dir));
+        drop(lock);
+        unattended_line(&format!(
+            "flip of {version} could not be applied; left {version} staged: {e}"
+        ));
+        return Err(e);
+    }
+    drop(lock);
+
+    if let Err(e) = smoke(&final_dir, &sha) {
+        // Undo exactly as `install_and_flip` does: back to what ran before (or `current` unset if
+        // there was nothing), and mark the broken build bad so no later launch retries it.
+        if let Some(prev) = &previous {
+            let _ = point_current(layout, prev);
+        } else {
+            let _ = fs::remove_file(layout.current());
+        }
+        let _ = link_launcher(layout);
+        let _ = mark_bad(&final_dir);
+        let _ = fs::remove_file(staged_marker(&final_dir));
+        unattended_line(&format!(
+            "flip of {version} failed its smoke test; rolled back: {e}"
+        ));
+        return Err(e);
+    }
+    let _ = fs::remove_file(staged_marker(&final_dir));
+    let keep: Vec<&str> = previous
+        .iter()
+        .map(String::as_str)
+        .chain([version.as_str()])
+        .collect();
+    let removed = gc(layout, &keep).unwrap_or_default();
+    unattended_line(&format!(
+        "flipped current -> {version} ({sha}; was {}) — restart to run it",
+        previous.as_deref().unwrap_or("none")
+    ));
+    for gone in &removed {
+        unattended_line(&format!("removed old version {gone}"));
+    }
+    Ok(Some(Applied {
+        version,
+        sha,
+        previous,
+        removed,
+    }))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The `jack update` command
 // ---------------------------------------------------------------------------------------------
@@ -1048,14 +1728,14 @@ pub fn run(check: bool, now: bool, rollback: bool) -> std::process::ExitCode {
     if check {
         return report(&layout);
     }
-    if !now && std::env::var("JACK_AUTO_UPDATE").is_ok_and(|v| v.trim() == "0") {
+    if !now && std::env::var(AUTO_UPDATE_ENV).is_ok_and(|v| v.trim() == "0") {
         println!("jack: updates are off (JACK_AUTO_UPDATE=0)");
         return std::process::ExitCode::SUCCESS;
     }
 
     // Adopt a flat install before the first update so there is a version to fall back to. Only a
     // run that actually moved something says so; every later run is a silent no-op.
-    match migrate_flat(&layout, env!("CARGO_PKG_VERSION")) {
+    match migrate_flat(&layout, running_version()) {
         Ok(Migrated::Moved { version }) => println!(
             "jack: moved the flat install to versions/{version} and pointed `current` at it"
         ),
@@ -1112,9 +1792,28 @@ fn install_from(layout: &Layout, url: &str) -> Result<Applied> {
 
 /// `--rollback`: put the recorded previous version back.
 fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
-    let Some(previous) = recorded_previous(layout) else {
-        eprintln!("jack update: no previous version is recorded");
-        return std::process::ExitCode::from(1);
+    let raw = recorded_previous(layout);
+    // Distinguish "nothing recorded" from "recorded, but not a safe version" when the raw record
+    // fails the #439 check.
+    let previous = if let Some(previous) = raw {
+        previous
+    } else {
+        let recorded = fs::read_to_string(previous_record(layout))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match recorded {
+            Some(bad) => {
+                eprintln!(
+                    "jack update: the recorded version {bad:?} is not a valid version; refusing to roll back"
+                );
+                return std::process::ExitCode::from(1);
+            }
+            None => {
+                eprintln!("jack update: no previous version is recorded");
+                return std::process::ExitCode::from(1);
+            }
+        }
     };
     if !layout.version_dir(&previous).is_dir() {
         eprintln!("jack update: the recorded version {previous} is no longer on disk");
@@ -1131,19 +1830,48 @@ fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// `--check`: report the layout without touching it.
+/// `--check`: report the layout and whether a newer release is published, without touching it.
+///
+/// #299 gap 2: this command's own help promises it reports "whether a newer version exists", so it
+/// fetches and VERIFIES the signed manifest (through [`check_manifest`], the same path the
+/// background pass uses) and prints the verdict. It never installs and never migrates.
+///
+/// A check that cannot COMPLETE (unconfigured build, unreachable or stalled mirror, bad signature,
+/// unparseable manifest, missing platform artifact) prints an explicit "could not complete ...
+/// unverified" line and NEVER claims the install is up to date. The exit code stays 0: `--check`
+/// is a report, and the pre-existing contract (`tests/cli.rs`) runs it against an unconfigured
+/// dev build where no manifest is reachable at all.
 fn report(layout: &Layout) -> std::process::ExitCode {
     match layout.current_version() {
         Some(v) => println!("jack: current version {v}"),
         None => println!("jack: no versioned install yet (fresh prefix)"),
     }
     // A flat install is only worth naming while an update would actually convert it: it is the one
-    // state `--check` reports that the next run will change.
-    let flat = layout.launcher();
-    if flat.is_file() && !flat.is_symlink() && layout.current_version().is_none() {
+    // state `--check` reports that the next run will change. It has to live under Jack's OWN root
+    // (`<prefix>/opt/jack/bin`) with a launcher Jack may adopt (#427); a wrapper script in the
+    // shared `<prefix>/bin` is not a flat install `jack update` would migrate.
+    let flat = layout.root().join("bin/jack");
+    if flat.is_file()
+        && !flat.is_symlink()
+        && layout.current_version().is_none()
+        && launcher_is_safe(layout)
+    {
         println!("jack: a flat install is in place; the next update migrates it under versions/");
     }
-    println!("jack: running {}", env!("CARGO_PKG_VERSION"));
+    println!("jack: running {}", running_version());
+    match check_manifest() {
+        ManifestCheck::Newer { version } => println!(
+            "jack: newer v{version} available (running {}); run `jack update` to install it",
+            running_version()
+        ),
+        ManifestCheck::UpToDate { offered } => println!(
+            "jack: up to date (running {}; mirror offers v{offered})",
+            running_version()
+        ),
+        ManifestCheck::Unavailable { reason } => {
+            println!("jack: update check could not complete: {reason} (status unverified)")
+        }
+    }
     let installed = installed_versions(layout);
     if !installed.is_empty() {
         println!("jack: installed: {}", installed.join(", "));
@@ -1172,14 +1900,131 @@ pub const SETTING_KEY: &str = "policy.background_update_check";
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 
-/// The per-request cap for a background check's two fetches (the manifest and its signature).
+/// The per-request cap for a manifest check's two fetches (the manifest and its signature).
 ///
-/// [`fetch`] alone is UNBOUNDED — it is curl with no timeout — so a launch must never sit behind a
-/// mirror that accepts the connection and then stops sending. The check therefore uses
-/// [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the only thing that
-/// bounds a stalled connection, which is the case that actually happens on a bad network.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
+/// [`fetch`] alone is UNBOUNDED — it is curl with no timeout — so a launch (or a `--check` report)
+/// must never sit behind a mirror that accepts the connection and then stops sending. The check
+/// therefore uses [`fetch_within`] with this cap, which goes to curl as `--max-time`: that is the
+/// only thing that bounds a stalled connection, which is the case that actually happens on a bad
+/// network.
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
+
+/// What one manifest check found, with a reason when it could not complete.
+///
+/// Shared by `jack update --check` (which prints the answer) and the background pass (which turns
+/// `Newer` into a reminder and ignores the rest). It is NOT feature-gated: `--check` must work in
+/// the default build, where the background check's launch hooks are compiled out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestCheck {
+    /// The signed mirror offers a release strictly newer than the running build.
+    Newer {
+        /// The version the mirror offers, the leading `v` stripped.
+        version: String,
+    },
+    /// The mirror's answer is verified and is not newer than the running build.
+    UpToDate {
+        /// The version the mirror offers, the leading `v` stripped.
+        offered: String,
+    },
+    /// The check could not COMPLETE — no manifest URL, offline, a stalled mirror, a tampered or
+    /// unsigned manifest, unparseable JSON, or no artifact for this platform. The reason is for
+    /// the operator's eyes; it is never reported as "up to date".
+    Unavailable {
+        /// Why the check is unverified.
+        reason: String,
+    },
+}
+
+/// Fetch and VERIFY the signed manifest, compare it with the running build, and answer.
+///
+/// The one implementation behind both `jack update --check` and the background pass, so the two
+/// can never disagree about whether a mirror's answer counts. The signature is a precondition of
+/// any answer: an unsigned or tampered manifest is `Unavailable`, never a version nobody stands
+/// behind. It only ever reads the manifest — nothing is unpacked or installed.
+#[must_use]
+pub fn check_manifest() -> ManifestCheck {
+    let url = match manifest_url() {
+        Ok(url) => url,
+        Err(e) => {
+            return ManifestCheck::Unavailable {
+                reason: e.to_string(),
+            }
+        }
+    };
+    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
+    let sig_tmp = tmp.with_extension("minisig");
+    let result = match fetch_within(&url, &tmp, Some(CHECK_BUDGET)) {
+        Err(e) => ManifestCheck::Unavailable {
+            reason: e.to_string(),
+        },
+        Ok(()) => match fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)) {
+            Err(e) => ManifestCheck::Unavailable {
+                reason: format!("could not fetch the manifest signature: {e}"),
+            },
+            Ok(()) => match fs::read(&tmp) {
+                Err(e) => ManifestCheck::Unavailable {
+                    reason: format!("could not read the fetched manifest: {e}"),
+                },
+                Ok(bytes) => {
+                    let sig = fs::read_to_string(&sig_tmp).unwrap_or_default();
+                    interpret_manifest(&bytes, &sig)
+                }
+            },
+        },
+    };
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
+    result
+}
+
+/// Verify, parse and compare a fetched manifest against the running build.
+///
+/// Split out of [`check_manifest`] so the signature-then-parse-then-compare order is one
+/// function, shared with nothing that skips it.
+fn interpret_manifest(bytes: &[u8], sig: &str) -> ManifestCheck {
+    if let Err(e) = verify_manifest(bytes, sig) {
+        return ManifestCheck::Unavailable {
+            reason: e.to_string(),
+        };
+    }
+    let manifest: Manifest = match serde_json::from_slice(bytes) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            return ManifestCheck::Unavailable {
+                reason: format!("manifest is not valid JSON: {e}"),
+            }
+        }
+    };
+    let slug = platform_slug();
+    if manifest.asset(slug).is_none() {
+        return ManifestCheck::Unavailable {
+            reason: format!("the manifest has no {slug} artifact"),
+        };
+    }
+    verdict_for(&manifest)
+}
+
+/// Compare a VERIFIED manifest's offered version with the running build.
+///
+/// The one place the comparison against the running build happens, so the unit tests can pin that
+/// the floor is the stamped build version and not the manifest literal.
+fn verdict_for(manifest: &Manifest) -> ManifestCheck {
+    // #439: an invalid offered version is not a release, so it must read as `Unavailable` rather
+    // than being compared (and possibly advertised as newer).
+    let offered = match offered_version(manifest) {
+        Ok(offered) => offered,
+        Err(e) => {
+            return ManifestCheck::Unavailable {
+                reason: e.to_string(),
+            }
+        }
+    };
+    if is_newer(&offered, running_version()) {
+        ManifestCheck::Newer { version: offered }
+    } else {
+        ManifestCheck::UpToDate { offered }
+    }
+}
 
 /// What one background check did.
 ///
@@ -1241,51 +2086,19 @@ fn due_path(layout: &Layout) -> PathBuf {
 /// rule: a failure must not spend the day, or one bad network at launch would silence the feature
 /// until tomorrow. Nothing is reported in either case; there is no one to fail to.
 ///
-/// Non-blocking is the caller's job: this does the network. Its two fetches run under
-/// [`CHECK_BUDGET`] via [`fetch_within`] — plain [`fetch`] is unbounded.
+/// Non-blocking is the caller's job: this does the network, through [`check_manifest`] (whose two
+/// fetches run under [`CHECK_BUDGET`]).
 ///
 /// Deliberately NOT an install: the brief is that the new build applies at the NEXT launch, never
 /// mid-session, so this only ever reads the signed manifest and compares versions.
 #[must_use]
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn check_once() -> Option<Checked> {
-    let Ok(url) = manifest_url() else {
-        return None;
-    };
-    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
-    if fetch_within(&url, &tmp, Some(CHECK_BUDGET)).is_err() {
-        return None;
+    match check_manifest() {
+        ManifestCheck::Newer { version } => Some(Checked::Newer { version }),
+        ManifestCheck::UpToDate { .. } => Some(Checked::Nothing),
+        ManifestCheck::Unavailable { .. } => None,
     }
-    let Ok(bytes) = fs::read(&tmp) else {
-        return None;
-    };
-    let sig = match fetch_within(
-        &format!("{url}.minisig"),
-        &tmp.with_extension("minisig"),
-        Some(CHECK_BUDGET),
-    ) {
-        Ok(()) => fs::read_to_string(tmp.with_extension("minisig")).unwrap_or_default(),
-        Err(_) => String::new(),
-    };
-    let _ = fs::remove_file(&tmp);
-    let _ = fs::remove_file(tmp.with_extension("minisig"));
-
-    // An unsigned or tampered answer must not produce a reminder that names a version nobody
-    // stands behind, so verification is a precondition of the answer rather than a later step.
-    if verify_manifest(&bytes, &sig).is_err() {
-        return None;
-    }
-    let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-        return None;
-    };
-    manifest.asset(platform_slug())?;
-    Some(if is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
-        Checked::Newer {
-            version: manifest.version,
-        }
-    } else {
-        Checked::Nothing
-    })
 }
 
 /// Whether this launch should run the check, against a day already completed.
@@ -1365,8 +2178,36 @@ fn available_notice(candidate: &str, installed: &str) -> Option<String> {
         .then(|| format!("jack {candidate} available, restart to update (`jack update`)"))
 }
 
-/// The whole background pass, for ONE launch: claim the day, check unless already claimed, and
-/// hand the offered version to `emit` when there is one.
+/// Fetch and VERIFY the signed manifest, returning the parsed manifest when its signature holds.
+///
+/// The unattended staging pass needs the parsed manifest (tarball URL and sha) while the reminder
+/// path only needs the version comparison. This is the same fetch-and-verify sequence as
+/// [`check_manifest`], with [`verify_manifest`] gating the parse: an unsigned or tampered manifest
+/// yields `None`, so nothing is ever staged from bytes nobody stands behind.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn verified_manifest() -> Option<Manifest> {
+    let url = manifest_url().ok()?;
+    let tmp = std::env::temp_dir().join(format!("jack-stage-{}.json", std::process::id()));
+    let sig_tmp = tmp.with_extension("minisig");
+    let result = (|| {
+        fetch_within(&url, &tmp, Some(CHECK_BUDGET)).ok()?;
+        fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)).ok()?;
+        let bytes = fs::read(&tmp).ok()?;
+        let sig = fs::read_to_string(&sig_tmp).unwrap_or_default();
+        verify_manifest(&bytes, &sig).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })();
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
+    result
+}
+
+/// The whole background pass, for ONE launch: claim the day, check unless already claimed, STAGE the
+/// offered release unattended, and hand the version to `emit` for the reminder.
+///
+/// Staging is a download + verify + unpack into `versions/<v>` with a `.staged` marker, NEVER a
+/// flip: the flip happens at the NEXT launch ([`flip_staged_on_launch`]). `JACK_AUTO_UPDATE=0`
+/// suppresses the stage entirely (the reminder still shows, since the check itself is harmless).
 ///
 /// `emit` is a callback rather than a return because the two callers surface the answer very
 /// differently — a TUI footer slot and a stderr line — and neither should have to re-run the check
@@ -1382,7 +2223,33 @@ pub fn background_pass(layout: &Layout, today: &str, emit: impl FnOnce(&str)) {
     };
     record_completion(layout, today);
     if let Checked::Newer { version } = checked {
-        if let Some(line) = available_notice(&version, env!("CARGO_PKG_VERSION")) {
+        if unattended_enabled() {
+            if let Some(manifest) = verified_manifest() {
+                match stage_manifest(layout, &manifest) {
+                    Ok(StageOutcome::Staged { version, sha }) => unattended_line(&format!(
+                        "staged {version} ({sha}) — flips at the next launch"
+                    )),
+                    Ok(StageOutcome::AlreadyStaged { version }) => {
+                        unattended_line(&format!("{version} is already staged"));
+                    }
+                    Ok(StageOutcome::Current { version }) => {
+                        unattended_line(&format!("{version} is already current"));
+                    }
+                    Ok(StageOutcome::NotNewer { version, installed }) => {
+                        unattended_line(&format!("{version} is not newer than {installed}"));
+                    }
+                    Ok(StageOutcome::Bad { version }) => {
+                        unattended_line(&format!("{version} is marked bad; not staging"));
+                    }
+                    Err(e) => unattended_line(&format!("stage failed: {e}")),
+                }
+            }
+        } else {
+            unattended_line(&format!(
+                "stage skipped: {version} is available, but JACK_AUTO_UPDATE=0"
+            ));
+        }
+        if let Some(line) = available_notice(&version, running_version()) {
             emit(&line);
         }
     }
@@ -1507,17 +2374,86 @@ mod tests {
         }
     }
 
+    fn fake_jack_elf() -> Vec<u8> {
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(b"fake jack update binary");
+        bytes
+    }
+
+    #[test]
+    fn a_preexisting_jack_new_and_current_new_survive_the_launcher_and_flip() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        // Someone else's files at the fixed temp names the old code used to delete (#440).
+        let old_jack_new = layout.launcher().with_file_name("jack.new");
+        let old_current_new = layout.root().join("current.new");
+        fs::write(&old_jack_new, b"operator-owned jack.new").unwrap();
+        fs::write(&old_current_new, b"operator-owned current.new").unwrap();
+
+        let v = layout.version_dir("0.2.1");
+        fs::create_dir_all(v.join("bin")).unwrap();
+        fs::write(v.join("bin/jack"), b"x").unwrap();
+        point_current(&layout, "0.2.1").unwrap();
+        link_launcher(&layout).unwrap();
+
+        assert_eq!(layout.current_version().as_deref(), Some("0.2.1"));
+        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(&old_jack_new).unwrap(),
+            b"operator-owned jack.new",
+            "a pre-existing jack.new must not be removed or overwritten"
+        );
+        assert_eq!(
+            fs::read(&old_current_new).unwrap(),
+            b"operator-owned current.new",
+            "a pre-existing current.new must not be removed or overwritten"
+        );
+    }
+
+    #[test]
+    fn no_fixed_temp_name_is_left_behind_after_a_successful_link() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        let v = layout.version_dir("0.2.1");
+        fs::create_dir_all(v.join("bin")).unwrap();
+        fs::write(v.join("bin/jack"), b"x").unwrap();
+        point_current(&layout, "0.2.1").unwrap();
+        link_launcher(&layout).unwrap();
+        // The unique temp path was renamed into place or removed; no `.jack.tmp.*`/`.current.tmp.*`
+        // litter remains beside the target.
+        for dir in [
+            layout.root(),
+            layout.launcher().parent().unwrap().to_path_buf(),
+        ] {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "temp file {name} was left behind in {}",
+                    dir.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn migration_carries_the_whole_payload_and_empties_the_flat_tree() {
         let (d, _layout) = layout();
         let layout = Layout::new(d.path());
         layout.ensure().unwrap();
-        fs::write(layout.launcher(), b"binary").unwrap();
+        // A flat Jack install lives under Jack's OWN root, not in the shared `<prefix>/bin`.
+        let flat_root = layout.root();
+        fs::create_dir_all(flat_root.join("bin")).unwrap();
+        fs::create_dir_all(flat_root.join("lib/jack")).unwrap();
+        fs::write(flat_root.join("bin/jack"), b"binary").unwrap();
         // The rest of a real install: the sibling node, the judge shim and its payload.
-        fs::write(layout.prefix.join("bin/sage-gui"), b"node").unwrap();
-        fs::write(layout.prefix.join("bin/jack-hunch"), b"shim").unwrap();
-        fs::create_dir_all(layout.prefix.join("lib/jack")).unwrap();
-        fs::write(layout.prefix.join("lib/jack/hunch.pyz"), b"judge").unwrap();
+        fs::write(flat_root.join("bin/sage-gui"), b"node").unwrap();
+        fs::write(flat_root.join("bin/jack-hunch"), b"shim").unwrap();
+        fs::write(flat_root.join("lib/jack/hunch.pyz"), b"judge").unwrap();
+        // The launcher is a Jack ELF, so Jack may replace it with the `current` symlink.
+        fs::write(layout.launcher(), fake_jack_elf()).unwrap();
+        // An unrelated user file in the shared `<prefix>/bin` must never be adopted.
+        fs::write(layout.prefix.join("bin/user-tool"), b"user").unwrap();
 
         let did = migrate_flat(&layout, "0.2.0").unwrap();
         assert_eq!(
@@ -1527,7 +2463,8 @@ mod tests {
             }
         );
 
-        // The payload is now the version's and is reachable through `current`.
+        // The launcher is now the `current` symlink and resolves to the version's binary.
+        assert!(layout.launcher().is_symlink());
         assert_eq!(fs::read_to_string(layout.launcher()).unwrap(), "binary");
         let v = layout.version_dir("0.2.0");
         assert_eq!(fs::read(v.join("bin/jack")).unwrap(), b"binary");
@@ -1535,23 +2472,76 @@ mod tests {
         assert_eq!(fs::read(v.join("bin/jack-hunch")).unwrap(), b"shim");
         assert_eq!(fs::read(v.join("lib/jack/hunch.pyz")).unwrap(), b"judge");
         assert_eq!(layout.current_version().as_deref(), Some("0.2.0"));
-        // Nothing but the launcher symlink is left in the prefix's `bin`, and the now-empty payload
-        // dirs are gone: the flat tree is consumed, not copied.
-        let left: Vec<String> = fs::read_dir(layout.prefix.join("bin"))
+        // The shared `<prefix>/bin` keeps its unrelated files; only Jack's launcher is touched.
+        let mut left: Vec<String> = fs::read_dir(layout.prefix.join("bin"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        left.sort();
         assert_eq!(
             left,
-            vec!["jack".to_owned()],
-            "only the launcher may remain"
+            vec!["jack".to_owned(), "user-tool".to_owned()],
+            "unrelated files in the shared bin must stay put"
         );
-        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/user-tool")).unwrap(),
+            b"user"
+        );
+        // The flat payload under Jack's own root is consumed, not copied.
+        assert!(!flat_root.join("bin").exists());
+        assert!(!flat_root.join("lib/jack/hunch.pyz").exists());
         // A second call is a no-op rather than a second migration.
         assert_eq!(
             migrate_flat(&layout, "0.2.0").unwrap(),
             Migrated::AlreadyVersioned
+        );
+    }
+
+    #[test]
+    fn a_shared_prefix_bin_with_a_wrapper_survives_migration_untouched() {
+        let (d, _layout) = layout();
+        let layout = Layout::new(d.path());
+        layout.ensure().unwrap();
+        let wrapper = b"#!/bin/sh\nexport JACK_MODEL=operator\nexec /opt/jack/bin/jack \"$@\"\n";
+        fs::write(layout.launcher(), wrapper).unwrap();
+        fs::write(layout.prefix.join("bin/herdr"), b"herdr-binary").unwrap();
+        fs::write(layout.prefix.join("bin/jack-lane"), b"lane-script").unwrap();
+        // A flat payload exists, but the launcher is not Jack's, so NONE of it may be adopted.
+        fs::create_dir_all(layout.root().join("bin")).unwrap();
+        fs::write(layout.root().join("bin/jack"), b"payload").unwrap();
+
+        assert_eq!(
+            migrate_flat(&layout, "0.2.0").unwrap(),
+            Migrated::NothingToDo
+        );
+        assert_eq!(fs::read(layout.launcher()).unwrap(), wrapper);
+        assert!(!layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/herdr")).unwrap(),
+            b"herdr-binary"
+        );
+        assert_eq!(
+            fs::read(layout.prefix.join("bin/jack-lane")).unwrap(),
+            b"lane-script"
+        );
+        assert!(layout.root().join("bin/jack").is_file());
+        assert!(!layout.current().exists());
+        assert!(link_launcher(&layout).is_err());
+        assert_eq!(fs::read(layout.launcher()).unwrap(), wrapper);
+        assert!(!layout.launcher().is_symlink());
+    }
+
+    #[test]
+    fn a_jack_elf_launcher_is_still_linked_to_current() {
+        let (_d, layout) = layout();
+        layout.ensure().unwrap();
+        fs::write(layout.launcher(), fake_jack_elf()).unwrap();
+        link_launcher(&layout).unwrap();
+        assert!(layout.launcher().is_symlink());
+        assert_eq!(
+            fs::read_link(layout.launcher()).unwrap(),
+            expected_launcher_target()
         );
     }
 
@@ -1667,6 +2657,90 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
         let err = smoke(&empty, "abc123").expect_err("no binary must fail smoke");
         assert!(matches!(err, UpdateError::Smoke(_)), "{err}");
+    }
+
+    fn gzip(tar_bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = Vec::new();
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+        enc.write_all(tar_bytes).unwrap();
+        enc.finish().unwrap();
+        gz
+    }
+
+    /// A gzipped tarball with `files` data members and `links` symlink members `(path, target)`.
+    fn tar_with_symlinks(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, data, mode) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(*mode);
+                builder
+                    .append_data(&mut header, *path, *data)
+                    .expect("append file");
+            }
+            for (path, target) in links {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header
+                    .set_link_name_literal(target.as_bytes())
+                    .expect("link target fits");
+                builder
+                    .append_data(&mut header, *path, &[][..])
+                    .expect("append symlink");
+            }
+            builder.finish().unwrap();
+        }
+        gzip(&tar_bytes)
+    }
+
+    /// #441: a symlink entry whose target leaves the staging tree is refused by `unpack`, before
+    /// `shape_version_tree`/`copy_managed_etc` could follow it and write outside.
+    #[test]
+    fn unpack_refuses_a_symlink_that_leaves_the_staging_tree() {
+        let outside = tempdir::TempDir::new("jack-update-outside").expect("outside dir");
+        let escape_dir = outside.path().join("escaped");
+        let escape_file = outside.path().join("escaped.txt");
+        let gz = tar_with_symlinks(
+            &[("bin/jack", &b"x"[..], 0o755)],
+            &[
+                ("lib/jack", escape_dir.to_str().expect("utf-8 dir")),
+                ("bin/jack-hunch", escape_file.to_str().expect("utf-8 file")),
+            ],
+        );
+
+        let (_d, layout) = layout();
+        let dest = layout.version_dir("0.9.9");
+        let err = unpack(&gz, &dest).expect_err("an escaping symlink must be refused");
+        assert!(matches!(err, UpdateError::Unpack(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("unsafe symlink"), "{msg}");
+        assert!(msg.contains("leaves the staging tree"), "{msg}");
+        assert!(!escape_dir.exists());
+        assert!(!escape_file.exists());
+    }
+
+    /// #441: containment is by target, so a symlink that stays inside the staging tree is allowed.
+    #[test]
+    fn unpack_allows_a_symlink_that_stays_inside_the_tree() {
+        let gz = tar_with_symlinks(
+            &[("bin/jack", &b"x"[..], 0o755)],
+            &[("bin/jack-alias", "jack")],
+        );
+        let (_d, layout) = layout();
+        let dest = layout.version_dir("0.9.9");
+        unpack(&gz, &dest).expect("an internal symlink must be allowed");
+        assert!(dest
+            .join("bin/jack-alias")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(dest.join("bin/jack").is_file());
     }
 
     #[test]
@@ -1813,5 +2887,156 @@ mod tests {
         );
         assert!(available_notice("0.2.0", "0.2.0").is_none());
         assert!(available_notice("0.1.0", "0.2.0").is_none());
+    }
+
+    /// #299 gap 3: the updater's running version IS the stamped build version `jack --version`
+    /// prints, not the frozen `CARGO_PKG_VERSION` literal. Pinning it to the same accessor is what
+    /// stops a regression to `env!("CARGO_PKG_VERSION")` from passing silently.
+    #[test]
+    fn the_running_version_is_the_stamped_build_version() {
+        assert_eq!(running_version(), jack_tui::build_stamp::version());
+    }
+
+    /// A manifest's `v`-prefixed version compares as the installer records it: `v0.0.1` must be
+    /// OLDER than the running build rather than parsing its leading `v` as `u64::MAX`.
+    #[test]
+    fn an_offered_version_is_compared_without_its_leading_v() {
+        let manifest = |version: &str| Manifest {
+            version: version.to_owned(),
+            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            platforms: BTreeMap::new(),
+        };
+        assert_eq!(offered_version(&manifest("v0.0.1")).unwrap(), "0.0.1");
+        assert_eq!(offered_version(&manifest("v0.2.999")).unwrap(), "0.2.999");
+        assert!(
+            !is_newer(
+                &offered_version(&manifest("v0.0.1")).unwrap(),
+                running_version()
+            ),
+            "v0.0.1 must not look newer than the running build"
+        );
+        // #439: a hostile version is refused as an unverified answer, never compared as newer.
+        for bad in ["..", ".", "../escape", "a/b", ""] {
+            match verdict_for(&manifest(bad)) {
+                ManifestCheck::Unavailable { reason } => {
+                    assert!(
+                        reason.contains("invalid version"),
+                        "the refusal must name the invalid version: {reason}"
+                    );
+                }
+                other => panic!("{bad:?} must be unavailable, got {other:?}"),
+            }
+        }
+        // Whatever the stamped running version is, a manifest advertising the same version (with
+        // or without the `v`) is up to date, and a strictly larger patch is newer.
+        match verdict_for(&manifest(&format!("v{}", running_version()))) {
+            ManifestCheck::UpToDate { offered } => assert_eq!(offered, running_version()),
+            other => panic!("same version must be up to date, got {other:?}"),
+        }
+        let bumped = bump_patch(running_version());
+        match verdict_for(&manifest(&format!("v{bumped}"))) {
+            ManifestCheck::Newer { version } => assert_eq!(version, bumped),
+            other => panic!("a bumped patch must be newer, got {other:?}"),
+        }
+    }
+
+    /// #439: every entry point that turns a version into a path component goes through
+    /// `checked_version`, which strips one optional leading `v` and then requires a single safe
+    /// component: ASCII alphanumerics plus `.`, `-`, `+`, no `/`, `\`, `..`, and no leading or
+    /// trailing `.`.
+    #[test]
+    fn version_must_be_a_single_safe_path_component() {
+        for (raw, expected) in [
+            ("v0.2.999", "0.2.999"),
+            ("0.2.5", "0.2.5"),
+            ("main-abcdef123456", "main-abcdef123456"),
+            ("0.2.1-rc.1+build", "0.2.1-rc.1+build"),
+        ] {
+            assert_eq!(
+                checked_version(raw).unwrap_or_else(|e| panic!("{raw:?} must be valid: {e}")),
+                expected
+            );
+        }
+        for bad in [
+            "..",
+            ".",
+            "../x",
+            "../escape",
+            "a/b",
+            "",
+            "v",
+            "0.2.1/../../x",
+            "..foo",
+            ".hidden",
+            "trailing.",
+            "a\\b",
+        ] {
+            let err = checked_version(bad).unwrap_err();
+            assert!(
+                matches!(err, UpdateError::InvalidVersion(_)),
+                "{bad:?} must be InvalidVersion, got {err}"
+            );
+            assert!(
+                err.to_string().contains("invalid version"),
+                "the refusal must name the invalid version: {err}"
+            );
+        }
+        // `Layout::version_dir` stays contained even if a caller skips the entry-point check.
+        let (_d, layout) = layout();
+        let dir = layout.version_dir("..");
+        assert!(
+            dir.starts_with(layout.versions()),
+            "version_dir must never escape versions/: {}",
+            dir.display()
+        );
+        assert_ne!(dir, layout.root());
+    }
+
+    /// #439: the unattended staging path validates the manifest version before touching the
+    /// filesystem.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn staging_an_invalid_version_is_refused_before_any_path_use() {
+        let (_d, layout) = layout();
+        let manifest = |version: &str| Manifest {
+            version: version.to_owned(),
+            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            platforms: BTreeMap::new(),
+        };
+        for bad in ["..", "../escape", "a/b"] {
+            match stage_manifest(&layout, &manifest(bad)) {
+                Err(UpdateError::InvalidVersion(msg)) => {
+                    assert!(msg.contains(bad), "must name the bad version: {msg}");
+                }
+                Ok(_) => panic!("{bad:?} must be refused by stage_manifest"),
+                Err(other) => panic!("{bad:?} must fail validation, got {other}"),
+            }
+        }
+        assert!(!layout.versions().exists(), "nothing may be created");
+    }
+
+    /// #439: `migrate_flat` and the recorded rollback target both validate before path use.
+    #[test]
+    fn rollback_and_migration_refuse_invalid_versions() {
+        let (_d, layout) = layout();
+        let err = migrate_flat(&layout, "../escape").expect_err("an escaped version must refuse");
+        assert!(matches!(err, UpdateError::InvalidVersion(_)), "{err}");
+
+        layout.ensure().unwrap();
+        fs::write(previous_record(&layout), "../escape\n").unwrap();
+        assert_eq!(recorded_previous(&layout), None);
+        fs::write(previous_record(&layout), "v0.2.5\n").unwrap();
+        assert_eq!(recorded_previous(&layout).as_deref(), Some("0.2.5"));
+    }
+
+    /// The next patch above a derived version, for the comparison test above.
+    fn bump_patch(version: &str) -> String {
+        let mut parts: Vec<u64> = version
+            .split('.')
+            .map(|p| p.parse().expect("derived version fields are numeric"))
+            .collect();
+        assert_eq!(parts.len(), 3, "running version is MAJOR.MINOR.PATCH");
+        *parts.last_mut().unwrap() += 1;
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
     }
 }

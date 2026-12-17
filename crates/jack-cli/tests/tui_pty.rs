@@ -6164,7 +6164,12 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"!m=jay440; printf \"%s\" \"${m}MARK\" > /dev/tty");
+    // #363: `run_shell` now starts the `!` child in its own session (`setsid`), so it has no
+    // controlling terminal and `/dev/tty` fails to open. The harness pid's own fd 1 is the pty
+    // master's slave, so the stray write still reaches the grid out of band.
+    let pid = sess.pid;
+    let cmd = format!("!m=jay440; printf \"%s\" \"${{m}}MARK\" > /proc/{pid}/fd/1");
+    sess.send(cmd.as_bytes());
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit — runs the command, which writes the marker to the tty
                       // The command's captured stdout is empty (the marker went to /dev/tty), so the renderer
@@ -11093,6 +11098,97 @@ fn a_queued_prompt_is_pending_at_once_and_turns_solid_in_place() {
 }
 
 // ---------------------------------------------------------------------------
+// #413 — a queued prompt's acknowledgement notice CLEARS when the prompt reaches the model.
+//
+// The pane used to keep saying `queued — the model sees it at the next tool call` for the rest of
+// the session, even after the steer had been folded into the next request and answered. The
+// operator could not tell a message still waiting from one already delivered.
+#[test]
+fn a_queued_notice_is_rewritten_as_delivered_once_the_model_receives_the_prompt() {
+    let _serial = pty_lock();
+    const FIRST: &str = "STEER_413_FIRST";
+    const SECOND: &str = "STEER_413_SECOND";
+    const WAITING: &str = "queued — the model sees it at the next tool call";
+    // Two DISTINCT commands: an identical second `sleep 2` trips Bash's #816 repeat fence, which
+    // holds the repeated poll for its full 60 s cap and leaves the turn un-finished.
+    let first_cmd = serde_json::json!({"command": "sleep 2"}).to_string();
+    let second_cmd = serde_json::json!({"command": "sleep 3 && echo SECOND_413"}).to_string();
+    let (base, _captured) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_413_a", "Bash", &first_cmd),
+        tool_use_turn_body("call_413_b", "Bash", &second_cmd),
+        text_turn_body("STEER_DONE_413"),
+    ]);
+    let home = temp_home();
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("$ sleep 2")),
+        "the first tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    for ch in FIRST.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(WAITING)),
+        "the first queued notice never appeared:\n{}",
+        sess.grid_text()
+    );
+    // Delivery happens at the top of the next tool round, so the notice must be rewritten before
+    // the turn ends.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("delivered at ")),
+        "the first queued notice was never rewritten as delivered:\n{}",
+        sess.grid_text()
+    );
+    // Arm two: a message queued AFTER that keeps its own waiting notice until its own delivery —
+    // the first prompt's rewrite must not clear a notice that belongs to a different prompt.
+    for ch in SECOND.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(WAITING)),
+        "the second queued notice never appeared:\n{}",
+        sess.grid_text()
+    );
+    let mid = sess.grid_text();
+    assert_eq!(
+        mid.matches(WAITING).count(),
+        1,
+        "while the second prompt waits only ITS notice may still be waiting:\n{mid}"
+    );
+    assert!(
+        mid.contains("delivered at "),
+        "the first notice lost its delivered rewrite when the second was queued:\n{mid}"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STEER_DONE_413")),
+        "the turn never finished:\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains(WAITING),
+        "a queued notice still claims the prompt is waiting after it was delivered (#413):\n{grid}"
+    );
+    assert_eq!(
+        grid.matches("delivered at ").count(),
+        2,
+        "each delivered prompt must carry its own delivered notice (#413):\n{grid}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // #306 (a) — a prompt typed while a turn runs SURVIVES the turn being cancelled.
 //
 // The reported shape: a brief submitted mid-turn, then `Esc`. The brief was never queued, so it
@@ -15374,16 +15470,52 @@ fn gate95_enter_on_a_busy_pane_queues_with_no_submit_row_in_the_table() {
 // ---- #557: the terminal comes back on EVERY exit path ------------------------
 
 /// The restore bytes the contract pins (`docs/spec/tui/terminal-restore.md` §1), in the order
-/// `TERMINAL_MODES_OFF` writes them: mouse reporting 1006/1002/1000 (#343), bracketed paste (T-14),
-/// the alternate screen, then the cursor.
-const RESTORE_MODES: [&[u8]; 6] = [
+/// `TERMINAL_MODES_OFF` writes them: mouse reporting 1006/1002/1000 (#343), focus reporting
+/// 1004 (#363), bracketed paste (T-14), the alternate screen, then the cursor.
+const RESTORE_MODES: [&[u8]; 7] = [
     b"\x1b[?1006l",
+    b"\x1b[?1004l",
     b"\x1b[?1002l",
     b"\x1b[?1000l",
     b"\x1b[?2004l",
     b"\x1b[?1049l",
     b"\x1b[?25h",
 ];
+
+/// GATE 363 (#363) — a child that leaves the alternate screen is taken back: Ctrl-L re-asserts
+/// the WHOLE terminal takeover, not raw mode alone.
+///
+/// The operator's flashing screen was a child's `ESC[?1049l` (or a terminal reset) leaving the TUI
+/// painting on the primary screen. A `!` shell command writes the leave sequence straight into the
+/// pty (through the session's own stdout descriptor, since the child runs in its own session with
+/// no controlling terminal — the other half of #363), then Ctrl-L must re-emit the full
+/// `TERMINAL_MODES_ON` set: bracketed paste, alternate screen, hidden cursor, and the three mouse
+/// modes, in that order.
+#[test]
+fn gate363_ctrl_l_reasserts_the_whole_terminal_takeover_after_a_child_leaves_the_alt_screen() {
+    let _serial = pty_lock();
+    let home = private_home("363-alt-screen");
+    let sess = boot_home(&home);
+    let pid = sess.pid;
+    let cmd = format!("!printf '\\033[?1049l' > /proc/{pid}/fd/1");
+    sess.submit_prompt(&cmd);
+    assert!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the `!` shell child never wrote the alternate-screen leave (ESC[?1049l) into the pty"
+    );
+    let before = sess.raw_bytes().len();
+    sess.send(&[0x0c]); // Ctrl-L, the operator's redraw chord
+    assert!(
+        sess.wait_until(|s| {
+            contains(
+                &s.raw_bytes()[before.min(s.raw_bytes().len())..],
+                b"\x1b[?2004h\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h",
+            )
+        }),
+        "Ctrl-L did not re-assert TERMINAL_MODES_ON after the child left the alternate screen \
+         (#363) — the TUI is still painting on the primary screen"
+    );
+}
 
 /// Assert the full restore for one session, and say WHICH path failed in the message.
 ///
@@ -15607,8 +15739,9 @@ fn gate99_a_normal_return_restores_every_flag() {
 /// Bracketed paste is the one with a reported symptom: a shell handed `ESC[?2004h` with no matching
 /// off reads the next paste's framing bytes as input and types them literally (`zsh: bad pattern:
 /// [200~cd`). A partial restore is therefore visible to the operator, not merely untidy.
-const EVERY_TAKEN_MODE_OFF: [&[u8]; 6] = [
+const EVERY_TAKEN_MODE_OFF: [&[u8]; 7] = [
     b"\x1b[?1006l", // mouse: SGR encoding (#343)
+    b"\x1b[?1004l", // focus reporting (#363)
     b"\x1b[?1002l", // mouse: motion while a button is held (#343)
     b"\x1b[?1000l", // mouse: press/release (#343)
     b"\x1b[?2004l", // **bracketed paste** (T-14) — the leftover of the reported incident
@@ -18919,6 +19052,116 @@ fn gate127_ctrl_l_repaints_a_stray_write_away() {
         sess.wait_until(|s| s.grid_text().contains(USER_LABEL)),
         "the session was not drivable after `Ctrl-L` (#745):\n{}",
         sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 428 — a focus regain and a SIGWINCH repaint a surface that was dropped (#428).
+///
+/// Reported from the operator's herdr session: switching away from the pane and back left it black
+/// until `Ctrl-L`. On focus-in the TUI re-asserted the terminal modes, and that sequence enters the
+/// alternate screen (`ESC[?1049h`), which CLEARS the surface — but nothing asked the renderer to
+/// paint a frame, and ratatui diffs against its cached buffer, so no later frame redrew the cells
+/// either. A herdr pane re-attach also does not always deliver a `Resize` event through crossterm's
+/// source, so a SIGWINCH handler records the request for the key reader's tick.
+///
+/// The gate injects a stray write OUTSIDE the renderer (the same shape gate127 uses), then proves
+/// each trigger repaints it away: first `ESC [ I` (focus-in, the report the `?1004` mode we enable
+/// asks the terminal for), then `SIGWINCH` delivered to the child. The debug log must carry a line
+/// for each event; before the fix the log had no resize or focus line at all.
+#[test]
+fn gate428_focus_in_and_sigwinch_repaint_a_dropped_surface() {
+    let _serial = pty_lock();
+    let home = private_home("428-repaint");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &serve_sse("ok"),
+        &home,
+        &[],
+        &["--debug-file", debug_s.as_str()],
+    );
+    // Every row this gate measures comes from a SETTLED frame (#442): a repaint reaches the pty as
+    // several writes (the alt-screen clear, then the frame), so a sample taken between them is a
+    // torn grid whose composer row is momentarily absent. `wait_until` would return on the first
+    // passing sample and the very next read could land inside the next write.
+    let boot_frame = match sess.wait_settled(|grid| composer_row_in(grid).is_some()) {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "the composer row never settled on screen after boot (#428); grid:\n{}",
+            sess.grid_text()
+        )),
+    };
+    let rule_row = composer_row_in(&boot_frame)
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+
+    // Focus-in: the operator switched back to this herdr pane.
+    let stray = stray_cup(rule_row, "GARBLE428FOCUS");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428FOCUS"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[I");
+    // The re-assert writes `ESC[?1049h`, which CLEARS the test grid, so the stray token vanishing
+    // alone would pass even with no repaint at all. The frame itself is the proof: a settled frame
+    // must carry the composer row AND be free of the stray.
+    let focus_frame = match sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428FOCUS"))
+    {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "focus-in did not repaint the screen (#428) — a pane that lost its surface stayed blank \
+             until Ctrl-L:\n{}",
+            sess.grid_text()
+        )),
+    };
+
+    // SIGWINCH: the pane was re-attached and its pty signalled, with no Resize event reaching the
+    // event source (the size is unchanged). The second rule row comes from the settled focus
+    // frame, so it cannot be measured mid-repaint either.
+    let rule_row = composer_row_in(&focus_frame)
+        .expect("the composer row")
+        .checked_sub(1)
+        .expect("a rule row above the composer");
+    let stray = stray_cup(rule_row, "GARBLE428WINCH");
+    assert!(
+        sess.inject_stray(&stray, "GARBLE428WINCH"),
+        "the simulated stray write did not land on the rule row:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        unsafe { libc::kill(sess.pid, libc::SIGWINCH) },
+        0,
+        "could not signal the session with SIGWINCH"
+    );
+    if sess
+        .wait_settled(|grid| composer_row_in(grid).is_some() && !grid.contains("GARBLE428WINCH"))
+        .is_none()
+    {
+        fail_blocked(&format!(
+            "SIGWINCH did not repaint the screen (#428) — the signal was dropped instead of asking \
+             for a frame:\n{}",
+            sess.grid_text()
+        ));
+    }
+
+    // Both triggers leave a line in the debug log; the issue measured the log with neither.
+    // crossterm's own SIGWINCH pipe may surface the signal as `Event::Resize` before the key
+    // reader's tick sees `REPAINT_REQUESTED`, and `terminal::size()` returns the unchanged size —
+    // either path logs a `jack-tui:` line, and either is a repaint the issue asked for.
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("jack-tui: focus-in"),
+        "focus-in left no line in the debug log (#428):\n{log_text}"
+    );
+    assert!(
+        log_text.contains("jack-tui: SIGWINCH")
+            || log_text.contains("jack-tui: pane geometry changed")
+            || log_text.contains("jack-tui: resize to"),
+        "SIGWINCH left no line in the debug log (#428):\n{log_text}"
     );
     sess.quit();
 }
@@ -22469,27 +22712,32 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
                 "the irc prompt never appeared ({case}, {cols} cols); grid:\n{}",
                 sess.grid_text()
             );
-            sess.send(b"hi");
-            std::thread::sleep(Duration::from_millis(80));
-            sess.send(b"\r"); // submit
+            sess.submit_prompt("hi");
 
             // The tool badge is the row AFTER the reply, so it has to be up before the gap means
             // anything; the LAST text row of the reply is what the gap is measured from.
             let last = if para_break { P_TWO } else { ONE };
-            // The nick row is awaited WITH the text, not assumed: a mid-frame snapshot can
-            // carry the reply line before the row's `[hh:mm] <jack>` prefix has been drawn, and
-            // the position lookup below reads one snapshot. Without this the gate failed on a
-            // frame that was still arriving (#841 CI).
-            await_or_block!(
-                sess.wait_until(|s| {
-                    let g = s.grid_text();
-                    g.contains(last) && g.contains("GAPTOOLZ") && g.contains("] <jack>")
-                }),
-                "the reply/tool/nick row never rendered ({case}, {cols} cols); grid:\n{}",
-                sess.grid_text()
-            );
-
-            let rows = sess.grid_rows();
+            // #436: grade ONE SETTLED FRAME. The previous code awaited part of the screen and
+            // then took a bare `grid_rows()` snapshot for the composer label; `draw()` erases
+            // (`term.clear()`) before repainting, so that snapshot could be a torn frame carrying
+            // the reply rows without the composer row — the CI panic 'the irc composer label
+            // `[nick] > ` is not on screen' (#442's settled-frame rule). The wait must cover
+            // EVERY row this gate reads: the reply text, the tool badge, the nick row, and the
+            // composer label the operator's text column is measured from.
+            let grid = match sess.wait_settled(|g| {
+                g.contains(last)
+                    && g.contains("GAPTOOLZ")
+                    && g.contains("] <jack>")
+                    && g.contains("[zoe] > ")
+            }) {
+                Some(frame) => frame,
+                None => fail_blocked(&format!(
+                    "the reply/tool/nick/composer frame never settled ({case}, {cols} cols); \
+                     grid:\n{}",
+                    sess.grid_text()
+                )),
+            };
+            let rows: Vec<String> = grid.lines().map(str::to_string).collect();
             // The operator's text column, taken from the composer label the frame itself draws —
             // never a literal, so a renamed nick moves the expectation with it. Matched on the
             // whole label (`[zoe] > `): the user's transcript row also ends its nick with `> `,
@@ -22497,37 +22745,23 @@ fn gate160_a_reply_starts_on_its_nick_row_and_leaves_no_trailing_blank() {
             let cont_col = rows
                 .iter()
                 .find_map(|r| r.find("[zoe] > ").map(|at| at + "[zoe] > ".len()))
-                .expect("the irc composer label `[nick] > ` is not on screen");
+                .unwrap_or_else(|| {
+                    fail_blocked(&format!(
+                        "the irc composer label `[nick] > ` is not on screen ({case}, {cols} cols)"
+                    ))
+                });
             assert!(
                 cont_col > 0,
                 "the composer label produced a zero text column"
             );
-            // The rows are a SECOND snapshot taken after the await above, and by then the row can
-            // be gone again: the await matches the whole grid, so a frame that still carries the
-            // reply further up can satisfy it while the nick row has already scrolled out of view.
-            // Wait on the row itself and re-take the snapshot, rather than unwrapping a stale one
-            // (the shape of the #136 CI panic — 'no `[hh:mm] <jack>` row on screen').
-            let rows = {
-                let mut taken = rows;
-                let mut tries = 0u32;
-                while !taken.iter().any(|r| r.contains("] <jack>")) {
-                    if tries >= 400 {
-                        break;
-                    }
-                    tries += 1;
-                    std::thread::sleep(Duration::from_millis(25));
-                    taken = sess.grid_rows();
-                }
-                taken
-            };
             let nick = rows
                 .iter()
                 .position(|r| r.contains("] <jack>"))
                 .unwrap_or_else(|| {
-                    panic!(
+                    fail_blocked(&format!(
                         "no `[hh:mm] <jack>` row on screen ({case}, {cols} cols); grid:\n{}",
                         sess.grid_text()
-                    )
+                    ))
                 });
 
             // (1) The nick row carries the reply's first line.
@@ -24440,8 +24674,14 @@ const MARQUEE_LONG: &str = "watch the deploy while I keep working and report eve
 /// the eight `wave3` frames (`crates/jack-tui/src/status.rs`) carry an ASCII `.`, so on those frames
 /// a surviving dot shifted the compare and this gate failed about one run in three — `jack  .
 /// Thinking` against `jack   Thinking`. A frame is exactly [`SPINNER_W`] cells drawn from
-/// [`SPINNER_CELLS`], and the live row puts it directly before a [`SPINNER_VERBS`] word, so a run
-/// is dropped only when that word follows. The notice's own `.` and `o` survive either way.
+/// [`SPINNER_CELLS`], and the live row puts it directly before a status verb, so a run is dropped
+/// only when such a word follows. The notice's own `.` and `o` survive either way.
+///
+/// The verb is dropped with the spinner (#405): it is not stable between two reads of a row that
+/// did not move. The live row says `Thinking` while the model works, `Running` while a tool call
+/// is in flight (#437, `TOOL_VERB`), and `Waiting` on a pool round (`POOL_WAIT_VERB`). Those are
+/// ASCII, so keeping the verb made a still notice compare unequal on a pair such as
+/// `jack  . Running` against `jack   Thinking` — the flake this gate was.
 const SPINNER_CELLS: [char; 5] = ['.', '\u{2092}', '\u{2218}', '\u{1d52}', '\u{b0}'];
 const SPINNER_W: usize = 3;
 
@@ -24456,14 +24696,21 @@ fn notice_part(row: &str) -> String {
             .count();
         // `run` cells, then a space, then a verb: that is the live row's spinner and nothing else.
         let after: String = chars[(i + run).min(chars.len())..].iter().collect();
-        if run == SPINNER_W
-            && after.starts_with(' ')
-            && jack_tui::status::SPINNER_VERBS
+        if run == SPINNER_W && after.starts_with(' ') {
+            let rest = after.trim_start();
+            let gap = after.chars().count() - rest.chars().count();
+            let verb = jack_tui::status::SPINNER_VERBS
                 .iter()
-                .any(|v| after.trim_start().starts_with(v))
-        {
-            i += run;
-            continue;
+                .copied()
+                .chain([
+                    jack_tui::status::TOOL_VERB,
+                    jack_tui::status::POOL_WAIT_VERB,
+                ])
+                .find(|v| rest.starts_with(*v));
+            if let Some(verb) = verb {
+                i += run + gap + verb.chars().count();
+                continue;
+            }
         }
         if chars[i].is_ascii() {
             out.push(chars[i]);
@@ -24541,14 +24788,36 @@ fn accept_835_an_over_long_notice_scrolls_so_the_tail_becomes_readable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The live-notice span of the footer row: the bracketed `[background shell <id> ("…") update]`
+/// report, with its starting column so "stays put" means the same place as well as the same words.
+///
+/// #405: the fitting-notice gate samples the row twice a second apart and asks whether the notice
+/// moved. Comparing the whole [`notice_part`] row also compares the row's own animation: the
+/// spinner is stripped, but the status verb beside it still changes between two reads of a still
+/// notice (`Running` while a tool call is in flight, `Thinking` while the model works), so the gate
+/// failed on `jack  . Running` against `jack   Thinking`. Only the notice itself is the subject.
+///
+/// The column is a CHARACTER count, not a byte offset: the spinner's ring glyphs are multi-byte
+/// and differ in width between frames, so a byte offset would move under the notice on its own.
+fn notice_span(row: &str) -> Option<(usize, String)> {
+    let start = row.find("[background shell")?;
+    let end = row[start..].find(']')?;
+    let span = row[start..=start + end].to_string();
+    Some((row[..start].chars().count(), span))
+}
+
 #[test]
 fn accept_835_a_fitting_notice_stays_put() {
     let _serial = pty_lock();
     let home = private_home("835-fits");
-    // `short watch` is far inside the bar: nothing may move, so no animation is spent on it.
+    // A description that leaves the whole live notice inside the marquee slice, so nothing may
+    // move. Byte math against the 58-cell slice at 120 cols: the bracketed report is
+    // `[background shell monitor-<11 hex>-<seq> ("<desc>") update]` = 52 + desc, so a 4-char
+    // description is 56 and fits with 2 cells to spare. The old `short watch` was 63 — it scrolled,
+    // and the gate's wait matched the `1 monitor (short watch)` chip before the notice was up.
     let monitor_input = serde_json::json!({
         "command": "echo READY-835; sleep 300",
-        "description": "short watch",
+        "description": "wait",
         "timeoutSeconds": 600,
     })
     .to_string();
@@ -24563,15 +24832,15 @@ fn accept_835_a_fitting_notice_stays_put() {
     submit(&sess, "watch that deploy for me");
 
     await_or_block!(
-        sess.wait_until(|s| s.status_row().contains("short watch")),
+        sess.wait_until(|s| notice_span(&s.status_row()).is_some()),
         "the live notice never reached the footer row; row = {:?}",
         sess.status_row()
     );
-    let first = notice_part(&sess.status_row());
+    let first = notice_span(&sess.status_row());
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(
         first,
-        notice_part(&sess.status_row()),
+        notice_span(&sess.status_row()),
         "a notice that FITS must not scroll, but the notice moved"
     );
 
@@ -24744,4 +25013,91 @@ fn gate255_every_row_carries_a_description_and_a_new_filter_expands_its_first_ma
         sess.grid_text()
     );
     let _ = sess.wait_exit_code(20);
+}
+
+/// GATE 256 (#409) — scrolling up past the resumed tail pages older messages in from the
+/// session `.jsonl` on disk instead of stopping at what was painted.
+///
+/// The transcript is seeded directly (the store's own JSONL shape) at 600 messages, far past
+/// `RESUME_TAIL_MESSAGES`, so the resumed view necessarily starts on the tail. `Home` then
+/// `PgUp` must reach the very first message, which can only come from disk.
+#[test]
+fn gate256_scroll_up_pages_older_messages_from_the_transcript_on_disk() {
+    let _serial = pty_lock();
+    const SID: &str = "40940940-9490-4409-8409-409409409409";
+    const EARLIEST: &str = "EARLIEST_409_MARK";
+    const LATEST: &str = "LATEST_409_MARK";
+    const MESSAGES: usize = 600;
+
+    let home = scratch_home("jack-tui-pty-409");
+    let dir = home.join("projects").join(
+        std::env::current_dir()
+            .expect("cwd for the project slug")
+            .to_string_lossy()
+            .replace('/', "-"),
+    );
+    std::fs::create_dir_all(&dir).expect("create project dir");
+    let mut body = String::new();
+    for i in 0..MESSAGES {
+        let (kind, text) = if i == 0 {
+            ("user", EARLIEST.to_string())
+        } else if i == MESSAGES - 1 {
+            ("assistant", LATEST.to_string())
+        } else if i % 2 == 0 {
+            ("user", format!("old-turn-{i}"))
+        } else {
+            ("assistant", format!("old-reply-{i}"))
+        };
+        let message = if kind == "user" {
+            serde_json::json!({ "role": "user", "content": text })
+        } else {
+            serde_json::json!({
+                "role": "assistant",
+                "content": [ { "type": "text", "text": text } ]
+            })
+        };
+        let record = serde_json::json!({
+            "type": kind,
+            "uuid": format!("40940940-9490-4409-8409-{i:012}"),
+            "message": message,
+        });
+        body.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(dir.join(format!("{SID}.jsonl")), body).expect("write the seed transcript");
+
+    let sess = Session::start_with(&serve_sse("REPLY_409"), &home, &["--resume", SID]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(LATEST)),
+        "the resumed tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // The held-back count is now a hint that says how to reach the rest, not a dead end.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("scroll for")),
+        "no `scroll for` hint after resume:\n{}",
+        sess.grid_text()
+    );
+    // Home jumps to the top of what is loaded; PgUp then pages the previous page in from disk.
+    sess.send(b"\x1b[H"); // Home
+    for _ in 0..8 {
+        sess.send(b"\x1b[5~"); // PageUp
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(EARLIEST)),
+        "scrolling up never paged the earliest message in from disk:\n{}",
+        sess.grid_text()
+    );
+    // End returns to the live tail.
+    sess.send(b"\x1b[F"); // End
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(LATEST)),
+        "End did not return to the live tail:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }

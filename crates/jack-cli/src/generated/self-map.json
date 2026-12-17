@@ -827,6 +827,10 @@
           "path": "crates/jack-core/src/reasoning.rs"
         },
         {
+          "name": "JACK_REASONING_SIDE_THINKING",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_REASONING_SITUATION_MATCH",
           "path": "crates/jack-core/src/reasoning.rs"
         },

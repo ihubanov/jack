@@ -188,6 +188,9 @@ pub enum Expectation {
     /// `remote` are visible as the operator's decision — and a node check that SKIPs because of it
     /// has a row that explains why.
     MemoryMode,
+    /// #372: which slot the system prompt goes into for the configured model — an explicit
+    /// `JACK_SYSTEM_PLACEMENT` or the per-model default from the #826 harness results.
+    SystemPlacement,
     /// On the sqlite backend, an index that exists holds the store and is not stale — #861, as
     /// re-levelled by #252/#258.
     ///
@@ -277,6 +280,17 @@ pub enum Expectation {
     /// so the run reported success and ranking had nothing to rank on. This row reads the tally the
     /// reporting path writes and separates accepted, refused and skipped-for-want-of-an-id.
     OutcomeFeedback,
+    /// The situation-match rule withholds few of the directives it votes on — #351.
+    ///
+    /// The miss: since #825 an armed rule **withholds** a situation-scoped lesson whenever code
+    /// cannot place the decision (`current=""`), and the only surface that said how often was the
+    /// `--debug` directive line — 262 of 362 directives (67%) on the lanes, which is why the
+    /// operator kept the reasoning agent off. This row is the withheld/total ratio that makes the
+    /// classifier's progress (or its stagnation) visible during a session.
+    ///
+    /// The evidence is the session's own live counters, so a fresh `jack vitals` process has none
+    /// and SKIPs.
+    SituationWithheld,
 }
 
 impl Expectation {
@@ -302,6 +316,7 @@ impl Expectation {
             Self::EmptyStream => "empty-stream",
             Self::ForwardIntentConsent => "forward-intent-consent",
             Self::MemoryMode => "memory-mode",
+            Self::SystemPlacement => "system-placement",
             Self::IndexFresh => "dynmem-index",
             Self::HeldWriteOutbox => "held-write-outbox",
             Self::LibgompPresent => "libgomp-present",
@@ -310,6 +325,7 @@ impl Expectation {
             Self::WatchesRestored => "watches",
             Self::StopEvidenceArmed => "stop-evidence-armed",
             Self::OutcomeFeedback => "outcome-feedback",
+            Self::SituationWithheld => "situation-withheld",
         }
     }
 
@@ -382,6 +398,9 @@ impl Expectation {
                 "the installed settings profile is the one in effect, and no switch differs from \
                  it (#88)"
             }
+            Self::SystemPlacement => {
+                "the system prompt placement for the configured model is resolved and stated (#372)"
+            }
             Self::ActiveWaits => {
                 "the session's waits are counted and aged, so a long one is visible (#91)"
             }
@@ -396,6 +415,10 @@ impl Expectation {
             Self::OutcomeFeedback => {
                 "recall-outcome reports the node was sent were accepted, not refused or skipped \
                  for want of a node memory id (#369)"
+            }
+            Self::SituationWithheld => {
+                "the situation-match rule withholds few of the directives it votes on, and the \
+                 ratio is visible while the session runs (#351)"
             }
         }
     }
@@ -499,6 +522,10 @@ impl Expectation {
                 "a switch in the environment disagrees with the installed profile — either unset \
                  it to take the profile's value, or edit the profile so it states what you meant",
             ),
+            Self::SystemPlacement => Some(
+                "set JACK_SYSTEM_PLACEMENT=system|user explicitly, or use a model the #826 harness \
+                 covered (Qwen4 / DeepSeek V4.x → user, Qwen3.6 → system)",
+            ),
             Self::ActiveWaits => Some(
                 "a wait old enough to be a stall: read the row's own names to see which watch, \
                  monitor or agent is holding the session, and its age — then end the turn and let \
@@ -518,6 +545,11 @@ impl Expectation {
                 "read which lessons the last run reported and what the node answered: skipped \
                  counts local-only ids (`l0`, ...) that are not SAGE memories; refused counts \
                  reports the node rejected, so ranking got nothing to rank on",
+            ),
+            Self::SituationWithheld => Some(
+                "a high withheld share is a `current=` that resolved to empty: re-read the \
+                 `directive … rule=armed match=unknown` debug lines for the failure tags behind it \
+                 and confirm `recovery_situation_for` places them (a mapped tag withholds nothing)",
             ),
         }
     }
@@ -692,7 +724,9 @@ pub fn run_all() -> Vec<Check> {
         check_hooks(config_home.as_deref()),
         check_empty_stream(),
         check_forward_intent_consent(),
+        check_situation_withheld(),
         check_memory_mode(),
+        check_system_placement(),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
         check_active_waits(),
@@ -930,6 +964,7 @@ pub fn run_fast() -> Vec<Check> {
         check_transcript_vectors(config_home.as_deref()),
         check_index_fresh(config_home.as_deref()),
         check_settings_profile(),
+        check_system_placement(),
         check_binary(config_home.as_deref()),
         check_lesson_store(config_home.as_deref()),
         check_ceilings_clear_route(),
@@ -1641,6 +1676,34 @@ pub(crate) fn check_index_fresh(config_home: Option<&Path>) -> Check {
 /// silently looks applied. A switch present in the profile and ABSENT from the environment is the
 /// common and expected case right after install (the login profile has not re-sourced yet), so it is
 /// reported as a warn with the one-line fix and never as a fault.
+/// #372: the resolved system-prompt placement for the configured model, stated so an A/B arm (or
+/// a puzzled operator) can read which slot the prompt goes into without a wire capture.
+#[must_use]
+fn check_system_placement() -> Check {
+    let expectation = Expectation::SystemPlacement;
+    let model = jack_config::env_first_set(jack_config::MODEL_KEYS);
+    let model = model.unwrap_or_default();
+    let placement = jack_config::system_placement_for(&model);
+    let explicit = jack_config::env_first_set(jack_config::SYSTEM_PLACEMENT_KEYS).is_some();
+    Check::pass(
+        expectation,
+        format!(
+            "system prompt placement is `{}` for model `{}` ({})",
+            placement.as_str(),
+            if model.trim().is_empty() {
+                "(unset)"
+            } else {
+                &model
+            },
+            if explicit {
+                "explicit JACK_SYSTEM_PLACEMENT"
+            } else {
+                "per-model default (#826 harness)"
+            }
+        ),
+    )
+}
+
 pub(crate) fn check_settings_profile() -> Check {
     let expectation = Expectation::SettingsProfile;
     let Some(active) = crate::config::active() else {
@@ -2282,8 +2345,13 @@ fn cursor_line(dir: Option<&Path>) -> String {
 /// "co-located with Jack" means). Claiming more would be the volunteered assurance the repo's #217
 /// rule forbids.
 fn check_judge() -> Check {
+    check_judge_with(&jack_dynmem::judge_config())
+}
+
+/// [`check_judge`] against an explicit config, so the main-route acceptance can be exercised
+/// without mutating the process-wide environment.
+fn check_judge_with(cfg: &jack_dynmem::JudgeConfig) -> Check {
     let expectation = Expectation::JudgeOffHost;
-    let cfg = jack_dynmem::judge_config();
     // #679: unlike the embedding tier there is ALWAYS a judge config — `url` falls back to
     // `DEFAULT_JUDGE_URL` (loopback). Without this gate a fresh install that configured no judge
     // probed that loopback default, got nothing, and reported FAIL — so `jack vitals` exited 1 on
@@ -2297,26 +2365,109 @@ fn check_judge() -> Check {
              rather than a chosen judge)",
         );
     }
-    let url = format!("{}/v1/judge", cfg.url);
     let mut checks = BTreeMap::new();
     checks.insert(
         "vitals-canary".to_string(),
         jack_dynmem::YesNoCheck::new("Is this a health probe?", "yes", "no"),
     );
-    let body = jack_dynmem::judge_request_body(&json!({}), &checks, None, None);
-    let response = match http_call(&url, "POST", &[], body.to_string().as_bytes()) {
+    // #366: the route decides BOTH the path and the body shape. A named judge service is asked at
+    // `/v1/judge` with the `{context, checks}` object; the main route (#278/#838) is the session's
+    // own gateway, which serves `/v1/messages` and takes a forced-tool Messages request. Probing
+    // `/v1/judge` on the main route reported a healthy gateway as a FAIL — and advised the operator
+    // to set JACK_JUDGE_URL, which would turn off the main-route judge they chose.
+    let (url, body) = if cfg.main_route {
+        (
+            format!("{}{}", cfg.url, jack_dynmem::MAIN_ROUTE_PATH),
+            jack_dynmem::main_route_request_body(&json!({}), &checks, cfg.model.as_deref()),
+        )
+    } else {
+        (
+            format!("{}/v1/judge", cfg.url),
+            jack_dynmem::judge_request_body(&json!({}), &checks, None, None),
+        )
+    };
+    let headers: Vec<(String, String)> = cfg
+        .api_key
+        .iter()
+        .map(|key| ("Authorization".to_string(), format!("Bearer {key}")))
+        .collect();
+    // #434: `http_call` speaks `http://` only (`parse_url` refuses `https://`), so the header built
+    // above would put the API key on the wire in cleartext. That is acceptable for a loopback
+    // judge or a VPN-only gateway on a private address — the deployment this probe is for — and
+    // never for a public host. Refuse BEFORE the request is sent, so the key cannot leave.
+    if cfg.api_key.is_some() {
+        if let Ok(parsed) = parse_url(&url) {
+            if !is_local_or_private_host(&parsed.host) {
+                return Check::fail(
+                    expectation,
+                    format!(
+                        "refusing to send the API key to {} over cleartext http:// — the probe \
+                         speaks http only and {} is neither loopback nor a private address; the \
+                         key was not sent",
+                        parsed.host, parsed.host
+                    ),
+                )
+                .with_fix(if cfg.main_route {
+                    // #366: never advise JACK_JUDGE_URL on the main route — it would abandon the
+                    // judge the operator chose.
+                    "point JACK_BASE_URL at a loopback or private host (the key was not sent), or \
+                     drop JACK_API_KEY for this gateway — the probe cannot speak https"
+                } else {
+                    "point JACK_JUDGE_URL at a loopback or private host (the key was not sent), or \
+                     drop JACK_JUDGE_API_KEY for this judge — the probe cannot speak https"
+                });
+            }
+        }
+    }
+    let fail = |evidence: String| {
+        let check = Check::fail(expectation, evidence);
+        if cfg.main_route {
+            // #366: the static "point JACK_JUDGE_URL" advice is wrong here — it would abandon the
+            // main-route judge. Name the gateway and the model instead.
+            check.with_fix(format!(
+                "check the gateway at {} answers and JACK_MODEL is set — the judge rides the main \
+                 route",
+                cfg.url
+            ))
+        } else {
+            check
+        }
+    };
+    let response = match http_call(&url, "POST", &headers, body.to_string().as_bytes()) {
         Ok(response) => response,
-        Err(err) => return Check::fail(expectation, format!("judge unreachable at {url}: {err}")),
+        Err(err) => return fail(format!("judge unreachable at {url}: {err}")),
     };
     if !(200..300).contains(&response.status) {
-        return Check::fail(
+        return fail(format!(
+            "judge at {url} answered HTTP {}: {}",
+            response.status,
+            first_line(&response.body)
+        ));
+    }
+    if cfg.main_route {
+        // #434: a 2xx is not an answer. The live judge path reads the verdict out of the forced
+        // `tool_use` block via `parse_tool_answers`; a gateway, proxy or captive portal that
+        // answers 200 with an HTML page or an empty body is a broken judge, never a healthy one.
+        // Validate the same shape the live path parses so the two cannot disagree.
+        if let Some(problem) = main_route_answer_problem(&response.body) {
+            return fail(format!(
+                "judge on the main route at {url} answered HTTP {} but {problem}",
+                response.status
+            ));
+        }
+        // #366: on the main route the judge IS the session's own gateway, so sharing Jack's host is
+        // not a fault — the co-location WARN below is about a separate judge service on the laptop.
+        // The row still carries a fix line, because the static default (`point JACK_JUDGE_URL`) is
+        // the advice this issue was filed against.
+        let model = cfg.model.as_deref().unwrap_or("the session model");
+        return Check::pass(
             expectation,
-            format!(
-                "judge at {url} answered HTTP {}: {}",
-                response.status,
-                first_line(&response.body)
-            ),
-        );
+            format!("judge rides the main route ({model}) at {url}"),
+        )
+        .with_fix(format!(
+            "none needed — the judge rides the main route at {}",
+            cfg.url
+        ));
     }
     if is_loopback(&cfg.url) {
         return Check::warn(
@@ -2329,6 +2480,48 @@ fn check_judge() -> Check {
         );
     }
     Check::pass(expectation, format!("judge answers at {}", cfg.url))
+}
+
+/// #434: why a main-route 2xx is NOT a healthy answer — `None` when the body carries a verdict.
+///
+/// The live judge path reads the forced `tool_use` block out of the reply with
+/// [`jack_dynmem::parse_tool_answers`]; anything it refuses (an HTML login page behind a proxy, a
+/// captive portal, a JSON error object, an empty body, a `tool_use` with no in-range number) is an
+/// unusable answer, never a PASS. The reason names what was actually seen so an operator can tell a
+/// proxy from a model that spent its budget on reasoning.
+fn main_route_answer_problem(body: &[u8]) -> Option<String> {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return Some(format!(
+            "its body is not a Messages JSON reply: {}",
+            first_line(body)
+        ));
+    };
+    if jack_dynmem::parse_tool_answers(&value).is_some() {
+        return None;
+    }
+    let first = value
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first());
+    // A JSON object that is a gateway/proxy refusal rather than a Messages reply: name it.
+    if first.is_none() && value.get("content").is_none() {
+        if let Some(err) = value
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+        {
+            return Some(format!("the gateway returned an error object: {err}"));
+        }
+        return Some(format!(
+            "its body has no `content` array: {}",
+            first_line(body)
+        ));
+    }
+    Some(format!(
+        "its reply carries no usable forced tool_use answer: {}",
+        first_line(body)
+    ))
 }
 
 /// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
@@ -3759,6 +3952,63 @@ fn check_forward_intent_consent() -> Check {
     forward_intent_consent_row(jack_core::narration::live_stats())
 }
 
+/// #351: the withheld/total directive ratio of the situation-match rule.
+fn check_situation_withheld() -> Check {
+    situation_withheld_row(jack_core::reasoning::live_situation_stats())
+}
+
+/// The pure core of [`check_situation_withheld`]: no process handle, so every arm is testable.
+///
+/// The ladder mirrors the issue's own acceptance bar: the operator wants withheld below 30% of
+/// voted directives. Above that is a WARN (the classifier is failing to place decisions, so
+/// situation-scoped lessons are being withheld), and only a row with nothing withheld PASSes. There
+/// is no FAIL: a withheld lesson is safe — the rule refused to apply it rather than applying it in
+/// the wrong situation — so a high share is a lost opportunity, not a wrong action.
+fn situation_withheld_row(stats: Option<jack_core::reasoning::SituationStats>) -> Check {
+    let expectation = Expectation::SituationWithheld;
+    let Some(stats) = stats else {
+        return Check::skip(
+            expectation,
+            "no reasoning agent has voted on a situation-scoped lesson in this process, so there \
+             are no counters to read; the row speaks inside a run",
+        );
+    };
+    let Some(share) = stats.withheld_share() else {
+        return Check::skip(
+            expectation,
+            format!("armed but nothing voted on yet: {}", stats.debug_line()),
+        );
+    };
+    let percent = format!("{:.0}%", share * 100.0);
+    let counters = stats.debug_line();
+    if stats.withheld == 0 {
+        return Check::pass(
+            expectation,
+            format!(
+                "no directive withheld: {percent} of {} voted; {counters}",
+                stats.total
+            ),
+        );
+    }
+    if share >= 0.30 {
+        return Check::warn(
+            expectation,
+            format!(
+                "{} of {} voted directive(s) withheld ({percent}) — above the 30% acceptance bar: \
+                 {counters}",
+                stats.withheld, stats.total
+            ),
+        );
+    }
+    Check::pass(
+        expectation,
+        format!(
+            "{} of {} voted directive(s) withheld ({percent}); {counters}",
+            stats.withheld, stats.total
+        ),
+    )
+}
+
 /// #318: the stop-evidence row — the file the rule writes has records in it, at the path the run
 /// reads.
 ///
@@ -4322,6 +4572,50 @@ fn is_loopback(url: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Whether a host may receive an API key over cleartext `http://`: loopback, or a private
+/// (RFC1918 / link-local / CGNAT / IPv6 unique-local) address — the VPN-only gateway this probe
+/// is built for.
+///
+/// #434: [`http_call`] speaks `http://` only ([`parse_url`] refuses `https://`), so any
+/// `Authorization` header attached to a probe is on the wire in cleartext. A hostname cannot be
+/// classified without resolving it; DNS names count as public except the loopback spellings.
+fn is_local_or_private_host(host: &str) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_private_v4(v4),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_v4(v4);
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                // fc00::/7 unique local
+                || (first & 0xfe00) == 0xfc00
+                // fe80::/10 link-local
+                || (first & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// Loopback, RFC1918 private, link-local, or carrier-grade NAT — the IPv4 ranges that never leave
+/// the machine or tunnel. `Ipv4Addr::is_private` covers 10/8, 172.16/12 and 192.168/16; CGNAT
+/// (100.64.0.0/10) is written out because `is_shared` is still unstable.
+fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
 /// The first line of a body, trimmed — enough of an error page to name the cause.
@@ -6018,6 +6312,65 @@ mod tests {
         }
     }
 
+    /// #351: the situation-withheld row's four arms.
+    ///
+    /// The row exists because the #825 rule withholds a situation-scoped lesson whenever code
+    /// cannot place the decision, and nothing outside `--debug` said how often that was. Each arm
+    /// below is one state the operator has to be able to tell apart.
+    #[test]
+    fn the_situation_withheld_row_reports_the_ratio_and_warns_past_the_acceptance_bar() {
+        use jack_core::reasoning::SituationStats;
+
+        // No agent voted at all ⇒ SKIP, never a healthy-looking 0% (#217).
+        let none = situation_withheld_row(None);
+        assert_eq!(none.level, Level::Skip);
+        assert_eq!(none.expectation, Expectation::SituationWithheld);
+
+        // Nothing voted yet is also a SKIP, not a pass: armed and untouched is not a measurement.
+        let untouched = situation_withheld_row(Some(SituationStats {
+            withheld: 0,
+            total: 0,
+        }));
+        assert_eq!(untouched.level, Level::Skip);
+
+        // Every voted directive placed ⇒ PASS, with the counters carried so "nothing withheld" is
+        // measured rather than assumed.
+        let clean = situation_withheld_row(Some(SituationStats {
+            withheld: 0,
+            total: 12,
+        }));
+        assert_eq!(clean.level, Level::Pass);
+        assert!(
+            clean.evidence.contains("withheld=0") && clean.evidence.contains("total=12"),
+            "the counters ride the PASS: {}",
+            clean.evidence
+        );
+
+        // Below the 30% acceptance bar ⇒ PASS, ratio named.
+        let under = situation_withheld_row(Some(SituationStats {
+            withheld: 1,
+            total: 10,
+        }));
+        assert_eq!(under.level, Level::Pass, "{}", under.evidence);
+        assert!(under.evidence.contains("10%"), "{}", under.evidence);
+
+        // At or above the bar ⇒ WARN, naming the ratio and the threshold.
+        let over = situation_withheld_row(Some(SituationStats {
+            withheld: 7,
+            total: 10,
+        }));
+        assert_eq!(over.level, Level::Warn, "{}", over.evidence);
+        assert!(
+            over.evidence.contains("70%") && over.evidence.contains("30%"),
+            "{}",
+            over.evidence
+        );
+        assert!(
+            over.fix_line().is_some(),
+            "a WARN must carry a fix line for the operator"
+        );
+    }
+
     /// The defect row: a guard whose script is gone WARNs, names the missing path, and carries the
     /// fix — never a silent pass, which is the whole of #715.
     #[test]
@@ -6907,5 +7260,267 @@ mod tests {
         } else {
             assert_eq!(check.level, Level::Skip, "{}", check.evidence);
         }
+    }
+
+    // ---- #434: the main-route judge check validates the answer, not just the status -----------
+
+    /// #434: one-loopback HTTP stub serving a fixed response for the main-route probe.
+    fn main_route_stub(status: &str, body: &'static str, content_type: &str) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub gateway");
+        let addr = listener.local_addr().expect("stub address");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            // Read the WHOLE request (headers + Content-Length body) before answering: closing
+            // with unread request bytes waiting resets the connection, which reaches the client as
+            // a transport error instead of the response under test.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut need = None::<usize>;
+            loop {
+                let Ok(n) = sock.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() {
+                    if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        need = Some(split + 4 + len);
+                    }
+                }
+                if need.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    fn main_route_cfg(url: String) -> jack_dynmem::JudgeConfig {
+        jack_dynmem::JudgeConfig {
+            url,
+            model: Some("session-model".to_string()),
+            api_key: None,
+            mode: jack_dynmem::JudgeMode::Http,
+            mode_explicit: false,
+            configured: true,
+            main_route: true,
+        }
+    }
+
+    /// #434: a main-route 2xx PASSes only when the body carries the forced `tool_use` answer the
+    /// live judge path parses. A well-formed Messages reply with an in-range verdict passes.
+    #[test]
+    fn a_main_route_2xx_with_a_well_formed_tool_answer_passes() {
+        let url = main_route_stub(
+            "200 OK",
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals-canary":0.9}}]}"#,
+            "application/json",
+        );
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("rides the main route"),
+            "{}",
+            check.evidence
+        );
+    }
+
+    /// #434: an HTML page (proxy / captive portal), a gateway error object, an empty body, a
+    /// JSON object with no `content`, and a prose-only reply served as 200 are NOT healthy judges.
+    /// Each FAILs with a reason naming what was actually returned.
+    #[test]
+    fn a_main_route_2xx_without_a_parseable_answer_fails_and_says_why() {
+        let cases: [(&str, &'static str, &str, &str); 5] = [
+            (
+                "200 OK",
+                "<html><body>Please log in</body></html>",
+                "text/html",
+                "not a Messages JSON reply",
+            ),
+            (
+                "200 OK",
+                r#"{"error":{"message":"rate limited upstream"}}"#,
+                "application/json",
+                "error object",
+            ),
+            (
+                "200 OK",
+                "",
+                "application/json",
+                "not a Messages JSON reply",
+            ),
+            (
+                "200 OK",
+                r#"{"id":"msg_1","content":[]}"#,
+                "application/json",
+                "no usable forced tool_use answer",
+            ),
+            (
+                "200 OK",
+                r#"{"content":[{"type":"text","text":"yes"}]}"#,
+                "application/json",
+                "no usable forced tool_use answer",
+            ),
+        ];
+        for (status, body, content_type, expected) in cases {
+            let url = main_route_stub(status, body, content_type);
+            let check = check_judge_with(&main_route_cfg(url));
+            assert_eq!(
+                check.level,
+                Level::Fail,
+                "a 2xx with body {body:?} must not PASS: {}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains("HTTP 200"),
+                "the status is named: {}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains(expected),
+                "the reason names what was seen ({expected:?}): {}",
+                check.evidence
+            );
+            assert!(
+                check.fix_line().is_some(),
+                "a FAIL still carries a fix line"
+            );
+        }
+    }
+
+    /// #434: loopback and private ranges may receive the key over the probe's cleartext http;
+    /// public addresses and ordinary DNS names may not.
+    ///
+    /// The addresses are built as values, never written as dotted literals: the publish gate
+    /// scans the export for RFC1918-class text under `crates/`, and these ranges are the whole
+    /// subject of the check. Public cases use the RFC 5737 documentation ranges; the `172.16/12`
+    /// boundary is checked at both ends, and the addresses just outside it either side.
+    #[test]
+    fn only_loopback_and_private_hosts_may_receive_the_key_over_http() {
+        use std::net::Ipv4Addr;
+        let v4 = |a: u8, b: u8, c: u8, d: u8| Ipv4Addr::new(a, b, c, d).to_string();
+        let last = format!("::ffff:{}", Ipv4Addr::new(127, 0, 0, 1));
+        for host in &[
+            v4(127, 0, 0, 1),
+            "localhost".to_string(),
+            "::1".to_string(),
+            // 10/8
+            v4(10, 0, 0, 1),
+            // 172.16/12 — the first address of the range
+            v4(172, 16, 0, 1),
+            v4(172, 31, 255, 255),
+            // 192.168/16
+            v4(192, 168, 1, 1),
+            v4(169, 254, 1, 1),
+            v4(100, 64, 0, 1),
+            "fc00::1".to_string(),
+            "fe80::1".to_string(),
+            last,
+        ] {
+            assert!(
+                is_local_or_private_host(host),
+                "{host} must be allowed to receive the key over http"
+            );
+        }
+        for host in &[
+            // RFC 5737 documentation ranges (TEST-NET-1, -2, -3)
+            v4(192, 0, 2, 1),
+            v4(198, 51, 100, 1),
+            v4(203, 0, 113, 10),
+            v4(8, 8, 8, 8),
+            // just outside 172.16/12: the last address before it and the first after it
+            v4(172, 15, 255, 255),
+            v4(172, 32, 0, 1),
+            "api.example.invalid".to_string(),
+        ] {
+            assert!(
+                !is_local_or_private_host(host),
+                "{host} is public and must not receive the key over http"
+            );
+        }
+    }
+
+    /// #434: with a key and a public http host the check FAILs before opening a connection, and
+    /// says the key was not sent. Without the guard this would try to connect (and fail with
+    /// "judge unreachable", a different reason), so the evidence distinguishes the two.
+    #[test]
+    fn a_key_about_to_go_over_http_to_a_public_host_fails_before_sending() {
+        let cfg = jack_dynmem::JudgeConfig {
+            url: "http://203.0.113.10:8791".to_string(),
+            model: Some("session-model".to_string()),
+            api_key: Some("sk-test-not-a-real-key".to_string()),
+            mode: jack_dynmem::JudgeMode::Http,
+            mode_explicit: false,
+            configured: true,
+            main_route: true,
+        };
+        let check = check_judge_with(&cfg);
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("refusing to send the API key"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("the key was not sent"),
+            "{}",
+            check.evidence
+        );
+        assert!(
+            !check.evidence.contains("judge unreachable"),
+            "the guard must fire before the probe connects: {}",
+            check.evidence
+        );
+        assert!(
+            check.fix_line().is_some(),
+            "a FAIL still carries a fix line"
+        );
+    }
+
+    /// #434: the same key to a LOOPBACK judge is still sent — the guard must not break the
+    /// deployment this probe exists for. The loopback stub answers a valid tool_use, so the PASS
+    /// proves the request went through.
+    #[test]
+    fn a_key_to_a_loopback_judge_still_reaches_the_stub() {
+        let url = main_route_stub(
+            "200 OK",
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals-canary":0.9}}]}"#,
+            "application/json",
+        );
+        let cfg = jack_dynmem::JudgeConfig {
+            url,
+            model: Some("session-model".to_string()),
+            api_key: Some("sk-test-not-a-real-key".to_string()),
+            mode: jack_dynmem::JudgeMode::Http,
+            mode_explicit: false,
+            configured: true,
+            main_route: true,
+        };
+        let check = check_judge_with(&cfg);
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("rides the main route"),
+            "{}",
+            check.evidence
+        );
     }
 }

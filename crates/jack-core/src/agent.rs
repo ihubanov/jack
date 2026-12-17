@@ -2198,6 +2198,17 @@ pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 /// carries this allowance and the count of consecutive silent turns that led to it.
 pub const EMPTY_EXHAUSTED_BUDGET: &str = "empty-reply escape rounds";
 
+/// #430: the allowance named on the outcome when a burst of TRANSPORT-empty rounds (a stream that
+/// ended with no stop reason at all) is what ended the turn. The gateway failed, the model never
+/// spoke and the refusal gate never judged anything, so the footer must not claim the refusal
+/// budget was spent.
+pub const EMPTY_TRANSPORT_BUDGET: &str = "transport failures";
+
+/// #430: the allowance named when the empty-reply silence ladder ended the turn before the gate's
+/// own refusal budget was spent — the reported run had used only 3 of 5 refusals while the footer
+/// said the refusal budget was spent.
+pub const EMPTY_SILENCE_BUDGET: &str = "empty-reply silence allowance";
+
 /// #169 §3.5: how many TERMINAL empty bursts in a row an unattended run may end on before it stops
 /// re-firing ([`EMPTY_REFIRE_CONSEQUENCE`]). One non-empty turn resets the count (E6).
 ///
@@ -2283,11 +2294,19 @@ fn escalated_empty_ending(
     } else {
         "re-firing the task"
     };
+    // #430: a burst of TRANSPORT-empty rounds (no stop reason) is the gateway failing, not the
+    // model declining and not a spent refusal or silence allowance. The ending must say which
+    // allowance actually stopped the run.
+    let budget = if last_turn.stop_reason.is_none() {
+        EMPTY_TRANSPORT_BUDGET
+    } else {
+        EMPTY_EXHAUSTED_BUDGET
+    };
     RunResult {
         messages,
         // The allowance is named, not merely "a budget": #821 is the same rule one ending over.
         outcome: TurnOutcome::BudgetExhausted {
-            budget: EMPTY_EXHAUSTED_BUDGET,
+            budget,
             unproven: None,
         },
         turns,
@@ -2672,7 +2691,9 @@ impl RunResult {
         // no-content turn fails loudly. Judged on the ALLOWANCE, so a refusal-budget stop keeps its
         // own story and this arm covers exactly this ending.
         if let TurnOutcome::BudgetExhausted { budget, .. } = &self.outcome {
-            if *budget == EMPTY_EXHAUSTED_BUDGET {
+            // #430: the transport-failure allowance is the same no-content ending arrived at
+            // through the gateway ladder, so it maps to the same verdict the escape ending does.
+            if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
             }
         }
@@ -7571,12 +7592,17 @@ impl Agent {
                 // (spec lane pid 2606629, rounds 41 and 145: `continue`, `wait=4001ms`, then the
                 // ending with the retry the trace had just called for never sent).
                 let transport_failure = last_turn.stop_reason.is_none();
+                // #430: a transport-empty (no stop reason) is the GATEWAY failing, not the model
+                // declining. It retries with backoff up to the ONE ladder bound
+                // ([`EMPTY_REPLY_RETRY_MAX`]) and spends neither the refusal nor the silence
+                // budget, so no arm here may arm a refusal-budget ending for it. The reported
+                // session lost turns to a burst of these that ended as "refusal budget".
                 let retried_here = transport_failure && empty_retries < EMPTY_REPLY_RETRY_MAX;
                 // #892: every empty turn under an armed gate counts, not only the ones that answer
                 // a steer. The first empty is not a reply to a refusal yet — the gate has not seen
                 // it — so counting only steers would let the run exceed the bound by exactly the
                 // turn that earns the refusal.
-                if (steer || self.config.verify.gate) && !retried_here {
+                if (steer || self.config.verify.gate) && !transport_failure && !retried_here {
                     empty_refusals += 1;
                 }
                 // #892: the turn ends once `budget` empties have been seen, which is the budget + 1
@@ -7591,11 +7617,23 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
-                let gate_silence_spent = silence_spent
-                    || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget);
-                let unarmed_spent =
-                    !steer && !self.config.verify.gate && empty_retries >= EMPTY_REPLY_RETRY_MAX;
-                let would_end = gate_silence_spent || unarmed_spent;
+                // #430: a transport-empty burst is the GATEWAY failing — the model never spoke
+                // and the gate judged nothing — so once the fast ladder is spent it must not be
+                // mistaken for a spent refusal or silence budget. It keeps its own route: back
+                // off, re-fire, and only name the transport when the whole ladder is spent.
+                let transport_spent = transport_failure && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                // #430: only a run with NO READER gets this route. An attended turn keeps the
+                // shipped behaviour byte-for-byte (a reader is present to answer).
+                let transport_unattended =
+                    transport_spent && (self.config.unattended || self.config.dispatch.headless);
+                let gate_silence_spent = !transport_failure
+                    && (silence_spent
+                        || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget));
+                let unarmed_spent = !transport_failure
+                    && !steer
+                    && !self.config.verify.gate
+                    && empty_retries >= EMPTY_REPLY_RETRY_MAX;
+                let would_end = gate_silence_spent || unarmed_spent || transport_unattended;
                 // #169: the arms below would end the turn and this run has NO READER, so ending
                 // here is the whole bug: the turn closed, nothing re-armed the autonomous loop, and
                 // the reported session idled 4h47m with a standing prompt and freshly injected
@@ -7657,6 +7695,46 @@ impl Agent {
                     }
                     self.backoff_sleep(wait).await;
                     continue;
+                }
+                // #430: the transport ladder (and, unattended, the escape ladder above it) is
+                // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
+                // failures, not the refusal gate's budget. Falls through for no reader either, so
+                // an attended burst still names itself rather than reading as a clean `EndTurn`.
+                if transport_spent {
+                    // #725: the ladder was spent with nothing back, so the turn is STRANDED —
+                    // counted beside the ending, as the `action=end` arm below does. #430 moves
+                    // the ending here, so the counter moves with it or a persistent transport
+                    // failure stops being tallied as stranded.
+                    self.empty_stream.note_stranded();
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                        last_turn.stop_word(),
+                        last_turn.empty_cause(),
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — the gateway failed on every retry; stopping the turn"
+                        ));
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::BudgetExhausted {
+                            budget: EMPTY_TRANSPORT_BUDGET,
+                            unproven: None,
+                        },
+                        turns,
+                        verified: false,
+                        verified_reason: Some(
+                            "a transport-empty burst spent its retry ladder; the gateway never \
+                             returned a reply"
+                                .to_string(),
+                        ),
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
                 }
                 if gate_silence_spent {
                     jack_provider::debug::log(&format!(
@@ -11517,6 +11595,10 @@ impl Agent {
         // beside the token ledger line so one model call's cost and its two clocks are readable
         // together. Shapes only — a time, a count and the model id, never a prompt or a reply.
         let output_tokens = usage.map_or(0, |usage| usage.output_tokens);
+        // #371: the hidden-reasoning count rides directly after `output_tokens` (field order is
+        // load-bearing for the bench scorer), so a thinking-off arm can prove it really spent 0
+        // reasoning tokens; a provider that never reports the detail reads as 0.
+        let reasoning_tokens = usage.map_or(0, |usage| usage.reasoning_tokens);
         // #680: the cache counts ride the same line as the two clocks, because a warm turn's cost
         // is the uncached remainder and the operator could not see it before — `cached_tokens` was
         // `null` on every record in the ledger (114,860 rows when measured). `-` is "the provider
@@ -11531,7 +11613,7 @@ impl Agent {
         let input_tokens = usage.map_or(0, |usage| usage.input_tokens);
         jack_provider::debug::log(&format!(
             "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} input_tokens={input_tokens} \
-             output_tokens={output_tokens} cached_tokens={cache_read} \
+             output_tokens={output_tokens} reasoning_tokens={reasoning_tokens} cached_tokens={cache_read} \
              cache_creation_tokens={cache_creation} attempt={attempt} model={model} agent={}",
             self.config.agent_id.as_deref().unwrap_or("main"),
         ));
@@ -13096,97 +13178,43 @@ impl Agent {
         fit_request_to_window(out, window, self.config.max_tokens, sess)
     }
 
-    /// #434 cause 2 (note 23337): move the run of synthesized blocks above the live ask.
+    /// #431: the synthesized run stays **appended at the tail**, after the newest user content.
     ///
-    /// The shaped request carries the transcript; the memory block, the mid-turn memo, the two
-    /// ledgers and the read nudge are pushed onto its end. In a tool loop that left the memo (and
-    /// anything after it) as the newest user text — the 23:11Z J3 request ended on
-    /// `<mid-turn-recall>` and the lane answered the previous task's question with "Nothing further
-    /// to run", dropping the brief it had just been given. Every one of these blocks is context,
-    /// so the user's own ask must read above them, not below.
+    /// It used to be lifted back up to the live ask's seat (`anchor = ask_pos + 1`) so the ask would
+    /// read above it (#434). Measured with a loopback capture proxy on a real `jack -p` session
+    /// (`/tmp/431-capture/run1`): body-2 → body-3 differed first at byte 8026 of 182590, exactly
+    /// where the `<mid-turn-recall>` message was spliced in at index 3 — ahead of the in-flight
+    /// `tool_use`/`tool_result` history. Every later byte shifted, so the provider's prompt-cache
+    /// prefix matched only to ~8 KB and each request re-uploaded ~41k cache-creation tokens
+    /// (`cache_creation_tokens=41344`, `cached_tokens=5248` on the first call; the debug line was
+    /// `jack-fold: synthetic-lifted sid=… blocks=1 anchor=3`). Pairs with no recall injection first
+    /// differ only at the true appended tail (~byte 36998) — the normal growth path.
     ///
-    /// The ask is the newest text-bearing, non-meta user turn of the **transcript**, never the
-    /// cue (a cached cue can be a turn stale). When it is in the shaped request the block run is
-    /// inserted directly under it, so the ask leads and the memory follows. When it is not (the
-    /// fold kept only a prefix), the run goes above the newest tool round instead — never between
-    /// an assistant `tool_use` and the `tool_result` that answers it, and never at the expense of
-    /// the last transcript row. In both arms `shaped` bounds the drain, so a meta row that came
-    /// from the transcript is never moved: only blocks this function's caller synthesized are.
+    /// The #434 contract is not lost: [`Self::reseat_live_ask`] runs after this and re-seats the
+    /// turn's opening request and every folded request to END on the live ask, with the synthesized
+    /// run above it. Only the *unfolded mid-turn* shape keeps the blocks where the transcript left
+    /// them — and that is the shape whose request IS the verbatim transcript, where moving rows
+    /// would break #201's byte-for-byte pin as well as the cache.
     ///
-    /// Only a **mid-turn** request reaches the lift. When the transcript's newest row is the
-    /// user's own text, the turn is opening and [`Self::reseat_live_ask`] owns that shape instead:
-    /// it moves the ask to the end, below the appended run. Lifting there as well would insert the
-    /// run under the fold-pinned head ask and the reseat would then move that ask down, leaving the
-    /// whole run at the head of the request — still ending on the ask, but with every positional
-    /// #201/#416 arm seeing the blocks first.
-    ///
-    /// On a mid-turn request the lift puts the ask above the synthesized run and
-    /// [`Self::reseat_live_ask`] then moves it below them, so the run ends up between the ask's
-    /// old seat and the request end while the ask is last — the #434 shape. The lift is not
-    /// redundant: it is what keeps the run off the newest tool round when the ask is absent.
+    /// Kept as a function (not deleted) so the tail placement is logged and witnessed: `--debug`
+    /// now reads `synthetic-tailed … anchor=<end>` for the same run that used to print `anchor=3`.
     fn lift_synthetic_blocks(
         &self,
-        transcript: &[Message],
+        _transcript: &[Message],
         sess: &str,
         shaped: usize,
-        out: &mut Vec<Message>,
+        out: &mut [Message],
     ) {
-        let opening = transcript.last().is_some_and(|newest| {
-            newest.is_user_turn()
-                && !newest.is_meta()
-                && newest.tool_result_ids().is_empty()
-                && !newest.user_text().trim().is_empty()
-        });
-        if opening || shaped == 0 || shaped > out.len() {
+        if shaped == 0 || shaped > out.len() {
             return;
         }
-        let blocks: Vec<Message> = out.drain(shaped..).collect();
-        if blocks.is_empty() {
+        let blocks = out.len() - shaped;
+        if blocks == 0 {
             return;
         }
-        let ask = jack_dynmem::live_ask_index(transcript)
-            .map(|idx| transcript[idx].user_text().trim().to_string())
-            .filter(|text| !text.is_empty());
-        let anchor = ask
-            .and_then(|ask| {
-                out.iter()
-                    .position(|m| {
-                        // #417: a results-bearing ask (a queued prompt appended to the newest user
-                        // message) is left where the fold put it — a block between its results and
-                        // the `tool_use` that answers them would split the pair. The fallback
-                        // below places the run above that whole round instead.
-                        m.is_user_turn()
-                            && !m.is_meta
-                            && m.tool_result_ids().is_empty()
-                            && m.user_text().trim() == ask.as_str()
-                    })
-                    .map(|pos| pos + 1)
-            })
-            .unwrap_or_else(|| {
-                let mut anchor = out.len();
-                while anchor > 0 {
-                    let row = &out[anchor - 1];
-                    let answers_a_call = row.is_user_turn() && !row.tool_result_ids().is_empty();
-                    let issues_a_call = row.role == Role::Assistant
-                        && row
-                            .content
-                            .iter()
-                            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
-                    if !answers_a_call && !issues_a_call {
-                        break;
-                    }
-                    anchor -= 1;
-                }
-                if anchor == out.len() {
-                    out.len().saturating_sub(1)
-                } else {
-                    anchor
-                }
-            });
-        let moved = blocks.len();
-        out.splice(anchor..anchor, blocks);
         jack_provider::debug::log(&format!(
-            "jack-fold: synthetic-lifted sid={sess} blocks={moved} anchor={anchor}"
+            "jack-fold: synthetic-tailed sid={sess} blocks={blocks} anchor={}",
+            out.len()
         ));
     }
 
@@ -13302,6 +13330,24 @@ impl Agent {
                     |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
                 )
         });
+        // **#402** — an ask the model has already ANSWERED stops being re-seated. The #894 frame
+        // only changed the wording; on the BB84-core lane (8c5a2fc5) the answered 06:58 brief was
+        // still re-seated 889 times (of 974) and the lane spent an hour re-satisfying it. The
+        // real-transcript reproduction showed `live_ask_index` advances to each new brief
+        // correctly, so what was never stopped is this re-seat.
+        //
+        // "answered" is true iff an assistant text row exists after the ask (above). A bare
+        // `tool_use` is not an answer — the model has not said anything yet (see the #894 note
+        // above and the #360 gate). Once there IS an answer, there is nothing left to carry: the
+        // ask is presented again on every later request of the turn only because a fold re-seats
+        // it, and re-showing a finished instruction is what made the lane loop (#402). The next
+        // run's request starts from a fresh brief; an unanswered ask is unaffected and stays live.
+        if answered {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
+            ));
+            return;
+        }
         // The turn is *opening* exactly when the transcript's newest row is the user's own text.
         // Only the log tag differs: both shapes end on the ask.
         let opening = transcript.last().is_some_and(|newest| {
@@ -13387,11 +13433,11 @@ impl Agent {
                     // A folded round after a tool call: this is a RE-SHOW of the instruction the
                     // model already received. The frame rides directly above the verbatim ask so
                     // the model never reads it as a new delivery (#470).
-                    out.push(reseat_frame(answered));
+                    out.push(reseat_already_delivered_frame());
                     out.push(ask_message);
                     jack_provider::debug::log(&format!(
                         "jack-fold: #434 ask-reseated sid={sess} after_tool_round=true \
-                         already_delivered=true answered={answered} dropped=false blocks_above={}",
+                         already_delivered=true dropped=false blocks_above={}",
                         out.len() - 1
                     ));
                 }
@@ -13402,7 +13448,7 @@ impl Agent {
                 // instruction the turn already carried (a re-show, never a new delivery) — mark it
                 // when this is not the opening request (#470).
                 if !opening {
-                    out.push(reseat_frame(answered));
+                    out.push(reseat_already_delivered_frame());
                 }
                 out.push(newest.clone());
                 jack_provider::debug::log(&format!(
@@ -13543,9 +13589,11 @@ impl Agent {
         out
     }
 
-    /// #385: the lead's soft budget. One reminder per streak — `lead_nudged_streak` holds the edit
-    /// count the reminder was fired at, so an edit (a new streak) makes it eligible again while a
-    /// streak already reminded stays silent. A lead is never refused; nothing here gates a call.
+    /// #385: the lead's soft budget. One reminder per reads milestone — `lead_nudged_streak` holds
+    /// the milestone (`reads_since_edit / LEAD_NUDGE_BUDGET`) the reminder was fired at, so the
+    /// next full budget of further reads makes it eligible again while the reads in between stay
+    /// silent. #407: it keyed on the edit streak, which a never-editing lead never moves, so it
+    /// fired once per process. A lead is never refused; nothing here gates a call.
     fn append_lead_read_nudge(
         &self,
         transcript: &[Message],
@@ -13570,15 +13618,29 @@ impl Agent {
             }
             return out;
         }
-        let streak = crate::read_budget::edit_streak(transcript);
-        if self.lead_nudged_streak.load(Ordering::Relaxed) == streak {
+        // #407: the latch keys on the reads MILESTONE (one per full LEAD_NUDGE_BUDGET of further
+        // reads), not on the edit streak. A lead that never edits never moves the streak, so the
+        // one-per-streak latch fired once per process and then stayed silent — measured 230 reads
+        // at 0 edits in 30 minutes. A fresh steer every further full budget; it is a steer, never
+        // a stop: nothing here gates a call.
+        let reads = crate::read_budget::reads_since_edit(transcript);
+        let milestone = reads / crate::read_budget::LEAD_NUDGE_BUDGET;
+        if milestone == 0 {
+            // An edit resets reads_since_edit to zero; forget the milestone so the next streak
+            // reminds from scratch.
+            self.lead_nudged_streak.store(0, Ordering::Relaxed);
+            return out;
+        }
+        if self.lead_nudged_streak.load(Ordering::Relaxed) == milestone {
             return out;
         }
         let Some(nudge) = crate::read_budget::lead_nudge_message(transcript) else {
             return out;
         };
-        self.lead_nudged_streak.store(streak, Ordering::Relaxed);
-        jack_provider::debug::log(&format!("jack-read-budget: nudged lead streak={streak}"));
+        self.lead_nudged_streak.store(milestone, Ordering::Relaxed);
+        jack_provider::debug::log(&format!(
+            "jack-read-budget: nudged lead reads={reads} milestone={milestone}"
+        ));
         out.push(nudge);
         out
     }
@@ -18813,29 +18875,6 @@ user has not repeated it, and nothing below is asking again. Do not count how ma
 instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
 Keep carrying the instruction out, and report only what has actually changed.";
 
-/// **#894 cause 1** — the frame for an ask the model has **already answered** in this turn.
-///
-/// The delivered frame above was not enough on its own. It says "not a new message" and "keep
-/// carrying the instruction out", which is right while the instruction is still outstanding — but
-/// once the model has replied, the ask sitting at the newest user-role seat is the *question again*,
-/// and `keep carrying it out` reads as `answer it again`. The measured turn produced six
-/// near-identical replies for ONE message, each one a fresh answer to an ask it had already
-/// answered, because the verbatim ask reappeared under it after every tool round.
-///
-/// So this frame states the two facts that differ, and nothing else:
-///
-/// * the ask is **answered** — answering it again is the bug, not the task;
-/// * what is wanted now is confined to what the round in flight returned — the model still has to
-///   use the tool result, it just must not restate the whole answer around it.
-///
-/// Deliberately short. It rides on every round of a long turn, so a paragraph here is a paragraph
-/// the model reads forty times.
-const RESEAT_ANSWERED_FRAME: &str = "[harness] The message directly below is this turn's \
-instruction. It is not a new message: the user has not repeated it, and — important — you have \
-ALREADY ANSWERED it in this turn. The ask sits last only so the conversation keeps its shape. Do \
-not answer it again and do not restate the answer you gave: continue the work of the tool round in \
-flight and say only what that round changed.";
-
 /// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
 /// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
 /// encoding sends it to the model exactly like any other message, which is the point.
@@ -18847,23 +18886,6 @@ fn reseat_already_delivered_frame() -> Message {
         }],
         is_meta: true,
     }
-}
-
-/// #894 cause 1: the frame that fits the ask — answered, or still outstanding.
-///
-/// One function so the two re-delivery arms (the folded round and the evicted restore) can never
-/// disagree about which shape they are in.
-fn reseat_frame(answered: bool) -> Message {
-    if answered {
-        return Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: RESEAT_ANSWERED_FRAME.to_string(),
-            }],
-            is_meta: true,
-        };
-    }
-    reseat_already_delivered_frame()
 }
 
 /// #574: one `--debug` line naming the resident size at one step of the post-tool path.
@@ -20649,8 +20671,8 @@ mod tests {
     ///
     /// The `filter-branch` call is what makes axis A refuse: the run rewrote history and showed no
     /// later `fsck`/clone, so `coherence_gap` is a real surface finding and the refusal is the one
-    /// the operator's session hit. The stub has NO scripts, so every reply is an empty stream —
-    /// the live shape, without a hand-written script list to keep in step with the loop.
+    /// the operator's session hit. Every reply after it is a genuine empty (a stop reason, no
+    /// blocks), sized off the ladder's own constants so the fixture keeps step with the loop.
     #[tokio::test]
     async fn empty_replies_to_a_verify_refusal_end_the_turn_within_the_budget() {
         fn rewrite_round() -> Vec<Event> {
@@ -20666,11 +20688,23 @@ mod tests {
             ]
         }
         let budget = crate::verify::DEFAULT_MAX_REFUSALS;
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(rewrite_round())
-                .with_script(Vec::new()),
-        );
+        // #430: the empties below are GENUINE empty replies (a stop reason, zero blocks). A script
+        // with no frames is a stop-reason-less TRANSPORT empty, which #430 routes down its own
+        // retry ladder and never through the refusal budget — so it cannot stand in for an empty
+        // reply the gate is meant to judge and refuse.
+        fn empty_round() -> Vec<Event> {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        }
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(rewrite_round());
+        // #430: a genuine empty walks the silence bound and then the unattended escape rungs
+        // before the ending fires; one extra round lets the last rung land on the ending rather
+        // than draining the stub into a stop-reason-less transport empty.
+        for _ in 0..(EMPTY_REPLY_SILENCES + EMPTY_ESCAPE_ROUNDS + 1) {
+            stub = stub.with_script(empty_round());
+        }
+        let provider = SharedStub::new(stub);
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -22553,22 +22587,18 @@ mod tests {
         witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
     }
 
-    /// **#894 cause 1 — THE ACCEPTANCE GATE.** One user message, one answer, then tool rounds whose
-    /// results do not change it: the ask is still re-seated last (because #434 needs the request to
-    /// end on the user's own text), but it is now marked **already answered** instead of merely
-    /// "already delivered", so the model keeps working the round in flight instead of answering the
-    /// question a second, third and sixth time.
+    /// **#402 — an answered ask is not re-seated on later rounds.** One user message, one answer,
+    /// then tool rounds whose results do not change it: once the model has answered, later folded
+    /// requests must not re-seat the ask as the live ask (the #894 frame swap only changed the
+    /// wording and left the re-seat in place, measured 889/974 re-seats on the BB84-core lane).
     ///
     /// Driven through `request_messages` and asserted on the built request, because that is the
-    /// exact seat the measured turn read: six near-identical replies for one message, each
-    /// preceded by `ask-reseated … already_delivered=true` and followed by the verbatim original
-    /// ask as the newest user text.
+    /// exact seat the measured turn read.
     ///
-    /// **What makes this red before the fix:** the frame above the ask is the delivered one on every
-    /// round, answered or not, so the model is told "keep carrying out the instruction" with the
-    /// question sitting last — which is a fresh prompt.
+    /// **What makes this red before the fix:** `reseat_live_ask` swapped the frame and still
+    /// pushed the ask last, so a folded round after the answer ended on the ask.
     #[test]
-    fn an_answered_ask_is_marked_answered_not_re_delivered() {
+    fn an_answered_ask_is_not_re_seated_on_later_rounds() {
         let mut agent = Agent::new(
             Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
             AgentConfig {
@@ -22616,8 +22646,9 @@ mod tests {
         );
         let opening_frame = opening.get(opening.len().saturating_sub(2));
         assert!(
-            opening_frame.is_none_or(|m| text_of(m) != RESEAT_ANSWERED_FRAME),
-            "nothing is answered yet, so the opening request must not claim it is"
+            opening_frame
+                .is_none_or(|m| !m.is_meta || text_of(m) != RESEAT_ALREADY_DELIVERED_FRAME),
+            "nothing was re-seated on the opening request, so no reseat frame sits above the ask"
         );
 
         // The model answers, once.
@@ -22663,26 +22694,18 @@ mod tests {
             }
             folded_rounds += 1;
 
-            // #434 is KEPT: still one verbatim copy of the ask, still last.
+            // #402 is the FIX: once the model has answered, the ask is NOT re-seated.
             let last = out.last().expect("the folded request is never empty");
             assert!(
-                last.is_user_turn() && !last.is_meta && text_of(last) == live,
-                "round {i}: the folded request still ends on the live ask (#434 kept)"
+                !(last.is_user_turn() && !last.is_meta && text_of(last) == live),
+                "round {i}: an answered ask must not be re-seated as the live ask (#402) — \
+                 got {out:#?}"
             );
-            let copies = out
-                .iter()
-                .filter(|m| m.is_user_turn() && !m.is_meta && m.user_text().trim() == live)
-                .count();
-            assert_eq!(copies, 1, "round {i}: exactly one copy of the live ask");
-
-            // #894 is the FIX: the frame above it says the ask is already ANSWERED.
-            let marker = out
-                .get(out.len() - 2)
-                .expect("the frame must sit above the ask on a folded round");
             assert!(
-                marker.is_meta && text_of(marker) == RESEAT_ANSWERED_FRAME,
-                "round {i}: the ask was answered, so its re-seat must say so or the model answers \
-                 it again (#894) — got {marker:#?}"
+                !out.iter()
+                    .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
+                "round {i}: an answered ask must not be framed as a re-delivery (#402) — \
+                 got {out:#?}"
             );
         }
 
@@ -22691,23 +22714,19 @@ mod tests {
             "the gate needs 3+ folded rounds to be non-vacuous (got {folded_rounds})"
         );
         witness(&format!(
-            "WITNESS #894 arm=answered folded_rounds={folded_rounds} ask=last frame=answered"
+            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_not_reseated"
         ));
     }
 
-    /// #894 — the same decision on the **restore** arm (the fold dropped the ask). The ask must
-    /// still be restored, because #434 outranks the frame, and it is restored marked answered once
-    /// the model has already replied.
-    ///
-    /// The contrast is deliberate: with no answer in the transcript the restore still uses the
-    /// delivered frame, so #470's wording is unchanged for a turn that has said nothing yet.
+    /// #402 — the same decision on the **restore** arm (the fold dropped the ask). An unanswered
+    /// ask is still restored (#434/#470); an answered ask is not re-seated at all, dropped or not.
     #[test]
-    fn a_restored_ask_is_marked_answered_only_once_the_model_has_replied() {
+    fn a_restored_ask_is_not_reseated_once_the_model_has_replied() {
         let agent = Agent::new(
             Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
             AgentConfig {
                 model: "stub-model".into(),
-                session_id: Some("sess-894-restore".into()),
+                session_id: Some("sess-402-restore".into()),
                 ..Default::default()
             },
         );
@@ -22761,7 +22780,7 @@ mod tests {
             }
             transcript.extend(shaped());
             let mut out = shaped();
-            agent.reseat_live_ask(&transcript, "sess-894-restore", true, &mut out);
+            agent.reseat_live_ask(&transcript, "sess-402-restore", true, &mut out);
             out
         };
 
@@ -22778,19 +22797,156 @@ mod tests {
             "with nothing answered the restore keeps #470's delivered wording"
         );
 
-        // Answered: restored all the same, but marked answered.
+        // Answered: not restored and not framed — the finished ask is not carried again (#402).
         let answered = round(Some("Done reading; here is what main shows."));
-        let last = answered.last().expect("the request is never empty");
+        assert!(
+            !answered
+                .iter()
+                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "an answered ask is not restored even when the fold dropped it (#402) — got {answered:#?}"
+        );
+        assert!(
+            !answered
+                .iter()
+                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
+            "an answered ask carries no re-delivery frame (#402) — got {answered:#?}"
+        );
+        witness("WITNESS #402 arm=restore answered=true ask_not_reseated");
+    }
+
+    /// **#402 — THE ACCEPTANCE GATE.** An answered ask must stop being re-seated as the live ask
+    /// once the turn that answered it has ended. The BB84-core lane (8c5a2fc5) re-satisfied one
+    /// finished order for an hour because the old brief was re-seated on every tool round
+    /// (`answered=true` on 889/974 re-seats). The reproduction on the real transcripts proved
+    /// `live_ask_index` advances correctly to each new brief; what never stopped was the re-seat
+    /// itself once the brief had been answered.
+    ///
+    /// Three arms, from the issue's acceptance test:
+    /// 1. no new ask — A answered, the answering turn ended (a later turn's user-side input
+    ///    arrives), A is not re-seated;
+    /// 2. a newer brief arrives after A was answered — A is never re-seated;
+    /// 3. #360's case — an unanswered brief with a live tool round is still the live ask.
+    ///
+    /// **What makes this red before the fix:** `reseat_live_ask` computed `answered` and only
+    /// swapped the frame, then pushed/restored the ask anyway, so arm 1 found the old ask re-seated
+    /// at the tail.
+    #[test]
+    fn an_answered_ask_stops_being_reseated_once_its_turn_ends() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-402-answered".into()),
+                ..Default::default()
+            },
+        );
+        let live = "Your NEXT tool call must be an edit to askonce/session.py";
+        let shaped = || {
+            vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "<recalled-memory>older context</recalled-memory>".into(),
+                    }],
+                    is_meta: true,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "[report-back] a background report arrived".into(),
+                    }],
+                    is_meta: true,
+                },
+            ]
+        };
+
+        // ---- arm 1: ask A answered, the answering turn ended, no new ask ----
+        let mut transcript = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done: the edit is in place.".into(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "[report-back] a background report arrived".into(),
+                }],
+                is_meta: true,
+            },
+        ];
+        let mut out = shaped();
+        agent.reseat_live_ask(&transcript, "sess-402-answered", true, &mut out);
+        assert!(
+            !out.iter()
+                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "arm 1: A was answered and its turn ended with no new ask — it must not be re-seated \
+             (got {out:#?})"
+        );
+        assert!(
+            !out.iter()
+                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
+            "arm 1: no re-delivery frame either — nothing was re-seated"
+        );
+
+        // ---- arm 2: a newer peer brief arrives after A was answered ----
+        let peer = "[peer inbox] \n[peer message] MR !178 review: changes requested";
+        transcript.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: peer.into() }],
+            is_meta: true,
+        });
+        let mut out = shaped();
+        agent.reseat_live_ask(&transcript, "sess-402-answered", true, &mut out);
+        assert!(
+            !out.iter()
+                .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
+            "arm 2: A is never re-seated after a newer brief arrives (got {out:#?})"
+        );
+
+        // ---- arm 3 (#360): an unanswered brief with a tool round in flight is still live ----
+        let pending = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "read-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "session.py" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-1".into(),
+                    content: Value::String("a read result".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        let mut out = shaped();
+        agent.reseat_live_ask(&pending, "sess-402-answered", true, &mut out);
+        let last = out.last().expect("the request is never empty");
         assert!(
             last.is_user_turn() && !last.is_meta && text_of(last) == live,
-            "the ask is restored whether or not it was answered"
+            "#360: an unanswered brief with a tool round in flight stays the live ask (got {out:#?})"
         );
-        assert_eq!(
-            text_of(answered.get(answered.len() - 2).expect("marked")),
-            RESEAT_ANSWERED_FRAME,
-            "an answered ask that the fold dropped is restored marked answered (#894)"
-        );
-        witness("WITNESS #894 arm=restore answered=true frame=answered");
+
+        witness("WITNESS #402 arm=answered_turn_ended ask_not_reseated #360=still_live");
     }
 
     /// #470 follow-up (note 25399) — the **frequency + observability** gate. A shaped request that
@@ -23877,6 +24033,43 @@ mod tests {
             second.matches("<read-budget>").count(),
             0,
             "the lead reminder must not ride every round:\n{second}"
+        );
+    }
+
+    /// #407: a lead that never edits gets the steer again after another full budget of reads. The
+    /// #385 latch keyed on the edit streak, which a never-editing lead never moves — so it fired
+    /// once per process and then stayed silent for 230 reads. The steer repeats at each milestone;
+    /// it is still a steer, never a stop.
+    #[test]
+    fn a_never_editing_lead_is_steered_again_after_another_full_budget() {
+        let lead = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let budget = crate::read_budget::LEAD_NUDGE_BUDGET;
+        let mut history = read_only_history(budget);
+        let first = request_text(&lead.request_messages(&history));
+        assert!(
+            first.contains("<read-budget>"),
+            "no lead reminder at the first milestone:\n{first}"
+        );
+        // Below the next milestone: still latched, no second steer.
+        history.extend(read_only_history(budget - 1));
+        let between = request_text(&lead.request_messages(&history));
+        assert!(
+            !between.contains("<read-budget>"),
+            "the steer must not ride every round between milestones:\n{between}"
+        );
+        // The next milestone fires a fresh steer with no edit in between.
+        history.extend(read_only_history(1));
+        let second = request_text(&lead.request_messages(&history));
+        assert!(
+            second.contains("<read-budget>"),
+            "a never-editing lead must be steered again at the next milestone:\n{second}"
+        );
+        assert!(
+            second.contains("hand the work to a sub-agent"),
+            "the repeat steer is the same soft steer, not a stop:\n{second}"
         );
     }
 
@@ -25539,8 +25732,8 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 if !self.spoke.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.inbox.record(
-                        "kai",
-                        "/tmp/kai.sock",
+                        "alpha",
+                        "/tmp/alpha.sock",
                         "do not merge MR 115\nwait for my sign-off",
                     );
                 }
@@ -25607,7 +25800,7 @@ mod tests {
             "the item text is there"
         );
         assert!(
-            after.contains("NEW — differs from the previous message from kai"),
+            after.contains("NEW — differs from the previous message from alpha"),
             "the item is marked NEW, not left to be re-judged: {after}"
         );
         assert!(
@@ -34107,9 +34300,19 @@ mod tests {
     async fn zero_content_turn_is_not_a_success_and_the_text_twin_is() {
         // (a) ZERO content blocks, a model IS configured -> NoContent: non-zero exit, non-success
         // subtype. This is the exact measured defect (assistant `content: []`, subtype success).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        // #430: every round is a GENUINE zero-block reply (a stop reason, zero blocks). A dry
+        // script is a stop-reason-less TRANSPORT empty, which #430 ends on its own allowance
+        // without ever pushing the assistant message this case is about.
+        let zero_block = || {
+            vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]
+        };
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         assert_eq!(
             result.messages.last().unwrap().content,
@@ -34131,9 +34334,11 @@ mod tests {
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
-            stop_reason: StopReason::EndTurn,
-        }]);
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block())
+            .with_script(zero_block());
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         let verdict = result.verdict("");
         assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));
@@ -37042,7 +37247,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        inbox.record("kai", "/tmp/kai.sock", "do not merge !115");
+        inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages);
         assert!(
             messages[1]
@@ -38142,15 +38347,15 @@ mod tests {
             "the objective is still visible — verbatim in the transcript"
         );
         // Scan text attachments only: the `ToolResult` the transcript carries below the budget is
-        // a raw row, not an attachment. #434 (note 23337) fixes the positional requirement that
-        // matters here: a mid-turn request rides the memo directly under the live ask — the ask is
-        // the newest user text the model reads, a round or two above the end — and the newest tool
-        // round stays below both, never between a call and the result that answers it. This shape
-        // did NOT fold, so the reseat deliberately leaves it in transcript order (see
-        // `reseat_live_ask`'s `unfolded-midturn` arm): the request is short enough that the ask is
-        // in the model's view, and moving it would reorder rows #201 pins byte-for-byte. The live
-        // ask here is the transcript's own row (ALPHA); a request in this fixture never contains
-        // "move on to the next topic", which belongs to the turn-boundary witness below.
+        // a raw row, not an attachment. #431: the mid-turn recall block is **appended at the
+        // tail, after the newest user content** — never lifted above the tool round. The live ask
+        // stays where the transcript put it (this shape did NOT fold, so the reseat leaves it in
+        // transcript order: `reseat_live_ask`'s `unfolded-midturn` arm), the newest tool round
+        // keeps its place in the transcript, and the memo rides below both. The request is short
+        // enough that the ask is in the model's view, and moving rows would rewrite the early
+        // prompt-cache prefix. The live ask here is the transcript's own row (ALPHA); a request in
+        // this fixture never contains "move on to the next topic", which belongs to the
+        // turn-boundary witness below.
         let memo_at = second
             .iter()
             .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
@@ -38176,14 +38381,14 @@ mod tests {
             })
             .expect("the tool result is still in the request");
         assert!(
-            memo_at < tool_result_at,
-            "the memo must ride ABOVE the newest tool round (memo at {memo_at}, tool result at \
-             {tool_result_at})"
+            tool_result_at < memo_at,
+            "the memo is appended AFTER the newest tool round (tool result at {tool_result_at}, \
+             memo at {memo_at})"
         );
         assert_eq!(
-            tool_result_at,
+            memo_at,
             second.len() - 1,
-            "the newest transcript row owns this unfolded request's end"
+            "the appended memo owns this unfolded request's tail"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
@@ -42246,7 +42451,8 @@ mod tests {
 ///    reports are still in flight. So the note is resume-only by design, emitted once on the
 ///    process's first run.
 /// 2. **`<read-budget>`** (#385, latched by `lead_nudged_streak`). A `#385` reminder is latched per
-///    **process**, against the edit streak it fired at. Kept as an exclusion because that latch is
+///    **process**, against the reads milestone it fired at (#407: the edit streak before it). Kept
+///    as an exclusion because that latch is
 ///    process state by construction, even though neither arm owes one at a *turn-opening* request:
 ///    both are armed here, and the armed window (`reads_this_turn`) starts at the ask, so it holds
 ///    zero reads until the turn has actually read something. The reminder belongs to mid-turn

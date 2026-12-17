@@ -1318,6 +1318,25 @@ impl SageSurface {
         }
     }
 
+    /// **#428**: run the startup [`crate::sage_node::ensure`] pass ONCE per process.
+    ///
+    /// The placement/judge/rerank probe block lives inside `ensure()`, and every startup surface
+    /// caller — `startup_notice`, `review_notice`/`review_client`, `session_surface`,
+    /// `memory_tier_is_live` — built its own surface. When the startup overlap runs the notice
+    /// collection on its own thread while the main thread builds the session surface, both read
+    /// `JACK_SAGE_URL` before either has set it, both take the own-node path, and both run the
+    /// whole probe block: the #428 debug log shows the owner block (entries #4-#14) immediately
+    /// followed by the attacher block (#15-#25). A `OnceLock` makes the second caller wait for the
+    /// first and share its answer (including a failure) instead of re-probing.
+    ///
+    /// Recovery paths that must be able to start a NEW node after a loss (`try_reattach` at the
+    /// `#920` branch, `self_heal`) call [`crate::sage_node::ensure`] directly and are deliberately
+    /// NOT memoised, and so is the `sage join` subcommand (a one-shot CLI path, not startup).
+    fn ensure_node_once() -> Result<String, String> {
+        static NODE: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+        NODE.get_or_init(crate::sage_node::ensure).clone()
+    }
+
     /// Build the surface over the **live** SAGE wire when `JACK_SAGE_URL` is configured; otherwise
     /// use **Jack's own** SAGE node — attach if it is listening, else start it (#147) — and fall
     /// back to a loud broken surface when even that is unavailable.
@@ -1423,7 +1442,10 @@ impl SageSurface {
                 // No explicit opt-in: use Jack's OWN node. This can never attach to another
                 // project's brain — `sage_node::ensure` probes only Jack's own address and requires
                 // Jack's own sentinel (see `sage_node`), refusing a foreign node that answers there.
-                match crate::sage_node::ensure() {
+                // #428: the placement/judge/rerank probe block lives inside `ensure()`, and every
+                // `from_env` caller (startup notices, review, session surface, memory tier) used to
+                // re-run it. One probe per process is the answer.
+                match Self::ensure_node_once() {
                     Ok(url) => {
                         // Point the existing transport at Jack's own node (and key) for this
                         // process only; no global config is written.
@@ -1838,6 +1860,35 @@ impl SageSurface {
             live.report_memory_outcome(memory_id, outcome)
                 .map(|answer| format!("{answer:?}"))
         })
+    }
+
+    /// Drain spooled held writes on the way out (#125), on the exiting thread.
+    ///
+    /// #397: write one lesson-record memory in `domain` through the live wire, returning the
+    /// node's `memory_id`. `None` when this surface has no live wire (nothing was written).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn write_domain_memory(
+        &self,
+        domain: &str,
+        content: &str,
+    ) -> Option<Result<String, SageError>> {
+        self.sage
+            .client()
+            .transport()
+            .live(|live| live.write_domain_memory(domain, content))
+    }
+
+    /// #397: every memory in `domain`, in storage order, through the live wire. `None` when this
+    /// surface has no live wire.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn list_domain_memories(
+        &self,
+        domain: &str,
+    ) -> Option<Result<Vec<(String, String)>, SageError>> {
+        self.sage
+            .client()
+            .transport()
+            .live(|live| live.list_domain_memories(domain))
     }
 
     /// Drain spooled held writes on the way out (#125), on the exiting thread.

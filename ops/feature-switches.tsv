@@ -139,6 +139,7 @@ JACK_REASONING_INERT_DECISION_CALL	ab-arm		off	none		the control arm for the rea
 JACK_REASONING_REWRITE_COUNT_FILL	proven		on	none	rewrite picks correct with the fill on vs off	
 JACK_REASONING_REWRITE_EFFORT	ab-arm		off	none		one arm of the rewrite-effort A/B
 JACK_REASONING_REWRITE_OUTCOME_GROUNDED	proven		on	none	grounded vs ungrounded rewrite win rate	
+JACK_REASONING_SIDE_THINKING	ab-arm		disabled	none		the reasoning agent side-call thinking mode override (directive and decision calls; rewrite ladder unaffected)
 JACK_REASONING_SITUATION_MATCH	proven		on	none	AVOID removals correct with the rule on vs off	
 JACK_REASONING_STEER	never		unset	none		selects the steer wording; the measured default is applied
 JACK_REASONING_STOPS	experimental		off	none	recovery rate on Qwen4, refusal armed vs not	the stop refusal: argues with a give-up the evidence disproves

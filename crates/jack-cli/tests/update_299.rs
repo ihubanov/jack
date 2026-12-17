@@ -239,6 +239,44 @@ fn flat_tarball() -> Vec<u8> {
     tarball(&[("jack", &fs::read("/bin/true").expect("/bin/true"), 0o755)])
 }
 
+/// A tarball with normal members plus symlink members `(path, target)` (#441).
+fn tarball_with_symlinks(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Vec<u8> {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        for (entry, contents, mode) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(*mode);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *entry, *contents)
+                .expect("append entry");
+        }
+        for (path, target) in links {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header
+                .set_link_name_literal(target.as_bytes())
+                .expect("link target fits in a header");
+            builder
+                .append_data(&mut header, *path, &[][..])
+                .expect("append symlink");
+        }
+        builder.finish().expect("finish tar");
+    }
+    let mut gz = Vec::new();
+    {
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap();
+    }
+    gz
+}
+
 /// Publish `tarball` and a signed manifest for `version`, returning the manifest URL.
 ///
 /// The directory is leaked rather than dropped, because the updater fetches from it after this
@@ -767,6 +805,52 @@ fn rollback_returns_to_the_previous_version() {
     assert!(stderr.contains("no previous version"), "{stderr}");
 }
 
+/// The version token the shipped binary's `--version` prints: `0.2.3933` from
+/// `jack 0.2.3933 (unknown)`.
+///
+/// The `--check` report must name the SAME build version (gap 3); reading it from the binary
+/// rather than assuming `CARGO_PKG_VERSION` is what lets the test tell the two apart whenever the
+/// build carries a derived stamp (for example a `JACK_BUILD_VERSION` invocation).
+fn stamped_version() -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--version")
+        .output()
+        .expect("run jack --version");
+    assert!(out.status.success(), "`jack --version` failed");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        version.split('.').count() == 3 && version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        "`--version` must print `jack MAJOR.MINOR.PATCH ...`, got {text:?}"
+    );
+    version
+}
+
+/// `version` with its PATCH field bumped by one: a version that is strictly newer than the build
+/// regardless of what stamp `--version` carries. Every field is numeric because `stamped_version`
+/// asserted the derived shape.
+fn one_patch_newer(version: &str) -> String {
+    let mut parts: Vec<u64> = version
+        .split('.')
+        .map(|p| p.parse().expect("numeric patch"))
+        .collect();
+    assert_eq!(parts.len(), 3, "derived version is MAJOR.MINOR.PATCH");
+    *parts.last_mut().unwrap() += 1;
+    format!("{}.{}.{}", parts[0], parts[1], parts[2])
+}
+
+/// The `jack: running <version>` line a `--check` report prints.
+fn running_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("jack: running "))
+        .unwrap_or_default()
+}
+
 /// `--check` reports the layout and never installs.
 #[test]
 fn check_reports_without_installing() {
@@ -782,6 +866,149 @@ fn check_reports_without_installing() {
         "--check must not install"
     );
     assert_eq!(home.current_version(), None);
+}
+
+/// #299 gap 2: `--check` with a validly signed manifest advertising a NEWER version says so —
+/// naming the version — and still installs nothing.
+#[test]
+fn check_reports_a_newer_version_as_available_without_installing() {
+    let _s = serial();
+    let home = Home::new();
+    let newer = one_patch_newer(&stamped_version());
+    let url = publish(&home, &format!("v{newer}"), &good_tarball());
+
+    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("newer") && stdout.contains(&newer),
+        "the check must name the newer version {newer}: {stdout}"
+    );
+    assert!(stdout.contains("available"), "{stdout}");
+    assert!(
+        !home.version_dir(&newer).exists(),
+        "--check must not install the newer version"
+    );
+    assert_eq!(
+        home.current_version(),
+        None,
+        "--check must not flip current"
+    );
+}
+
+/// #299 gap 2: a signed manifest that is NOT newer than the running build reports up to date, not
+/// an update — `v0.0.1` is older than any derived build.
+#[test]
+fn check_reports_an_older_manifest_as_up_to_date() {
+    let _s = serial();
+    let home = Home::new();
+    let url = publish(&home, "v0.0.1", &good_tarball());
+
+    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("up to date"),
+        "an older manifest must read as up to date: {stdout}"
+    );
+    assert!(
+        !stdout.contains("newer") || !stdout.contains("0.0.1 available"),
+        "an older manifest must not be offered: {stdout}"
+    );
+    assert!(!home.version_dir("0.0.1").exists());
+}
+
+/// #299 gap 2: a manifest at the SAME version as the running build is up to date.
+#[test]
+fn check_reports_the_same_version_as_up_to_date() {
+    let _s = serial();
+    let home = Home::new();
+    let running = stamped_version();
+    let url = publish(&home, &format!("v{running}"), &good_tarball());
+
+    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("up to date"),
+        "the same version must read as up to date: {stdout}"
+    );
+    assert_eq!(home.current_version(), None);
+}
+
+/// #299 gap 2: a check that cannot COMPLETE — unreachable mirror or a tampered (badly signed)
+/// manifest — reports the check as unverified and NEVER claims the install is up to date.
+#[test]
+fn check_reports_an_unreachable_manifest_as_unverified() {
+    let _s = serial();
+    let home = Home::new();
+    let missing = format!("file://{}/nope/jack-update.json", home.path().display());
+
+    let (code, stdout, stderr) = jack(
+        &home,
+        &["update", "--check"],
+        &[("JACK_UPDATE_URL", &missing)],
+    );
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("could not complete"),
+        "an unreachable manifest must not read as an answer: {stdout}"
+    );
+    assert!(
+        stdout.contains("unverified"),
+        "the check must say its answer is unverified: {stdout}"
+    );
+    assert!(
+        !stdout.contains("up to date"),
+        "a failed check must not claim up to date: {stdout}"
+    );
+}
+
+/// #299 gap 2: a tampered manifest fails the signature and `--check` calls it unverified rather
+/// than trusting the version it advertises (or claiming up to date).
+#[test]
+fn check_reports_a_bad_signature_as_unverified() {
+    let _s = serial();
+    let home = Home::new();
+    let url = publish(&home, "v0.2.999", &good_tarball());
+    let path = manifest_path(&url);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replace("\"version\":\"v0.2.999\"", "\"version\":\"v9.9.9\""),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("could not complete") && stdout.contains("signature"),
+        "a bad signature must be reported as the reason: {stdout}"
+    );
+    assert!(
+        !stdout.contains("up to date"),
+        "an unverified manifest must not read as up to date: {stdout}"
+    );
+    assert!(
+        !stdout.contains("newer") || !stdout.contains("9.9.9"),
+        "a tampered version must not be offered: {stdout}"
+    );
+    assert!(!home.version_dir("9.9.9").exists());
+}
+
+/// #299 gap 3: the version `--check` prints as "running" is the STAMPED build version — the same
+/// token `jack --version` carries — not the frozen `CARGO_PKG_VERSION` literal.
+#[test]
+fn check_reports_the_stamped_build_version_not_the_manifest_literal() {
+    let _s = serial();
+    let home = Home::new();
+    let url = publish(&home, "v0.0.1", &good_tarball());
+    let stamped = stamped_version();
+
+    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    assert_eq!(
+        running_line(&stdout),
+        stamped,
+        "`--check` must report the same version `--version` stamps: {stdout}"
+    );
 }
 
 /// A version already current is a successful no-op — and does not re-download.
@@ -827,4 +1054,113 @@ fn an_older_manifest_is_refused_as_a_downgrade() {
         !home.version_dir("0.2.998").exists(),
         "the older build must not be unpacked"
     );
+}
+
+/// #439: a validly signed manifest whose `version` is `..` is refused by the updater before any
+/// filesystem use, so the installed version tree and `current` stay intact and nothing is deleted.
+#[test]
+fn a_manifest_version_that_escapes_the_version_tree_is_refused() {
+    let _s = serial();
+    let home = Home::new();
+    let good = publish(&home, "v0.2.999", &good_tarball());
+    let (code, _, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &good)]);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert_eq!(home.current_version().as_deref(), Some("0.2.999"));
+
+    let installed = home.version_dir("0.2.999").join("bin/jack");
+    assert!(
+        installed.is_file(),
+        "precondition: the good build is installed"
+    );
+
+    // Signed with the real fixture key, so this is not a signature failure.
+    let hostile = publish(&home, "..", &good_tarball());
+    let (code, _stdout, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &hostile)]);
+    assert_eq!(code, Some(1), "a hostile version must fail: {stderr}");
+    assert!(
+        stderr.contains("invalid version"),
+        "the refusal must name the invalid version: {stderr}"
+    );
+    assert!(
+        installed.is_file(),
+        "the installed version tree must not be deleted"
+    );
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("0.2.999"),
+        "current must not move"
+    );
+    assert!(
+        home.version_dir("0.2.999").is_dir(),
+        "the installed version directory must survive"
+    );
+}
+
+/// #441: a signed tarball with a symlink entry pointing outside the staging tree is refused, the
+/// outside target is untouched, and no version dir or `current` is created.
+#[test]
+fn a_tarball_with_an_escaping_symlink_is_refused() {
+    let _s = serial();
+    let home = Home::new();
+    let outside = tempdir::TempDir::new("jack-update-outside").expect("outside dir");
+    let escaped_dir = outside.path().join("escaped-dir");
+    let escaped_file = outside.path().join("escaped-file");
+
+    let evil = tarball_with_symlinks(
+        &[(
+            "bin/jack",
+            &fs::read("/bin/true").expect("/bin/true"),
+            0o755,
+        )],
+        &[
+            ("lib/jack", escaped_dir.to_str().expect("utf-8 path")),
+            ("bin/jack-hunch", escaped_file.to_str().expect("utf-8 path")),
+        ],
+    );
+    let url = publish(&home, "v0.2.999", &evil);
+
+    let (code, _stdout, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(1), "the escaping tarball must fail: {stderr}");
+    assert!(
+        stderr.contains("unsafe symlink") && stderr.contains("leaves the staging tree"),
+        "the refusal must name the escaping symlink: {stderr}"
+    );
+    assert!(
+        !escaped_dir.exists(),
+        "the outside directory must not be created"
+    );
+    assert!(
+        !escaped_file.exists(),
+        "the outside file must not be created"
+    );
+    assert_eq!(home.current_version(), None, "nothing may be flipped");
+    assert!(
+        !home.version_dir("0.2.999").exists(),
+        "no version directory may be published"
+    );
+}
+
+/// #441: a symlink whose target stays INSIDE the staging tree is allowed, since release artifacts
+/// may carry relative internal links.
+#[test]
+fn a_tarball_with_an_internal_symlink_is_accepted() {
+    let _s = serial();
+    let home = Home::new();
+    let good = tarball_with_symlinks(
+        &[(
+            "bin/jack",
+            &fs::read("/bin/true").expect("/bin/true"),
+            0o755,
+        )],
+        &[("bin/jack-alias", "jack")],
+    );
+    let url = publish(&home, "v0.2.999", &good);
+
+    let (code, stdout, stderr) = jack(&home, &["update"], &[("JACK_UPDATE_URL", &url)]);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    let alias = home.version_dir("0.2.999").join("bin/jack-alias");
+    assert!(fs::symlink_metadata(&alias)
+        .expect("internal symlink kept")
+        .file_type()
+        .is_symlink());
 }

@@ -971,6 +971,37 @@ the whole cost argument (§8) assumes it. **And in the A/B, the main model's thi
 identically in both arms** (§12.2) — otherwise the arms differ in two things and the result is
 unattributable.
 
+**Scope statement (#371 step 1) — what the thinking knob covers today.** Shipped behaviour at
+`origin/main`, no default changed here. Citations are to the code:
+
+- **The main-loop turn follows the run's thinking mode.** `crates/jack-cli/src/turn.rs:149-190`
+  resolves it once per launch: the `thinking` settings key first
+  (`crates/jack-config/src/lib.rs:1338-1360`), then `JACK_THINKING`
+  (`crates/jack-provider/src/wire.rs:94, 115-123`), and pins it on the adapter
+  (`crates/jack-provider/src/wire.rs:1026`; `crates/jack-provider/src/openai.rs:1293`). The main
+  loop states it per call in `CallOptions` (`crates/jack-core/src/agent.rs:11477-11486`).
+- **Precedence.** A `thinking` settings key wins over `JACK_THINKING`
+  (`crates/jack-provider/src/wire.rs:115-123`, test at `:2262-2280`). An unrecognised value from
+  either source is warned about and fails safe to `disabled`
+  (`crates/jack-provider/src/wire.rs:140-168`).
+- **Neutral default.** Unset emits **no** `thinking` field on either wire
+  (`crates/jack-provider/src/wire.rs:86, 170-176, 295-297`; `crates/jack-provider/src/openai.rs:393-410`;
+  tests at `wire.rs:1271-1306` and `crates/jack-cli/tests/reasoning_thinking_setting_640.rs`).
+  `ops/feature-switches.tsv:201` records `JACK_THINKING` as `never`, default `unset`.
+- **The reasoning agent's directive and decision calls are NOT covered by it.** They state their own
+  `disabled` (`crates/jack-core/src/reasoning.rs:10091, 10397`), and the rewrite ladder states
+  `enabled` / `disabled` per rung (`crates/jack-core/src/reasoning.rs:11456-11466`); all ride
+  `one_call` -> `stream_with` (`crates/jack-core/src/reasoning.rs:8859-8900`), forwarded by
+  `crates/jack-cli/src/subagents.rs:87-111`.
+  `crates/jack-cli/tests/reasoning_side_call_thinking_640.rs` proves the main turn and the side
+  calls carry different values in one run.
+- **The per-round `JACK_THINK_POLICY` is a separate knob.** `adaptive` can state `disabled` for a
+  mechanical round (`crates/jack-core/src/think_policy.rs:10-20`; `crates/jack-core/src/agent.rs:11413, 11455-11460`);
+  `budget` never states a thinking mode and only sets the per-call effort cap
+  (`crates/jack-core/src/think_policy.rs:22-31, 65-72, 258-266`).
+- **Note:** the comment at `crates/jack-core/src/reasoning.rs:8861` cites "§9.7" for the side-call
+  rule, but the rule is **S7** (this section); §9.7 is the track record.
+
 ### 9.1 Directive call (thinking off, ≤32 tokens, temperature 0.3) — one per lesson
 
 Sees **ONLY the options and one lesson. No task state, no history, no map.** Template, with the Jack

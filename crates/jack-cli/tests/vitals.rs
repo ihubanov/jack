@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 26] = [
+const CHECK_IDS: [&str; 28] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -95,8 +95,14 @@ const CHECK_IDS: [&str; 26] = [
     // #863: the consent counter, immediately before the memory row it survives a no-memory session
     // beside — the row reports a RATIO, and a skip here is not a failure.
     "forward-intent-consent",
+    // #351: the situation-match rule's withheld/total directive ratio, beside the other live-counter
+    // ratio rows — the rule withholds a scoped lesson when code cannot place the decision.
+    "situation-withheld",
     // #726: last, because it explains the SKIPs above it on a no-memory session.
     "memory-mode",
+    // #372: the resolved system-prompt placement for the configured model, beside the memory row
+    // and before the derived index, as `run_all` places it.
+    "system-placement",
     // #861: last, as `run_all` appends it, because it is the only row that answers whether the
     // DERIVED index behind the rows above is itself current.
     "dynmem-index",
@@ -868,7 +874,8 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `gate-verdict-source` and `gate-verdict-rate` (#831) skip with it: both read the same node, so
     // with no node there is no arm to name and no window to count. `forward-intent-consent` (#863)
     // skips for `language-drift`'s reason: a fresh `jack vitals` process has armed no agent, so
-    // there are no consent counters to read.
+    // there are no consent counters to read. `situation-withheld` (#351) skips for the same reason:
+    // nothing has voted on a situation-scoped lesson in a fresh process.
     // `dynmem-index` (#861) no longer skips here: since #252 the backend defaults to sqlite, so
     // with an unmigrated store the row WARNs ("no migration has started") rather than skipping on
     // a jsonl backend — one skip out, and one warn added to the two assertions above.
@@ -887,7 +894,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // `outcome-feedback` (#369) skips on a fresh home too: no turn has reported yet, so there is
     // no tally file to read — and a PASS on a missing tally would claim the node accepted reports
     // that never left the process. That is 21.
-    assert_eq!(report["skipped"], json!(21));
+    // `situation-withheld` (#351) is the 22nd skip: a fresh process has voted on no situation-scoped
+    // lesson, so there are no live counters to read.
+    assert_eq!(report["skipped"], json!(22));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
@@ -1335,6 +1344,237 @@ fn an_unreachable_judge_fails_naming_the_judge() {
     assert!(
         judge_evidence.contains(&format!("{dead}/v1/judge")),
         "the FAIL must name the probe URL: {judge_evidence}"
+    );
+}
+
+/// #366: on the main route the judge rides the session's gateway, which serves `/v1/messages` and
+/// NOT `/v1/judge`. Probing `/v1/judge` there reported a healthy gateway as a FAIL and told the
+/// operator to set JACK_JUDGE_URL — advice that would turn off the main-route judge they chose.
+///
+/// The stub serves the gateway's `/v1/messages` and 404s `/v1/judge`, exactly as the live gateway
+/// does. The check must PASS, name the model it rides, and must not offer the JACK_JUDGE_URL fix.
+#[test]
+fn a_main_route_judge_passes_on_messages_and_never_probes_v1_judge() {
+    let scratch = Scratch::new("judge-main-route");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let message_body = json!({
+        "type": "message",
+        "content": [{
+            "type": "tool_use",
+            "id": "judge",
+            "name": "answer_checks",
+            "input": { "vitals-canary": 0.9 },
+        }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.starts_with("/v1/messages") {
+            (200, message_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            // No `/v1/judge` route at all — the gateway shape the issue reported.
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_BASE_URL", stub.url.as_str()),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a main-route judge must not FAIL the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "PASS");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("judge rides the main route"),
+        "the PASS must say the judge rides the main route: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        "the PASS must name the model the judge rides: {judge_evidence}"
+    );
+    assert!(
+        !judge_evidence.contains("/v1/judge"),
+        "the main route must never be probed at /v1/judge: {judge_evidence}"
+    );
+    // The wrong advice must not survive on the row: JACK_JUDGE_URL would abandon the main route.
+    let fix = row(&report, "judge-off-host")["fix"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !fix.contains("JACK_JUDGE_URL"),
+        "a main-route PASS must not advise JACK_JUDGE_URL: {fix}"
+    );
+}
+
+/// #434: a keyed main-route gateway on a LOOPBACK host is the deployment the probe exists for —
+/// the key must still be sent and the check still PASS. This is one half of the guard's
+/// both-sides proof; the public-host half follows.
+#[test]
+fn a_keyed_main_route_gateway_on_loopback_still_passes() {
+    let scratch = Scratch::new("judge-main-route-key-loopback");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let message_body = json!({
+        "type": "message",
+        "content": [{
+            "type": "tool_use",
+            "id": "judge",
+            "name": "answer_checks",
+            "input": { "vitals-canary": 0.9 },
+        }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.starts_with("/v1/messages") {
+            (200, message_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_BASE_URL", stub.url.as_str()),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        ("JACK_API_KEY", "sk-test-not-a-real-key"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a keyed loopback main-route judge must not FAIL the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "PASS");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("judge rides the main route"),
+        "the PASS must say the judge rides the main route: {judge_evidence}"
+    );
+}
+
+/// #434: the guard's other side — a key about to travel over cleartext http:// to a public host
+/// must FAIL before the request is sent, naming the host and stating the key was not sent.
+///
+/// The public host is RFC 5737 TEST-NET-3 (203.0.113.0/24), a documentation range that is never a
+/// real gateway. The guard fires before `http_call` connects, so the test never touches the
+/// network; "the key was not sent" in the evidence is the observable proof.
+#[test]
+fn a_key_about_to_go_over_http_to_a_public_host_fails_without_sending() {
+    let scratch = Scratch::new("judge-key-public-http");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let envs = [
+        ("JACK_BASE_URL", "http://203.0.113.10:8791"),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        ("JACK_API_KEY", "sk-test-not-a-real-key"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(1),
+        "a refused key send must gate the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "FAIL");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("refusing to send the API key"),
+        "the FAIL must say the key was refused: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("the key was not sent"),
+        "the FAIL must state the key was not sent: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("203.0.113.10"),
+        "the FAIL must name the public host: {judge_evidence}"
+    );
+    assert!(
+        !judge_evidence.contains("judge unreachable"),
+        "the guard must fire before the probe connects: {judge_evidence}"
+    );
+}
+
+/// #366: a NAMED JACK_JUDGE_URL still probes `/v1/judge`, and a 404 there is still a FAIL.
+///
+/// The fix must not have loosened the named-judge arm: that is a separate service with its own
+/// route, and a 404 on it is the real "judge is mis-addressed" fault.
+#[test]
+fn a_named_judge_url_that_404s_still_fails() {
+    let scratch = Scratch::new("judge-named-404");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            // No `/v1/judge`: a named judge service that does not serve the route.
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(1), "a 404 named judge must gate: {report}");
+    assert_eq!(level(&report, "judge-off-host"), "FAIL");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains(&format!("{}/v1/judge", stub.url)),
+        "the FAIL must name the /v1/judge probe URL: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("404"),
+        "the FAIL must name the HTTP status: {judge_evidence}"
     );
 }
 

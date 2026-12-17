@@ -694,12 +694,27 @@ impl ShellOutcome {
 /// (no `sh`, a bad cwd) is `Err`. A non-zero exit is NOT an `Err` — the output is still what the
 /// user asked to see, with the code appended by [`ShellOutcome::combined`].
 fn run_shell(body: &str, cwd: &Path) -> Result<ShellOutcome, String> {
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(body)
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("shell: {err}"))?;
+    // #363: the `!` shell must not hold Jack's controlling terminal. `.output()` pipes stdio, but
+    // a child with the controlling tty can still `open("/dev/tty")` and take the alternate screen
+    // or the line discipline away from the TUI, so start it in its own session (`setsid`).
+    // Async-signal-safe, child-only.
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(body).current_dir(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` touches only the calling (child) process and is async-signal-safe,
+        // which is what the between-fork-and-exec contract requires.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let out = command.output().map_err(|err| format!("shell: {err}"))?;
     let exit = out.status.code();
     // A signal-killed child has no exit code; a shell that caught SIGINT reports 130. Both are
     // an interrupted command, and #354 reviews them marked as such rather than as a failure.
@@ -911,7 +926,26 @@ struct Screen {
 /// The order is reverse-of-enable, and it is copied from the bytes the `Drop` path has emitted
 /// since #343, so a restore is unchanged in everything but its source.
 const TERMINAL_MODES_OFF: &[u8] =
-    b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+    b"\x1b[?1006l\x1b[?1004l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+
+/// **Every terminal mode `Screen::enter` switches on, in one on-sequence** (#363).
+///
+/// The mirror of [`TERMINAL_MODES_OFF`]: bracketed paste (2004), the alternate screen (1049), the
+/// hidden cursor (25l), and the three mouse modes (1000/1002/1006). A re-assert writes the WHOLE
+/// sequence, so a child that reset the terminal or left the alternate screen (`ESC[?1049l`, or a
+/// reset like `ESC c`) cannot leave the session painting onto the primary screen and filling the
+/// scrollback with repeated frames.
+///
+/// The order matches [`Screen::enter`]: bracketed paste, alternate screen, hide cursor, then the
+/// mouse modes (see the comment there for why those three and not `EnableMouseCapture`). The
+/// keyboard-enhancement push is written separately by [`reassert_terminal_modes`], because it must
+/// only be pushed when one was pushed at enter and its sequence is not a fixed DEC mode.
+const TERMINAL_MODES_ON: &[u8] =
+    b"\x1b[?2004h\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
+
+/// The keyboard-enhancement push (T-11), the mirror of [`KBD_POP`]. `DISAMBIGUATE_ESCAPE_CODES`
+/// is bit 1, which is the `1` in `CSI > 1 u`.
+const KBD_PUSH: &[u8] = b"\x1b[>1u";
 
 /// The keyboard-enhancement pop (T-11), emitted **only** when a level was pushed. It is written as
 /// a raw sequence rather than through `PopKeyboardEnhancementFlags` because that call is not
@@ -940,6 +974,30 @@ static SCREEN_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// cannot pop a level twice.
 static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The most recent child process spawned for this session, for the tty self-heal diagnostic (#363).
+///
+/// The terminal can be knocked out of raw mode / the alternate screen by a child that still held
+/// the controlling terminal. A re-assert that finds the mode lost names this value so the culprit
+/// can be traced from the debug log. The slot is best-effort: a poisoned lock is ignored rather
+/// than allowed to turn a diagnostic into a panic.
+static LAST_CHILD_SPAWNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Record the description of a child process spawned for this session (#363).
+pub fn record_child_spawned(description: impl Into<String>) {
+    if let Ok(mut slot) = LAST_CHILD_SPAWNED.lock() {
+        *slot = Some(description.into());
+    }
+}
+
+/// The last child spawned (see [`record_child_spawned`]); `"none recorded"` when nothing has been.
+fn last_child_spawned() -> String {
+    LAST_CHILD_SPAWNED
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_else(|| "none recorded".to_string())
+}
+
 /// Set once the panic hook is installed, so a second `Screen::enter` in the same process does not
 /// chain the restore hook onto itself and recurse.
 static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -958,6 +1016,86 @@ static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// #893. The heal's real question is "has this session finished with the terminal", and only the
 /// terminating paths answer it.
 static SESSION_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #428: set by the SIGWINCH handler. A pane hidden and shown again (a herdr pane switch), or a
+/// terminal that changes size, drops the surface the renderer painted; the key reader's tick
+/// consumes this and asks for a full repaint. Deliberately an atomic store: a signal handler may
+/// touch no other state.
+static REPAINT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #428: the last pty geometry the key reader sampled, packed as `cols << 16 | rows` (`0` = not yet
+/// sampled). herdr re-attaching a hidden pane does not always deliver a `Resize` event through
+/// crossterm's source, so the tick compares the pty's real size against this and treats a change as
+/// a repaint trigger. An atomic because the key reader reads it without a lock.
+static LAST_PANE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// #428: pack a `(cols, rows)` pair for [`LAST_PANE_SIZE`]; zero means "not a usable size".
+fn pack_pane_size(cols: u16, rows: u16) -> u32 {
+    if cols == 0 || rows == 0 {
+        return 0;
+    }
+    (u32::from(cols) << 16) | u32::from(rows)
+}
+
+/// #428: record `now` as the pane's geometry and answer whether it CHANGED from a previously
+/// sampled size. The first sample only seeds the slot, so a launch never reports a phantom resize.
+fn note_pane_size(now: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    if now == 0 {
+        return false;
+    }
+    let prev = LAST_PANE_SIZE.swap(now, Ordering::SeqCst);
+    prev != 0 && prev != now
+}
+
+#[cfg(test)]
+mod repaint_size_tests {
+    use super::{note_pane_size, pack_pane_size};
+
+    #[test]
+    fn pack_pane_size_rejects_zero_and_round_trips() {
+        assert_eq!(pack_pane_size(0, 40), 0);
+        assert_eq!(pack_pane_size(80, 0), 0);
+        let packed = pack_pane_size(120, 40);
+        assert_ne!(packed, 0);
+        assert_eq!(packed >> 16, 120);
+        assert_eq!(packed & 0xffff, 40);
+    }
+
+    #[test]
+    fn note_pane_size_ignores_the_first_sample_and_reports_later_changes() {
+        let a = pack_pane_size(177, 43);
+        let b = pack_pane_size(177, 44);
+        let c = pack_pane_size(178, 44);
+        assert!(!note_pane_size(a), "the first sample only seeds the slot");
+        assert!(!note_pane_size(a), "the same geometry is not a change");
+        assert!(note_pane_size(b), "a new geometry is a change");
+        assert!(note_pane_size(c), "another new geometry is a change");
+        assert!(!note_pane_size(0), "an unusable size is never a change");
+    }
+
+    /// #428: the SIGWINCH handler must leave the request where the key reader's tick consumes it.
+    #[cfg(unix)]
+    #[test]
+    fn sigwinch_handler_requests_a_repaint() {
+        use super::{request_repaint_on_signal, REPAINT_REQUESTED};
+        use std::sync::atomic::Ordering;
+        REPAINT_REQUESTED.store(false, Ordering::SeqCst);
+        request_repaint_on_signal(libc::SIGWINCH);
+        assert!(
+            REPAINT_REQUESTED.swap(false, Ordering::SeqCst),
+            "the SIGWINCH handler did not request a repaint"
+        );
+    }
+}
+
+/// #428: SIGWINCH handler. Its default disposition is ignore, so replacing it changes no exit
+/// behaviour; it only records that the surface must be repainted. On glibc `libc::signal` installs
+/// with `SA_RESTART`, so a resize never turns the reader's `poll` into an `EINTR` failure.
+#[cfg(unix)]
+extern "C" fn request_repaint_on_signal(_sig: libc::c_int) {
+    REPAINT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// #745 (2): the id of the tool call the turn thread announced most recently, so the key reader's
 /// raw-mode self-heal can NAME the command that knocked the pane out of raw mode.
@@ -1048,6 +1186,22 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
         return;
     }
     if reassert_raw_mode() {
+        // #363: a raw-mode knock-out is not always a bare `stty` — a terminal reset or a child's
+        // `restore_line_settings` takes the alternate screen, bracketed paste and mouse reporting
+        // away together with raw mode. Re-assert the WHOLE takeover, not just raw mode: otherwise
+        // the TUI paints on the primary screen (the operator's flashing), the mouse modes are gone
+        // (a drag becomes the terminal's selection), and keys still read while the screen never
+        // comes back. Written from `TERMINAL_MODES_ON`, the one sequence launch writes.
+        let modes_were_lost = !SCREEN_TAKEN.load(std::sync::atomic::Ordering::SeqCst);
+        write_stdout(TERMINAL_MODES_ON);
+        // #363: the alt-screen enter inside this sequence clears the surface under a
+        // stale ratatui buffer, so the next frame must clear and repaint every cell.
+        jack_tui::tui::request_full_repaint();
+        // A terminal reset that dropped the modes also dropped the keyboard-enhancement level, so
+        // push it back when launch pushed one (the same fact `reassert_terminal_modes` reads).
+        if KBD_PUSHED.load(std::sync::atomic::Ordering::SeqCst) {
+            write_stdout(KBD_PUSH);
+        }
         // #893: the mode is OURS again, so say so — the restore that cleared `SCREEN_TAKEN` (a
         // panic-hook restore, with the process still running) must not leave the exit path
         // believing it owes no restore.
@@ -1063,8 +1217,14 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
             Ok(id) => id.clone().unwrap_or_else(|| "unknown".to_string()),
             Err(_) => "unknown".to_string(),
         };
+        let child = last_child_spawned();
         jack_provider::debug::log(&format!(
-            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call})"
+            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call}; last child spawned: {child}{})",
+            if modes_were_lost {
+                "; terminal modes re-asserted"
+            } else {
+                ""
+            }
         ));
     } else if !*reported_failure {
         *reported_failure = true;
@@ -1211,6 +1371,48 @@ fn write_stdout(bytes: &[u8]) {
     }
 }
 
+/// #363: put the WHOLE terminal back under the session — the alternate screen, hidden cursor,
+/// bracketed paste, mouse reporting, raw mode and (when launch pushed it) the keyboard-enhancement
+/// level. A bare repaint is not enough: a child or reset that took the alternate screen away
+/// leaves Jack painting on the primary screen, where every frame scrolls into the scrollback and
+/// the operator sees the screen flash.
+///
+/// The sequence comes from [`TERMINAL_MODES_ON`] — the same constant [`Screen::enter`] writes — so
+/// a re-assert cannot drift from what launch established. The keyboard level is not part of that
+/// fixed sequence (see [`TERMINAL_MODES_ON`]), so it is pushed only when [`KBD_PUSHED`] says launch
+/// pushed one. Returns whether the terminal was taken back; a session that is already exiting (or
+/// was never a tty, so never took the terminal) answers `false` and writes nothing.
+fn reassert_terminal_modes() -> bool {
+    use std::sync::atomic::Ordering;
+    // #893: the question is whether the session has FINISHED with the terminal, not whether
+    // `SCREEN_TAKEN` is still set. `SCREEN_TAKEN` is cleared by EVERY restore, including the panic
+    // hook's and a mid-session heal, so gating on it would let one restore disarm every later
+    // re-assert (ctrl+l, a tool call, focus return) while the session keeps running. `SESSION_EXITING`
+    // is set only by the terminating paths (the signal handler and `Drop`).
+    if SESSION_EXITING.load(Ordering::SeqCst) {
+        return false;
+    }
+    // A redirected/piped run never took the terminal and has no screen to take back. `reassert_raw_mode`
+    // would also fail there, but the check keeps the no-tty path from attempting any write.
+    if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
+        return false;
+    }
+    let raw = reassert_raw_mode();
+    if !raw {
+        return false;
+    }
+    write_stdout(TERMINAL_MODES_ON);
+    // #363: the alt-screen enter inside this sequence clears the surface under a
+    // stale ratatui buffer, so the next frame must clear and repaint every cell.
+    jack_tui::tui::request_full_repaint();
+    if KBD_PUSHED.load(Ordering::SeqCst) {
+        write_stdout(KBD_PUSH);
+    }
+    // The mode is OURS again, so the exit path still owes a restore (#893).
+    SCREEN_TAKEN.store(true, Ordering::SeqCst);
+    true
+}
+
 /// Signal handler: restore the terminal, then hand the signal to `sage_node`'s shutdown watcher.
 ///
 /// #239: the watcher runs the node teardown and RE-RAISES with the default disposition, so the
@@ -1237,9 +1439,6 @@ impl Screen {
         if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
             return Ok(Self { is_tty: false });
         }
-        use crossterm::cursor::Hide;
-        use crossterm::event::EnableBracketedPaste;
-        use crossterm::terminal::EnterAlternateScreen;
         // #557: a panic is an exit path too, and it is the one `Drop` cannot cover — a panic on the
         // key-reader thread never unwinds this frame. Arm the hook before anything is switched on,
         // so no window exists in which a panic leaves the terminal taken.
@@ -1269,6 +1468,13 @@ impl Screen {
             for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
                 libc::signal(sig, restore_on_signal as *const () as libc::sighandler_t);
             }
+            // #428: a SIGWINCH is the classic "the painted surface was dropped" signal — a
+            // terminal resize, or herdr re-attaching a hidden pane to its pty. Record it for the
+            // key reader (crossterm may also surface it as `Event::Resize`; both are handled).
+            libc::signal(
+                libc::SIGWINCH,
+                request_repaint_on_signal as *const () as libc::sighandler_t,
+            );
         }
         // #557: mark the terminal as TAKEN before anything is switched on, so every exit path from
         // here on (panic hook, signal, `Drop`) knows a restore is owed. Set on BOTH platforms —
@@ -1277,7 +1483,7 @@ impl Screen {
         // #893: this session holds the terminal again, so a later heal may re-take it.
         SESSION_EXITING.store(false, std::sync::atomic::Ordering::SeqCst);
         crossterm::terminal::enable_raw_mode()?;
-        // Take the alternate screen and hide the cursor.
+        // Take the alternate screen, hide the cursor, bracket pastes and turn on mouse reporting.
         //
         // #343 supersedes #202's "no mouse reporting": copy-on-select needs the application to own
         // the selection, because a completed drag must copy the text (OSC 52) rather than leaving it
@@ -1287,15 +1493,12 @@ impl Screen {
         // reader. A plain drag now selects in Jack; shift+drag still selects in the terminal itself.
         //
         // Jack's own choice, unpinned by any capture (#132).
+        //
+        // #363: every mode is written from ONE constant, so a later re-assert (ctrl+l, a tool call,
+        // a focus regain, the self-heal) cannot drift from what launch established.
         use std::io::Write as _;
         let mut out = std::io::stdout();
-        // T-14: bracketed paste ON. A paste then arrives as one `Event::Paste`, distinguishable from
-        // typing (a stream of `Event::Key`s) — the reader inserts it at the caret as a single edit.
-        // Jack's own choice, unpinned by any capture.
-        crossterm::execute!(out, EnableBracketedPaste, EnterAlternateScreen, Hide)?;
-        // #343: pointer reporting, as the exact three modes named above (crossterm's
-        // `EnableMouseCapture` would also turn on 1003, which is why it is not used here).
-        out.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        out.write_all(TERMINAL_MODES_ON)?;
         // T-11: keyboard-enhancement protocol ON — this is what makes `shift+Enter` *reportable*.
         // Without it a terminal sends a bare CR for both Enter and shift+Enter, so the modifier
         // never arrives and the composer has no way to tell them apart (the shift→newline arm in
@@ -1656,16 +1859,6 @@ pub async fn run_interactive(
     //     budget: the composer did not appear at all and different pty gates failed on different
     //     runs, depending on which one raced the start. Nothing here is needed to PAINT the first
     //     frame, so it now runs below, once the frame is up (step 3b).
-
-    // #708 layer 2: the startup vitals pass. It runs HERE — before the screen is taken, so the
-    // line lands on the real stderr an operator and a bench gate both read, and after the
-    // slow tier notices above were moved off this path (#442). The subset is local-only, so
-    // it costs microseconds and cannot delay the first prompt; the network misses are layer 3's.
-    //
-    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
-    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
-    // reports: it lands above the TUI on the primary screen and is discarded with it.
-    let startup_vital = crate::vitals::startup_line_once();
 
     // #765: the two things the operator has to be able to read AFTER this process gives the
     // terminal back — the refusal that keeps them out of a held session, and the way back in.
@@ -2042,6 +2235,9 @@ pub async fn run_interactive(
                     // The command line is the operator's second identifier for a watch whose
                     // label repeats — `Monitor` accepts two pollers differing only in command.
                     activity: watch.command.clone(),
+                    // #432: the preview names the command; a monitor's `activity` already is it,
+                    // so the command column carries the same line for the lead heading.
+                    command: Some(watch.command.clone()),
                     status: "running".to_string(),
                     kind: jack_tui::KIND_MONITOR.to_string(),
                     elapsed_secs: Some(watch.age_secs),
@@ -2098,6 +2294,9 @@ pub async fn run_interactive(
                         label: watch.description().to_string(),
                         agent_type: None,
                         activity: watch.status_line(),
+                        // #432: a watch row's `activity` is its last verdict line (`status_line`),
+                        // not its command — the preview needs both, so the command rides here.
+                        command: Some(watch.target().to_string()),
                         status: if watch.is_finished() {
                             "finished".to_string()
                         } else {
@@ -2478,6 +2677,15 @@ pub async fn run_interactive(
     let animate = plan.resume_from.is_none()
         && matches!(ui.rendition(), jack_tui::splash::Rendition::Primary)
         && ui.splash_mode() == jack_tui::SplashMode::Full;
+    // #428: a RESUMED session must paint its first frame here too. The resume exception was
+    // about not flashing the art — `begin_replay` already collapses it to the one-row mark — and
+    // skipping the frame left the alternate screen blank for the whole history load, which is the
+    // black screen #428 measured. `first_frame` is idempotent, so the later replay site is
+    // unchanged.
+    if plan.resume_from.is_some() {
+        ui.begin_replay();
+        ui.first_frame();
+    }
     if plan.resume_from.is_none() {
         ui.first_frame();
         if animate {
@@ -2929,7 +3137,10 @@ pub async fn run_interactive(
     });
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
+    let sage_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("sage-surface", "start", None);
     let sage_surface = crate::sage::session_surface();
+    crate::startup_overlap::log_step("sage-surface", "end", Some(sage_step.elapsed()));
     crate::sage::register_with(&mut set, sage_surface.clone());
     // #680: same withholding as the `--print` launcher, from the same session surface.
     //
@@ -3049,12 +3260,15 @@ pub async fn run_interactive(
     // #443: one session-scoped judge. The deferred selector's stage-2 gate holds this transport, and
     // the agent below is armed from the SAME one via `with_session_judges`, so the session runs one
     // Hunch child instead of one per site.
+    let hunch_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("hunch-smoke", "start", None);
     let judges = jack_dynmem::SessionJudge::resolve(
         jack_dynmem::judge_config(),
         jack_dynmem::JudgeProvision::from_env(),
         Some(model.as_str()),
         jack_dynmem::sink(),
     );
+    crate::startup_overlap::log_step("hunch-smoke", "end", Some(hunch_step.elapsed()));
     // #454: a failed startup smoke already wrote the reason to the judge's sink; surface the
     // verdict on the pre-screen line too, so an unavailable Hunch judge is never silent.
     if let Some(reason) = judges.unavailable_reason() {
@@ -3173,6 +3387,8 @@ pub async fn run_interactive(
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
+    let skills_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("skills-catalog", "start", None);
     let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
         cwd: cwd.clone(),
         config_home: config_home.clone(),
@@ -3192,6 +3408,7 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
+    crate::startup_overlap::log_step("skills-catalog", "end", Some(skills_step.elapsed()));
     // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
     // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
     agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
@@ -3228,6 +3445,14 @@ pub async fn run_interactive(
                         label: entry.label().to_string(),
                         agent_type: entry.agent_type.clone(),
                         activity: entry.activity.clone(),
+                        // #432: a background shell keeps its command in the task's `brief` (the
+                        // registry row sets `brief: job.command`); `activity` deliberately stays
+                        // empty (`progressed` does not overwrite it), so without this the preview
+                        // fell back to a bare `output` heading. An agent's `brief` is its prompt,
+                        // not a command, so only a shell row carries one.
+                        command: (background_row_kind(entry) == jack_tui::KIND_SHELL)
+                            .then(|| entry.brief.trim().to_string())
+                            .filter(|c| !c.is_empty()),
                         status: entry.status.as_str().to_string(),
                         // #772: name the kind, so the panel can open the right view — a shell
                         // row is a stdout/stderr tail, an agent row the #387 agent view. The
@@ -3284,8 +3509,11 @@ pub async fn run_interactive(
     // #431: created above the toolset, because the worktree tools' announcement rides it too.
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
+    let dynmem_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("vector-store-open", "start", None);
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    crate::startup_overlap::log_step("vector-store-open", "end", Some(dynmem_step.elapsed()));
     // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
     // here because `dynmem` itself is moved into the agent's builder far below
     // (`with_dynmem_store`, which leaves the handle with the agent). Duplicating it costs nothing —
@@ -3543,6 +3771,8 @@ pub async fn run_interactive(
     // must arm it identically — a window built in one and not the other is how the switch came to
     // be readable-but-unread in the first place. Built before `agent_config` moves, so the model is
     // the session's own.
+    let reasoning_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window", "start", None);
     let reasoning = crate::turn::reasoning_window(
         // `shared_provider` returns the `Box<dyn Provider>` that `Agent::new` takes; the window
         // shares its provider across consults and so takes an `Arc`. Converting here keeps the
@@ -3550,7 +3780,11 @@ pub async fn run_interactive(
         Arc::from(crate::subagents::shared_provider(provider.clone())),
         agent_config.model.clone(),
         &config_home,
+        // #397: the session's live SAGE surface, so the lesson store is node-backed when a node
+        // is reached.
+        Some(&sage_surface),
     );
+    crate::startup_overlap::log_step("reasoning-window", "end", Some(reasoning_step.elapsed()));
     // #640 item 3: a seed that is present-but-unusable must not read as "there are no lessons".
     // Same announcement as the `-p` driver, at the same moment, for the same reason.
     //
@@ -3747,6 +3981,8 @@ pub async fn run_interactive(
     } else {
         None
     };
+    let transcript_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("resume-transcript-load", "start", None);
     let mut history = match session.as_ref() {
         Some(session) => match session.lock_ok().history() {
             Ok(history) => history,
@@ -3757,6 +3993,11 @@ pub async fn run_interactive(
         },
         None => Vec::new(),
     };
+    crate::startup_overlap::log_step(
+        "resume-transcript-load",
+        "end",
+        Some(transcript_step.elapsed()),
+    );
     // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
     // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
     // agent inline, so it keeps its own copies of the same two things and calls the bare
@@ -3780,6 +4021,10 @@ pub async fn run_interactive(
     if plan.resume_from.is_some() || !history.is_empty() {
         if !history.is_empty() {
             ui.begin_replay();
+        } else {
+            // #428: the early first frame began replay for a resumed session; with no history
+            // there is nothing to replay, so end it rather than leaving the mark stuck.
+            ui.end_replay();
         }
         ui.first_frame();
     }
@@ -3792,6 +4037,10 @@ pub async fn run_interactive(
     // painting all of them made resume slow enough to look hung. `history` is untouched and the
     // next turn is built from all of it, so this bounds the screen, not the context.
     replay_restored(&*ui, &history, 0).await;
+    // #409: the index in `history` of the oldest painted message — what PgUp pages older from.
+    let mut paged_from =
+        resume_tail_start(&history, history.len().saturating_sub(RESUME_TAIL_MESSAGES));
+    ui.set_has_older(paged_from > 0);
 
     // #298: a resume of THIS session inherits the watches its dead run was holding. Pushed after
     // the restored history is painted (so it reads as this launch's context, not as a prior turn
@@ -3847,7 +4096,10 @@ pub async fn run_interactive(
         &cwd,
         &config_home,
     ));
+    let agents_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("agents-catalog", "start", None);
     jack_core::ensure_agent_types_reminder_with_capped(&mut history, &plugin_agents, agents_cap);
+    crate::startup_overlap::log_step("agents-catalog", "end", Some(agents_step.elapsed()));
     // #680 fix 2: with `JACK_MISSING_TOOL_HINT` on, tell the session ONCE which of a fixed list of
     // commonly reached-for tools this environment has. Off (the default) this returns without
     // probing, so the interactive start is byte-identical to the pre-#680 path.
@@ -4032,8 +4284,25 @@ pub async fn run_interactive(
     // as separate rows is noise the operator cannot act on. `dedupe` drops a repeat of a line
     // already shown — the embedding-tier sentence is emitted from more than one path and used to
     // appear twice verbatim (#870). Dedupe is per launch: the set lives only for this call.
-    // The layer-2 vital is first: it is computed already, and it is the line most likely to be a
-    // fault, so it must not wait behind a node that may be slow to answer.
+    // The layer-2 vital is first: it is the line most likely to be a fault, so it must not wait
+    // behind a node that may be slow to answer.
+    //
+    // #428: the startup vitals pass is taken HERE, after the first frame is up (a fresh session
+    // painted at the top, a resumed session on reading its history), not before the screen is
+    // taken. Over a 17k-chunk transcript the pass spent 12.7 s before anything was painted
+    // (`vitals: transcript-vectors 17472 of 17479` in the #428 log), so the operator stared at a
+    // black pane for the whole pass. The value is still the same single line and still joins the
+    // startup notices as a transcript row, delivered first — it is computed just before the row
+    // is sent, so nothing may capture it earlier. Its step line brackets the pass at this site.
+    //
+    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
+    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
+    // reports: it lands above the TUI on the primary screen and is discarded with it.
+    let vitals_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("vitals", "start", None);
+    let startup_vital = crate::vitals::startup_line_once();
+    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
+
     // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
     // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
     // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
@@ -4598,6 +4867,12 @@ pub async fn run_interactive(
                     // session paints exactly the frames it did before.
                     if ui.tail_view_open() {
                         ui.tick();
+                    }
+                    // #409: the operator scrolled past the top of what is loaded — page the next
+                    // older chunk in from the history and hoist it above the pane. Display-only:
+                    // nothing here reaches the model's context.
+                    if ui.take_want_older() {
+                        page_older(&ui, &history, &mut paged_from, 0).await;
                     }
                     continue;
                 }
@@ -5207,6 +5482,17 @@ pub async fn run_interactive(
                                             if let Some((new_session, new_history)) = switched {
                                                 session = Some(new_session);
                                                 history = new_history;
+                                                // #409: a switch rebinds `history`, so re-anchor the
+                                                // paging cursor on the NEW session's tail — a later
+                                                // PgUp would otherwise page the old session's messages
+                                                // into the pane.
+                                                paged_from = resume_tail_start(
+                                                    &history,
+                                                    history
+                                                        .len()
+                                                        .saturating_sub(RESUME_TAIL_MESSAGES),
+                                                );
+                                                ui.set_has_older(paged_from > 0);
                                                 // #765: the exit hint must name the session this
                                                 // window is in NOW. Left pointing at the launch
                                                 // id, it would send the operator back to the
@@ -6216,8 +6502,9 @@ pub async fn run_interactive(
                                         text,
                                     })
                                     .await;
-                                    ui.emit(jack_tui::UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
+                                    ui.emit(jack_tui::UiEvent::QueuedNotice {
+                                        turn,
+                                        seq,
                                         message: "queued — the model sees it at the next tool \
                                                   call"
                                             .to_string(),
@@ -7698,6 +7985,11 @@ impl jack_core::TurnObserver for LiveObserver {
         if let Ok(mut last) = LAST_TOOL_CALL.lock() {
             *last = Some(call_id.to_string());
         }
+        // #363: a foreground tool call is what can start a child (an MCP server, hunch, a Bash
+        // command, a hook), so record it for the tty-heal blame line. The real child spawn sites
+        // live in other crates that cannot depend on this one; the tool that caused the spawn is
+        // the fact this process can observe, and the log also carries the call id.
+        record_child_spawned(format!("tool {name} ({call_id})"));
         self.send(UiEvent::ToolCallRequested {
             turn: self.turn,
             call_id: call_id.to_string(),
@@ -7732,6 +8024,10 @@ impl jack_core::TurnObserver for LiveObserver {
             call_id: call_id.to_string(),
             outcome: tool_outcome(content, is_error),
         });
+        // #363: a foreground tool call just returned; a child may have reset the terminal or left
+        // the alternate screen while it ran. Re-assert the whole takeover so the next frame lands
+        // on the alternate screen with mouse reporting still on.
+        let _ = reassert_terminal_modes();
     }
 
     fn tool_rounds_are_journaled(&self) -> bool {
@@ -8134,21 +8430,15 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
         ui.begin_replay();
     }
     let cut = history.len().saturating_sub(RESUME_TAIL_MESSAGES);
-    let start = if cut == 0 {
-        0
-    } else {
-        history[cut..]
-            .iter()
-            .position(|m| m.role == Role::User)
-            .map_or(cut, |offset| cut + offset)
-    };
+    let start = resume_tail_start(history, cut);
     emit_messages(ui, &history[start..], turn).await;
     if start > 0 {
-        // The count is what was NOT painted, and the second half is the fact that keeps it from
-        // reading as data loss: the model still has every one of them.
+        // #409: the line is a HINT, not a dead end — the rest of the conversation is reachable
+        // by scrolling up, paged from the on-disk transcript as the view nears the top. The
+        // count stays: it tells the operator how far back there is to go.
         ui.emit(UiEvent::Notice {
             level: jack_tui::NoticeLevel::Info,
-            message: format!("{start} earlier messages not shown — kept on disk, still in context"),
+            message: format!("↑ scroll for {start} earlier messages"),
         })
         .await;
     }
@@ -8157,6 +8447,49 @@ async fn replay_restored<U: Ui>(ui: &U, history: &[Message], turn: u64) {
     if collapsing {
         ui.end_replay();
     }
+}
+
+/// #409: how many messages one scroll-up page pulls in.
+const PAGE_MESSAGES: usize = 40;
+
+/// #409: the index the resume tail starts at, cutting on a **user** message boundary wherever the
+/// tail holds one so an assistant reply is never shown without the prompt that opened it. Shared
+/// by the resume replay and the driver's page-in so both agree where "the tail" began.
+fn resume_tail_start(history: &[Message], cut: usize) -> usize {
+    if cut == 0 {
+        0
+    } else {
+        history[cut..]
+            .iter()
+            .position(|m| m.role == Role::User)
+            .map_or(cut, |offset| cut + offset)
+    }
+}
+
+/// #409: page the next OLDER chunk of the conversation into the transcript pane.
+///
+/// `paged_from` is the index in `history` of the oldest message currently PAINTED — the resume
+/// tail's start on a resumed session. Each call renders up to [`PAGE_MESSAGES`] messages before it
+/// (cut on a user boundary), then [`TuiUi::hoist_paged`] moves them above what is on screen and
+/// holds the reader's scroll position. When `paged_from` reaches zero there is nothing older left
+/// to ask for and `has_older` is cleared, so the next scroll past the top is a no-op.
+async fn page_older<B: Backend + Send>(
+    ui: &jack_tui::TuiUi<B>,
+    history: &[Message],
+    paged_from: &mut usize,
+    turn: u64,
+) {
+    if *paged_from == 0 {
+        ui.set_has_older(false);
+        return;
+    }
+    let cut = paged_from.saturating_sub(PAGE_MESSAGES);
+    let start = resume_tail_start(history, cut);
+    let mark = ui.transcript_len();
+    emit_messages(ui, &history[start..*paged_from], turn).await;
+    ui.hoist_paged(mark);
+    *paged_from = start;
+    ui.set_has_older(*paged_from > 0);
 }
 
 /// #392: where a settled turn's transcript recording (and its non-stream replay) begins.
@@ -8648,9 +8981,9 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not *give it back*, or the
 /// restore races process exit. It does RE-ASSERT it, which is the one direction that cannot race a
-/// restore: [`ensure_raw_mode`] is gated on [`SCREEN_TAKEN`], the same at-most-once flag every
-/// restore path swaps, so a heal can never run after an exit path has taken the terminal back
-/// (#745).
+/// restore: [`ensure_raw_mode`] is gated on [`SESSION_EXITING`], the flag the terminating paths
+/// set, so a heal can never run after an exit path has decided to take the terminal back for good
+/// (#745, #893).
 #[allow(clippy::too_many_arguments)]
 fn spawn_key_reader<
     F,
@@ -8876,6 +9209,24 @@ fn spawn_key_reader<
             // `tcgetattr` on the ordinary path and writes nothing; see [`ensure_raw_mode`] for the
             // guard that keeps it from fighting an exit path's restore.
             ensure_raw_mode(&mut raw_heal_reported);
+            // #428: a repaint is owed when the SIGWINCH handler fired (a terminal resize, or herdr
+            // re-attaching a hidden pane to its pty), or when the pty's real geometry differs from
+            // the last one sampled — herdr does not always deliver a `Resize` event through
+            // crossterm's source on a pane switch. The signal handler cannot call the renderer, so
+            // the tick is where the repaint goes out.
+            let winch = REPAINT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let resized = crossterm::terminal::size()
+                .ok()
+                .is_some_and(|(cols, rows)| note_pane_size(pack_pane_size(cols, rows)));
+            if winch || resized {
+                jack_provider::debug::log(if resized {
+                    "jack-tui: pane geometry changed — repainting"
+                } else {
+                    "jack-tui: SIGWINCH — terminal surface may have been cleared; repainting"
+                });
+                let _ = reassert_terminal_modes();
+                on_redraw();
+            }
             // #718: POLL, then read — never block on `read()` alone. See `INPUT_TICK`: a literal
             // burst can leave the terminal holding unread bytes while the blocking read sleeps, and
             // the operator's Enter is the last of them. Re-testing the descriptor every tick means
@@ -9176,7 +9527,12 @@ fn spawn_key_reader<
                         // alone would leave a pane knocked out of raw mode still uninterpreted,
                         // which is why the two are one key and not two.
                         Some(ComposerKey::Redraw) => {
-                            let _ = reassert_raw_mode();
+                            // #363: `ctrl+l` re-asserts the whole takeover, not only raw mode —
+                            // the alternate screen, mouse modes, bracketed paste and cursor are
+                            // what a child's reset/1049l takes away. `ensure_raw_mode`'s cheap
+                            // self-heal covers the next key; this is the operator's explicit
+                            // repair key and must take the screen back even before that tick.
+                            let _ = reassert_terminal_modes();
                             on_redraw();
                         }
                         // #319: `ctrl+g` opens the last finished tool card's full output in a
@@ -9541,8 +9897,43 @@ fn spawn_key_reader<
                         }
                     }
                 }
-                // Other non-key events (resize, focus) do not affect the composer.
-                Ok(_) => {}
+                // #363: focus returning is a cheap re-assert point — a child or terminal reset
+                // while the operator was in another window may have left the session on the
+                // primary screen, so take the whole terminal back (alternate screen, mouse
+                // modes, bracketed paste, cursor) as soon as focus comes back.
+                //
+                // #428: re-asserting alone is not enough. `TERMINAL_MODES_ON` enters the alternate
+                // screen (`ESC[?1049h`), which CLEARS the surface, and the renderer only diffs
+                // against its cached buffer — so without a draw the pane went black after a pane
+                // switch and stayed black until Ctrl+L. Log the event and repaint immediately.
+                Ok(crossterm::event::Event::FocusGained) => {
+                    let _ = reassert_terminal_modes();
+                    jack_provider::debug::log(
+                        "jack-tui: focus-in — re-asserted terminal modes, repainting",
+                    );
+                    on_redraw();
+                }
+                // #428: a resize — a terminal resize, or herdr re-attaching the pane's pty after
+                // it was hidden and shown again — leaves the cached buffer stale against the real
+                // surface. Redraw with the new geometry instead of dropping the event.
+                Ok(crossterm::event::Event::Resize(cols, rows)) => {
+                    // Seed the sampled geometry so the next tick does not report the same change a
+                    // second time and paint two frames for one resize.
+                    let _ = note_pane_size(pack_pane_size(cols, rows));
+                    REPAINT_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    jack_provider::debug::log(&format!(
+                        "jack-tui: resize to {cols}x{rows} — repainting"
+                    ));
+                    let _ = reassert_terminal_modes();
+                    on_redraw();
+                }
+                // #428: a focus-out is recorded for the debug log so a pane switch can be told
+                // from an idle session, but it needs no repaint — the frame is still on screen.
+                Ok(crossterm::event::Event::FocusLost) => {
+                    jack_provider::debug::log("jack-tui: focus-out");
+                }
+                // Every `Event` variant is matched above, so there is no catch-all arm here: one
+                // would be an unreachable pattern, and clippy runs with `-D warnings`.
                 // #329: a read failure is NOT the human quitting. Send `Fatal` (which carries the
                 // cause) so the driver ends the session with a failure status; `Quit` here was a
                 // silent success for a terminal that had died under the session.
