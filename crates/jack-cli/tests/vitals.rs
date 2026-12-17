@@ -1426,6 +1426,110 @@ fn a_main_route_judge_passes_on_messages_and_never_probes_v1_judge() {
     );
 }
 
+/// #434: a keyed main-route gateway on a LOOPBACK host is the deployment the probe exists for —
+/// the key must still be sent and the check still PASS. This is one half of the guard's
+/// both-sides proof; the public-host half follows.
+#[test]
+fn a_keyed_main_route_gateway_on_loopback_still_passes() {
+    let scratch = Scratch::new("judge-main-route-key-loopback");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let message_body = json!({
+        "type": "message",
+        "content": [{
+            "type": "tool_use",
+            "id": "judge",
+            "name": "answer_checks",
+            "input": { "vitals-canary": 0.9 },
+        }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, _body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.starts_with("/v1/messages") {
+            (200, message_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            (200, json!({ "results": [], "total_count": 0 }).to_string())
+        } else {
+            (404, json!({ "error": "no stub route" }).to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_BASE_URL", stub.url.as_str()),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        ("JACK_API_KEY", "sk-test-not-a-real-key"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(0),
+        "a keyed loopback main-route judge must not FAIL the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "PASS");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("judge rides the main route"),
+        "the PASS must say the judge rides the main route: {judge_evidence}"
+    );
+}
+
+/// #434: the guard's other side — a key about to travel over cleartext http:// to a public host
+/// must FAIL before the request is sent, naming the host and stating the key was not sent.
+///
+/// The public host is RFC 5737 TEST-NET-3 (203.0.113.0/24), a documentation range that is never a
+/// real gateway. The guard fires before `http_call` connects, so the test never touches the
+/// network; "the key was not sent" in the evidence is the observable proof.
+#[test]
+fn a_key_about_to_go_over_http_to_a_public_host_fails_without_sending() {
+    let scratch = Scratch::new("judge-key-public-http");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let envs = [
+        ("JACK_BASE_URL", "http://203.0.113.10:8791"),
+        ("JACK_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+        ("JACK_API_KEY", "sk-test-not-a-real-key"),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        code,
+        Some(1),
+        "a refused key send must gate the run: {report}"
+    );
+    assert_eq!(level(&report, "judge-off-host"), "FAIL");
+    let judge_evidence = evidence(&report, "judge-off-host");
+    assert!(
+        judge_evidence.contains("refusing to send the API key"),
+        "the FAIL must say the key was refused: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("the key was not sent"),
+        "the FAIL must state the key was not sent: {judge_evidence}"
+    );
+    assert!(
+        judge_evidence.contains("203.0.113.10"),
+        "the FAIL must name the public host: {judge_evidence}"
+    );
+    assert!(
+        !judge_evidence.contains("judge unreachable"),
+        "the guard must fire before the probe connects: {judge_evidence}"
+    );
+}
+
 /// #366: a NAMED JACK_JUDGE_URL still probes `/v1/judge`, and a 404 there is still a FAIL.
 ///
 /// The fix must not have loosened the named-judge arm: that is a separate service with its own
