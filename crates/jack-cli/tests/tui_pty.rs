@@ -104,17 +104,6 @@ fn is_composer_row(line: &str) -> bool {
     if rest.starts_with('\u{276f}') {
         return true;
     }
-    // #354: shell mode replaces the chevron with a `user〄host:~/cwd$ ` (or `user@host:~/cwd$ `
-    // under the fallback) prompt, so the live composer row must still be recognised while the
-    // operator is typing a `!` command.
-    if rest.contains('\u{3004}') && rest.contains("$ ") {
-        return true;
-    }
-    if let Some(colon) = rest.find(':') {
-        if rest[..colon].contains('@') && rest[colon..].contains("$ ") {
-            return true;
-        }
-    }
     let Some(close) = rest.find(']') else {
         return false;
     };
@@ -931,28 +920,6 @@ fn serve_streaming_reply(parts: [String; 3]) -> String {
     format!("http://{addr}")
 }
 
-/// The number of terminal cells a glyph occupies. `〄` (U+3004) is double-width (#354), and every
-/// wide-CJK/emoji range below behaves the same; everything the TUI draws otherwise is one cell.
-fn cell_width(ch: char) -> usize {
-    match ch as u32 {
-        0x1100..=0x115F
-        | 0x2E80..=0x303E
-        | 0x3041..=0x33FF
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1F64F
-        | 0x1F900..=0x1F9FF
-        | 0x20000..=0x3FFFD => 2,
-        _ => 1,
-    }
-}
-
 /// A minimal ANSI grid: enough to render ratatui's output — absolute cursor positioning (CUP),
 /// SGR (only the REVERSE attribute is tracked, #363), line/display erase, and the alternate-screen
 /// switch. It emulates a terminal, so "residue in the rendered grid" is a property of this grid,
@@ -1003,22 +970,12 @@ impl Grid {
     }
 
     fn put(&mut self, ch: char) {
-        let w = cell_width(ch);
         if self.row < self.h && self.col < self.w {
             let at = self.row * self.w + self.col;
             self.cells[at] = ch;
             self.attrs[at] = u8::from(self.rev);
-            // #365/#354: a wide glyph (`〄` U+3004) occupies TWO terminal cells. Mark its
-            // continuation cell `\0` so `text()` reads `user〄host` instead of inserting a
-            // phantom space, and advance the cursor by the real cell width.
-            for k in 1..w {
-                if self.col + k < self.w {
-                    self.cells[at + k] = '\0';
-                    self.attrs[at + k] = u8::from(self.rev);
-                }
-            }
         }
-        self.col += w;
+        self.col += 1;
     }
 
     /// The 0-based rows that hold at least one reverse-video cell (#363) — where the selection's
@@ -1032,12 +989,7 @@ impl Grid {
 
     fn text(&self) -> String {
         (0..self.h)
-            .map(|y| {
-                (0..self.w)
-                    .map(|x| self.cells[y * self.w + x])
-                    .filter(|c| *c != '\0')
-                    .collect()
-            })
+            .map(|y| (0..self.w).map(|x| self.cells[y * self.w + x]).collect())
             .collect::<Vec<String>>()
             .join("\n")
     }
@@ -1055,30 +1007,6 @@ impl Grid {
             .find(|l| is_composer_row(l))
             .unwrap_or("")
             .to_string()
-    }
-
-    /// Every painted row of the composer box: the lead row and the wrapped continuation rows
-    /// beneath it, down to the rule that closes the box (#200).
-    ///
-    /// #354: in shell mode the lead is `user〄host:<cwd>$ `, whose width grows with the checkout
-    /// path — on a deep checkout a short `!` command wraps onto a second row, and the single-row
-    /// `composer_row()` above then holds only the first display row. An echo-await must read the
-    /// whole box. A rule row (a run of U+2500) ends it.
-    fn composer_block(&self) -> String {
-        let grid = self.text();
-        let rows: Vec<&str> = grid.lines().collect();
-        let Some(start) = rows.iter().rposition(|l| is_composer_row(l)) else {
-            return String::new();
-        };
-        let mut out: Vec<&str> = Vec::new();
-        for row in &rows[start..] {
-            let body = row.trim();
-            if body.chars().count() >= 8 && body.chars().all(|c| c == '\u{2500}') {
-                break;
-            }
-            out.push(row);
-        }
-        out.join("\n")
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -1783,11 +1711,6 @@ impl Session {
         self.grid.lock().unwrap().composer_row()
     }
 
-    /// The whole composer box as painted — the lead row plus its wrapped continuation rows.
-    fn composer_block(&self) -> String {
-        self.grid.lock().unwrap().composer_block()
-    }
-
     /// The grid as a vector of rows (line order preserved, so before/after can be compared).
     fn grid_rows(&self) -> Vec<String> {
         self.grid_text().lines().map(str::to_string).collect()
@@ -2000,31 +1923,12 @@ impl Session {
     ///    simply measured nothing.
     fn submit_prompt(&self, text: &str) {
         self.send(text.as_bytes());
-        // #354: in shell mode the composer paints the shell-form prompt `user〄host:~/cwd$ ` and
-        // DROPS the mode-switching `!` from the command line it echoes (tui.rs
-        // `shell_composer_display`). Await what the screen actually paints, not the raw bytes —
-        // otherwise every `!` command typed through this helper waits forever for a `!` the
-        // contract says is not shown.
-        //
-        // #354 (second half): the shell lead is `user〄host:<cwd>$ `, so a checkout path long
-        // enough pushes the command onto a wrapped continuation row. `composer_row()` holds only
-        // the lead row, so read the WHOLE box, and compact whitespace: `wrap_line` drops the
-        // space it breaks at, so the painted rows do not concatenate back to the typed text.
-        let echoed = text.strip_prefix('!').unwrap_or(text);
-        let want: String = echoed.chars().filter(|c| !c.is_whitespace()).collect();
-        if !self.wait_until(|s| {
-            s.composer_row().contains(echoed)
-                || s.composer_block()
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-                    .contains(&want)
-        }) {
+        if !self.wait_until(|s| s.composer_row().contains(text)) {
             fail_blocked(&format!(
-                "the composer never echoed {echoed:?}, so the prompt was never submitted — the key \
+                "the composer never echoed {text:?}, so the prompt was never submitted — the key \
                  reader was not live for these bytes (a composer PAINTED is not a reader ARMED; \
-                 see submit_prompt); composer block = {:?}",
-                self.composer_block()
+                 see submit_prompt); composer row = {:?}",
+                self.composer_row()
             ));
         }
         self.send(b"\r");
@@ -6014,17 +5918,7 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
     let _serial = pty_lock();
     let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
     let home = temp_home();
-    // #354: the review turn is ON by default; this gate's subject is the pre-#354 local-only
-    // behaviour, so switch the review turn off and keep the provider untouched.
-    let sess = Session::start_full(
-        &base,
-        &home,
-        &[],
-        true,
-        &[("JACK_BANG_REVIEW", "0")],
-        true,
-        None,
-    );
+    let sess = Session::start(&base, &home);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -6053,128 +5947,6 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
     );
 }
 
-/// Parse the first CUP (`ESC[<row>;<col>H`) in `bytes` into 1-based `(row, col)`.
-fn parse_cup_pos(bytes: &[u8]) -> Option<(usize, usize)> {
-    if !bytes.starts_with(b"\x1b[") {
-        return None;
-    }
-    let mut i = 2;
-    let mut row = 0usize;
-    let mut digits = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        row = row * 10 + usize::from(bytes[i] - b'0');
-        digits += 1;
-        i += 1;
-    }
-    if digits == 0 || bytes.get(i) != Some(&b';') {
-        return None;
-    }
-    i += 1;
-    let mut col = 0usize;
-    let mut col_digits = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        col = col * 10 + usize::from(bytes[i] - b'0');
-        col_digits += 1;
-        i += 1;
-    }
-    if col_digits == 0 || bytes.get(i) != Some(&b'H') {
-        return None;
-    }
-    Some((row, col))
-}
-
-/// The parked cursor position from the LAST `ESC[?25h` + CUP in `raw` (#354).
-fn last_parked_cursor(raw: &[u8]) -> Option<(usize, usize)> {
-    let marker = b"\x1b[?25h";
-    let at = raw.windows(marker.len()).rposition(|w| w == marker)?;
-    parse_cup_pos(&raw[at + marker.len()..])
-}
-
-/// GATE 354-SHELL (#354) — typing `!` flips the composer prompt to the shell form
-/// (`user〄host:~/cwd$ `) and deleting it flips it back, and the parked cursor column after the
-/// prompt uses the MEASURED lead width: `〄` (U+3004) is double-width, so a char count would park
-/// the caret one cell off.
-#[test]
-fn gate924_shell_prompt_form_and_cursor_column() {
-    let _serial = pty_lock();
-    let base = serve_hang();
-    let home = temp_home();
-    // Pin the user and host the shell prompt reads, disarm any inherited NO_COLOR, and pin the
-    // dark theme so the prompt is not the `toxic` one. Run in a SHORT directory under the pinned
-    // home so the prompt both exercises the `~` shortening and fits the composer row without
-    // wrapping — a full checkout path could push the caret off the row and flake the column check.
-    let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.to_path_buf());
-    let work = home_canon.join("proj");
-    std::fs::create_dir_all(&work).expect("work dir under the pinned home");
-    let sess = Session::start_full(
-        &base,
-        &home_canon,
-        &[],
-        true,
-        &[
-            ("USER", "sniffski"),
-            ("LOGNAME", "sniffski"),
-            ("HOSTNAME", "host"),
-            ("JACK_THEME", "dark"),
-            ("NO_COLOR", ""),
-        ],
-        true,
-        Some(&work),
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-
-    // Typing `!` flips the prompt to the shell form.
-    sess.send(b"!");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("sniffski\u{3004}host:")),
-        "typing `!` did not show the shell-form prompt:\n{}",
-        sess.grid_text()
-    );
-    let shell_row = sess.composer_row();
-    assert!(
-        shell_row.contains("sniffski\u{3004}host:"),
-        "the shell-form prompt is not on the composer row: {shell_row:?}\n{}",
-        sess.grid_text()
-    );
-    assert!(
-        !shell_row.starts_with('\u{276f}'),
-        "the ordinary chevron stayed on the composer row in shell mode: {shell_row:?}"
-    );
-
-    // The parked cursor column after the prompt is the measured lead width. Compute the expected
-    // prompt text and width the same way the screen does: `〄` is two cells, everything else one.
-    let shown_cwd = "~/proj";
-    let lead = format!("sniffski\u{3004}host:{shown_cwd}$ ");
-    let lead_w: usize = lead
-        .chars()
-        .map(|c| if c == '\u{3004}' { 2 } else { 1 })
-        .sum();
-    let want_row = sess.composer_row_index().expect("a composer row") + 1;
-    let want_col = lead_w + 1; // CUP is 1-based
-    await_or_block!(
-        sess.wait_until(|s| last_parked_cursor(&s.raw_bytes()) == Some((want_row, want_col))),
-        "the cursor was not parked after the shell prompt (expected row {want_row}, col {want_col}, \
-         lead width {lead_w}): parked={:?}\n{}",
-        last_parked_cursor(&sess.raw_bytes()),
-        sess.grid_text()
-    );
-
-    // Backspace over the `!` returns to the ordinary prompt immediately.
-    sess.send(&[0x7f]);
-    await_or_block!(
-        sess.wait_until(|s| {
-            s.composer_row().starts_with('\u{276f}') && !s.grid_text().contains('\u{3004}')
-        }),
-        "backspacing the `!` did not restore the ordinary prompt:\n{}",
-        sess.grid_text()
-    );
-    sess.quit();
-}
-
 /// GATE 82 (#440) — a stray tty write from outside the render does not survive a redraw.
 ///
 /// The screen is a surface OTHER processes can write to: a tool or shell command that opens
@@ -6196,17 +5968,7 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     // finishing while staying honest that we did not script a reply.
     let base = serve_hang();
     let home = temp_home();
-    // #354: the review turn is ON by default; an IDLE redraw after the command is this gate's
-    // subject, so switch the review turn off to keep the `!` path local-only.
-    let sess = Session::start_full(
-        &base,
-        &home,
-        &[],
-        true,
-        &[("JACK_BANG_REVIEW", "0")],
-        true,
-        None,
-    );
+    let sess = Session::start(&base, &home);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -6234,102 +5996,6 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         !grid.contains("jay440MARK"),
         "a stray tty write survived an idle redraw (#440) — the diff never repainted the cells \
          it corrupted; grid:\n{grid}"
-    );
-    sess.quit();
-}
-
-/// GATE 354 (#354) — a `!` command starts ONE model review turn carrying the command, its exit
-/// status and its output, and the model's choice prompt appears beneath the command's output.
-///
-/// The command still runs locally and its output still renders as the session's own notice; the
-/// change is that ONE model turn follows, with `bash-input` / `bash-stdout` / `bash-stderr` /
-/// `exit-code` blocks so the model knows the USER ran it. The stub answers with the existing
-/// `AskUserQuestion` choice UI: the dialog must render after the output, and the operator's pick
-/// starts the continuation.
-#[test]
-fn gate354_a_bang_command_starts_one_review_turn_and_shows_the_choice_prompt() {
-    let _serial = pty_lock();
-    let home = temp_home();
-    let ask = serde_json::json!({
-        "questions": [{
-            "question": "What next after the probe?",
-            "header": "Next step",
-            "options": [
-                {"label": "Rerun it", "description": "Run the command again"},
-                {"label": "Move on", "description": "Continue with the task"},
-            ],
-            "multiSelect": false,
-        }]
-    })
-    .to_string();
-    let (base, seen) = serve_seq_capturing(vec![
-        tool_use_turn_body("call_bang354", "AskUserQuestion", &ask),
-        text_turn_body("BANG354_PICK_DONE"),
-    ]);
-    let sess = Session::start(&base, &home);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-    for b in b"!echo t354probe_output" {
-        sess.send(&[*b]);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    sess.send(b"\r"); // submit
-    await_or_block!(
-        sess.wait_until(|s| {
-            let t = s.grid_text();
-            t.contains("t354probe_output") && t.contains("What next after the probe?")
-        }),
-        "the choice prompt did not appear after the `!` command's output (#354):\n{}",
-        sess.grid_text()
-    );
-
-    // Exactly ONE model request carried the command through the tagged blocks. The body is JSON,
-    // so newlines arrive escaped; match the escaped form.
-    let bodies: Vec<String> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|r| String::from_utf8_lossy(r).into_owned())
-        .collect();
-    let review: Vec<&String> = bodies
-        .iter()
-        .filter(|b| b.contains("<bash-input>"))
-        .collect();
-    assert_eq!(
-        review.len(),
-        1,
-        "a `!` command must start exactly ONE review turn (#354); captured {} request(s)",
-        bodies.len()
-    );
-    let body = review[0];
-    assert!(
-        body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
-        "the review request must carry the command (bash-input): {body}"
-    );
-    assert!(
-        body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
-        "the review request must carry the command's stdout (bash-stdout): {body}"
-    );
-    assert!(
-        body.contains("<bash-stderr>\\n</bash-stderr>"),
-        "the review request must carry the command's (empty) stderr (bash-stderr): {body}"
-    );
-    assert!(
-        body.contains("<exit-code>\\n0\\n</exit-code>"),
-        "the review request must carry the exit status (exit-code): {body}"
-    );
-
-    // The operator picks with the choice UI; the pick starts the continuation.
-    sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
-    sess.send(b"\r");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("BANG354_PICK_DONE")),
-        "the operator's pick never started the next turn (#354):\n{}",
-        sess.grid_text()
     );
     sess.quit();
 }

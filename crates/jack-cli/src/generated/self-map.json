@@ -247,10 +247,6 @@
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "name": "JACK_BANG_REVIEW",
-          "path": "crates/jack-cli/src/interactive.rs"
-        },
-        {
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/src/sampling_host.rs"
         },
