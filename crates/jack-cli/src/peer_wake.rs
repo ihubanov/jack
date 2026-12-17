@@ -886,10 +886,18 @@ mod tests {
             "exactly the undelivered message is carried into the next turn: {} message(s)",
             carried.len()
         );
+        let carried_text: String = carried[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
         assert!(
-            carried[0].user_text().contains("ship it"),
-            "and it is that message's body: {}",
-            carried[0].user_text()
+            carried_text.contains("ship it"),
+            "and it is that message's body: {carried_text}"
         );
         assert_eq!(
             state.unpresented().len(),
