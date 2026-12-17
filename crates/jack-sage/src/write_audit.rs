@@ -86,6 +86,22 @@ pub struct Readback {
     /// Whether the new content (or its id) was observed **held for review** (`proposed`): the
     /// node accepted the write but the memory gate has not committed it to durable knowledge.
     pub new_held: Option<bool>,
+    /// #485: whether the **id lookup** — `GET /v1/memory/{id}`, which needs no embedding —
+    /// observed the accepted record with status `deprecated`.
+    ///
+    /// A `deprecated` record landed and was later superseded: the write is **confirmed**, not
+    /// missing, and must never be reported as "not stored". Only the embed-failure fallback in
+    /// [`crate::wire`] sets this field.
+    pub new_superseded: Option<bool>,
+    /// #485: the node **accepted** the submit, but the write could not be verified by any route —
+    /// the embedding service failed and there was no accepted id to look up, or that lookup
+    /// itself could not answer.
+    ///
+    /// This is NOT a missing record: the node took the write. The model must be told "accepted by
+    /// the node, not verified" — never "not stored" and never to re-send it. (In
+    /// `~/.jack/debug/sage-write-audit.jsonl`, 87 of the 87 accepted ids behind
+    /// `readback.ran == false` were in the live store; all of them had been told to re-send.)
+    pub accepted_unverified: bool,
 }
 
 /// What the read-back says about the write itself (#487), independent of any replacement arm.
@@ -98,11 +114,19 @@ pub enum Confirmation {
     /// The record came back, but the memory gate is holding it `proposed`. It is in the store
     /// (recallable) yet not durable knowledge — confirmed, not settled.
     Held,
+    /// #485: the accepted id was looked up without an embedding and observed `deprecated`. The
+    /// record landed and was later superseded, so the write is **confirmed** — a `deprecated`
+    /// record is not a missing one.
+    Superseded,
     /// The read-back ran and found the write nowhere: the write is **NOT** confirmed.
     Missing,
-    /// The read-back could not run, so the write is **NOT** confirmed either — an unmeasured
-    /// write is never reported as written.
+    /// The read-back could not run, and no accepted id existed to look up either — the write is
+    /// **NOT verified** (but the node did accept it).
     Unconfirmed,
+    /// #485: the node accepted the submit, but verification was impossible (embedding failed and
+    /// no id — or the id lookup failed too). The write is **accepted by the node, not verified**:
+    /// it must NOT be reported as failed or "not stored", and the model must not re-send it.
+    AcceptedUnverified,
 }
 
 impl Readback {
@@ -119,11 +143,19 @@ impl Readback {
         if self.new_present == Some(true) {
             return Confirmation::Committed;
         }
+        // #485: a `deprecated` record is one that landed and was later superseded, so the write
+        // is confirmed — only the embedding-free id lookup can produce this arm.
+        if self.new_superseded == Some(true) {
+            return Confirmation::Superseded;
+        }
         if self.new_held == Some(true) {
             return Confirmation::Held;
         }
         if self.ran {
-            Confirmation::Missing
+            return Confirmation::Missing;
+        }
+        if self.accepted_unverified {
+            Confirmation::AcceptedUnverified
         } else {
             Confirmation::Unconfirmed
         }
@@ -137,7 +169,7 @@ impl Readback {
     #[must_use]
     pub fn unconfirmed_reason(&self) -> Option<String> {
         match self.confirmation() {
-            Confirmation::Committed | Confirmation::Held => None,
+            Confirmation::Committed | Confirmation::Held | Confirmation::Superseded => None,
             Confirmation::Missing => Some(
                 "the write was NOT confirmed: the node accepted the submit, but the read-back \
                  queried the store and did not find the record (neither `committed` nor held \
@@ -150,6 +182,10 @@ impl Readback {
                  and re-send it if it matters."
                     .into(),
             ),
+            // #485: the node accepted the write; only the proof is missing. This is NOT a failed
+            // write — `None` so the submit returns Ok, and the wording the model sees comes from
+            // the turn receipt, never from the "not stored" string.
+            Confirmation::AcceptedUnverified => None,
         }
     }
 }
@@ -243,11 +279,15 @@ pub fn write_record(
             "old_deprecated": readback.old_deprecated,
             "new_present": readback.new_present,
             "new_held": readback.new_held,
+            "new_superseded": readback.new_superseded,
+            "accepted_unverified": readback.accepted_unverified,
             "confirmation": match readback.confirmation() {
                 Confirmation::Committed => "committed",
                 Confirmation::Held => "held",
+                Confirmation::Superseded => "superseded",
                 Confirmation::Missing => "missing",
                 Confirmation::Unconfirmed => "unconfirmed",
+                Confirmation::AcceptedUnverified => "accepted_unverified",
             },
         },
         "applied": if forwarded { Some(readback.is_applied()) } else { None },
@@ -385,6 +425,7 @@ mod tests {
             old_deprecated: Some(true),
             new_present: None,
             new_held: None,
+            ..Readback::default()
         };
         assert_eq!(
             write_record(Some("n"), Some("o"), &partial)["applied"],
@@ -396,6 +437,7 @@ mod tests {
             old_deprecated: Some(true),
             new_present: Some(true),
             new_held: None,
+            ..Readback::default()
         };
         assert_eq!(write_record(Some("n"), Some("o"), &full)["applied"], true);
     }

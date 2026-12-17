@@ -293,6 +293,21 @@ impl PeerInboxState {
             .collect()
     }
 
+    /// The item with this id, when it is still in the inbox.
+    ///
+    /// #474: the wake queue holds the same arrival, and this is how the two stores agree on what
+    /// the model has already been shown. Keyed by the item's own id: two identical messages from
+    /// one sender are two items, and a lookup by their bytes would answer for the wrong one.
+    #[must_use]
+    pub fn item_by_id(&self, id: u64) -> Option<InboxItem> {
+        self.inner
+            .lock_ok()
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
     /// Mark `ids` as shown to the model, stamping each with the `HH:MM` it was shown at.
     pub fn mark_presented(&self, ids: &[u64]) {
         let mut inner = self.inner.lock_ok();

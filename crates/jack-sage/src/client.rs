@@ -143,6 +143,11 @@ pub struct StagedCommit {
     /// nothing — it cited neither the check that passed nor a source it had read. A grounded
     /// record is committed even here; only these are dropped.
     pub ungrounded_dropped: usize,
+    /// #485: records the node **accepted**, but this turn could not verify: the embedder was
+    /// unavailable and no accepted id could be looked up (or the lookup failed too). They are NOT
+    /// failures and they are NOT durable-proven: the receipt must say "accepted by the node, not
+    /// verified" and never "not stored" or "re-send".
+    pub unverified: usize,
 }
 
 impl StagedCommit {
