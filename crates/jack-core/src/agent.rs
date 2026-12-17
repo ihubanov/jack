@@ -14721,6 +14721,51 @@ impl Agent {
             if let Some(pos) = pos {
                 let ask = out.remove(pos);
                 out.insert(0, ask);
+                // #458: an ask the transcript has ALREADY answered must not be re-presented as a
+                // bare, unanswered opening user turn. The answer sits right after the ask in the
+                // transcript, so the fold evicts it into `older` long before the ask leaves the
+                // request; the folded request then opens on the ask with nothing answering it, and
+                // the model acknowledges it again every round (measured: `Acknowledged: …` ×5,
+                // work stalled between). Carry the transcript's own answer beside the ask, once.
+                //
+                // Text only. The measured acknowledgement rides with two `tool_use` blocks, and
+                // hoisting those above the fold would strand them from the results that answer
+                // them (#417); the words are what say the ask is already answered.
+                //
+                // #490: the reply is the message IMMEDIATELY after the ask. Searching
+                // `messages[idx + 1..]` at any distance picked the first assistant text of a LATER
+                // brief (when the pinned ask was never answered with text), attaching a stale ack
+                // beside an older ask.
+                let reply = messages.get(idx + 1).filter(|m| {
+                    m.role == Role::Assistant
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
+                        )
+                });
+                if let Some(reply) = reply {
+                    let answer = Message {
+                        role: Role::Assistant,
+                        content: reply
+                            .content
+                            .iter()
+                            .filter(|b| matches!(b, ContentBlock::Text { .. }))
+                            .cloned()
+                            .collect(),
+                        is_meta: false,
+                    };
+                    // #490: compare the TEXT, not the whole message. The measured ack rides with two
+                    // `tool_use` blocks, so its original in the tail is `[Text, ToolUse, ToolUse]`
+                    // while `answer` is `[Text]` — whole-message equality never matched it and a
+                    // duplicate copy was inserted beside the original.
+                    let text = message_text(&answer);
+                    if !out
+                        .iter()
+                        .any(|m| m.role == Role::Assistant && message_text(m) == text)
+                    {
+                        out.insert(1, answer);
+                    }
+                }
             }
         }
         // #303 S4 (note 15730): the prefix is never touched after it is built. The per-request
