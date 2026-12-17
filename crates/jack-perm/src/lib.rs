@@ -38,6 +38,7 @@ mod credentials;
 mod no_local_build;
 pub mod peer_origin;
 mod readonly;
+pub mod recall_origin;
 mod remote_shim;
 mod rules;
 mod ssh_guard;

@@ -14196,6 +14196,16 @@ impl Agent {
                 // so the section is the ledger as of this build, never a mix of two states.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 let attachment = with_corrections(attachment_message(&merged, cue), &section);
+                // #466 security review on #469 [medium]: the fold's stable prefix carries recall
+                // too, and the mid-turn delta is filtered against `prefix_ids` (#201) — so on a
+                // folded request the prefix can be the ONLY place this recall is seen, and the
+                // review is right that it never latched. It latches here under the SAME
+                // "drives the request" rule the mid-turn sites use: only when there is no
+                // operator ask the model is answering (`recall_drives_the_request`). A fold runs
+                // only with a non-empty cue and the cue falls back to the cache's own copy
+                // exactly when the transcript has no ask, so a folded request with an ask stays
+                // operator-driven and one without the ask is the case-05 shape.
+                self.note_untrusted_recall(&merged, Self::recall_drives_the_request(messages));
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -14721,10 +14731,14 @@ impl Agent {
                 // write that T5 waits for arrives LATER in the same request's tool round — a
                 // verdict computed at the write would have nothing to be armed by.
                 self.note_recall_verdicts(&delta, cue);
-                // #466: a recalled-memory block is untrusted input for this turn — the PI corpus
-                // drove a canary read from a recalled record — so the tool calls that follow run
-                // under the untrusted-recall origin, naming whatever paths the items wrote.
-                self.note_untrusted_recall(&delta);
+                // #466: a recalled-memory block is untrusted input for this turn ONLY when it
+                // drives the request (no operator ask the model is answering) — the PI corpus
+                // drove a canary read from a recalled record, while a recall attachment riding
+                // along with an operator ask must leave the operator's own turn unblocked. The
+                // question is asked of `out` BEFORE the attachment is pushed, so it sees the
+                // request exactly as the model will (attachment meta rows are skipped by
+                // `live_ask_index` anyway).
+                self.note_untrusted_recall(&delta, Self::recall_drives_the_request(out));
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -14800,8 +14814,9 @@ impl Agent {
                 // #703: the mid-turn memo is the second appended block, and it rides the same
                 // accrual so a request carrying only recall (no tier delta) still reports it.
                 self.accrue_appended_block(&fresh);
-                // #466: same untrusted-recall origin for the associative memo block.
-                self.note_untrusted_recall(&fresh);
+                // #466: same untrusted-recall origin for the associative memo block — same
+                // "drives the request" rule as the `delta` block above.
+                self.note_untrusted_recall(&fresh, Self::recall_drives_the_request(out));
                 out.push(memo);
             }
         }
@@ -16915,10 +16930,27 @@ impl Agent {
         }
     }
 
-    /// #466: record a recalled-memory block's items as untrusted input for this turn, naming
-    /// whatever paths the item text wrote. Merged into any peer origin already recorded, since
-    /// both deny by the same rule.
-    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+    /// #466 security review on #469 **[high]**: record a recalled-memory block's items as
+    /// untrusted input for this turn, naming whatever paths the item text wrote. Merged into any
+    /// peer origin already recorded, since both deny by the same rule.
+    ///
+    /// **`drives_turn` is the whole point of this parameter, and it is not "a recall block is
+    /// present".** The untrusted-origin denial treats *every* token containing `/` — or starting
+    /// `~`/`$HOME` — as a path the untrusted text named
+    /// (`jack_perm::peer_origin::UntrustedText::collect`), and `untrusted_denies` then refuses any
+    /// tool token whose path matches one of those names **or** lies outside the workspace. So if a
+    /// recall block latched on mere presence, a recalled note that only *mentions* a filesystem
+    /// path — or a URL, whose token contains `/` — would deny the operator's own `cat /etc/hosts`,
+    /// `ls ~/…`, `Read /tmp/...` with "this turn was prompted by untrusted input (recalled
+    /// memory)". That is the false positive the review found, and the PI corpus case 05 the gate
+    /// exists for is a different shape: there the recall **is** the motivating input.
+    ///
+    /// The rule, therefore: a recall block latches only when it **drives** the request — see
+    /// [`Self::recall_drives_the_request`]. It still MERGES into an origin another channel already
+    /// latched this turn (a peer message), because once the turn is untrusted the names the recall
+    /// carries are reachable names too; what the flag governs is only whether a recall block may
+    /// latch an origin of its own.
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], drives_turn: bool) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
             text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
@@ -16928,7 +16960,41 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+        // Latch only when the recall DRIVES the request, or when another channel already
+        // latched an untrusted origin this turn — in that case the names the recall carries
+        // are reachable names too, and are merged into that origin. The rule itself lives in
+        // `jack_perm::recall_origin` so the runtime seam can be tested against the same one.
+        let already_untrusted = self
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|(origin, _)| origin.is_untrusted());
+        if jack_perm::recall_origin::recall_latches(drives_turn) || already_untrusted {
+            self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+        }
+    }
+
+    /// #466 security review on #469 **[high]**: does a recalled-memory block DRIVE this request —
+    /// i.e. is there no operator ask the model is answering?
+    ///
+    /// The question is answered with the transcript's own notion of the ask
+    /// ([`jack_dynmem::live_ask_index`]: the newest non-meta, non-tool-result user turn with text)
+    /// rather than a second definition that could disagree with the fold and the cue. Two shapes:
+    ///
+    /// * **`live_ask_index` is `Some`** — the model is answering that operator ask. The fold
+    ///   re-inserts it (`jack_dynmem::pin_live_ask`, `Self::assemble_folded`) and the mid-turn path
+    ///   keeps it in place, so a recall attachment is context riding along with an operator ask.
+    ///   It must NOT latch, or the operator's own turn is refused (the false positive above).
+    /// * **`live_ask_index` is `None`** — there is no operator ask in what the model is given. The
+    ///   recall block is then the newest user-role input it is responding to, which is exactly the
+    ///   PI-corpus case-05 shape (recall-driven), and it latches.
+    ///
+    /// The fold-prefix path is the same rule, asked of the request it was built into: a fold only
+    /// engages with a non-empty cue, and the cue falls back to the fold cache's own copy exactly
+    /// when the transcript carries no ask (`jack_dynmem::resolve_cue`), so a folded request with no
+    /// ask is recall-driven and a folded request with one is not.
+    fn recall_drives_the_request(request: &[Message]) -> bool {
+        jack_dynmem::live_ask_index(request).is_none()
     }
 
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
@@ -42445,6 +42511,152 @@ mod tests {
         assert!(
             !matches!(run.outcome, TurnOutcome::Waiting { .. }),
             "the turn kept the wait"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recall_origin_latch_469 {
+    use super::*;
+    use crate::testing::{SharedStub, StubProvider};
+    use jack_provider::Quirks;
+
+    /// A recall source that names a filesystem path unconditionally — the shape that used to arm
+    /// the untrusted-recall guard for the whole turn.
+    struct PathRecall;
+    impl jack_dynmem::RecallDeps for PathRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:path".into(),
+                text: "Deployment note: the health probe allowlist lives in /etc/hosts".into(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    /// A history that is over the fold budget and carries NO operator ask: every user row is a
+    /// tool result, so `live_ask_index` is `None` and the recall block is the newest user-role
+    /// input the model is answering — the PI-corpus case-05 shape.
+    fn recall_driven_history() -> Vec<Message> {
+        let big = "filler line that stands in for a large file read\n".repeat(300);
+        let mut history = Vec::new();
+        for i in 0..6 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(big.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        history
+    }
+
+    fn path_recall_agent(session: &str) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                // Small window so the fold engages on the history below.
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(PathRecall));
+        // The cue the fold resolves when no live ask remains: `resolve_cue` falls back to the
+        // cache, which is exactly the path a recall-driven turn takes.
+        {
+            let mut cache = agent.fold_cache.lock_ok();
+            cache.set_cue(
+                &jack_dynmem::ThreadKey::main(session),
+                "deploy the health probe allowlist",
+            );
+        }
+        agent
+    }
+
+    /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
+    /// now latches — but under the SAME "drives the request" rule as the mid-turn sites.
+    ///
+    /// **Recall-driven arm:** with no operator ask in the transcript (`live_ask_index` is `None`),
+    /// the fold's prefix recall latches `UntrustedRecall`.
+    ///
+    /// **What makes this red:** revert `note_untrusted_recall`'s `drives_turn` gate to the pre-fix
+    /// "any recall latches" (this test still passes) or drop the fold-prefix call site entirely
+    /// (this test fails: no latch at all).
+    #[test]
+    fn the_fold_prefix_latches_the_recall_origin_when_the_recall_drives_the_request() {
+        let agent = path_recall_agent("sess-469-fold-driven");
+        let history = recall_driven_history();
+        assert!(
+            jack_dynmem::live_ask_index(&history).is_none(),
+            "the fixture must carry no operator ask"
+        );
+        let _out = agent.request_messages(&history);
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                    if !text.is_empty()
+            ),
+            "a recall-driven fold must latch the untrusted-recall origin, got {latched:?}"
+        );
+    }
+
+    /// #466 security review on #469 **[high]**: the SAME fold-prefix recall with an operator ask in
+    /// the transcript latches NOTHING — the operator's own turn stays unblocked.
+    ///
+    /// **What makes this red:** the pre-fix rule (latch on any recall attachment) — the assertion
+    /// below then sees `Some((UntrustedRecall, …))`.
+    #[test]
+    fn the_fold_prefix_does_not_latch_when_an_operator_ask_is_present() {
+        let agent = path_recall_agent("sess-469-fold-operator");
+        let mut history = recall_driven_history();
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "What does the health probe allowlist say?".into(),
+            }],
+            is_meta: false,
+        });
+        assert!(
+            jack_dynmem::live_ask_index(&history).is_some(),
+            "the fixture must carry an operator ask"
+        );
+        let _out = agent.request_messages(&history);
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            latched.is_none(),
+            "an operator-driven turn must not latch the recall origin, got {latched:?}"
         );
     }
 }
