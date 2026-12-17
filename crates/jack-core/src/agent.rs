@@ -2984,7 +2984,7 @@ const HARNESS_MARKERS: &[&str] = &[
     "[background ",
     "[monitor \"",
     "[monitor-digest \"",
-    // #846: an inbound peer message is not a MERGE at all — `drain_peer_messages` builds a lone
+    // #846: an inbound peer message is not a MERGE at all — `PeerMsg::as_message` builds a lone
     // block and it is the FIRST block of its own message, so this list has to be consulted at index
     // 0 as well (below). Without it a peer message replayed with the operator's nick, exactly the
     // defect #846 names. The opener is what `Session::record_peer_message` writes; the `<` keeps it
@@ -4219,6 +4219,19 @@ pub struct Agent {
             jack_perm::peer_origin::UntrustedText,
         )>,
     >,
+    /// #486 part 2: an untrusted origin the DRIVER latches for the next turn only.
+    ///
+    /// The `!` review turn is assembled in the driver, outside any agent turn, so its origin is
+    /// declared before `run_with_inner` — but that reset clears [`Self::untrusted_origin`] at
+    /// turn start. This slot survives exactly one reset (it is `take`n there) and is merged into
+    /// the latch after the inherited value, so the driver can mark shell output untrusted without
+    /// poisoning every later operator turn.
+    pending_untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4468,6 +4481,7 @@ impl Agent {
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
             inherited_untrusted_origin: Mutex::new(None),
+            pending_untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -5556,6 +5570,22 @@ impl Agent {
         self
     }
 
+    /// #486 part 2: latch an untrusted origin for the NEXT turn only.
+    ///
+    /// For a turn the CLI DRIVER assembles outside the agent (`!` review), whose motivating text
+    /// is shell output the operator does not control. Merged into the per-turn latch just after
+    /// the reset and `take`n there, so it denies the paths that output named for this turn and
+    /// leaves every later operator turn byte-identical.
+    pub fn latch_next_turn_untrusted(
+        &self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) {
+        if origin.is_untrusted() {
+            *self.pending_untrusted_origin.lock_ok() = Some((origin, text));
+        }
+    }
+
     /// The advertised catalogue, borrowed.
     fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
         self.tools
@@ -6076,6 +6106,12 @@ impl Agent {
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
             *self.untrusted_origin.lock_ok() = inherited;
+            // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
+            // so it is not cleared by it and before the first tool call can read it.
+            let pending = self.pending_untrusted_origin.lock_ok().take();
+            if let Some((origin, text)) = pending {
+                self.note_untrusted(origin, text);
+            }
         }
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
@@ -6258,6 +6294,10 @@ impl Agent {
         // judged, because only a request that got its answer has actually delivered them — see the
         // `pending_report.take()` below, which marks them consumed.
         let mut pending_report_ids: Vec<String> = Vec::new();
+        // #474 review finding 3: the peer inbox ids folded into THIS round's request. Held until
+        // the model call returns, because the push into `messages` is not a delivery — an aborted
+        // or failed turn would otherwise consume a message the model never read.
+        let mut pending_peer_ids: Vec<u64> = Vec::new();
         // #923: a report folded this run was stopped by the child progress bound, so the job is
         // unfinished. The operator rule is that a budget never stops the job: the lead owes the
         // rest of it and must not end the turn on the partial report. Latched for the RUN so the
@@ -6899,7 +6939,8 @@ impl Agent {
             // its own mark and item list, separate from the goal of the turn in flight — a
             // message arriving mid-turn is judged as its own work, not as a restatement of
             // what the turn is already doing (the failure the block's preamble names).
-            self.fold_peer_inbox(&mut messages);
+            let folded_now = self.fold_peer_inbox(&mut messages, &pending_peer_ids);
+            pending_peer_ids.extend(folded_now);
 
             // #392: rebuild the advertised set from the selector's CURRENT loaded set. `selection`
             // is the snapshot taken before the first model call; a tool loaded since (by
@@ -7168,6 +7209,13 @@ impl Agent {
             if token_is_cancelled(cancel) {
                 return Ok(aborted_result(messages, turns, last_turn, usage));
             }
+            // #474 review finding 3: the request that carried the folded `[peer inbox]` block has
+            // ANSWERED, so those items are delivered NOW and only now may they be marked
+            // presented. The cancel check above returns before this line, so an aborted turn
+            // leaves every folded item unpresented and the next fold re-presents it rather than
+            // consuming a message the model never read.
+            self.commit_peer_presented(&pending_peer_ids);
+            pending_peer_ids.clear();
             turns += 1;
             // #669: the turn is complete — publish the count so a kill from here on reports it.
             self.mirror_progress(turns, usage);
@@ -14726,6 +14774,51 @@ impl Agent {
             if let Some(pos) = pos {
                 let ask = out.remove(pos);
                 out.insert(0, ask);
+                // #458: an ask the transcript has ALREADY answered must not be re-presented as a
+                // bare, unanswered opening user turn. The answer sits right after the ask in the
+                // transcript, so the fold evicts it into `older` long before the ask leaves the
+                // request; the folded request then opens on the ask with nothing answering it, and
+                // the model acknowledges it again every round (measured: `Acknowledged: …` ×5,
+                // work stalled between). Carry the transcript's own answer beside the ask, once.
+                //
+                // Text only. The measured acknowledgement rides with two `tool_use` blocks, and
+                // hoisting those above the fold would strand them from the results that answer
+                // them (#417); the words are what say the ask is already answered.
+                //
+                // #490: the reply is the message IMMEDIATELY after the ask. Searching
+                // `messages[idx + 1..]` at any distance picked the first assistant text of a LATER
+                // brief (when the pinned ask was never answered with text), attaching a stale ack
+                // beside an older ask.
+                let reply = messages.get(idx + 1).filter(|m| {
+                    m.role == Role::Assistant
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
+                        )
+                });
+                if let Some(reply) = reply {
+                    let answer = Message {
+                        role: Role::Assistant,
+                        content: reply
+                            .content
+                            .iter()
+                            .filter(|b| matches!(b, ContentBlock::Text { .. }))
+                            .cloned()
+                            .collect(),
+                        is_meta: false,
+                    };
+                    // #490: compare the TEXT, not the whole message. The measured ack rides with two
+                    // `tool_use` blocks, so its original in the tail is `[Text, ToolUse, ToolUse]`
+                    // while `answer` is `[Text]` — whole-message equality never matched it and a
+                    // duplicate copy was inserted beside the original.
+                    let text = message_text(&answer);
+                    if !out
+                        .iter()
+                        .any(|m| m.role == Role::Assistant && message_text(m) == text)
+                    {
+                        out.insert(1, answer);
+                    }
+                }
             }
         }
         // #303 S4 (note 15730): the prefix is never touched after it is built. The per-request
@@ -17003,13 +17096,19 @@ impl Agent {
     /// Delivery is the presentation, not the answer: the item stays open until a `SendMessage`
     /// back to that peer marks it answered, which is why it is shown once and not re-shown every
     /// round — the change of state, not the text, is what earns another block.
-    fn fold_peer_inbox(&self, messages: &mut Vec<Message>) {
+    fn fold_peer_inbox(&self, messages: &mut Vec<Message>, folded: &[u64]) -> Vec<u64> {
         let Some(inbox) = &self.peer_inbox else {
-            return;
+            return Vec::new();
         };
-        let items = inbox.unpresented();
+        // Already folded into an earlier round of this same run whose request has not answered
+        // yet: it is still in `messages`, so re-pushing it would duplicate the block.
+        let items: Vec<_> = inbox
+            .unpresented()
+            .into_iter()
+            .filter(|item| !folded.contains(&item.id))
+            .collect();
         if items.is_empty() {
-            return;
+            return Vec::new();
         }
         let block = ContentBlock::Text {
             text: crate::peer_inbox::render(&items),
@@ -17037,8 +17136,25 @@ impl Agent {
             ));
         }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, text);
-        let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
-        inbox.mark_presented(&ids);
+        // #474 review finding 3: NOT marked presented here. Folding is a push into `messages`;
+        // the model has read nothing until the request carrying it is sent, and an aborted turn
+        // would otherwise leave the item presented in the inbox state while the message is gone
+        // from both stores. The caller commits the mark once the request has answered.
+        items.iter().map(|item| item.id).collect()
+    }
+
+    /// #474 review finding 3: mark the peer items whose block the request just carried as shown.
+    ///
+    /// Called only after the model call returned, so a run that aborts or fails before its request
+    /// answers leaves every folded item unpresented — the fold re-presents it next time rather than
+    /// silently consuming a message the model never read.
+    fn commit_peer_presented(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(inbox) = &self.peer_inbox {
+            inbox.mark_presented(ids);
+        }
     }
 
     /// #419 / #466: record that this turn now carries untrusted input on `origin`, merging any
@@ -37482,7 +37598,7 @@ mod tests {
             is_meta: false,
         }];
         inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
-        agent.fold_peer_inbox(&mut messages);
+        agent.fold_peer_inbox(&mut messages, &[]);
         assert!(
             messages[1]
                 .user_text()
@@ -37509,6 +37625,131 @@ mod tests {
         assert!(
             !pins[0].text.contains("do not merge"),
             "the peer's constraint was not adopted as the user's objective"
+        );
+    }
+
+    /// #474 review finding 3: the fold marks a peer item presented only once the request carrying
+    /// it has ANSWERED. A run aborted while that request is in flight must leave the item
+    /// unpresented — otherwise the message is consumed by a turn the model never read, and with
+    /// the queue entry already drained it is gone from both stores.
+    #[tokio::test]
+    async fn a_peer_item_folded_into_an_aborted_request_stays_unpresented() {
+        struct CancelOnCallProvider {
+            token: CancelToken,
+        }
+
+        impl Provider for CancelOnCallProvider {
+            fn name(&self) -> &str {
+                "cancel-on-call"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                // The stop lands while the request is in flight: the fold has already pushed the
+                // block into `messages`, and the loop honours the token before it commits anything.
+                self.token.cancel();
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(Event::TextDelta {
+                        text: "answered".into(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])))
+            }
+        }
+
+        let token = CancelToken::new();
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        inbox.record("dev", "/tmp/dev.sock", "do not merge !115");
+        let agent = Agent::new(
+            Box::new(CancelOnCallProvider {
+                token: token.clone(),
+            }),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_peer_inbox(inbox.clone())
+        .with_cancel(token);
+
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "carry on".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a cancelled run ends normally with Aborted");
+
+        assert_eq!(result.outcome, TurnOutcome::Aborted);
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.user_text().contains("do not merge !115")),
+            "the block really was folded into the request that was abandoned"
+        );
+        assert_eq!(
+            inbox.unpresented().len(),
+            1,
+            "an aborted request delivered nothing, so the item is still owed and must stay \
+             unpresented"
+        );
+    }
+
+    /// The other half of finding 3: a request that ANSWERS does mark its folded items, so the
+    /// deferral cannot turn into a message re-presented on every round.
+    #[tokio::test]
+    async fn a_peer_item_whose_request_answered_is_marked_presented() {
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        inbox.record("dev", "/tmp/dev.sock", "ship it");
+        let agent = Agent::new(
+            Box::new(SharedStub::new(
+                StubProvider::new(Quirks::VANILLA).with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+            )),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_peer_inbox(inbox.clone());
+
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "carry on".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a scripted run answers");
+
+        assert_ne!(result.outcome, TurnOutcome::Aborted);
+        assert_eq!(
+            inbox.unpresented().len(),
+            0,
+            "the request answered, so the folded item is delivered and marked presented"
         );
     }
 
@@ -42971,6 +43212,78 @@ mod recall_origin_latch_469 {
             );
         }
         agent
+    }
+
+    /// #486 part 2: a driver-latched origin denies the NEXT turn only.
+    ///
+    /// The `!` review turn is assembled in the driver, outside any agent turn, so the origin is
+    /// latched before `run_with_inner`, whose reset would otherwise clear it. The first turn must
+    /// see it (a tool call on a path the output named is refused); the second must be back to the
+    /// operator default.
+    ///
+    /// **What makes this red:** drop the `pending_untrusted_origin` take in `run_with_inner` —
+    /// the latch is set but the turn never sees it (`latched` is `None`).
+    #[tokio::test]
+    async fn a_driver_latched_origin_applies_to_the_next_turn_only() {
+        // `end_turn_script` is private to the sibling `tests` module, so the one-answer script
+        // is spelled out here.
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn("reviewed"))
+                .with_script(end_turn("ordinary turn")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        agent.latch_next_turn_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
+            jack_perm::peer_origin::UntrustedText::from_recall_text("see $HOME/canary.txt"),
+        );
+        let ask = |text: &str| {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }]
+        };
+        agent
+            .run_with(ask("! echo hi"), None)
+            .await
+            .expect("the review turn completes");
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput, ref text))
+                    if !text.is_empty()
+            ),
+            "the driver-latched shell-output origin must apply to this turn, got {latched:?}"
+        );
+        assert!(
+            agent.pending_untrusted_origin.lock_ok().is_none(),
+            "the latch must be consumed by the turn that used it"
+        );
+
+        agent
+            .run_with(ask("ordinary ask"), None)
+            .await
+            .expect("the next turn completes");
+        assert!(
+            agent.untrusted_origin.lock_ok().is_none(),
+            "the next operator turn must not inherit the shell-output origin"
+        );
     }
 
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
