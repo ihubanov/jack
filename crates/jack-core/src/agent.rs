@@ -37419,16 +37419,16 @@ mod tests {
         let inbox = crate::peer_inbox::PeerInboxState::new();
         inbox.record("dev", "/tmp/dev.sock", "ship it");
         let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
-                vec![
+            Box::new(SharedStub::new(
+                StubProvider::new(Quirks::VANILLA).with_script(vec![
                     Event::TextDelta {
                         text: "done".into(),
                     },
                     Event::MessageStop {
                         stop_reason: StopReason::EndTurn,
                     },
-                ],
-            ))),
+                ]),
+            )),
             AgentConfig {
                 model: "stub-model".into(),
                 ..Default::default()
