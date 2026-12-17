@@ -2747,6 +2747,7 @@ impl HttpSageTransport {
                     new_present: Some(false),
                     new_held: None,
                     old_deprecated: None,
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2776,6 +2777,7 @@ impl HttpSageTransport {
                     new_present: Some(true),
                     new_held: Some(false),
                     old_deprecated: None,
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2803,6 +2805,7 @@ impl HttpSageTransport {
                     new_present: Some(true),
                     new_held: Some(false),
                     old_deprecated: Some(true),
+                    ..crate::write_audit::Readback::default()
                 },
             });
         }
@@ -2819,6 +2822,7 @@ impl HttpSageTransport {
                 new_present: Some(true),
                 new_held: Some(false),
                 old_deprecated: if measured { Some(false) } else { None },
+                ..crate::write_audit::Readback::default()
             },
         })
     }
@@ -3254,7 +3258,12 @@ impl HttpSageTransport {
             })
         };
         let Ok((embedding, space)) = self.recall_embed(&query) else {
-            return readback;
+            // #485: the embed call failed (an embedder outage — 31 of 32 debug-log occurrences
+            // were HTTP 504). The store is not unreachable: the node accepted this write moments
+            // ago, so verify by a lookup that needs NO embedding — `GET /v1/memory/{accepted_id}`
+            // — rather than reporting a landed write as missing and telling the model to re-send
+            // it (87 of the 87 accepted ids behind `readback.ran == false` were in the store).
+            return self.readback_by_id(accepted_id);
         };
         // The confidence floor is a RECALL ranking device, not a visibility one (#436 S3): a write
         // whose submitted confidence sits under the floor still LANDED, so a floored read-back
@@ -3287,6 +3296,69 @@ impl HttpSageTransport {
             }
         }
         readback
+    }
+
+    /// #485: verify an accepted write **without an embedding** — `GET /v1/memory/{id}` — used when
+    /// the embed call the recall read-back depends on fails.
+    ///
+    /// Classification:
+    ///
+    /// * 200 + `committed` → `new_present` (present/Committed);
+    /// * 200 + `proposed` → `new_held` (held/Held);
+    /// * 200 + `deprecated` → `new_superseded` (confirmed): a `deprecated` record landed and was
+    ///   later superseded — it is **not** missing, and the model must not re-send it;
+    /// * 404 / any non-200 → `ran = true`, `new_present = Some(false)` → **Missing**: the node
+    ///   answered definitively that this id is not there, which is a measured absence;
+    /// * a transport error, an unclassifiable status, or **no accepted id at all** → the lookup
+    ///   could not verify the write → `accepted_unverified` ("accepted by the node, not
+    ///   verified") — never Missing and never "not stored".
+    fn readback_by_id(&self, accepted_id: Option<&str>) -> crate::write_audit::Readback {
+        let Some(id) = accepted_id.filter(|id| !id.trim().is_empty()) else {
+            // 24 of the 111 `readback.ran == false` writes carried no accepted id: there is
+            // nothing to look up, so the honest outcome is "accepted, not verified".
+            return crate::write_audit::Readback {
+                accepted_unverified: true,
+                ..Default::default()
+            };
+        };
+        let unverified = crate::write_audit::Readback {
+            accepted_unverified: true,
+            ..Default::default()
+        };
+        match self.get_memory(id) {
+            Ok((200, record)) => {
+                match record.get("status").and_then(Value::as_str).unwrap_or("") {
+                    OBSERVED_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(true),
+                        new_held: Some(false),
+                        ..Default::default()
+                    },
+                    HELD_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(false),
+                        new_held: Some(true),
+                        ..Default::default()
+                    },
+                    DEPRECATED_STATUS_FILTER => crate::write_audit::Readback {
+                        ran: true,
+                        new_present: Some(false),
+                        new_superseded: Some(true),
+                        ..Default::default()
+                    },
+                    // A record answered 200 but carries a status this read-back cannot map:
+                    // measured as "found", classified as unverified rather than missing.
+                    _ => unverified,
+                }
+            }
+            Ok((_status, _)) => crate::write_audit::Readback {
+                ran: true,
+                new_present: Some(false),
+                new_held: Some(false),
+                ..Default::default()
+            },
+            Err(_) => unverified,
+        }
     }
 
     /// `sage_reflect` (#461): record a per-task fitness reflection on the observed write wire.
@@ -4108,10 +4180,14 @@ impl SageTransport for HttpSageTransport {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
+                    // #485: accepted by the node, not verified — its own count, never folded into
+                    // `committed` (it is not proven durable) and never a refusal.
+                    crate::write_audit::Confirmation::AcceptedUnverified => counts.unverified += 1,
                     // #487 refuses a write it could not confirm, so these arms are unreachable from
                     // a successful `commit_now`. Counting them as committed is still the honest
                     // default for a store that reported the record present.
                     crate::write_audit::Confirmation::Committed
+                    | crate::write_audit::Confirmation::Superseded
                     | crate::write_audit::Confirmation::Missing
                     | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
                 },
@@ -4172,6 +4248,7 @@ impl SageTransport for HttpSageTransport {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
+                    crate::write_audit::Confirmation::AcceptedUnverified => counts.unverified += 1,
                     _ => counts.committed += 1,
                 },
                 Err(err) => {
@@ -7100,6 +7177,80 @@ mod egress_tests {
         assert!(
             held_asked,
             "a write the committed lane cannot see must be looked for in the held lane"
+        );
+    }
+
+    /// #485 (RED on main, GREEN after the fix): when the embed call the read-back needs fails
+    /// (the measured outage — 31 of 32 debug-log cases were HTTP 504 from the embedder), the node
+    /// has still ACCEPTED the write. The transport must verify it by the embedding-free
+    /// `GET /v1/memory/{id}` and report the write as accepted, NOT as a failed write.
+    ///
+    /// On the pre-fix tree `write_readback` returned the default `Readback` the moment
+    /// `recall_embed` failed, so `unconfirmed_reason()` said "not stored … re-send it" and
+    /// `commit_now` returned `Err` — this test fails there on that `expect`.
+    #[test]
+    fn a_write_the_embedder_outage_hides_is_verified_by_id_not_reported_failed() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response("200 OK", r#"{"memory_id":"m1","status":"committed"}"#),
+            ),
+        ];
+        let (endpoint, seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let readback = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect(
+                "an embed outage must not turn a write the node ACCEPTED into a failed write \
+                 (the id lookup is embedding-free and must verify it)",
+            );
+        assert_eq!(
+            readback.new_present,
+            Some(true),
+            "the id lookup observed it committed: {readback:?}"
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| request_path(raw))
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "/v1/memory/m1"),
+            "the fallback must be the embedding-free id lookup: {paths:?}"
+        );
+    }
+
+    /// #485: the fallback must not launder a genuinely missing record. An embed outage plus an id
+    /// lookup that answers non-200 (404) is still **Missing** — the node said the record is not
+    /// there, which is a measured absence.
+    #[test]
+    fn a_write_whose_id_lookup_misses_is_still_reported_missing() {
+        let script = vec![
+            (SUBMIT_PATH, accepted_submit()),
+            (
+                EMBED_PATH,
+                http_response("504 Gateway Timeout", r#"{"detail":"embedder down"}"#),
+            ),
+            (
+                "/v1/memory/m1",
+                http_response("404 Not Found", r#"{"detail":"no such memory"}"#),
+            ),
+        ];
+        let (endpoint, _seen) = serve_by_path(script);
+        let t = transport(&endpoint);
+        let err = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect_err("a record the id lookup did not find is NOT a written record");
+        let detail = err.to_string();
+        assert!(
+            detail.contains("did not find the record"),
+            "an id lookup that misses must be reported as Missing: {detail}"
         );
     }
 
