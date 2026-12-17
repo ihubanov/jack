@@ -58,8 +58,8 @@ measures **8** model calls (1 rewrite + 3 refusal rounds + 3 escape rounds + 1 e
 unchanged ceiling of 10, and `cargo test -p jack-core --test refusal_budget_442` is 1 passed / 0
 failed. The ceiling was not widened and no loop code was changed for the count. The branch's own
 `refusals = refusals.saturating_add(1)` in the evidence-refusal arm
-(`crates/jack-core/src/agent.rs:9991`) advances the loop-local `refusals` that
+(`crates/jack-core/src/agent.rs:9990`) advances the loop-local `refusals` that
 `gate_silence_spent` compares against `budget`; it does not also step the `StopGate` tally that
-`count_refusal()` advances at `:9985`, so it double-counts nothing.
+`count_refusal()` advances at `:9984`, so it double-counts nothing.
 
 Observation only — no reference source read.
