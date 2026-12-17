@@ -302,29 +302,137 @@ impl BackgroundDispatcher for RuntimeDispatcher {
     /// `run_in_background` one once it lands.
     fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
         log_background_line("start", &job.handle, &job.agent_type, "adopted");
-        self.0.spawn(async move {
-            // #462: the dispatcher now owns this entry's exit. The foreground path disarmed its own
-            // guard before handing over, so this is the only thing that closes the row if the task
-            // is dropped.
-            let _exit = job.tasks.as_ref().map(|tasks| {
-                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
-            });
-            // #577: the child's typed result, read while its own `Agent` is still in scope.
-            let (child, outcome) = job.run.await;
-            Completion {
-                handle: job.handle,
-                channel: job.channel,
-                hooks: job.hooks,
-                agent_type: job.agent_type,
-                tasks: job.tasks,
-                tree: job.tree,
-                brief: child.brief(),
+        let id = job.handle.id.clone();
+        // #470: the spawned handle is the only stop for a run parked where nothing polls its
+        // cancellation token, and `adopt` used to discard it — Ctrl-K set a flag no one read.
+        // Parked in a `StopSlot` whose `store` and `retire` are serialized, so a task that
+        // finishes on its FIRST poll cannot leave a stale handle behind: it retires before the
+        // parent's store, and the store is then refused.
+        let slot = StopSlot::new();
+        let tasks = job.tasks.clone();
+        let tree = job.tree.clone();
+        // #470 review (1): the token `Bash` polls. Signalled BEFORE the abort, so a blocking tool
+        // can kill its own process group instead of being dropped mid-wait.
+        let token = tasks.as_ref().and_then(|tasks| tasks.cancellation(&id));
+        let spawned = self.0.spawn({
+            let slot = Arc::clone(&slot);
+            async move {
+                // #462: the dispatcher now owns this entry's exit. The foreground path disarmed
+                // its own guard before handing over, so this is the only thing that closes the
+                // row if the task is dropped.
+                let _exit = job.tasks.as_ref().map(|tasks| {
+                    jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+                });
+                // #577: the child's typed result, read while its own `Agent` is still in scope.
+                let (child, outcome) = job.run.await;
+                // The job landed on its own; retire the slot so a later cancel has nothing to
+                // abort (and a store that has not run yet cannot write a dead handle back).
+                slot.retire();
+                Completion {
+                    handle: job.handle,
+                    channel: job.channel,
+                    hooks: job.hooks,
+                    agent_type: job.agent_type,
+                    tasks: job.tasks,
+                    tree: job.tree,
+                    brief: child.brief(),
+                }
+                .report(outcome);
             }
-            .report(outcome);
         });
+        slot.store(spawned);
+        if let Some(tasks) = &tasks {
+            let stop_id = id.clone();
+            let slot = Arc::clone(&slot);
+            let rt = self.0.clone();
+            tasks.set_stopper(
+                id,
+                Arc::new(move || {
+                    // #470 review (1): signal the SAME token Ctrl-C uses first, then abort only
+                    // after a short grace. `Bash` blocks its thread and kills its own process
+                    // group when it polls cancellation (bash.rs:2423); aborting the task at once
+                    // dropped the future before the shell observed the stop and orphaned the
+                    // child process.
+                    if let Some(token) = &token {
+                        token.cancel();
+                    }
+                    let slot = Arc::clone(&slot);
+                    let tree = tree.clone();
+                    let stop_id = stop_id.clone();
+                    rt.spawn(async move {
+                        tokio::time::sleep(ADOPT_ABORT_GRACE).await;
+                        // `take` is `None` once the task retired (it landed on its own inside the
+                        // grace), so a finished run is never touched.
+                        if let Some(handle) = slot.take() {
+                            handle.abort();
+                            // #470: an aborted future never reaches `Completion::report`, so the
+                            // tree row the dispatcher opened would stay counted in the footer
+                            // forever. Close it the way the cancelled path does: `ok` with the
+                            // cancelled marker in `detail`.
+                            if let Some(tree) = &tree {
+                                tree.subagent_finished(
+                                    &stop_id,
+                                    true,
+                                    Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
+                                );
+                            }
+                        }
+                    });
+                }),
+            );
+        }
         Ok(())
     }
 }
+
+/// #470: the slot an adopted task's `JoinHandle` is parked in, so a stopper can abort it and the
+/// task's own exit can retire it.
+///
+/// `store` (parent, after spawning) and `retire` (task, at its exit) are serialized by the mutex,
+/// and `store` refuses once retired. Without that, a task that finishes on its first poll retires
+/// before the parent stores, and the parent then writes a dead handle back — a stale entry that a
+/// later cancel would abort (and whose tree row it would close a second time).
+struct StopSlot {
+    state: std::sync::Mutex<StopSlotState>,
+}
+
+#[derive(Default)]
+struct StopSlotState {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    retired: bool,
+}
+
+impl StopSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(StopSlotState::default()),
+        })
+    }
+
+    /// Park `handle` unless the job already retired — a finished task has nothing to stop.
+    fn store(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.retired {
+            state.handle = Some(handle);
+        }
+    }
+
+    /// The task's own exit: retire the slot so no later `store` can write a dead handle back.
+    fn retire(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.retired = true;
+        state.handle = None;
+    }
+
+    /// Take the parked handle, if any (`None` once the task retired).
+    fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.state.lock().unwrap().handle.take()
+    }
+}
+
+/// #470: how long a cancelled adopted helper is given to observe cancellation — and let a blocking
+/// `Bash` call kill its own process group — before the task is aborted outright.
+const ADOPT_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The join half of a background spawn: everything a completed run needs in order to be reported,
 /// closed and settled.
@@ -4338,5 +4446,582 @@ mod tests {
             "a child spawned inside an untrusted scope must inherit the #419 refusal, got {refused:?}"
         );
         let _ = std::fs::remove_file(&command_path);
+    }
+
+    /// A tool that parks on a gate, so a child's run can be suspended MID-ROUND by the promote race.
+    struct ParkedRunner {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        gate: Arc<Gate>,
+    }
+
+    /// A gate that YIELDS (never blocks) until opened, so the run future is genuinely parked at an
+    /// await — the condition `race_with_hint` needs for the promote timer to win.
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: std::sync::atomic::AtomicBool::new(false),
+                notify: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn wait(&self) {
+            loop {
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let notified = self.notify.notified();
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    #[async_trait]
+    impl jack_core::ToolRunner for ParkedRunner {
+        async fn run(
+            &self,
+            _call_id: &str,
+            _tool: &str,
+            _input: &serde_json::Value,
+        ) -> jack_core::ToolOutput {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.gate.wait().await;
+            jack_core::ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #470 — an ADOPTED helper's next round must run.
+    ///
+    /// The incident (0.2.4060, pid 2415936): a foreground helper crossed §11.3's promote budget
+    /// mid-run, `subagent-bg-start spawn_id=… adopted` was logged, and then NOTHING — no tool call,
+    /// no `model-call` line, no TCP connection — for 28+ minutes, while the footer still showed the
+    /// row running.
+    ///
+    /// [`RuntimeDispatcher::adopt`] is the only thing that drives an adopted helper: it spawns a
+    /// task that awaits [`jack_core::AdoptedJob::run`] and discards the `JoinHandle`. Nothing else
+    /// polls that future and nothing awaits it.
+    ///
+    /// This suspends a real child mid-round (its tool call is parked), adopts it on the session
+    /// runtime exactly as `SubagentRunner::spawn` does on promotion — with the per-turn runtime the
+    /// run was polled on then dropped, as the interactive turn thread's runtime is — and asserts
+    /// the child's NEXT model round is issued and its report reaches the channel.
+    #[tokio::test]
+    async fn an_adopted_helper_runs_its_next_round() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gate = Gate::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA)
+                // round 1: one tool call (the round the helper is suspended inside)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: json!({ "command": "ls" }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // round 2: the report only an adopted-and-driven helper can produce
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "REPORT-470".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default()).with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(ParkedRunner {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        // The promote budget expires mid-round. The run was polled on a per-turn runtime which is
+        // then dropped — the interactive turn thread's own runtime — and the session runtime lives
+        // on, exactly as it does in the incident.
+        let suspended = std::thread::spawn(move || {
+            let turn_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a turn runtime");
+            let raced = turn_rt.block_on(jack_core::promotion::race_with_hint(
+                run,
+                jack_core::promotion::Thresholds {
+                    promote: Duration::from_millis(50),
+                    hint: None,
+                },
+                || {},
+            ));
+            drop(turn_rt);
+            raced
+        })
+        .join()
+        .expect("the turn thread must not panic");
+        let suspended = match suspended {
+            Err(suspended) => suspended,
+            Ok(_) => panic!("the helper finished inside the budget instead of suspending"),
+        };
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the helper must be suspended MID-RUN, parked inside its tool call"
+        );
+
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new("adopt-470", "long helper"),
+                run: suspended,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Release the parked tool: an adopted helper must issue its NEXT round and report.
+        gate.open();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while channel.is_empty() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        let calls = provider.requests().len();
+        assert!(
+            calls >= 2,
+            "the adopted helper issued {calls} model round(s); its next round after adoption must run"
+        );
+        assert!(
+            !channel.is_empty(),
+            "the adopted helper never reported — nothing awaits its task, so a run that stops \
+             being polled is a silent hang"
+        );
+        let notifications = channel.drain();
+        assert!(
+            notifications[0].report.contains("REPORT-470"),
+            "the adopted helper's report must be its own second-round text: {:?}",
+            notifications[0].report
+        );
+    }
+
+    /// A tree sink that records only the sub-agent closes an adopted run can fire.
+    struct RecordingTree(std::sync::Mutex<Vec<String>>);
+
+    impl RecordingTree {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(Vec::new())))
+        }
+        fn rows(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl jack_core::TurnObserver for RecordingTree {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &serde_json::Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &serde_json::Value,
+            _outcome: Option<&serde_json::Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("finish:{id}:{ok}:{detail:?}"));
+        }
+    }
+
+    /// #470 — Ctrl-K must stop an ADOPTED helper, and stop counting it.
+    ///
+    /// `adopt` used to discard the spawned `JoinHandle` and register no stopper, so a helper
+    /// parked where its cancellation token is never polled (the reported 28-minute silence)
+    /// could not be stopped at all: Ctrl-K set a token nobody read, the footer kept counting
+    /// the row, and the registry kept the entry `Running` forever.
+    ///
+    /// The helper here is parked INSIDE a tool call on a gate that never opens, so it cannot
+    /// observe a token — only an abort can end it. `tasks.cancel` is the exact primitive
+    /// `stop_running_agents` (interactive.rs) calls once per live entry for Ctrl-K.
+    #[tokio::test]
+    async fn ctrl_k_aborts_a_parked_adopted_helper_and_uncounts_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gate = Gate::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": "sleep 300" }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+        );
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default()).with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(ParkedRunner {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        let suspended = std::thread::spawn(move || {
+            let turn_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a turn runtime");
+            let raced = turn_rt.block_on(jack_core::promotion::race_with_hint(
+                run,
+                jack_core::promotion::Thresholds {
+                    promote: Duration::from_millis(50),
+                    hint: None,
+                },
+                || {},
+            ));
+            drop(turn_rt);
+            raced
+        })
+        .join()
+        .expect("the turn thread must not panic");
+        let suspended = match suspended {
+            Err(suspended) => suspended,
+            Ok(_) => panic!("the helper finished inside the budget instead of suspending"),
+        };
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the helper must be parked INSIDE its tool call — the condition a token cannot reach"
+        );
+
+        // The entry the foreground spawn opened, exactly as `register_task(…, false)` registers it.
+        let tasks = Arc::new(jack_core::tasks::TaskRegistry::new());
+        let id = "adopt-470-ctrl-k";
+        tasks.register(jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "help".into(),
+            description: Some("long helper".into()),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        let tree = RecordingTree::new();
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new(id, "long helper"),
+                run: suspended,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: Some(Arc::clone(&tasks)),
+                tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Let the adopted task poll once, so its exit guard is armed and the run is parked.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tasks.running(),
+            1,
+            "the adopted helper must be counted before ^K"
+        );
+
+        // Ctrl-K: `stop_running_agents` loops the live entries and calls this for each one.
+        assert!(
+            tasks.cancel(id),
+            "the adopted entry must be cancellable by the key"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tasks.running() > 0 && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tasks.running(),
+            0,
+            "Ctrl-K left the adopted helper counted — the entry is still live after the key"
+        );
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|row| row == &format!("finish:{id}:true:Some(\"stopped by Esc\")")),
+            "the aborted helper's tree row was never closed, so the footer would keep counting \
+             it; recorded rows: {:?}",
+            tree.rows()
+        );
+        assert!(
+            channel.is_empty(),
+            "the aborted helper must not report — its future was dropped mid-park, not joined"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "the helper must still be in its parked first round, never reaching a second"
+        );
+    }
+
+    /// A blocking tool that behaves like `Bash`: its first poll blocks the thread and it polls the
+    /// ambient #480 cancellation scope itself.
+    ///
+    /// `entered` is set at the top so a test can wait for a real barrier: the agent loop checks
+    /// the token BEFORE dispatching a call (agent.rs:8544) and answers a cancelled call with a
+    /// synthesized refusal, so a cancel that lands before this point skips the tool entirely and
+    /// the test would assert on a call that never ran.
+    struct BlockingCancelRunner {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        observed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl jack_core::ToolRunner for BlockingCancelRunner {
+        async fn run(
+            &self,
+            _call_id: &str,
+            _tool: &str,
+            _input: &serde_json::Value,
+        ) -> jack_core::ToolOutput {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..600 {
+                if jack_core::tool_cancel::is_cancelled() {
+                    self.observed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            jack_core::ToolOutput {
+                content: "saw cancel".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #470 review (1) — the stopper signals the cancellation token BEFORE aborting, so a blocking
+    /// tool can observe it and clean up (kill its own process group) instead of being dropped
+    /// mid-wait; and a retired slot is never aborted, so the tree row closes exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_reaches_the_token_before_the_abort_so_the_run_reports() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": "sleep 300" }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]),
+        );
+        // The token the foreground spawn wires onto the child (`with_cancel`) — the one `Bash`
+        // reads through the ambient scope.
+        let tasks = Arc::new(jack_core::tasks::TaskRegistry::new());
+        let id = "adopt-470-grace";
+        tasks.register(jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "help".into(),
+            description: Some("long helper".into()),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+        let token = tasks
+            .cancellation(id)
+            .expect("a registered entry has a token");
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default())
+            .with_cancel(token)
+            .with_tools(
+                vec![jack_provider::ToolDefinition {
+                    name: "Bash".into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                Box::new(BlockingCancelRunner {
+                    entered: Arc::clone(&entered),
+                    observed: Arc::clone(&observed),
+                }),
+            );
+
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        let tree = RecordingTree::new();
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new(id, "long helper"),
+                run,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: Some(Arc::clone(&tasks)),
+                tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+            })
+            .expect("a suspended run can always be adopted");
+
+        // A REAL barrier, not a fixed count of yields: the agent loop checks the token BEFORE it
+        // dispatches a call (agent.rs:8544) and answers a cancelled call with a synthesized
+        // refusal, so a cancel that lands before the runner is entered skips the tool entirely and
+        // `observed` can never be set. On a slow runner 8 yields was not enough to reach the
+        // blocking first poll, so the cancel beat the tool call.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the blocking tool never started, so signalling it proves nothing"
+        );
+        assert!(tasks.cancel(id), "the adopted entry must be cancellable");
+
+        // Bounded wait on the ack and the report, not a fixed sleep: the tool must observe the
+        // token before the run settles, and the run must still report rather than be aborted.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while (tasks.running() > 0 || channel.is_empty() || !observed.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the blocking tool never saw the cancellation token — the stopper aborted before \
+             signalling it"
+        );
+        assert!(
+            !channel.is_empty(),
+            "the cancelled run must still report: the token let it return and close cleanly \
+             instead of being dropped mid-wait"
+        );
+        assert_eq!(
+            tree.rows()
+                .iter()
+                .filter(|row| row.starts_with(&format!("finish:{id}:")))
+                .count(),
+            1,
+            "the tree row must close exactly once — a retired slot must never be aborted and \
+             closed a second time; recorded rows: {:?}",
+            tree.rows()
+        );
+    }
+
+    /// #470 review (2) — a task that retires before the parent's `store` leaves no handle behind,
+    /// so a later cancel aborts nothing (and cannot close its row twice).
+    #[tokio::test]
+    async fn a_retired_slot_refuses_a_later_store() {
+        let slot = StopSlot::new();
+        slot.retire();
+        let handle = tokio::spawn(async {});
+        slot.store(handle);
+        assert!(
+            slot.take().is_none(),
+            "a retired slot must refuse a store that raced its exit"
+        );
     }
 }
