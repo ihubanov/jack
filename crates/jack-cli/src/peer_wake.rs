@@ -431,33 +431,34 @@ impl PeerMsg {
 /// sender must not let a later body jump the rate/loop checks. Nothing still owed is removed here
 /// — `drain` is the only consumer, so a look-ahead never loses a message.
 ///
-/// #474: an arrival the fold has already put in front of the model is dropped from the queue
-/// here instead of being offered as a wake. The message `fold_peer_inbox` presents is the same
-/// body this queue holds, so waking on it opens a second turn over text the model has read.
+/// #474: an arrival the fold has already put in front of the model is SKIPPED here instead of
+/// being offered as a wake — the message `fold_peer_inbox` presents is the same body this queue
+/// holds, so waking on it opens a second turn over text the model has read. Skipped, not removed:
+/// a look-ahead must not mutate, so the queue keeps every entry until `drain` consumes it, and a
+/// message that is still owed can never be dropped by a read.
 #[must_use]
 pub(crate) fn pending(
     inbox: &std::sync::Mutex<Vec<PeerMsg>>,
     state: &jack_core::peer_inbox::PeerInboxState,
 ) -> Option<(String, String)> {
-    let mut queue = inbox.lock_ok();
-    queue.retain(|msg| !msg.already_shown(state));
+    let queue = inbox.lock_ok();
     queue
-        .first()
+        .iter()
+        .find(|msg| !msg.already_shown(state))
         .map(|msg| (msg.from.clone(), msg.body.clone()))
 }
 
 /// How many arrivals are waiting — the marker's count.
 ///
-/// #474: the same retirement as [`pending`], so a presented body is not counted as waiting
-/// either — the marker would otherwise promise work that owes no turn.
+/// #474: the same skip as [`pending`], so a presented body is not counted as waiting either — the
+/// marker would otherwise promise work that owes no turn. Read-only, like `pending`.
 #[must_use]
 pub(crate) fn pending_count(
     inbox: &std::sync::Mutex<Vec<PeerMsg>>,
     state: &jack_core::peer_inbox::PeerInboxState,
 ) -> usize {
-    let mut queue = inbox.lock_ok();
-    queue.retain(|msg| !msg.already_shown(state));
-    queue.len()
+    let queue = inbox.lock_ok();
+    queue.iter().filter(|msg| !msg.already_shown(state)).count()
 }
 
 /// Take every queued arrival as model messages, in arrival order.
@@ -895,5 +896,51 @@ mod tests {
             0,
             "draining marks the item it carried, so the fold does not present the same words too"
         );
+    }
+
+    /// #474 review finding 2: `pending` and `pending_count` are LOOK-AHEADS — they must not mutate
+    /// the queue. They called `retain` and retired every presented entry, so a read dropped a
+    /// message the queue still held and only `drain` is allowed to lose one.
+    #[test]
+    fn a_look_ahead_never_removes_a_queued_message() {
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+
+        let first = state.record("dev", "/tmp/dev.sock", "first");
+        let second = state.record("dev", "/tmp/dev.sock", "second");
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "first",
+            "uds:/tmp/dev.sock",
+            Some(first.id),
+        ));
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "second",
+            "uds:/tmp/dev.sock",
+            Some(second.id),
+        ));
+
+        // The fold has already presented the first item; the second is still owed.
+        state.mark_presented(&[first.id]);
+
+        assert_eq!(
+            pending_count(&queue, &state),
+            1,
+            "only the undelivered arrival is counted"
+        );
+        assert!(
+            pending(&queue, &state).is_some_and(|(_, body)| body.contains("second")),
+            "the look-ahead offers the arrival the model has not read"
+        );
+        assert_eq!(
+            queue.lock_ok().len(),
+            2,
+            "a look-ahead must not remove anything: both arrivals are still queued for `drain`"
+        );
+
+        // And `drain` still sees both, skipping the presented one rather than losing it.
+        assert_eq!(drain(&queue, &state).len(), 1);
+        assert!(queue.lock_ok().is_empty(), "drain is the only consumer");
     }
 }
