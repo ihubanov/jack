@@ -39887,9 +39887,9 @@ mod tests {
             base.contains("yield the turn for approval"),
             "the shipped assembled prompt must carry the confirm-first yield clause"
         );
-        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
-            end_turn_script("implemented"),
-        ));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("implemented")),
+        );
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -39903,9 +39903,10 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: "Implement directly; no graph subtasks; scratch not in /tmp. This message \
+                    text:
+                        "Implement directly; no graph subtasks; scratch not in /tmp. This message \
                            is your explicit approval to proceed without yielding."
-                        .into(),
+                            .into(),
                 }],
                 is_meta: false,
             }])
@@ -39929,9 +39930,9 @@ mod tests {
     #[tokio::test]
     async fn a_plain_brief_still_sends_the_yield_clause() {
         let base = crate::prompt::assemble(&crate::prompt::Facts::default());
-        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
-            end_turn_script("here is a plan"),
-        ));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("here is a plan")),
+        );
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -39968,9 +39969,9 @@ mod tests {
     #[tokio::test]
     async fn a_meta_nudge_does_not_withdraw_the_briefs_approval() {
         let base = crate::prompt::assemble(&crate::prompt::Facts::default());
-        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
-            end_turn_script("done"),
-        ));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("done")),
+        );
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {

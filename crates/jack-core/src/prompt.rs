@@ -669,7 +669,8 @@ const CONFIRM_BEFORE_CHANGE_END: &str = "- **Stay on the machine the task names.
 /// The bullet that stands in for the confirm pause when this turn's brief carries the grant.
 /// It keeps the rule's place in the overlay instead of deleting it, because what changes is who
 /// already said yes — not whether the agent asks before it edits.
-pub const BRIEF_IS_THE_APPROVAL: &str = "- **This turn's brief is the approval.** The brief for this \
+pub const BRIEF_IS_THE_APPROVAL: &str =
+    "- **This turn's brief is the approval.** The brief for this \
 turn asks for the work directly, so it IS the confirmation this rule would otherwise wait for: do \
 the work instead of ending the turn to ask for a go-ahead.";
 
