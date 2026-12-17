@@ -4966,6 +4966,15 @@ pub async fn run_interactive(
                 // #486 part 2: (raw, escaped) for a `!` review turn — the transcript keeps the
                 // raw bytes, the model receives the escaped copy. `None` on every other turn.
                 let mut bang_model_prompt: Option<String> = None;
+                // #486 part 2 security low: the untrusted origin for the `!` review turn is
+                // CARRIED here and latched on the agent only at the point a turn is certain to
+                // run (just before the spawn below). Latching it at the `!` seam armed a slot that
+                // any later path which skips the turn (a slash command, a hook refusal) would
+                // leave armed for the next OPERATOR turn.
+                let mut bang_untrusted: Option<(
+                    jack_perm::peer_origin::TurnOrigin,
+                    jack_perm::peer_origin::UntrustedText,
+                )> = None;
                 // #915: the operator taking a turn closes the peer stretch. Speaking IS the reset —
                 // a burst after it starts clean.
                 if !autonomous && peer_woke.is_none() {
@@ -5034,10 +5043,10 @@ pub async fn run_interactive(
                                     // turn runs under the untrusted-shell origin: a tool call on a
                                     // path the output named is refused by the #419 gate, while
                                     // every later operator turn keeps its own origin.
-                                    agent.latch_next_turn_untrusted(
+                                    bang_untrusted = Some((
                                         jack_perm::peer_origin::TurnOrigin::UntrustedShellOutput,
                                         bang_review_untrusted_text(&out),
-                                    );
+                                    ));
                                     // #486 part 2: the transcript and `record_prompt` take the RAW
                                     // prompt; only the model-facing copy on `turn_history` is
                                     // escaped (applied below).
@@ -6137,6 +6146,7 @@ pub async fn run_interactive(
                 // #486 part 2: the transcript holds the RAW review prompt; the model is handed the
                 // escaped twin in its place, so the escape never lands in the session file.
                 if let Some(escaped) = bang_model_prompt.take() {
+                    let mut swapped = false;
                     for block in turn_history
                         .iter_mut()
                         .rev()
@@ -6147,8 +6157,22 @@ pub async fn run_interactive(
                         if let ContentBlock::Text { text: slot } = block {
                             if *slot == text {
                                 *slot = escaped.clone();
+                                swapped = true;
                             }
                         }
+                    }
+                    // #486 part 2 security low: the swap is keyed on the raw text and must FAIL
+                    // CLOSED. A rewrite between the seam and here leaves the escaped twin
+                    // unapplied, and sending the raw prompt would hand the model the very
+                    // delimiters the escape exists to neutralise. Refuse the turn instead.
+                    if !swapped {
+                        ui.emit(UiEvent::Error {
+                            message: "jack: refused the ! review turn — the escaped prompt did \
+                                      not match the turn text, so the raw shell output was not sent."
+                                .into(),
+                        })
+                        .await;
+                        continue;
                     }
                 }
                 // #878 review: this driver built a hook adapter but nothing ever drained its
@@ -6166,6 +6190,11 @@ pub async fn run_interactive(
                             is_meta: true,
                         }),
                 );
+                // #486 part 2 security low: arm the untrusted origin only now, with the turn
+                // about to run, so a skipped turn can never leave it for the next operator turn.
+                if let Some((origin, untrusted)) = bang_untrusted.take() {
+                    agent.latch_next_turn_untrusted(origin, untrusted);
+                }
                 std::thread::spawn(move || {
                     let result = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
