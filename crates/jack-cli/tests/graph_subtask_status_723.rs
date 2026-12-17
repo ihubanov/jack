@@ -107,6 +107,27 @@ fn todo_turn(rows: &[(&str, &str)]) -> String {
     sse_tool("TodoWrite", &serde_json::json!({ "todos": todos }))
 }
 
+/// A `TodoWrite` turn whose rows declare an EMPTY write set — "I write nothing".
+///
+/// [`todo_turn`] omits `files` entirely, so `jack-tools` writes no `write_set` key at all and the
+/// row is indistinguishable from a writer that never declared. A declared reader must carry
+/// `"files": []` explicitly: `TodoWrite` persists that as `write_set: []` (#609), and that empty
+/// array is what makes the item a declared reader in `ChildFactory::build`.
+fn todo_turn_declaring_nothing(rows: &[(&str, &str)]) -> String {
+    let todos: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(content, status)| {
+            serde_json::json!({
+                "content": content,
+                "status": status,
+                "activeForm": format!("Doing {content}"),
+                "files": [],
+            })
+        })
+        .collect();
+    sse_tool("TodoWrite", &serde_json::json!({ "todos": todos }))
+}
+
 fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -574,5 +595,85 @@ fn the_parent_resumes_between_serialised_subtasks() {
     assert!(
         between > 0,
         "the parent must resume between subtasks, not after the whole chain: {bodies:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+}
+
+/// The child's findings once it has spent past its read budget — the audit's answer, and the thing
+/// that must survive as the subtask's observation.
+const DECLARED_READER_FINDINGS: &str =
+    "723-D2-FINDINGS: the audit read the witness and found the review needs no edit.";
+
+/// (e) A subtask that declared `write_set: []` and spends past its read budget returning findings
+/// is **not** a failed subtask.
+///
+/// This is the shape the incident's graph journal carried: a `kind: "investigate"` row with
+/// `write_set: []`, a declared reader. `ChildFactory::build` derives `read_only = true` and hands
+/// it a `TodoWrite` with no write surface, but the graph pool spawns with `subagent_type: None`,
+/// so the allowlist resolves to `All` and no write tool is removed from the child's set. The read
+/// budget then still sees `has_write_tool(&self.tools()) == true`, refuses reads after the budget,
+/// and `exhausted_without_edits` marks the run `is_error`, so the pool ends the row `Exhausted` —
+/// killing an audit that was doing exactly its declared job.
+///
+/// The claim: the declared reader's findings must land as the subtask's observation, and the row
+/// must not end `Exhausted` (nor any other failure state) for the sin of having made no edit.
+#[test]
+fn a_declared_reader_past_its_read_budget_is_not_a_failed_subtask() {
+    let home = scratch_home("reader");
+    let witness = home.join("witness.txt");
+    let (base_url, _log) = serve(move |child, nth, _body| {
+        if child {
+            // The budget is 1 (below). The FIRST read runs, the SECOND is refused. Then the child
+            // reports its findings instead of hanging — the declared reader's whole job.
+            match nth {
+                0 | 1 => sse_tool("Read", &serde_json::json!({ "file_path": witness })),
+                _ => sse_text(DECLARED_READER_FINDINGS),
+            }
+        } else {
+            match nth {
+                // `"files": []` — a declared EMPTY write set, persisted as `write_set: []`, which
+                // is what makes this row a declared reader rather than an undeclared writer.
+                0 => todo_turn_declaring_nothing(&[(TASK_TEXT, "in_progress")]),
+                _ => sse_text("723-LEAD-ACK"),
+            }
+        }
+    });
+
+    // A budget of ONE makes the over-spend cheap: one read runs, the next is refused, and the
+    // child's findings follow. On a declared reader nothing should refuse its reads at all.
+    let child = spawn_print(
+        &home,
+        &base_url,
+        "00000000-0000-4000-8000-000000000727",
+        &[("JACK_READ_BUDGET", "1")],
+    );
+    let (stdout, stderr) = finish(child);
+
+    let states = subtask_states(&home);
+    assert!(
+        !states.is_empty(),
+        "the declared-reader row must be on the graph: {states:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !states
+            .iter()
+            .any(|(_, state)| *state == jack_graph::NodeState::Exhausted),
+        "a declared reader that spent past its read budget must not end Exhausted — it made no edit \
+         because it declared none: {states:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !states
+            .iter()
+            .any(|(_, state)| *state == jack_graph::NodeState::Blocked),
+        "and it must not be failed for having no edit: {states:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+
+    // Its findings must reach the graph — as the subtask's observation, or at least the lead's next
+    // request body. The findings are the whole product of a read-only audit.
+    let stored = observations(&home);
+    assert!(
+        stored
+            .iter()
+            .any(|text| text.contains(DECLARED_READER_FINDINGS)),
+        "the declared reader's findings must land as an observation: {stored:?}\nstdout={stdout}\nstderr={stderr}"
     );
 }

@@ -25,9 +25,11 @@
 //! 2. **The re-plan CITES the failure.** The steer must name the failing row *and the reason the
 //!    executor gave*. A steer that merely says "something failed" would satisfy a count and not the
 //!    issue, so the reason string is asserted in the wire text.
-//! 3. **A clean failure report, then the run ends.** The report must reach `TurnObserver::notice` —
-//!    the harness's voice — and must NOT be folded into the transcript, because folded in as text it
-//!    is one more thing for the model to act on. The run must end `SubtaskExhausted`, not run on.
+//! 3. **A clean failure report, and the main agent keeps control.** The report must reach
+//!    `TurnObserver::notice` — the harness's voice — and must NOT be folded into the transcript,
+//!    because folded in as text it is one more thing for the model to act on. Since #489 the
+//!    escalation does not end the turn: it reports once and hands control back, so the run ends on
+//!    the main agent's own `EndTurn` (the scripted final text turn), not on the escalation.
 //! 4. **No steer and no stall latch after that.** Both injection sites sit above the ladder, so this
 //!    is asserted as a second count read after the run: the count must not have moved since the
 //!    citing steer, and the last thing said about the graph must be the report.
@@ -47,7 +49,7 @@ use std::time::Duration;
 use jack_core::graph_workers::{GraphExecute, SubtaskRun};
 use jack_core::planner::{Frontier, PlannerSettings, PlannerSplit};
 use jack_core::testing::{SharedStub, StubProvider};
-use jack_core::{Agent, AgentConfig, StopCondition, TurnObserver, TurnOutcome};
+use jack_core::{Agent, AgentConfig, TurnObserver, TurnOutcome};
 use jack_graph::claims::Failure;
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
@@ -87,6 +89,15 @@ fn tool_turn(id: &str, name: &str, input: serde_json::Value) -> Vec<Event> {
         },
         Event::MessageStop {
             stop_reason: StopReason::ToolUse,
+        },
+    ]
+}
+
+fn text_turn(text: &str) -> Vec<Event> {
+    vec![
+        Event::TextDelta { text: text.into() },
+        Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
         },
     ]
 }
@@ -309,9 +320,10 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
     // first loop iteration, before the first model call, so the citing steer is already in the
     // transcript when the run's first request goes out; a text frame there would end the run at
     // `EndTurn` before the ladder could be reached. Each later turn reads another gate, so the
-    // frontier does not look finished and the loop keeps going until the escalation ends it. Far more
-    // turns than the run may take: a ladder that fails to end it reads as "kept going", not as a
-    // run starved for a script.
+    // frontier does not look finished and the loop keeps going. Since #489 the escalation does NOT
+    // end the turn — it reports once and hands control back — so the run now ends on the main
+    // agent's OWN `EndTurn`: the trailing text turn below is what ends it, and a ladder that never
+    // handed control back would end `SubtaskExhausted` before reaching that turn (RED).
     let mut stub = StubProvider::new(Quirks::VANILLA);
     for index in 0..12 {
         stub = stub.with_script(tool_turn(
@@ -320,6 +332,9 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
             serde_json::json!({ "file_path": format!("/gates/{index}.md") }),
         ));
     }
+    stub = stub.with_script(text_turn(
+        "reported the failed gates row; the rest of the work is mine to finish.",
+    ));
     let provider = SharedStub::new(stub);
 
     // The executor fails the row every time. `Failure::Hard` is what `failure_for(is_error)` yields
@@ -359,11 +374,14 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
         .await
         .expect("the run terminates");
 
-    // (c) and the headline: the turn ENDED on the subtask failure, rather than running on.
+    // (c) since #489 the escalation REPORTS and hands control back, so the turn ends on the main
+    // agent's OWN EndTurn (the scripted final text turn) — not on the escalation. That the
+    // escalation itself landed is asserted below off the report notice; a ladder that ended the
+    // turn instead would return SubtaskExhausted here and never reach the text turn.
     assert_eq!(
         run.outcome,
-        TurnOutcome::StopCondition(StopCondition::SubtaskExhausted),
-        "the run must end on the escalation, not keep going: turns={}",
+        TurnOutcome::EndTurn,
+        "the run must end on the main agent's own end, not on the escalation (#489): turns={}",
         run.turns
     );
 
@@ -443,7 +461,8 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
     );
 
     witness(&format!(
-        "WITNESS #782 escalate: steers={sent} outcome=subtask-exhausted turns={} executions={} report=yes",
+        "WITNESS #782 escalate: steers={sent} outcome={:?} turns={} executions={} report=yes",
+        run.outcome,
         run.turns,
         executions.load(Ordering::Relaxed)
     ));
