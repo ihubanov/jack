@@ -4693,7 +4693,13 @@ mod tests {
 
     /// A blocking tool that behaves like `Bash`: its first poll blocks the thread and it polls the
     /// ambient #480 cancellation scope itself.
+    ///
+    /// `entered` is set at the top so a test can wait for a real barrier: the agent loop checks
+    /// the token BEFORE dispatching a call (agent.rs:8544) and answers a cancelled call with a
+    /// synthesized refusal, so a cancel that lands before this point skips the tool entirely and
+    /// the test would assert on a call that never ran.
     struct BlockingCancelRunner {
+        entered: Arc<std::sync::atomic::AtomicBool>,
         observed: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -4705,6 +4711,8 @@ mod tests {
             _tool: &str,
             _input: &serde_json::Value,
         ) -> jack_core::ToolOutput {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             for _ in 0..600 {
                 if jack_core::tool_cancel::is_cancelled() {
                     self.observed
@@ -4731,6 +4739,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
+        let entered = Arc::new(AtomicBool::new(false));
         let observed = Arc::new(AtomicBool::new(false));
         let provider = jack_core::testing::SharedStub::new(
             jack_core::testing::StubProvider::new(Quirks::VANILLA).with_script(vec![
@@ -4773,6 +4782,7 @@ mod tests {
                     input_schema: json!({ "type": "object" }),
                 }],
                 Box::new(BlockingCancelRunner {
+                    entered: Arc::clone(&entered),
                     observed: Arc::clone(&observed),
                 }),
             );
@@ -4807,14 +4817,27 @@ mod tests {
             })
             .expect("a suspended run can always be adopted");
 
-        // Let the adopted task reach its blocking first poll.
-        for _ in 0..8 {
+        // A REAL barrier, not a fixed count of yields: the agent loop checks the token BEFORE it
+        // dispatches a call (agent.rs:8544) and answers a cancelled call with a synthesized
+        // refusal, so a cancel that lands before the runner is entered skips the tool entirely and
+        // `observed` can never be set. On a slow runner 8 yields was not enough to reach the
+        // blocking first poll, so the cancel beat the tool call.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             tokio::task::yield_now().await;
         }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the blocking tool never started, so signalling it proves nothing"
+        );
         assert!(tasks.cancel(id), "the adopted entry must be cancellable");
 
+        // Bounded wait on the ack and the report, not a fixed sleep: the tool must observe the
+        // token before the run settles, and the run must still report rather than be aborted.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while (tasks.running() > 0 || channel.is_empty()) && std::time::Instant::now() < deadline {
+        while (tasks.running() > 0 || channel.is_empty() || !observed.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
             tokio::task::yield_now().await;
         }
         assert!(
