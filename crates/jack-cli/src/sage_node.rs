@@ -5561,6 +5561,13 @@ fn reconcile_judge(
         ));
     } else if !asked && report == Some(judge_server::GateReport::Off) {
         judge_debug("the SAGE node reports its memory gate OFF (Jack did not ask for it)");
+    } else if !asked && report == Some(judge_server::GateReport::Unjudged) {
+        // #411: an install that did not ask for the gate keeps the #368 quiet reading, but the
+        // state is still on --debug so it is never mistaken for "no gate at all".
+        judge_debug(
+            "the SAGE node reports its memory gate CONFIGURED with ZERO judges behind it \
+             (Jack did not ask for it); the gate is inert and nothing is held",
+        );
     }
     if outcome.active {
         // Recall asks the node for held (proposed) memories only when this marker is set.
@@ -12925,8 +12932,13 @@ mod tests {
             ),
             JudgeWarmTarget::Skip(_)
         ));
-        // The gate is what authorizes the load: off, absent, unreadable, or not reported.
-        for report in [Some(GateReport::Off), Some(GateReport::Absent), None] {
+        // The gate is what authorizes the load: off, absent, unjudged, or not reported.
+        for report in [
+            Some(GateReport::Off),
+            Some(GateReport::Absent),
+            Some(GateReport::Unjudged),
+            None,
+        ] {
             assert!(
                 matches!(
                     judge_warm_target(report, Ours, judge_server::JudgeModel::Derived, url(), None),
@@ -12992,7 +13004,12 @@ mod tests {
         // Allowed on a gate-ON report: the probe runs, so `NotRun` is never claimed for nothing.
         assert!(judge_probe_needed(on, None));
         // No running gate: no probe, exactly as before #864.
-        for report in [Some(GateReport::Off), Some(GateReport::Absent), None] {
+        for report in [
+            Some(GateReport::Off),
+            Some(GateReport::Absent),
+            Some(GateReport::Unjudged),
+            None,
+        ] {
             assert!(
                 !judge_probe_needed(report, None),
                 "{report:?} must not probe"
