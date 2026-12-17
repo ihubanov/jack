@@ -44,6 +44,7 @@ STATES = {
 }
 
 SWITCH_RE = re.compile(r"\"(JACK_[A-Z0-9_]+)\"")
+TEST_MOD_RE = re.compile(r"\s*mod\s+\w+\s*\{")
 DEF_HEAD_RE = re.compile(
     r"(?:const|static)\s+[A-Z0-9_]+\s*:\s*&(?:str|\[&str\]|\[\s*&str;\s*\d+\s*\])\s*=\s*(?:&)?(?:\s*\[)?"
 )
@@ -57,6 +58,7 @@ DEFAULT_ON = [
     r"absent\s+counts\s+as\s+enabled",
     r"only\s+an\s+explicit\s+falsy",
     r"unset\s+means\s+on\b",
+    r"unset\s+now\s+means\s+on\b",
     r"absent[^.]{0,60}\bON\b",
     r"absent,?\s+the\s+feature\s+is\s+on",
     r"on\s+by\s+default",
@@ -147,12 +149,96 @@ def sentence(text: str, limit: int = 150) -> str:
     return first.replace("|", "\\|")
 
 
+def test_region_mask(lines: list[str]) -> list[bool]:
+    """`True` for every line inside a `#[cfg(test)] mod … { … }` block (#403).
+
+    Whole-file single-cut is wrong here: a large module can carry a small test module in the
+    middle (interactive.rs's `repaint_size_tests` at line 927) and cutting there would erase the
+    live production switches BELOW it. So each test module is cut on its own, from the
+    `#[cfg(test)]` attribute to the line that closes the block at column 0.
+
+    The attribute must lead to a `mod … {` (past any intervening attributes): a test-only
+    `const`/`fn` also carries `#[cfg(test)]` and its region is still production code, and a
+    `#[cfg(test)]` quoted in a doc comment or string fixture is not an attribute at all.
+    """
+    n = len(lines)
+    mask = [False] * n
+    i = 0
+    while i < n:
+        if not lines[i].strip().startswith("#[cfg(test)]"):
+            i += 1
+            continue
+        j = i + 1
+        while j < n:
+            nxt = lines[j].strip()
+            if nxt == "" or nxt.startswith("#["):
+                j += 1
+                continue
+            break
+        if j >= n or not TEST_MOD_RE.match(lines[j]):
+            i += 1
+            continue
+        # Brace-match the module: the opener is on the `mod` line, the closer is a column-0 `}`.
+        end = n - 1
+        for k in range(j, n):
+            if k > j or "{" in lines[k]:
+                if lines[k].startswith("}"):
+                    end = k
+                    break
+        for k in range(i, end + 1):
+            mask[k] = True
+        i = end + 1
+    return mask
+
+
+ITEM_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|enum|impl|const|static|trait|mod|type)\b"
+)
+
+
+def enclosing_doc(lines: list[str], in_test: list[bool], idx: int, name: str) -> str:
+    """The `///` doc of the enclosing item, when that doc NAMES the switch (#403).
+
+    A switch read inside a function that documents its polarity — `narration.rs`'s
+    `NarrationSettings::from_get` under "**default ON** … with any falsy spelling of
+    `JACK_FORWARD_INTENT_CONTINUE` as the operator's off switch" — has no const-site doc of its
+    own. Without this the polarity stays `?`, and `?` is silent: a row saying `off` for a
+    default-ON switch was exactly the #403 defect, so the contradiction check can only catch it
+    when the code's own words reach the reader.
+
+    Deliberately restricted to the doc of an ENCLOSING item that names the switch — never an
+    arbitrary neighbouring comment — so the existing `of_switch` rule (never guess from a module
+    doc that merely mentions a name) still holds.
+    """
+    j = idx
+    while j >= 0:
+        if ITEM_RE.match(lines[j]) and not in_test[j]:
+            k = j - 1
+            while k >= 0 and (lines[k].strip().startswith("#[") or lines[k].strip() == ""):
+                k -= 1
+            doc = []
+            while k >= 0 and lines[k].lstrip().startswith("///"):
+                doc.append(lines[k].lstrip()[3:].strip())
+                k -= 1
+            doc.reverse()
+            text = " ".join(doc)
+            if name in text:
+                return text
+        j -= 1
+    return ""
+
+
 def scan(root: pathlib.Path) -> dict:
     """switch -> {site, doc, module_doc}. A definition site wins over a bare mention.
 
     A definition is a `const`/`static` whose right-hand side is a string literal, on the same line
     or at the head of an array literal just below it — a `KEYS` const spells several switches that
     way, and a same-line rule silently drops them.
+
+    Only PRODUCTION occurrences count: a `#[cfg(test)] mod` region is skipped, so a name that
+    exists only in a test fixture (a made-up `JACK_SHIPPED`, a test harness knob) is not a switch
+    and must not carry a curated row (#403). The gate reads the set from the code, so a test-only
+    name with a row is stale and RED, exactly as a hand-invented switch would be.
     """
     found: dict[str, dict] = {}
     for path in sorted(root.glob("crates/*/src/**/*.rs")):
@@ -167,7 +253,10 @@ def scan(root: pathlib.Path) -> dict:
             else:
                 break
         mtext = " ".join(module_doc)
+        in_test = test_region_mask(lines)
         for idx, line in enumerate(lines):
+            if in_test[idx]:
+                continue
             head = DEF_HEAD_RE.search(line)
             if head:
                 tail = " ".join(lines[idx : idx + 6])
@@ -190,14 +279,19 @@ def scan(root: pathlib.Path) -> dict:
                     doc.append(lines[back].lstrip()[3:].strip())
                     back -= 1
                 doc.reverse()
+                doc_text = " ".join(doc)
+                if not doc_text:
+                    # #403: no doc at the site itself — fall back to the doc of an enclosing item
+                    # that NAMES the switch, so a default stated there is read rather than missed.
+                    doc_text = enclosing_doc(lines, in_test, idx, name)
                 entry = found.setdefault(
                     name, {"site": "", "doc": "", "module_doc": "", "is_def": False}
                 )
                 if head and not entry["is_def"]:
-                    entry.update(site=f"{path.relative_to(root)}:{idx + 1}", doc=" ".join(doc),
+                    entry.update(site=f"{path.relative_to(root)}:{idx + 1}", doc=doc_text,
                                  module_doc=mtext, is_def=True)
                 elif not entry["doc"]:
-                    entry["doc"] = " ".join(doc)
+                    entry["doc"] = doc_text
                     entry["module_doc"] = mtext
     return found
 
@@ -295,6 +389,16 @@ def render(root: pathlib.Path, tsv: pathlib.Path) -> tuple[str, list[str]]:
         if n in switches and not rows[n]["default"]
         and of_switch(switches[n]) == "?"
     )
+    # #403: a curated `on`/`off` that the code's own definition comment contradicts. Only judged
+    # when BOTH sides speak: a switch whose comment yields `?` is `unresolved`'s business, and a
+    # value knob (a number, `unset`) has no polarity to contradict.
+    contradicts = sorted(
+        n for n in rows
+        if n in switches
+        and rows[n]["default"] in ("on", "off")
+        and of_switch(switches[n]) in ("on", "off")
+        and rows[n]["default"] != of_switch(switches[n])
+    )
     bad_evidence = sorted(
         e for e in (check_evidence(root, n, r["evidence"]) for n, r in rows.items()) if e
     )
@@ -306,6 +410,7 @@ def render(root: pathlib.Path, tsv: pathlib.Path) -> tuple[str, list[str]]:
         ("curated row(s) name a switch no code reads", stale),
         ("row(s) carry a state outside the four", bad_state),
         ("default(s) cannot be read from the code", unresolved),
+        ("row(s) whose curated default contradicts the code", contradicts),
         ("row(s) carry a `why` the never-default section needs", no_why),
     ):
         if items:

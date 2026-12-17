@@ -7617,6 +7617,20 @@ impl Agent {
                 // no longer producing. #804's condition below is kept as its own arm (a steer whose
                 // refusal budget is spent ends at once), so nothing that ended before ends later.
                 let silence_spent = empty_refusals >= EMPTY_REPLY_SILENCES;
+                // **#442**: the silence bound may NOT end the turn on its own. The debug log
+                // that proved the defect (2026-12-16T18:25:38.100Z) had
+                // `refusals=3 of=5` — the refusal budget had two refusals left — yet three
+                // transport-empty replies tripped `silence_spent`, ended the run with
+                // `action=end-verify-steer`, and the footer still said "the run spent its
+                // refusal budget". The refusal budget bounds how often the GATE may refuse; it
+                // has nothing to do with the provider dropping the stream. So while the refusal
+                // budget is unspent an empty reply falls through to the gate, which refuses and
+                // steers again (advancing `refusals`), instead of ending the job. The silence
+                // bound only ends the turn once the refusal budget it names is actually spent —
+                // that is what #804's row 2 documents as the intended gate ("the end-on-steer
+                // arm is gated on the budget being spent").
+                let silence_bound =
+                    silence_spent || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX);
                 // #430: a transport-empty burst is the GATEWAY failing — the model never spoke
                 // and the gate judged nothing — so once the fast ladder is spent it must not be
                 // mistaken for a spent refusal or silence budget. It keeps its own route: back
@@ -7626,9 +7640,9 @@ impl Agent {
                 // shipped behaviour byte-for-byte (a reader is present to answer).
                 let transport_unattended =
                     transport_spent && (self.config.unattended || self.config.dispatch.headless);
-                let gate_silence_spent = !transport_failure
-                    && (silence_spent
-                        || (steer && empty_retries >= EMPTY_REPLY_RETRY_MAX && refusals >= budget));
+                // #442: the silence bound ANDs in `refusals >= budget`, so an unspent refusal
+                // budget leaves the empty to fall through to the gate instead of ending the run.
+                let gate_silence_spent = !transport_failure && silence_bound && refusals >= budget;
                 let unarmed_spent = !transport_failure
                     && !steer
                     && !self.config.verify.gate
@@ -9968,6 +9982,12 @@ impl Agent {
                     // where the model is told, so the number is what happened and not a guess
                     // derived from the verdicts.
                     self.stop_gate.lock_ok().count_refusal();
+                    // **#442**: an evidence refusal is a refusal the model was told about, so it
+                    // spends the SAME refusal budget as the judge arm below — not only the
+                    // separate execution-evidence cap. Otherwise the two caps stack on one
+                    // empty-reply ladder (`budget` evidence refusals, then `budget` judge ones),
+                    // so an empty reply counts against two bounds instead of one.
+                    refusals = refusals.saturating_add(1);
                     // #661 (B): the code refusal writes its own line, like the judge arm's below.
                     // Before this, a refusal the code found left no `stop-gate-refusal` trace at
                     // all: this arm counted it and handed it back, so the debug log could show a

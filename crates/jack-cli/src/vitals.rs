@@ -1046,6 +1046,11 @@ pub fn memory_health_line() -> Option<String> {
         // three conditions are reduced to a phrase each rather than pasted in full.
         let cause = if notice.contains("gate is OFF") {
             "the gate is off, so writes are stored without judging"
+        } else if notice.contains("ZERO judges") {
+            // #411: the configured-but-unjudged gate. Without this branch the row would claim the
+            // node's health could not be read — the one thing that is NOT true here: it answered,
+            // and what it answered is that its gate has no judge behind it.
+            "the gate is configured with no judge behind it, so writes are stored without judging"
         } else if notice.contains("no memory_gate block") {
             "the node does not report its gate (an older build?)"
         } else {
@@ -2749,6 +2754,23 @@ pub(crate) fn check_managed_judge(config_home: Option<&Path>) -> Check {
     };
 
     let judge = sentinel.get("judge");
+    // #411: the node reports its gate CONFIGURED with ZERO judges behind it. This is read BEFORE
+    // the `enabled: false` skip below, because the reconcile pass records such a gate with
+    // `enabled: false` (nothing is held, so no held lane) — without this arm the row would SKIP
+    // as "the memory gate is not enabled" and the configured-but-unjudged state would be silent.
+    // It is a FAIL, not a skip: the operator asked for a judged gate and nothing can judge.
+    if judge
+        .and_then(|j| j.get("runtime"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.starts_with(judge_server::JUDGE_UNJUDGED_RUNTIME_PREFIX))
+    {
+        return Check::fail(
+            expectation,
+            "the node's memory gate is CONFIGURED but has ZERO judges behind it — nothing can \
+             judge, so memory writes are stored UNJUDGED (nothing is held for review either). \
+             Restart the node (`jack sage stop`) so SAGE attaches its managed judge to the gate",
+        );
+    }
     // `enabled: false` is the node SAYING it runs no judge (the memory gate is off). That is a
     // policy, not a fault, so it is a SKIP with the node's own answer as the evidence.
     if judge
@@ -3182,6 +3204,15 @@ fn check_gate_verdict_source(config_home: Option<&Path>) -> Check {
             )),
             judge_server::GateReport::On => Ok((true, local_judge_of(&body))),
             judge_server::GateReport::Off => Ok((false, String::new())),
+            // #411: the gate is BUILT but has no judge behind it, so nothing can settle a verdict.
+            // It is NOT the "gate not built" SKIP below: the operator asked for a judging gate and
+            // the node built one, it just has nobody to ask — and the `judge_version` such a node
+            // reports (`fleet-policy-pin`) is a policy pin, never a local judge namespace.
+            judge_server::GateReport::Unjudged => Err(format!(
+                "the node at {url} ({}) reports its memory gate CONFIGURED with ZERO judges \
+                 behind it, so no verdict is settled and a write is stored unjudged",
+                target.describe()
+            )),
         }
     };
 
@@ -4974,6 +5005,78 @@ mod tests {
         assert_eq!(control.level, Level::Skip, "{}", control.evidence);
         assert!(
             control.evidence.contains("no judge endpoint"),
+            "{}",
+            control.evidence
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #411: the node reports its gate CONFIGURED with ZERO judges behind it. `gate_report` now
+    /// reads that as `Unjudged` rather than `Off`, so the reconcile pass records the state under
+    /// its own `judge unjudged: ` prefix — and this row must FAIL on it, not SKIP as "the memory
+    /// gate is not enabled". Driven from the sentinel alone, like #368's row above.
+    #[test]
+    fn a_configured_gate_with_zero_judges_fails_the_row() {
+        let home = std::env::temp_dir().join(format!("jack-vitals-411-{}", std::process::id()));
+        let sage = home.join("sage");
+        std::fs::create_dir_all(&sage).expect("sage dir");
+        let sentinel = sage.join("jack-node.json");
+
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({
+                "judge": {
+                    // The reconcile pass writes `enabled: false` for this state: nothing is held,
+                    // so no held lane is surfaced (#411). The row must read the runtime prefix
+                    // BEFORE the enabled-false SKIP, or the state is silent.
+                    "enabled": false,
+                    "runtime": format!(
+                        "{}the node reports memory_gate.enabled with zero judges behind it",
+                        judge_server::JUDGE_UNJUDGED_RUNTIME_PREFIX
+                    ),
+                    "report": "Jack: the SAGE node reports its memory gate is CONFIGURED but has \
+                               ZERO judges behind it — nothing can judge, so facts are being \
+                               stored UNJUDGED (nothing is held for review either)."
+                }
+            })
+            .to_string(),
+        )
+        .expect("sentinel");
+
+        let check = check_managed_judge(Some(&home));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert_eq!(check.expectation, Expectation::ManagedJudgeAnswers);
+        assert!(
+            check.evidence.contains("ZERO judges") && check.evidence.contains("UNJUDGED"),
+            "the row must name the state the operator has to fix: {}",
+            check.evidence
+        );
+        assert!(
+            !check.evidence.contains("HELD"),
+            "a zero-judge gate holds nothing (#368), so the row must not send the operator \
+             looking for a review queue: {}",
+            check.evidence
+        );
+
+        // Control: the plain gate-off sentinel — no unjudged prefix — keeps the SKIP, so the FAIL
+        // above is keyed on the state and is not a catch-all for every `enabled: false` record.
+        std::fs::write(
+            &sentinel,
+            serde_json::json!({
+                "judge": {
+                    "enabled": false,
+                    "runtime": "prepare ok",
+                    "report": "Jack: the SAGE node reports its memory gate is OFF — facts are \
+                               being stored without judging."
+                }
+            })
+            .to_string(),
+        )
+        .expect("sentinel");
+        let control = check_managed_judge(Some(&home));
+        assert_eq!(control.level, Level::Skip, "{}", control.evidence);
+        assert!(
+            control.evidence.contains("not enabled"),
             "{}",
             control.evidence
         );
@@ -6775,6 +6878,38 @@ mod tests {
         assert!(
             !line.contains("sage stop"),
             "a command in parentheses is not the reason slot: {line}"
+        );
+        cleared_health();
+    }
+
+    /// #411: a gate the node reports CONFIGURED with zero judges is bannered as "configured with
+    /// no judge behind it" — NOT as the gate being off and NOT as "health could not be read".
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_configured_gate_with_zero_judges_is_bannered_as_unjudged() {
+        let _slots = health_slots();
+        cleared_health();
+        crate::sage_node::set_judge_notice(Some(
+            "Jack: the SAGE node reports its memory gate is CONFIGURED but has ZERO judges \
+             behind it — nothing can judge, so facts are being stored UNJUDGED (nothing is held \
+             for review either). Stop the node (`jack sage stop`) and start it again so SAGE \
+             attaches its managed judge to the gate."
+                .to_string(),
+        ));
+        let line = memory_health_line().expect("an unjudged gate is bannered");
+        assert!(line.contains("NOT judging"), "{line}");
+        assert!(
+            line.contains("configured with no judge behind it"),
+            "the banner must name the configured-but-unjudged state, not 'health could not be \
+             read': {line}"
+        );
+        assert!(
+            !line.contains("gate is off"),
+            "the node said the gate is BUILT, so the banner must not call it off: {line}"
+        );
+        assert!(
+            !line.contains("HELD"),
+            "a zero-judge gate holds nothing (#368): {line}"
         );
         cleared_health();
     }

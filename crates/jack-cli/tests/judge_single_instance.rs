@@ -2478,18 +2478,19 @@ fn a_gate_off_node_reports_off_and_stores_a_write() {
             .and_then(|judge| judge.get("enabled"))
             .and_then(serde_json::Value::as_bool),
         Some(false),
-        "a zero-judge gate must be read as OFF; got:\n{snap:#}"
+        "a zero-judge gate holds nothing, so `active` stays false and no held lane is \
+         surfaced (#411 — the report itself is `Unjudged`, never `Off`); got:\n{snap:#}"
     );
     assert_eq!(
         count_prefix(&routes, "warm "),
         0,
-        "an OFF gate (zero judges) must never receive a warm-up; routes:\n{}",
+        "a zero-judge gate must never receive a warm-up; routes:\n{}",
         lines(&routes).join("\n")
     );
     assert_eq!(
         count_prefix(&routes, "probe "),
         0,
-        "an OFF gate (zero judges) is not probed either; routes:\n{}",
+        "a zero-judge gate is not probed either; routes:\n{}",
         lines(&routes).join("\n")
     );
     let log = std::fs::read_to_string(dir.join("jack-368.err")).unwrap_or_default();
