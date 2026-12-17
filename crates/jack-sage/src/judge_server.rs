@@ -1579,6 +1579,11 @@ pub fn ensure_gpu_judge_model(base_url: &str, timeout: Duration) -> Result<bool,
 /// that does not exist.
 pub const JUDGE_UNJUDGED_RUNTIME_PREFIX: &str = "judge unjudged: ";
 
+/// The prefix the sentinel's `judge.runtime` carries when the gate is configured but its judge
+/// cannot answer (`judge_outcome` writes it). Every reader of the unavailable state keys on this
+/// one string, so the writer and the readers cannot drift apart.
+pub const JUDGE_UNAVAILABLE_RUNTIME_PREFIX: &str = "judge unavailable: ";
+
 /// What the startup reconciliation must say and do about the memory gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeOutcome {
@@ -1625,7 +1630,7 @@ pub fn judge_outcome(
                      cannot judge, so every memory write is HELD for review and none becomes \
                      recallable until the judge can load. Facts are NOT being judged."
                 )),
-                runtime: Some(format!("judge unavailable: {reason}")),
+                runtime: Some(format!("{JUDGE_UNAVAILABLE_RUNTIME_PREFIX}{reason}")),
                 unavailable: Some(reason),
             },
         },
