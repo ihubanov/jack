@@ -4183,6 +4183,21 @@ pub struct Agent {
             jack_perm::peer_origin::UntrustedText,
         )>,
     >,
+    /// #469 security review (high): an untrusted origin INHERITED by a spawned child.
+    ///
+    /// A sub-agent is built while its parent's tool call is inside an untrusted scope, so the
+    /// parent's origin and named paths are read off the ambient scope and seeded here
+    /// ([`Self::with_untrusted_origin`]). `run_with_inner` resets the per-turn
+    /// [`Self::untrusted_origin`] to `None` every turn, so without this field a child's SECOND turn
+    /// would silently lose the inheritance; every turn of an inherited child instead starts from
+    /// this value. Empty (`None`) for every agent that did not inherit, which keeps every
+    /// operator-driven agent byte-identical.
+    inherited_untrusted_origin: Mutex<
+        Option<(
+            jack_perm::peer_origin::TurnOrigin,
+            jack_perm::peer_origin::UntrustedText,
+        )>,
+    >,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4431,6 +4446,7 @@ impl Agent {
             deliverables: None,
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
+            inherited_untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -5493,6 +5509,32 @@ impl Agent {
         self
     }
 
+    /// #469: seed the untrusted origin this agent INHERITS from the scope it was spawned inside.
+    ///
+    /// A sub-agent is built while its parent's `Agent` tool call runs inside the parent's ambient
+    /// untrusted scope ([`jack_perm::peer_origin::enter`]). Seeding the child from that scope —
+    /// rather than letting it start clean — is what closes the "delegate this to a subagent"
+    /// bypass: an untrusted turn can no longer launder an injected instruction through a child,
+    /// because the child's tool calls stay under the parent's origin and named paths.
+    ///
+    /// Unlike the per-turn [`Self::untrusted_origin`] latch (which [`Self::run_with_inner`] resets
+    /// every turn), the seeded value is kept in [`Self::inherited_untrusted_origin`], so EVERY turn
+    /// of the child starts from it. An `Operator` origin seeds nothing, leaving an operator-spawned
+    /// child byte-identical to before.
+    #[must_use]
+    pub fn with_untrusted_origin(
+        self,
+        origin: jack_perm::peer_origin::TurnOrigin,
+        text: jack_perm::peer_origin::UntrustedText,
+    ) -> Self {
+        if origin.is_untrusted() {
+            let seeded = (origin, text);
+            *self.inherited_untrusted_origin.lock_ok() = Some(seeded.clone());
+            *self.untrusted_origin.lock_ok() = Some(seeded);
+        }
+        self
+    }
+
     /// The advertised catalogue, borrowed.
     fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
         self.tools
@@ -6007,8 +6049,13 @@ impl Agent {
         self.reset_mid_turn();
         // #419 / #466: the untrusted-origin latch is per-turn, like the mid-turn recall it rides
         // beside — a peer or recall block that drove the PREVIOUS turn must not deny this turn's
-        // operator-driven tool calls.
-        *self.untrusted_origin.lock_ok() = None;
+        // operator-driven tool calls. #469: a child SEEDED with an inherited origin
+        // ([`Self::with_untrusted_origin`]) resets to that inherited value instead of `None`, so
+        // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
+        {
+            let inherited = self.inherited_untrusted_origin.lock_ok().clone();
+            *self.untrusted_origin.lock_ok() = inherited;
+        }
         // #711 S3: the desk lives on the session bus and outlives a turn, so its latches are
         // cleared HERE, once per run, at the same seam `reset_mid_turn` uses — a trigger that fired
         // last turn must be able to fire again in this one. The counters survive by design; only

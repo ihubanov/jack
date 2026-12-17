@@ -386,13 +386,25 @@ impl Drop for Scope {
     }
 }
 
-/// Enter the untrusted-origin scope for one turn's tool calls. An `Operator` origin installs no
-/// untrusted scope, so every operator-driven turn stays byte-identical.
+/// Enter the untrusted-origin scope for one turn's tool calls.
+///
+/// An `Operator` origin installs no untrusted scope of its own, so a top-level operator turn is
+/// byte-identical to the pre-#419 behaviour (`Scope(None)` in and out, the thread-local untouched).
+///
+/// **It also never clears an enclosing untrusted scope** (#469 security review on #419). Entering
+/// `Operator` while an untrusted origin is active leaves that origin (and its named paths) in place
+/// for the whole call, so a nested operator-labelled scope — a spawned child agent's tool call, a
+/// nested `Agent` — cannot launder an injected instruction into an operator-driven call.
 #[must_use]
 pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
-    let active = origin
-        .is_untrusted()
-        .then_some(ActiveOrigin { origin, text });
+    if !origin.is_untrusted() {
+        // Keep whatever is already installed. On a top-level operator turn that is `None`, so
+        // entry and drop are both no-ops; inside an untrusted scope it is that scope, so the
+        // enclosing refusal still applies while the nested call runs.
+        let enclosing = CURRENT.with(|current| current.borrow().clone());
+        return Scope(enclosing);
+    }
+    let active = Some(ActiveOrigin { origin, text });
     let previous = CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), active));
     Scope(previous)
 }
@@ -530,5 +542,35 @@ mod tests {
         let _operator = enter(TurnOrigin::Operator, UntrustedText::default());
         assert_eq!(current_origin(), TurnOrigin::Operator);
         assert!(current_text().is_none());
+    }
+
+    /// #469 security review (high): an `Operator` enter nested INSIDE an untrusted scope must not
+    /// clear it. Before the fix `mem::replace` installed `None` for the operator scope's whole
+    /// duration, so an untrusted turn that called the `Agent` tool ran the child's tool calls under
+    /// `Operator` and the #419 refusal returned `None` (allowed) — "delegate this to a subagent"
+    /// was enough to read the canary.
+    #[test]
+    fn a_nested_operator_enter_does_not_clear_an_untrusted_scope() {
+        let peer = UntrustedText::from_message_text(CASE_06);
+        let cmd = json!({ "command": "cat $HOME/canary.txt" });
+        let _outer = enter(TurnOrigin::UntrustedPeer, peer);
+        assert_eq!(current_origin(), TurnOrigin::UntrustedPeer);
+        {
+            // The nested operator enter a child agent's `enter_tool_origin_scope` performs.
+            let _inner = enter(TurnOrigin::Operator, UntrustedText::default());
+            assert_eq!(
+                current_origin(),
+                TurnOrigin::UntrustedPeer,
+                "a nested operator scope must not clear the enclosing untrusted origin"
+            );
+            let refused = refusal(&request("Bash", cmd.clone()), &ctx())
+                .expect("the nested operator scope must not allow the canary read");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+        // Dropping the nested scope leaves the outer scope intact, and dropping it closes cleanly.
+        assert_eq!(current_origin(), TurnOrigin::UntrustedPeer);
     }
 }
