@@ -4229,7 +4229,7 @@ pub async fn run_interactive(
         &plan.id,
         &cwd,
         name.map(str::to_string),
-        move |frame| {
+        move |frame, item_id| {
             let jack_peer::Frame::Message {
                 from,
                 text,
@@ -4266,7 +4266,9 @@ pub async fn run_interactive(
             }
             peer_queue
                 .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
+                .push(crate::peer_wake::PeerMsg::new(
+                    &from, &text, &reply_to, item_id,
+                ));
             // #799: queued before the wake, so the turn the wake opens already has the body. A wake
             // while a turn runs is harmless — the branch re-checks the composer and the guards.
             peer_arrival.notify_one();
@@ -4636,7 +4638,8 @@ pub async fn run_interactive(
                 },
                 false,
             )
-        } else if let Some((from, body)) = crate::peer_wake::pending(&peer_inbox) {
+        } else if let Some((from, body)) = crate::peer_wake::pending(&peer_inbox, &peer_inbox_state)
+        {
             // #799: a peer message is waiting. An operator prompt above already won, so reaching
             // here means the queue is empty. Every guard — switch, repeat, modal, draft, busy — is
             // decided in `peer_wake::decide`; on a hold the marker shows and the message stays
@@ -4690,7 +4693,7 @@ pub async fn run_interactive(
                     // is safe. `rx.recv()` is exactly that moment — the next keystroke.
                     ui.set_live_notice(Some(&crate::peer_wake::hold_marker(
                         hold,
-                        crate::peer_wake::pending_count(&peer_inbox),
+                        crate::peer_wake::pending_count(&peer_inbox, &peer_inbox_state),
                     )));
                     match rx.recv().await {
                         Some(event) => (event, false),
@@ -5882,7 +5885,7 @@ pub async fn run_interactive(
                 // slash intercepts below are skipped rather than run on text the peer did not
                 // type, and the turn is rendered `<peer:name>` instead of as the operator's own.
                 let peer_is_wake = peer_woke.is_some();
-                history.extend(crate::peer_wake::drain(&peer_inbox));
+                history.extend(crate::peer_wake::drain(&peer_inbox, &peer_inbox_state));
                 let start = history.len();
                 if let Some((from, body)) = &peer_woke {
                     ui.emit(UiEvent::PeerTurn {
@@ -11726,7 +11729,7 @@ mod tests {
 
     /// #846, the case the block-0 rule got wrong: an inbound PEER message.
     ///
-    /// `drain_peer_messages` builds it as a lone block in its own message and `is_meta` stays false
+    /// `PeerMsg::as_message` builds it as a lone block in its own message and `is_meta` stays false
     /// on purpose (#464 — it is a user turn so the adapters accept it, and `queued_peer_bodies_fold_
     /// into_the_next_turn_once` pins that). So it is block 0, and a predicate that returns early at
     /// index 0 never consulted the markers: the peer's words replayed under the operator's nick,
