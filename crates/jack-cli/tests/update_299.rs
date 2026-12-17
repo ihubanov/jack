@@ -667,21 +667,66 @@ fn a_failed_smoke_rolls_back_to_the_version_that_ran_before() {
 ///
 /// A smoke-level check that the flip survives a second process: both take the locked rename, and
 /// neither may leave a dangling link or a half-written tree.
+///
+/// #498: the ORDERING is forced, not hoped for. The first launch is held by the `unpack` test seam
+/// (`JACK498_HOLD_UNPACK`) right after its per-process staging directory exists and
+/// before any tar member is written, and the test waits for the seam's `unpack-ready` sentinel —
+/// a real condition, no sleep. Only then does the second launch run to completion, which takes the
+/// flip and runs `gc()`. With the race present, that `gc()` collected the first launch's staging
+/// tree (its name `{version}.{pid}.tmp` was accepted by `checked_version`), and the first launch
+/// then continued unpacking into a directory that no longer existed — the same race that surfaces
+/// as `failed to create …/versions/0.2.999.<pid>.tmp/bin` when `gc()` lands mid-unpack rather than
+/// before it. The assertion below is the violated condition itself: the winner's `gc()` must not
+/// remove the loser's in-progress staging tree. The hold is then released and both launches must
+/// still finish cleanly.
 #[test]
 fn two_launches_leave_one_untorn_current() {
     let _s = serial();
     let home = Home::new();
     let url = publish(&home, "v0.2.999", &good_tarball());
 
-    let child = Command::new(env!("CARGO_BIN_EXE_jack"))
+    // The seam's signalling directory, outside the install prefix so its files are not versions.
+    let hold = home.path().join("hold");
+    fs::create_dir_all(&hold).expect("hold dir");
+    let ready = hold.join("unpack-ready");
+    let go = hold.join("unpack-go");
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("update")
         .env("HOME", home.path())
         .env("JACK_UPDATE_PUBLIC_KEY", fixture_public_key())
         .env("JACK_UPDATE_URL", &url)
+        .env("JACK498_HOLD_UNPACK", &hold)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("first launch");
+
+    // Wait for the FIRST launch to be parked mid-unpack — the staging dir exists, empty.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let staging = loop {
+        if let Ok(raw) = fs::read_to_string(&ready) {
+            if !raw.trim().is_empty() {
+                break PathBuf::from(raw.trim());
+            }
+        }
+        if let Ok(Some(status)) = first.try_wait() {
+            panic!("the first launch exited {status} before reaching its unpack seam");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first launch never reached its unpack seam"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        staging.is_dir(),
+        "the held launch's staging tree must exist: {}",
+        staging.display()
+    );
+
+    // The SECOND launch runs to completion while the first is parked: it unpacks, flips, smokes,
+    // and — the point of this test — runs gc() on `versions/`.
     let second = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("update")
         .env("HOME", home.path())
@@ -689,7 +734,27 @@ fn two_launches_leave_one_untorn_current() {
         .env("JACK_UPDATE_URL", &url)
         .output()
         .expect("second launch");
-    let first = child.wait_with_output().expect("first completes");
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "the second launch: {second_err}"
+    );
+
+    // The violated condition. `gc()` may collect versions nobody keeps, but never another launch's
+    // per-process scratch: deleting it out from under a live unpack is what produced
+    // `failed to create …/versions/0.2.999.<pid>.tmp/bin`.
+    //
+    // Snapshot it FIRST, then release the hold before asserting, so a red run cannot leave the
+    // held child parked on the seam until its own 60 s bound.
+    let staging_survived = staging.is_dir();
+    fs::write(&go, b"go").expect("release the hold");
+    let first = first.wait_with_output().expect("first completes");
+    assert!(
+        staging_survived,
+        "the winner's gc() deleted the loser's in-progress staging tree {}: {second_err}",
+        staging.display()
+    );
 
     for (which, out) in [("first", &first), ("second", &second)] {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -705,6 +770,11 @@ fn two_launches_leave_one_untorn_current() {
         "current must resolve, not dangle"
     );
     assert!(home.prefix().join("opt/jack/current/bin/jack").is_file());
+    assert!(
+        !staging.exists(),
+        "a launch that lost the flip must clean up its own staging tree: {}",
+        staging.display()
+    );
 }
 
 /// An unreachable manifest is refused promptly and leaves the install alone.
