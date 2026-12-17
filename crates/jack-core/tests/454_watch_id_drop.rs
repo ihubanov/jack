@@ -122,7 +122,11 @@ async fn a_consumed_watch_id_never_drops_the_next_watch_verdict() {
         matches!(armed, Outcome::Ok { .. }),
         "the watch must arm: {armed:?}"
     );
-    let watch_id = registry.all().first().map(|w| w.id().to_string()).expect("armed");
+    let watch_id = registry
+        .all()
+        .first()
+        .map(|w| w.id().to_string())
+        .expect("armed");
 
     // Wait for the watcher to reach its terminal verdict. The verdict is deposited on the channel
     // by `notify_closer`; the drop happens in `NotificationChannel::notify` (agent.rs:1451), so a
