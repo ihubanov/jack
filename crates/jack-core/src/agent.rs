@@ -4171,6 +4171,13 @@ pub struct Agent {
     /// before the first ask — a first ask says nothing about change rather than asserting "no
     /// change", which is a different and false claim.
     last_done_or_continue: Arc<Mutex<Option<Vec<bool>>>>,
+    /// #419 / #466: the untrusted origin of the turn in flight, set where a peer message folds
+    /// into the turn or where a recalled-memory block is appended, and read when a tool call is
+    /// entered into the ambient scope `jack_perm::peer_origin::enter` installs.
+    ///
+    /// Empty (`None`) on any turn where neither channel contributed: every operator-driven turn
+    /// keeps its exact pre-#419 decision. Both are per-turn, so `run_with_inner` clears them.
+    untrusted_origin: Mutex<Option<(jack_perm::peer_origin::TurnOrigin, jack_perm::peer_origin::UntrustedText)>>,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -4418,6 +4425,7 @@ impl Agent {
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
             evidence_tag: false,
+            untrusted_origin: Mutex::new(None),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
