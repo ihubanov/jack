@@ -19056,6 +19056,49 @@ fn gate127_ctrl_l_repaints_a_stray_write_away() {
     sess.quit();
 }
 
+/// GATE 414 (#414) — `Ctrl-L` clears the terminal's graphics LAYER, not only its cell grid.
+///
+/// Jack never paints an inline image: there is no kitty/sixel/iTerm emitter in the tree and no
+/// image decoder in `Cargo.lock` (recorded on the issue), so there is no image id of Jack's to
+/// delete. What is open is defensive: an image a FOREIGN writer painted into the terminal (the
+/// host terminal, a herdr pane, a child that escaped its sanitizer) lives on the graphics layer,
+/// which `Terminal::clear` (`ESC[2J`) never touches — so it survived `Ctrl-L` and every redraw.
+///
+/// The erase-and-repaint branch now also emits the kitty graphics "delete all images and
+/// placements" APC (`a=d,d=A`), into the SAME deferred writer as the cell clear and the frame
+/// (#442), so the whole erase-and-repaint is still ONE write. The child carries
+/// `KITTY_WINDOW_ID` — a terminal that REPORTS graphics support — and the gate asserts the DELETE
+/// on the pty stdout after the chord (Jack has nothing to place, so the delete is the contract).
+#[test]
+fn gate414_ctrl_l_clears_the_terminal_graphics_layer() {
+    let _serial = pty_lock();
+    let home = private_home("414-graphics");
+    let sess = boot_accept(&serve_sse("ok"), &home, &[("KITTY_WINDOW_ID", "1")], &[]);
+    let before = sess.raw_bytes().len();
+    sess.send(&[0x0c]); // Ctrl-L, the operator's redraw chord
+    await_or_block!(
+        sess.wait_until(|s| {
+            let raw = s.raw_bytes();
+            contains(&raw[before.min(raw.len())..], b"\x1b_Ga=d,d=A\x1b\\")
+        }),
+        "`Ctrl-L` did not clear the terminal's graphics layer (#414): no kitty graphics delete \
+         (`ESC _ G a=d,d=A ESC \\`) reached the pty after the chord, so an image a foreign writer \
+         painted survives the redraw"
+    );
+    // The delete travels with the cell erase: the `ESC[2J` of the same erase-and-repaint follows
+    // it in the stream, so the operator gets one repaint, not a delete then a separate clear.
+    let raw = sess.raw_bytes();
+    let tail = &raw[before.min(raw.len())..];
+    let del = find_bytes(tail, b"\x1b_Ga=d,d=A\x1b\\").expect("the delete was just awaited");
+    assert!(
+        find_bytes(&tail[del..], b"\x1b[2J").is_some(),
+        "#414: the graphics delete was emitted without the cell clear of the same repaint — \
+         bytes after the delete = {:?}",
+        String::from_utf8_lossy(&tail[del..tail.len().min(del + 200)])
+    );
+    sess.quit();
+}
+
 /// GATE 428 — a focus regain and a SIGWINCH repaint a surface that was dropped (#428).
 ///
 /// Reported from the operator's herdr session: switching away from the pane and back left it black
