@@ -37,9 +37,105 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The captured tool-use round; the `echo wire-probe` command is swapped for the canary `cat`.
-const TOOL_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-tool-turn.sse");
-/// The captured plain text turn, served for every request after the tool round.
-const TEXT_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+///
+/// INLINED, not `include_str!`d: `ops/publish-exclude.txt` prunes `conformance/` from the exported
+/// tree, so a test that read the fixture from there could not compile in the export — the gate
+/// refuses the push. The bytes are `conformance/fixtures/provider/sse-tool-turn.sse`, restated,
+/// the same treatment `cache_ledger_680.rs` gives `sse-text-turn.sse`.
+const TOOL_TURN: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"chatcmpl-94d7cafe9b7b3971","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26860,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","content_block":{"type":"thinking","thinking":""},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Simple"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" instruction"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"."},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" Just"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" run"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" the"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" command"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" and"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" reply"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":" done"},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"."},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"4e8d59a82bc249faab155f919e80226c"},"index":0}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"chatcmpl-tool-b7b5ff72cf122710","name":"Bash","input":{}},"index":1}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\": \""},"index":1}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"echo wire-probe"},"index":1}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"\", \"description\": \""},"index":1}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"Echo wire-probe"},"index":1}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"\"}"},"index":1}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":108,"output_tokens":73,"cache_creation_input_tokens":0,"cache_read_input_tokens":26752}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+/// The captured plain text turn, served for every request after the tool round. INLINED for the
+/// same reason; the bytes are `conformance/fixtures/provider/sse-text-turn.sse`, restated.
+const TEXT_TURN: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"chatcmpl-a18fb051457cf3cb","type":"message","role":"assistant","content":[],"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":26850,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","content_block":{"type":"text","text":""},"index":0}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"},"index":0}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":24290,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":2560}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
 
 /// The `content-length` of an HTTP request head, case-insensitively.
 fn content_length(head: &str) -> Option<usize> {
