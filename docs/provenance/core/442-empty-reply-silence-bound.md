@@ -43,4 +43,23 @@ one tool turn followed by empty turns asserts the run produces 5 stop-gate block
 `max_refusals = 5` budget) before ending `BudgetExhausted("refusal budget")`. On the parent
 commit the same run ends after 3 blocks with the budget unspent.
 
+**Measured on the Jetson build host.** The eleven-call reading was not a loop fault in this
+branch: it was the pre-#430 fixture. At the pre-merge tree (`7e471e71d`) the test answered the
+verify refusal with a dry stub (`with_script(Vec::new())`). After #430 a frame-less reply is a
+stop-reason-less transport empty, so the run walked the transport retry ladder first (rounds 2-4,
+`action=retry attempt=1/3, 2/3, 3/3`) and then the refusal and escape ladders on top of it:
+1 rewrite + 3 transport retries + 3 refusal rounds + 3 escape rounds + 1 ending = **11** model
+calls against the ceiling of **10** (`budget 3 + 1 + EMPTY_ESCAPE_ROUNDS 3 +
+EMPTY_REPLY_RETRY_MAX 3`). Merging `origin/main` into the branch (`e72364281`) brings both the
+#430 ladder and its corrected fixture: the stub now scripts genuine empty replies
+(`MessageStop { stop_reason: EndTurn }`, no content blocks) `EMPTY_REPLY_SILENCES +
+EMPTY_ESCAPE_ROUNDS + 1` times, so no transport retry is spent. The same test at `e72364281`
+measures **8** model calls (1 rewrite + 3 refusal rounds + 3 escape rounds + 1 ending) against the
+unchanged ceiling of 10, and `cargo test -p jack-core --test refusal_budget_442` is 1 passed / 0
+failed. The ceiling was not widened and no loop code was changed for the count. The branch's own
+`refusals = refusals.saturating_add(1)` in the evidence-refusal arm
+(`crates/jack-core/src/agent.rs:9991`) advances the loop-local `refusals` that
+`gate_silence_spent` compares against `budget`; it does not also step the `StopGate` tally that
+`count_refusal()` advances at `:9985`, so it double-counts nothing.
+
 Observation only — no reference source read.
