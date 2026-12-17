@@ -370,20 +370,29 @@ impl SenderLimit {
 #[derive(Debug, Clone)]
 pub(crate) struct PeerMsg {
     pub from: String,
-    /// The sender's own bytes, which is what the inbox state recorded the item under — so the
-    /// queue can ask that state whether the model has already read this arrival (#474).
+    /// The sender's own bytes — the body the model reads, rendered by [`PeerMsg::new`].
     pub text: String,
     pub body: String,
+    /// #474: the inbox item id this arrival was recorded as, when the session kept inbox state.
+    ///
+    /// The id, not `(from, text)`: two identical messages from one sender are two items, and a
+    /// retire keyed by their bytes would collapse them into one, so the second could be retired by
+    /// the first's presented-mark. `None` when no inbox state existed at arrival.
+    pub item_id: Option<u64>,
 }
 
 impl PeerMsg {
     /// Render one arrival. `reply_to` rides in the body text (the model is told where to answer).
+    ///
+    /// `item_id` is the inbox item the listener recorded for this same arrival (#474), or `None`
+    /// when the session holds no inbox state.
     #[must_use]
-    pub(crate) fn new(from: &str, text: &str, reply_to: &str) -> Self {
+    pub(crate) fn new(from: &str, text: &str, reply_to: &str, item_id: Option<u64>) -> Self {
         Self {
             from: from.to_string(),
             text: text.to_string(),
             body: jack_core::session::peer_message_text(from, text, reply_to),
+            item_id,
         }
     }
 
@@ -394,9 +403,12 @@ impl PeerMsg {
     /// the items whose body it hands the turn as input. So a queued body whose item is already
     /// presented is a **second** delivery of something the model has read — it owes no wake, and
     /// no place in the next turn's input.
+    ///
+    /// Keyed by the inbox item id (#474 review): two identical messages from one sender are two
+    /// items, and looking them up by their bytes retired both when one was presented.
     fn already_shown(&self, state: &jack_core::peer_inbox::PeerInboxState) -> bool {
-        state
-            .item(&self.from, &self.text)
+        self.item_id
+            .and_then(|id| state.item_by_id(id))
             .is_some_and(|item| item.presented_at.is_some())
     }
 
@@ -471,8 +483,8 @@ pub(crate) fn drain(
         if msg.already_shown(state) {
             continue;
         }
-        if let Some(item) = state.item(&msg.from, &msg.text) {
-            ids.push(item.id);
+        if let Some(id) = msg.item_id {
+            ids.push(id);
         }
         messages.push(msg.as_message());
     }
@@ -798,11 +810,12 @@ mod tests {
 
         // The peer speaks MID-TURN: the inbox records the item (so the fold can present it) and the
         // wake queue takes the same body (so an idle session would be woken by it).
-        state.record("dev", "/tmp/dev.sock", "do not merge !115");
+        let item = state.record("dev", "/tmp/dev.sock", "do not merge !115");
         queue.lock_ok().push(PeerMsg::new(
             "dev",
             "do not merge !115",
             "uds:/tmp/dev.sock",
+            Some(item.id),
         ));
 
         // The turn in flight folds it in as its own block and marks it presented — the model has
@@ -826,6 +839,61 @@ mod tests {
             carried.is_empty(),
             "the presented message must not ride the next turn's input as well: {} message(s)",
             carried.len()
+        );
+    }
+
+    /// #474 review finding 1: two identical messages from one sender are TWO items, and one item's
+    /// presented-mark must not retire the other's queue entry.
+    ///
+    /// The retire was keyed by `(from, text)`: the inbox lookup answered with the latest item
+    /// carrying those bytes, so presenting the second marked that text as shown and retired the
+    /// first from the queue as well — a message the model never read, gone.
+    #[test]
+    fn two_identical_messages_from_one_sender_are_both_delivered() {
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+
+        let first = state.record("dev", "/tmp/dev.sock", "ship it");
+        let second = state.record("dev", "/tmp/dev.sock", "ship it");
+        assert_ne!(first.id, second.id, "two arrivals are two items");
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "ship it",
+            "uds:/tmp/dev.sock",
+            Some(first.id),
+        ));
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "ship it",
+            "uds:/tmp/dev.sock",
+            Some(second.id),
+        ));
+
+        // Only the SECOND item has reached the model — the shape #474 exists for: the other one
+        // arrived alongside it and is still owed.
+        state.mark_presented(&[second.id]);
+
+        assert!(
+            pending(&queue, &state).is_some(),
+            "the first of two identical messages is still owed a turn; one item's presented-mark \
+             must not retire the other's queue entry"
+        );
+        let carried = drain(&queue, &state);
+        assert_eq!(
+            carried.len(),
+            1,
+            "exactly the undelivered message is carried into the next turn: {} message(s)",
+            carried.len()
+        );
+        assert!(
+            carried[0].user_text().contains("ship it"),
+            "and it is that message's body: {}",
+            carried[0].user_text()
+        );
+        assert_eq!(
+            state.unpresented().len(),
+            0,
+            "draining marks the item it carried, so the fold does not present the same words too"
         );
     }
 }

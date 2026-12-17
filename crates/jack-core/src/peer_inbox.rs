@@ -293,20 +293,18 @@ impl PeerInboxState {
             .collect()
     }
 
-    /// The item this arrival was recorded as, looked up by sender and raw body — the identity
-    /// the inbox knows a message by.
+    /// The item with this id, when it is still in the inbox.
     ///
     /// #474: the wake queue holds the same arrival, and this is how the two stores agree on what
-    /// the model has already been shown. The latest match wins, so a re-send is judged by the
-    /// item that is still current.
+    /// the model has already been shown. Keyed by the item's own id: two identical messages from
+    /// one sender are two items, and a lookup by their bytes would answer for the wrong one.
     #[must_use]
-    pub fn item(&self, from: &str, text: &str) -> Option<InboxItem> {
+    pub fn item_by_id(&self, id: u64) -> Option<InboxItem> {
         self.inner
             .lock_ok()
             .items
             .iter()
-            .rev()
-            .find(|item| item.from == from && item.text == text)
+            .find(|item| item.id == id)
             .cloned()
     }
 

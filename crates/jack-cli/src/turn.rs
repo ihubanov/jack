@@ -2318,7 +2318,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         &prep.session_id,
         &prep.cwd,
         name.map(str::to_string),
-        move |frame| {
+        move |frame, item_id| {
             let jack_peer::Frame::Message {
                 from,
                 text,
@@ -2357,7 +2357,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             // rendered body so `drain` can recognise the item the inbox state recorded for it.
             peer_turn_inbox
                 .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
+                .push(crate::peer_wake::PeerMsg::new(
+                    &from, &text, &reply_to, item_id,
+                ));
         },
     ) {
         Ok(peer) => peer,
@@ -9482,7 +9484,7 @@ mod peer_turn_context_tests {
         std::sync::Mutex::new(
             bodies
                 .iter()
-                .map(|body| crate::peer_wake::PeerMsg::new("A", body, "uds:/tmp/a.sock"))
+                .map(|body| crate::peer_wake::PeerMsg::new("A", body, "uds:/tmp/a.sock", None))
                 .collect(),
         )
     }

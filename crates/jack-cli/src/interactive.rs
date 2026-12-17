@@ -4051,7 +4051,7 @@ pub async fn run_interactive(
         &plan.id,
         &cwd,
         name.map(str::to_string),
-        move |frame| {
+        move |frame, item_id| {
             let jack_peer::Frame::Message {
                 from,
                 text,
@@ -4088,7 +4088,9 @@ pub async fn run_interactive(
             }
             peer_queue
                 .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
+                .push(crate::peer_wake::PeerMsg::new(
+                    &from, &text, &reply_to, item_id,
+                ));
             // #799: queued before the wake, so the turn the wake opens already has the body. A wake
             // while a turn runs is harmless — the branch re-checks the composer and the guards.
             peer_arrival.notify_one();
