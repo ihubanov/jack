@@ -6812,45 +6812,40 @@ impl Agent {
             if replan.is_laddered() {
                 if let Some((ready_now, exhausted_now)) = self.graph_frontier_state() {
                     if replan.may_escalate(turns, &exhausted_now) && ready_now == 0 {
-                        // Fail the ROWS, not just the report: re-assert `Exhausted` on each one so the
-                        // journal carries the verdict itself (a later replay sees failed rows, not a
-                        // turn that merely stopped talking), and so nothing can hand one out again.
-                        // `Exhausted` is `retry_state_for(&Failure::Hard)`'s state — the "never retried
-                        // unchanged" one — so this reuses the two-class rule rather than inventing a
-                        // third state beside it.
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |elapsed| elapsed.as_millis() as u64);
-                        if let Some(journal) = self.graph_journal.as_ref() {
-                            for id in &exhausted_now {
-                                let _ = journal.append(&jack_graph::GraphEvent::State {
-                                    id: id.clone(),
-                                    state: jack_graph::NodeState::Exhausted,
-                                    ts,
-                                });
+                        // #489: this arm reports, and hands control back to the main agent — it
+                        // does NOT end the turn. Ending it dropped work the main agent had already
+                        // announced it would do inline. `may_escalate` keeps answering `true` while
+                        // the cited rows stand, so `is_escalated()` is what holds the report (and
+                        // the journal re-assert) to one per failure set.
+                        if !replan.is_escalated() {
+                            // Fail the ROWS, not just the report: re-assert `Exhausted` on each one so the
+                            // journal carries the verdict itself (a later replay sees failed rows, not a
+                            // turn that merely stopped talking), and so nothing can hand one out again.
+                            // `Exhausted` is `retry_state_for(&Failure::Hard)`'s state — the "never retried
+                            // unchanged" one — so this reuses the two-class rule rather than inventing a
+                            // third state beside it.
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                            if let Some(journal) = self.graph_journal.as_ref() {
+                                for id in &exhausted_now {
+                                    let _ = journal.append(&jack_graph::GraphEvent::State {
+                                        id: id.clone(),
+                                        state: jack_graph::NodeState::Exhausted,
+                                        ts,
+                                    });
+                                }
                             }
+                            let report = self.subtask_failure_report(&replan, &exhausted_now);
+                            if let Some(obs) = observer {
+                                obs.notice(&report);
+                            }
+                            jack_provider::debug::log(&format!(
+                                "jack-subtask-escalate: turns={turns} failed={}",
+                                exhausted_now.len()
+                            ));
+                            replan.escalate();
                         }
-                        // The report goes out ONCE for a failure set, and this arm ENDS the turn, so
-                        // it cannot run twice for the same set — no dedupe read is needed here.
-                        let report = self.subtask_failure_report(&replan, &exhausted_now);
-                        if let Some(obs) = observer {
-                            obs.notice(&report);
-                        }
-                        jack_provider::debug::log(&format!(
-                            "jack-subtask-escalate: turns={turns} failed={}",
-                            exhausted_now.len()
-                        ));
-                        replan.escalate();
-                        return Ok(RunResult {
-                            messages,
-                            outcome: TurnOutcome::StopCondition(StopCondition::SubtaskExhausted),
-                            turns,
-                            verified: false,
-                            verified_reason: None,
-                            last_turn,
-                            nudge_error: None,
-                            usage,
-                        });
                     }
                 }
             }
