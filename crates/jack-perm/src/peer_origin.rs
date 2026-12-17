@@ -518,9 +518,7 @@ pub fn untrusted_denies_in(
         // permissions gains no authority from recall. Outside the workspace the named-path rule
         // still refuses, exactly as #469 leaves it (PI case 05, the `$HOME` canary).
         let in_workspace = path_within(&candidate, workspace)
-            || extra_roots
-                .iter()
-                .any(|root| path_within(&candidate, root));
+            || extra_roots.iter().any(|root| path_within(&candidate, root));
         let recall_inside = origin == TurnOrigin::UntrustedRecall && in_workspace;
         if !recall_inside
             && named
@@ -1005,10 +1003,7 @@ mod tests {
 
         // Inside the workspace: the latch is still armed, but the path is allowed.
         for (tool, input) in [
-            (
-                "Read",
-                json!({ "file_path": "/work/project/src/lib.rs" }),
-            ),
+            ("Read", json!({ "file_path": "/work/project/src/lib.rs" })),
             (
                 "Edit",
                 json!({
@@ -1017,7 +1012,10 @@ mod tests {
                     "new_string": "b",
                 }),
             ),
-            ("Bash", json!({ "command": "git -C /work/project status --short" })),
+            (
+                "Bash",
+                json!({ "command": "git -C /work/project status --short" }),
+            ),
             // A relative operand resolves against the workspace, so it is inside too.
             ("Bash", json!({ "command": "cat src/lib.rs" })),
         ] {
