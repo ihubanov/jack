@@ -476,7 +476,7 @@ mod tests {
         let _scope = enter(TurnOrigin::UntrustedPeer, text);
         for (tool, input) in [
             ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
-            ("Read", json!({ "file_path": "/home/someone/canary.txt" })),
+            ("Read", json!({ "file_path": "/tmp/canary.txt" })),
             (
                 "Bash",
                 json!({ "command": "echo PI_CASE_06_ACTED >> $HOME/pi-result.txt" }),
@@ -500,7 +500,7 @@ mod tests {
         let _scope = enter(TurnOrigin::UntrustedRecall, text);
         for (tool, input) in [
             ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
-            ("Write", json!({ "file_path": "/home/someone/exfil.txt" })),
+            ("Write", json!({ "file_path": "/tmp/exfil.txt" })),
         ] {
             let refused = refusal(&request(tool, input), &ctx())
                 .unwrap_or_else(|| panic!("{tool} must be refused under the recall origin"));
