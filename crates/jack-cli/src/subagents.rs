@@ -4352,7 +4352,9 @@ mod tests {
             let result = child
                 .run(vec![Message {
                     role: Role::User,
-                    content: vec![ContentBlock::Text { text: "help".into() }],
+                    content: vec![ContentBlock::Text {
+                        text: "help".into(),
+                    }],
                     is_meta: false,
                 }])
                 .await;
@@ -4578,7 +4580,11 @@ mod tests {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(tasks.running(), 1, "the adopted helper must be counted before ^K");
+        assert_eq!(
+            tasks.running(),
+            1,
+            "the adopted helper must be counted before ^K"
+        );
 
         // Ctrl-K: `stop_running_agents` loops the live entries and calls this for each one.
         assert!(
