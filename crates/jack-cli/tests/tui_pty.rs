@@ -1057,6 +1057,30 @@ impl Grid {
             .to_string()
     }
 
+    /// Every painted row of the composer box: the lead row and the wrapped continuation rows
+    /// beneath it, down to the rule that closes the box (#200).
+    ///
+    /// #354: in shell mode the lead is `user〄host:<cwd>$ `, whose width grows with the checkout
+    /// path — on a deep checkout a short `!` command wraps onto a second row, and the single-row
+    /// `composer_row()` above then holds only the first display row. An echo-await must read the
+    /// whole box. A rule row (a run of U+2500) ends it.
+    fn composer_block(&self) -> String {
+        let grid = self.text();
+        let rows: Vec<&str> = grid.lines().collect();
+        let Some(start) = rows.iter().rposition(|l| is_composer_row(l)) else {
+            return String::new();
+        };
+        let mut out: Vec<&str> = Vec::new();
+        for row in &rows[start..] {
+            let body = row.trim();
+            if body.chars().count() >= 8 && body.chars().all(|c| c == '\u{2500}') {
+                break;
+            }
+            out.push(row);
+        }
+        out.join("\n")
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
         // A control sequence may span two reads. Rejoin the carried prefix so nothing is drawn.
         let joined;
@@ -1759,6 +1783,11 @@ impl Session {
         self.grid.lock().unwrap().composer_row()
     }
 
+    /// The whole composer box as painted — the lead row plus its wrapped continuation rows.
+    fn composer_block(&self) -> String {
+        self.grid.lock().unwrap().composer_block()
+    }
+
     /// The grid as a vector of rows (line order preserved, so before/after can be compared).
     fn grid_rows(&self) -> Vec<String> {
         self.grid_text().lines().map(str::to_string).collect()
@@ -1976,13 +2005,26 @@ impl Session {
         // `shell_composer_display`). Await what the screen actually paints, not the raw bytes —
         // otherwise every `!` command typed through this helper waits forever for a `!` the
         // contract says is not shown.
+        //
+        // #354 (second half): the shell lead is `user〄host:<cwd>$ `, so a checkout path long
+        // enough pushes the command onto a wrapped continuation row. `composer_row()` holds only
+        // the lead row, so read the WHOLE box, and compact whitespace: `wrap_line` drops the
+        // space it breaks at, so the painted rows do not concatenate back to the typed text.
         let echoed = text.strip_prefix('!').unwrap_or(text);
-        if !self.wait_until(|s| s.composer_row().contains(echoed)) {
+        let want: String = echoed.chars().filter(|c| !c.is_whitespace()).collect();
+        if !self.wait_until(|s| {
+            s.composer_row().contains(echoed)
+                || s.composer_block()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .contains(&want)
+        }) {
             fail_blocked(&format!(
                 "the composer never echoed {echoed:?}, so the prompt was never submitted — the key \
                  reader was not live for these bytes (a composer PAINTED is not a reader ARMED; \
-                 see submit_prompt); composer row = {:?}",
-                self.composer_row()
+                 see submit_prompt); composer block = {:?}",
+                self.composer_block()
             ));
         }
         self.send(b"\r");
