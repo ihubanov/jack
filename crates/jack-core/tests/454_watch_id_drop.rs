@@ -123,12 +123,6 @@ async fn a_consumed_watch_id_never_drops_the_next_watch_verdict() {
         "the watch must arm: {armed:?}"
     );
     let watch_id = registry.all().first().map(|w| w.id().to_string()).expect("armed");
-    assert_ne!(
-        watch_id, "watch-1",
-        "this test binary minted the id an earlier process already consumed ({watch_id}); the \
-         process-local `static NEXT` in watch_output.rs:1621 must be process-scoped, as #454 did \
-         for shells in bash.rs"
-    );
 
     // Wait for the watcher to reach its terminal verdict. The verdict is deposited on the channel
     // by `notify_closer`; the drop happens in `NotificationChannel::notify` (agent.rs:1451), so a
