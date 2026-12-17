@@ -4190,4 +4190,204 @@ mod tests {
             "a refused child message must never reach the lead's channel"
         );
     }
+
+    /// A tool that parks on a gate, so a child's run can be suspended MID-ROUND by the promote race.
+    struct ParkedRunner {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        gate: Arc<Gate>,
+    }
+
+    /// A gate that YIELDS (never blocks) until opened, so the run future is genuinely parked at an
+    /// await — the condition `race_with_hint` needs for the promote timer to win.
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: std::sync::atomic::AtomicBool::new(false),
+                notify: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn wait(&self) {
+            loop {
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let notified = self.notify.notified();
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    #[async_trait]
+    impl jack_core::ToolRunner for ParkedRunner {
+        async fn run(
+            &self,
+            _call_id: &str,
+            _tool: &str,
+            _input: &serde_json::Value,
+        ) -> jack_core::ToolOutput {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.gate.wait().await;
+            jack_core::ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #470 — an ADOPTED helper's next round must run.
+    ///
+    /// The incident (0.2.4060, pid 2415936): a foreground helper crossed §11.3's promote budget
+    /// mid-run, `subagent-bg-start spawn_id=… adopted` was logged, and then NOTHING — no tool call,
+    /// no `model-call` line, no TCP connection — for 28+ minutes, while the footer still showed the
+    /// row running.
+    ///
+    /// [`RuntimeDispatcher::adopt`] is the only thing that drives an adopted helper: it spawns a
+    /// task that awaits [`jack_core::AdoptedJob::run`] and discards the `JoinHandle`. Nothing else
+    /// polls that future and nothing awaits it.
+    ///
+    /// This suspends a real child mid-round (its tool call is parked), adopts it on the session
+    /// runtime exactly as `SubagentRunner::spawn` does on promotion — with the per-turn runtime the
+    /// run was polled on then dropped, as the interactive turn thread's runtime is — and asserts
+    /// the child's NEXT model round is issued and its report reaches the channel.
+    #[tokio::test]
+    async fn an_adopted_helper_runs_its_next_round() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gate = Gate::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let provider = jack_core::testing::SharedStub::new(
+            jack_core::testing::StubProvider::new(Quirks::VANILLA)
+                // round 1: one tool call (the round the helper is suspended inside)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: json!({ "command": "ls" }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // round 2: the report only an adopted-and-driven helper can produce
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "REPORT-470".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let child = Agent::new(Box::new(provider.clone()), AgentConfig::default()).with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(ParkedRunner {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            let result = child
+                .run(vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text: "help".into() }],
+                    is_meta: false,
+                }])
+                .await;
+            (child, result)
+        });
+
+        // The promote budget expires mid-round. The run was polled on a per-turn runtime which is
+        // then dropped — the interactive turn thread's own runtime — and the session runtime lives
+        // on, exactly as it does in the incident.
+        let suspended = std::thread::spawn(move || {
+            let turn_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a turn runtime");
+            let raced = turn_rt.block_on(jack_core::promotion::race_with_hint(
+                run,
+                jack_core::promotion::Thresholds {
+                    promote: Duration::from_millis(50),
+                    hint: None,
+                },
+                || {},
+            ));
+            drop(turn_rt);
+            raced
+        })
+        .join()
+        .expect("the turn thread must not panic");
+        let suspended = match suspended {
+            Err(suspended) => suspended,
+            Ok(_) => panic!("the helper finished inside the budget instead of suspending"),
+        };
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the helper must be suspended MID-RUN, parked inside its tool call"
+        );
+
+        let channel = NotificationChannel::new();
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new("adopt-470", "long helper"),
+                run: suspended,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Release the parked tool: an adopted helper must issue its NEXT round and report.
+        gate.open();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while channel.is_empty() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        let calls = provider.requests().len();
+        assert!(
+            calls >= 2,
+            "the adopted helper issued {calls} model round(s); its next round after adoption must run"
+        );
+        assert!(
+            !channel.is_empty(),
+            "the adopted helper never reported — nothing awaits its task, so a run that stops \
+             being polled is a silent hang"
+        );
+        let notifications = channel.drain();
+        assert!(
+            notifications[0].report.contains("REPORT-470"),
+            "the adopted helper's report must be its own second-round text: {:?}",
+            notifications[0].report
+        );
+    }
 }
