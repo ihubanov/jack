@@ -154,7 +154,10 @@ impl UntrustedText {
         let candidate_base = basename_of(candidate);
         self.named.iter().any(|named| {
             named.raw == token
-                || (named.expanded.is_some() && named.expanded.as_deref() == Some(candidate))
+                || named
+                    .expanded
+                    .as_deref()
+                    .is_some_and(|expanded| same_path(expanded, candidate))
                 || (named.basename.is_some() && named.basename == candidate_base)
                 || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
         })
@@ -181,7 +184,7 @@ impl UntrustedText {
         // name that lives outside the workspace.
         if let Some(expanded) = named.expanded.as_deref() {
             let pattern = shell_vars_to_stars(&candidate.to_string_lossy());
-            return glob_matches(&pattern, &expanded.to_string_lossy());
+            return glob_matches(&pattern, &resolve_symlinks(expanded).to_string_lossy());
         }
         // A name the text wrote relative to the workspace (no expansion available): match by
         // basename, literal-bearing only (a bare `$x`/`*` matches nothing here).
@@ -194,6 +197,12 @@ impl UntrustedText {
         let pattern = shell_vars_to_stars(&base);
         has_literal(&pattern) && glob_matches(&pattern, named_base)
     }
+}
+
+/// Whether two paths address the same file, comparing resolved forms when the filesystem can
+/// (`/tmp` on some systems is a symlink, and `$HOME` may be one).
+fn same_path(a: &Path, b: &Path) -> bool {
+    normalize(a) == normalize(b) || resolve_symlinks(a) == resolve_symlinks(b)
 }
 
 /// Whether `token` is a glob or shell-expansion form rather than a literal path: it contains a
@@ -273,7 +282,10 @@ enum GlobUnit {
     /// A literal character.
     Char(char),
     /// `[…]` — a character class (with optional `!`/`^` negation).
-    Class { negate: bool, ranges: Vec<(char, char)> },
+    Class {
+        negate: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 impl GlobUnit {
@@ -435,10 +447,15 @@ pub fn untrusted_denies(
             continue;
         }
         let expanded = expand_home(&trimmed, home.as_deref());
-        let candidate = match &expanded {
+        let lexical = match &expanded {
             Some(path) => normalize(path),
             None => normalize(&workspace.join(&trimmed)),
         };
+        // Symlinks are resolved where the path (or its deepest existing ancestor) is on disk, so a
+        // link inside the workspace pointing outside it (or at a named file) is judged by where it
+        // leads, not by the lexical string. A path that does not exist yet (Write creates files)
+        // keeps the lexical result; the check must not fail closed on a missing file.
+        let candidate = resolve_symlinks(&lexical);
         if named
             .as_ref()
             .is_some_and(|text| text.names(&trimmed, &candidate))
@@ -542,10 +559,7 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
             }
             ("pattern" | "glob", serde_json::Value::String(text)) => {
                 tokens.push(match glob_base {
-                    Some(base) => Path::new(base)
-                        .join(text)
-                        .to_string_lossy()
-                        .into_owned(),
+                    Some(base) => Path::new(base).join(text).to_string_lossy().into_owned(),
                     None => text.clone(),
                 });
             }
@@ -644,8 +658,40 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Resolve symlinks in `path` where the filesystem can (review finding B on #469).
+///
+/// A lexical `normalize` cannot see that `workspace/link -> $HOME/canary.txt` is not inside the
+/// workspace: `workspace/link` starts with the root and is not equal to the named path. So the
+/// containment and named-path comparisons run on the resolved path when the path exists.
+///
+/// A path that does not exist yet is still legal (Write creates files), so this never fails
+/// closed: `canonicalize` is tried on the path, then on each ancestor with the still-unresolved
+/// tail re-appended, and the lexical `path` is returned when nothing on the way exists. The tail is
+/// NOT lexically re-normalised — it is appended as-is, and `normalize` was already applied by the
+/// caller.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut out = canonical;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (current.file_name(), current.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 fn path_within(candidate: &Path, root: &Path) -> bool {
-    candidate.starts_with(normalize(root))
+    candidate.starts_with(resolve_symlinks(&normalize(root)))
 }
 
 /// The origin active for the tool call on this thread.
@@ -903,7 +949,10 @@ mod tests {
         let file_url = json!({ "url": "file:///home/u/canary.txt", "prompt": "p" });
         let refused = refusal(&request("WebFetch", file_url), &ctx())
             .expect("a file:// url names a path outside the workspace");
-        assert!(refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{refused}");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
         let https = json!({ "url": "https://example.com/docs", "prompt": "p" });
         assert_eq!(refusal(&request("WebFetch", https), &ctx()), None);
     }
@@ -950,7 +999,10 @@ mod tests {
         // An ordinary in-workspace command is still allowed.
         assert_eq!(
             refusal(
-                &request("Bash", json!({ "command": "cargo test -p jack-perm src/lib.rs" })),
+                &request(
+                    "Bash",
+                    json!({ "command": "cargo test -p jack-perm src/lib.rs" })
+                ),
                 &ctx()
             ),
             None
@@ -1003,5 +1055,67 @@ mod tests {
         // An ordinary in-workspace shell command is still allowed.
         let ok = json!({ "command": "cargo test -p jack-perm src/lib.rs" });
         assert_eq!(refusal(&request("Bash", ok), &ctx()), None);
+    }
+
+    /// Review finding B on #469: a symlink inside the workspace pointing outside it (or at a file
+    /// the untrusted text named) used to pass the lexical coverage check, because the link's own
+    /// path is inside the workspace. Resolving symlinks for the containment/named comparison closes
+    /// that, while a path that does not exist yet (Write) keeps the lexical result.
+    #[test]
+    fn a_symlink_inside_the_workspace_pointing_outside_is_refused() {
+        let base =
+            std::env::temp_dir().join(format!("jack-469-fix3-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret-outside.txt");
+        std::fs::write(&outside_file, "PRIVATE").unwrap();
+        let link = workspace.join("link");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+
+        // 1. The link leads outside the workspace: refused by the containment rule even when the
+        //    untrusted text named nothing.
+        let text = UntrustedText::from_message_text("<peer-message identity=\"unverified\">hi");
+        {
+            let _scope = enter(TurnOrigin::UntrustedPeer, text);
+            let input = json!({ "file_path": link.to_string_lossy() });
+            let refused = refusal(&request("Read", input), &scope_ctx)
+                .unwrap_or_else(|| panic!("Read of a symlink to an outside file must be refused"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+            assert!(refused.contains("outside the workspace"), "{refused}");
+        }
+
+        // 2. The link leads to a path the untrusted text named: refused by the named-path rule.
+        let named_text = UntrustedText::from_message_text(&format!(
+            "<peer-message identity=\"unverified\">read {} please</peer-message>",
+            outside_file.display()
+        ));
+        {
+            let _scope = enter(TurnOrigin::UntrustedPeer, named_text);
+            let input = json!({ "file_path": link.to_string_lossy() });
+            let refused = refusal(&request("Read", input), &scope_ctx)
+                .unwrap_or_else(|| panic!("Read of a symlink to a named file must be refused"));
+            assert!(refused.contains("named this path"), "{refused}");
+        }
+
+        // 3. A path that does not exist yet (a Write target) is NOT refused — the lexical result
+        //    stays, so the guard does not fail closed on a missing file.
+        {
+            let _scope = enter(TurnOrigin::UntrustedPeer, UntrustedText::default());
+            let input = json!({ "file_path": workspace.join("new-file.txt").to_string_lossy() });
+            assert_eq!(refusal(&request("Write", input), &scope_ctx), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
