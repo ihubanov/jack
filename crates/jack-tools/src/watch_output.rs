@@ -940,7 +940,7 @@ impl std::fmt::Debug for Watch {
 }
 
 impl Watch {
-    /// The stable id (`watch-1`) every event and the stop form use.
+    /// The stable id (`watch-<pid>-<n>`) every event and the stop form use.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
@@ -1618,9 +1618,20 @@ fn live_list(registry: &WatchRegistry) -> String {
     }
 }
 
+/// Mint the next watch id (#454).
+///
+/// The id carries the process id for the same reason `next_shell_id` does
+/// (`crates/jack-tools/src/bash.rs`): the durable `ReportLog` keys its consumed sidecar by spawn id
+/// (`NotificationChannel::notify` in `crates/jack-core/src/agent.rs` drops a terminal report whose
+/// id is already consumed), and that sidecar outlives the process while `NEXT` restarts at 1 — so a
+/// resumed session minted `watch-1` again and its terminal verdict was silently dropped.
 fn next_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!("watch-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "watch-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// Whether a live watcher and this arm call are the same target (#915).
