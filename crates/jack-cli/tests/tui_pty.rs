@@ -25219,30 +25219,6 @@ fn gate925_a_non_key_event_does_not_answer_the_trust_dialog_and_y_trusts() {
         sess.grid_text()
     );
 
-    // (2) The approved #839/#760 wordmark, read from the SAME `irc::wordmark()` the `irc` splash
-    // draws, so the two can never diverge — and NO older banner art. The retired
-    // `banner-jack.ans` is drawn in the ░▒▓ shade family; the approved wordmark contains no cell
-    // of any of the three, so their presence is the old art's fingerprint.
-    let grid = sess.grid_text();
-    for row in jack_tui::irc::wordmark() {
-        let want = row.trim_end();
-        assert!(
-            grid.contains(want),
-            "the approved wordmark row {want:?} is not on the trust screen (#495/#839):\n{grid}"
-        );
-    }
-    for (name, ch) in [
-        ("light", '\u{2591}'),
-        ("medium", '\u{2592}'),
-        ("dark", '\u{2593}'),
-    ] {
-        assert!(
-            !grid.contains(ch),
-            "the retired banner art's {name}-shade `{ch}` is on the trust screen; #495 wants the \
-             approved wordmark and no older art:\n{grid}"
-        );
-    }
-
     // (1) #495: a NON-key event is not an answer. Send the shapes that used to reach the bad arm:
     // a focus gain (CSI I), a focus loss (CSI O), an SGR mouse press and its release — plus a real
     // SIGWINCH for the Resize arm, which an attaching pane/tmux sends.
@@ -25270,6 +25246,30 @@ fn gate925_a_non_key_event_does_not_answer_the_trust_dialog_and_y_trusts() {
         "the trust dialog closed on a non-key event (#495):\n{}",
         sess.grid_text()
     );
+
+    // (2) The approved #839/#760 wordmark, read from the SAME `irc::wordmark()` the `irc` splash
+    // draws, so the two can never diverge — and NO older banner art. The retired
+    // `banner-jack.ans` is drawn in the ░▒▓ shade family; the approved wordmark contains no cell
+    // of any of the three, so their presence is the old art's fingerprint.
+    let grid = sess.grid_text();
+    for row in jack_tui::irc::wordmark() {
+        let want = row.trim_end();
+        assert!(
+            grid.contains(want),
+            "the approved wordmark row {want:?} is not on the trust screen (#495/#839):\n{grid}"
+        );
+    }
+    for (name, ch) in [
+        ("light", '\u{2591}'),
+        ("medium", '\u{2592}'),
+        ("dark", '\u{2593}'),
+    ] {
+        assert!(
+            !grid.contains(ch),
+            "the retired banner art's {name}-shade `{ch}` is on the trust screen; #495 wants the \
+             approved wordmark and no older art:\n{grid}"
+        );
+    }
 
     // (3) `y` is an explicit YES: the workspace is trusted, the record written, and the session
     // continues instead of dropping to the shell.
