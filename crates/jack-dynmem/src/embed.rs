@@ -173,6 +173,26 @@ pub async fn embed_texts(texts: &[String], cfg: &EmbedConfig) -> Option<Vec<Vec<
     if texts.is_empty() {
         return Some(Vec::new());
     }
+    // #468: refuse BEFORE the request is built when the key would go out in cleartext to a host
+    // that is neither loopback nor private. `jack vitals` already refuses this on its probe path
+    // (#434); the live embedder did not, so `JACK_EMBED_URL=http://public.example` put the key on
+    // the wire in the clear. The same classifier decides both, so the two cannot disagree.
+    //
+    // A refused key FAILS the embed (`None`) rather than downgrading to an unkeyed request: the
+    // endpoint would answer, and a vector obtained without the credential the operator configured
+    // would look like a healthy embedding tier.
+    let has_key = cfg.api_key.as_ref().is_some_and(|key| !key.is_empty());
+    if has_key && !jack_config::url_may_receive_bearer_key(&cfg.url) {
+        let host = jack_config::host_of_url(&cfg.url).unwrap_or_else(|| "<no host>".to_string());
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!(
+                "[dynmem] embed key withheld: {host} is neither loopback nor a private address and \
+                 the request is cleartext http://; nothing was sent\n"
+            ),
+        );
+        return None;
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()

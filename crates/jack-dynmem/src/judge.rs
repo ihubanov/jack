@@ -467,9 +467,10 @@ pub async fn judge_yes_no(
 ) -> Option<BTreeMap<String, f64>> {
     match judge_yes_no_outcome(context, checks, cfg, effort, timeout_ms).await {
         JudgeCall::Answered(map) => Some(map),
-        // Both non-answers are `None` for the caller that only wants a verdict. The difference is
-        // carried by `judge_yes_no_outcome` to the transport, which is what #679 needs.
-        JudgeCall::Unusable | JudgeCall::Unreachable => None,
+        // Every non-answer is `None` for the caller that only wants a verdict — a withheld key
+        // included. The difference between the classes is carried by `judge_yes_no_outcome` to
+        // the transport, which is what #679 (and #468's reported refusal) needs.
+        JudgeCall::Unusable | JudgeCall::Unreachable | JudgeCall::KeyWithheld => None,
     }
 }
 
@@ -489,6 +490,14 @@ pub enum JudgeCall {
     Unusable,
     /// The judge could not be reached at all: no transport, connection failure, non-2xx, timeout.
     Unreachable,
+    /// #468: the call was **refused before it was made** — the configured key would have gone out
+    /// in cleartext to a host that is neither loopback nor private, so it was withheld and nothing
+    /// was sent.
+    ///
+    /// Its own class rather than `Unreachable`: the operator's fix is not "check the network" but
+    /// "point the URL at a loopback or private host, or drop the key". A caller that only wants a
+    /// verdict treats it exactly as `Unreachable` (fail open, `None`).
+    KeyWithheld,
 }
 
 /// #679: [`judge_yes_no`] with the failure **classified** instead of collapsed to `None`.
@@ -522,6 +531,29 @@ pub async fn judge_yes_no_outcome(
             judge_request_body(context, checks, cfg.model.as_deref(), effort),
         )
     };
+    // #468: refuse BEFORE anything is captured or sent. `jack vitals` already refuses to put the
+    // API key on the wire in cleartext for a host that is neither loopback nor private (#434); the
+    // live transport did not, so a gateway configured as `JACK_BASE_URL=http://public.example` put
+    // the session's key on the wire in the clear while the probe that exists to vet exactly that
+    // configuration reported the refusal. Same classifier (`jack_config::host`), so the two cannot
+    // disagree.
+    //
+    // A refused key is a REPORTED error, never a silent downgrade to an unkeyed request: the
+    // service would answer, and a verdict obtained without the credential the operator configured
+    // would look like a healthy judge. `KeyWithheld` is its own class so the operator is sent to
+    // the URL, not to the network.
+    if cfg.api_key.is_some() && !jack_config::url_may_receive_bearer_key(&url) {
+        let host = jack_config::host_of_url(&url).unwrap_or_else(|| "<no host>".to_string());
+        // The HOST only — never the URL (it may carry userinfo) and never the key.
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!(
+                "[dynmem] judge key withheld: {host} is neither loopback nor a private address \
+                 and the request is cleartext http://; nothing was sent\n"
+            ),
+        );
+        return JudgeCall::KeyWithheld;
+    }
     // #455: capture the exact HTTP body the service receives (`{id, context, checks, …}`;
     // the HTTP arm has no correlation id). Activation is the same as the library seam —
     // `JACK_JUDGE_CAPTURE`, else `--debug`. A `None` path does no I/O.
@@ -608,6 +640,10 @@ pub enum JudgeCall {
     Unusable,
     /// The judge could not be reached at all.
     Unreachable,
+    /// #468: the key was withheld — the URL was cleartext `http://` to a host that is neither
+    /// loopback nor private. Present in both builds so the enum matches with or without the
+    /// feature; without `live-transport` no request is ever built, so it is never returned.
+    KeyWithheld,
 }
 
 #[cfg(test)]
