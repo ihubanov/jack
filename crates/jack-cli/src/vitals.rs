@@ -7490,7 +7490,10 @@ mod tests {
             "the guard must fire before the probe connects: {}",
             check.evidence
         );
-        assert!(check.fix_line().is_some(), "a FAIL still carries a fix line");
+        assert!(
+            check.fix_line().is_some(),
+            "a FAIL still carries a fix line"
+        );
     }
 
     /// #434: the same key to a LOOPBACK judge is still sent — the guard must not break the

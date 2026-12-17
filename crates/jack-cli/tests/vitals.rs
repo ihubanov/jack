@@ -1505,7 +1505,11 @@ fn a_key_about_to_go_over_http_to_a_public_host_fails_without_sending() {
     ];
 
     let (code, report) = scratch.vitals_json(&envs);
-    assert_eq!(code, Some(1), "a refused key send must gate the run: {report}");
+    assert_eq!(
+        code,
+        Some(1),
+        "a refused key send must gate the run: {report}"
+    );
     assert_eq!(level(&report, "judge-off-host"), "FAIL");
     let judge_evidence = evidence(&report, "judge-off-host");
     assert!(
