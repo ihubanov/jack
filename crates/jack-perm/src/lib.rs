@@ -36,6 +36,7 @@ use serde_json::Value;
 mod builtin_redirect;
 mod credentials;
 mod no_local_build;
+pub mod peer_origin;
 mod readonly;
 mod remote_shim;
 mod rules;
