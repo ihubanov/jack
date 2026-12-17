@@ -11413,7 +11413,20 @@ impl Agent {
         // one constant line, never the §13.4 brain map (a follow-on).
         let mut parts: Vec<String> = Vec::new();
         if let Some(base) = self.config.system.as_deref() {
-            parts.push(base.to_string());
+            // #442 shape 2: the assembled prompt's confirm-first bullet tells the model to stop
+            // and yield for approval. When THIS turn's brief already grants that approval
+            // ("Implement directly … This message is your explicit approval to proceed without
+            // yielding"), that clause is the invented yield — the turn plans, then ends on "say go
+            // and I'll implement" with approved work outstanding. `for_brief` swaps the bullet for
+            // the grant and leaves every other byte alone; a brief without the grant (every
+            // ordinary turn) returns the prompt unchanged. The brief is the same operator-words
+            // read #768 already defines ([`latest_user_task`]): the latest non-meta user turn with
+            // its harness blocks cut, so an `is_meta` nudge or a fold window is never mistaken
+            // for a new brief.
+            parts.push(crate::prompt::for_brief(
+                base,
+                &latest_user_task(transcript),
+            ));
         }
         if self.memory.is_some() {
             parts.push(MEMORY_NUDGE.to_string());
@@ -39862,6 +39875,136 @@ mod tests {
         assert!(system.contains("<available-deferred-tools>"), "{system}");
         assert!(system.contains("- web_search"), "{system}");
         assert_eq!(*selector.ends.lock_ok(), 1);
+    }
+
+    /// #442 shape 2: the rendered prompt for a turn whose brief grants explicit approval must NOT
+    /// tell the model to stop and yield for approval. This is the request bytes the provider
+    /// actually receives — the one instruction the model obeyed in the 1cdb4e51 transcript.
+    #[tokio::test]
+    async fn a_brief_that_grants_approval_sends_a_prompt_without_the_yield_clause() {
+        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
+        assert!(
+            base.contains("yield the turn for approval"),
+            "the shipped assembled prompt must carry the confirm-first yield clause"
+        );
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
+            end_turn_script("implemented"),
+        ));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Implement directly; no graph subtasks; scratch not in /tmp. This message \
+                           is your explicit approval to proceed without yielding."
+                        .into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one turn, one call");
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            !system.contains("yield the turn for approval"),
+            "a brief granting explicit approval must not be told to yield: {system}"
+        );
+        assert!(
+            system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
+            "the substitute bullet states the brief IS the approval: {system}"
+        );
+    }
+
+    /// The control: the same run with a brief that grants nothing still carries the yield clause,
+    /// so an ordinary turn's prompt is untouched.
+    #[tokio::test]
+    async fn a_plain_brief_still_sends_the_yield_clause() {
+        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
+            end_turn_script("here is a plan"),
+        ));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Fix the failing test in prompt.rs.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            system.contains("yield the turn for approval"),
+            "an ordinary brief keeps the confirm-first pause: {system}"
+        );
+        assert!(
+            !system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
+            "no grant, no substitute bullet: {system}"
+        );
+    }
+
+    /// A later turn's brief is the one that counts: the harness's own `is_meta` nudges are not the
+    /// operator's words and must not withdraw a grant the operator gave.
+    #[tokio::test]
+    async fn a_meta_nudge_does_not_withdraw_the_briefs_approval() {
+        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(
+            end_turn_script("done"),
+        ));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Implement directly without yielding.".into(),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "You announced the next step but stopped; do it now.".into(),
+                    }],
+                    is_meta: true,
+                },
+            ])
+            .await;
+
+        let requests = provider.requests();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            !system.contains("yield the turn for approval"),
+            "a meta nudge is not a new brief and must not restore the yield clause: {system}"
+        );
     }
 
     #[tokio::test]
