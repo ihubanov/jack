@@ -7203,12 +7203,9 @@ mod egress_tests {
         ];
         let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
-        let readback = t
-            .commit_now(&RememberRequest::new("a fact"))
-            .expect(
-                "an embed outage must not turn a write the node ACCEPTED into a failed write \
-                 (the id lookup is embedding-free and must verify it)",
-            );
+        let msg = "an embed outage must not turn a write the node ACCEPTED into a failed write \
+                   (the id lookup is embedding-free and must verify it)";
+        let readback = t.commit_now(&RememberRequest::new("a fact")).expect(msg);
         assert_eq!(
             readback.new_present,
             Some(true),
