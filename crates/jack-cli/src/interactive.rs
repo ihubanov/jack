@@ -11446,9 +11446,21 @@ mod tests {
 
         // The redaction. Each of these must be ABSENT from the preview text.
         let secrets = [
-            ("a lan address", "connect to 192.168.1.42 now", "192.168.1.42"),
-            ("an internal host", "ssh into box.internal please", "box.internal"),
-            ("a url", "curl https://api.example.com/v1/x", "api.example.com"),
+            (
+                "a lan address",
+                "connect to 192.168.1.42 now",
+                "192.168.1.42",
+            ),
+            (
+                "an internal host",
+                "ssh into box.internal please",
+                "box.internal",
+            ),
+            (
+                "a url",
+                "curl https://api.example.com/v1/x",
+                "api.example.com",
+            ),
             (
                 "an sk- key",
                 "use sk-1234567890abcdefghijklmnop please",
