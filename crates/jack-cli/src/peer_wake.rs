@@ -1,7 +1,7 @@
 //! #799: an inbound peer message to an **idle** session starts a turn (reference-runtime parity).
 //!
-//! Before this, a peer message was only ever folded into the NEXT turn (`turn::drain_peer_messages`
-//! at turn start), so an idle lead sat on unread messages until the operator typed. #799 measured
+//! Before this, a peer message was only ever folded into the NEXT turn (`drain` below, at turn
+//! start), so an idle lead sat on unread messages until the operator typed. #799 measured
 //! it: four peer messages to an idle session, none acted on until a human typed into the pane.
 //!
 //! The decision is kept here, pure and away from the pane, so every guard can be tested without a
@@ -370,6 +370,9 @@ impl SenderLimit {
 #[derive(Debug, Clone)]
 pub(crate) struct PeerMsg {
     pub from: String,
+    /// The sender's own bytes, which is what the inbox state recorded the item under — so the
+    /// queue can ask that state whether the model has already read this arrival (#474).
+    pub text: String,
     pub body: String,
 }
 
@@ -379,8 +382,22 @@ impl PeerMsg {
     pub(crate) fn new(from: &str, text: &str, reply_to: &str) -> Self {
         Self {
             from: from.to_string(),
+            text: text.to_string(),
             body: jack_core::session::peer_message_text(from, text, reply_to),
         }
+    }
+
+    /// #474: has the model already been shown this arrival?
+    ///
+    /// The inbox state is the one record both stores read: `fold_peer_inbox` marks an item
+    /// presented the moment it renders it as the mid-turn `[peer inbox]` block, and `drain` marks
+    /// the items whose body it hands the turn as input. So a queued body whose item is already
+    /// presented is a **second** delivery of something the model has read — it owes no wake, and
+    /// no place in the next turn's input.
+    fn already_shown(&self, state: &jack_core::peer_inbox::PeerInboxState) -> bool {
+        state
+            .item(&self.from, &self.text)
+            .is_some_and(|item| item.presented_at.is_some())
     }
 
     /// The model-facing message for the next turn — the `body`, unchanged.
@@ -399,20 +416,36 @@ impl PeerMsg {
 /// The oldest queued arrival, as `(sender, rendered body)`, or `None` when the queue is empty.
 ///
 /// The oldest is the one judged: arrival order is the order the peers spoke, and a burst from one
-/// sender must not let a later body jump the rate/loop checks. Nothing is removed here — `drain`
-/// is still the only consumer, so a look-ahead never loses a message.
+/// sender must not let a later body jump the rate/loop checks. Nothing still owed is removed here
+/// — `drain` is the only consumer, so a look-ahead never loses a message.
+///
+/// #474: an arrival the fold has already put in front of the model is dropped from the queue
+/// here instead of being offered as a wake. The message `fold_peer_inbox` presents is the same
+/// body this queue holds, so waking on it opens a second turn over text the model has read.
 #[must_use]
-pub(crate) fn pending(inbox: &std::sync::Mutex<Vec<PeerMsg>>) -> Option<(String, String)> {
-    inbox
-        .lock_ok()
+pub(crate) fn pending(
+    inbox: &std::sync::Mutex<Vec<PeerMsg>>,
+    state: &jack_core::peer_inbox::PeerInboxState,
+) -> Option<(String, String)> {
+    let mut queue = inbox.lock_ok();
+    queue.retain(|msg| !msg.already_shown(state));
+    queue
         .first()
         .map(|msg| (msg.from.clone(), msg.body.clone()))
 }
 
 /// How many arrivals are waiting — the marker's count.
+///
+/// #474: the same retirement as [`pending`], so a presented body is not counted as waiting
+/// either — the marker would otherwise promise work that owes no turn.
 #[must_use]
-pub(crate) fn pending_count(inbox: &std::sync::Mutex<Vec<PeerMsg>>) -> usize {
-    inbox.lock_ok().len()
+pub(crate) fn pending_count(
+    inbox: &std::sync::Mutex<Vec<PeerMsg>>,
+    state: &jack_core::peer_inbox::PeerInboxState,
+) -> usize {
+    let mut queue = inbox.lock_ok();
+    queue.retain(|msg| !msg.already_shown(state));
+    queue.len()
 }
 
 /// Take every queued arrival as model messages, in arrival order.
@@ -420,11 +453,31 @@ pub(crate) fn pending_count(inbox: &std::sync::Mutex<Vec<PeerMsg>>) -> usize {
 /// The fold's half of #464/#799: a message that woke the turn is still in the queue, so the turn
 /// carries it (and any that arrived alongside it) as its input. `drain` is the only consumer, so a
 /// held message is never lost — it simply waits here until a turn starts.
-pub(crate) fn drain(inbox: &std::sync::Mutex<Vec<PeerMsg>>) -> Vec<Message> {
-    std::mem::take(&mut *inbox.lock_ok())
-        .iter()
-        .map(PeerMsg::as_message)
-        .collect()
+///
+/// #474: the same arrival is also an item in the inbox state, and the agent's `fold_peer_inbox`
+/// presents every unpresented item as its own `[peer inbox]` block. Draining a body into this
+/// turn's input AND leaving the item unpresented would put the same words in one request twice,
+/// so each body drained is marked presented — the block the fold would have rendered has already
+/// been stated, once, as this message.
+pub(crate) fn drain(
+    inbox: &std::sync::Mutex<Vec<PeerMsg>>,
+    state: &jack_core::peer_inbox::PeerInboxState,
+) -> Vec<Message> {
+    let taken = std::mem::take(&mut *inbox.lock_ok());
+    let mut messages = Vec::new();
+    let mut ids = Vec::new();
+    for msg in &taken {
+        // Presented already (the fold got there first): it was delivered once and owes nothing.
+        if msg.already_shown(state) {
+            continue;
+        }
+        if let Some(item) = state.item(&msg.from, &msg.text) {
+            ids.push(item.id);
+        }
+        messages.push(msg.as_message());
+    }
+    state.mark_presented(&ids);
+    messages
 }
 
 /// The status-row marker for a held message (§3): `✉ 1 peer msg`, pluralised.
@@ -761,14 +814,14 @@ mod tests {
         // The turn ends. A message the model has already seen owes no turn, so the idle loop must
         // find nothing to wake on — the reported third delivery was exactly this wake.
         assert!(
-            pending(&queue).is_none(),
+            pending(&queue, &state).is_none(),
             "the message already reached the model as its inbox block, so waking on it delivers \
              it a second time and starts an extra turn"
         );
 
         // And it must not be carried as the input of whatever turn comes next either: draining it
         // would put the same words in the model's context a second time.
-        let carried = drain(&queue);
+        let carried = drain(&queue, &state);
         assert!(
             carried.is_empty(),
             "the presented message must not ride the next turn's input as well: {} message(s)",

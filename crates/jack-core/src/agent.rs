@@ -2984,7 +2984,7 @@ const HARNESS_MARKERS: &[&str] = &[
     "[background ",
     "[monitor \"",
     "[monitor-digest \"",
-    // #846: an inbound peer message is not a MERGE at all — `drain_peer_messages` builds a lone
+    // #846: an inbound peer message is not a MERGE at all — `PeerMsg::as_message` builds a lone
     // block and it is the FIRST block of its own message, so this list has to be consulted at index
     // 0 as well (below). Without it a peer message replayed with the operator's nick, exactly the
     // defect #846 names. The opener is what `Session::record_peer_message` writes; the `<` keeps it

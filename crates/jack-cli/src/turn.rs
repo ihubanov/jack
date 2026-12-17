@@ -2190,7 +2190,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // receiver's next request never carried the peer text. The queue bridges the two: the inbox
     // thread cannot touch `messages` (the loop owns it, and is blocked on stdin when a frame
     // lands), so it hands the body over here and the loop folds it in before the next turn.
-    let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
+    // #474: the queue now carries the same `PeerMsg` the interactive path uses, so this path's
+    // drain can ask the inbox state whether the item was already presented — one implementation,
+    // one answer, for both loops.
+    let peer_inbox: Arc<std::sync::Mutex<Vec<crate::peer_wake::PeerMsg>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     // #749: the inbound rate limit every peer message passes through, in this path and in the
     // interactive one — the same gate type and the same constants, so the policy cannot drift.
@@ -2350,11 +2353,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             }
             // #464: the same body goes into the next turn's model context. Queued whether or not
             // the transcript write succeeded — a lost journal line must not also blind the model.
+            // #474: queued as a `PeerMsg`, which keeps the sender's own bytes alongside the
+            // rendered body so `drain` can recognise the item the inbox state recorded for it.
             peer_turn_inbox
                 .lock_ok()
-                .push(jack_core::session::peer_message_text(
-                    &from, &text, &reply_to,
-                ));
+                .push(crate::peer_wake::PeerMsg::new(&from, &text, &reply_to));
         },
     ) {
         Ok(peer) => peer,
@@ -2506,7 +2509,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // that is about to run. They go in AHEAD of the prompt so the model reads them in arrival
         // order. `initial_len` is taken after the fold: each body already has its own chain-root
         // record from the inbox thread, so persisting it again would duplicate the transcript.
-        messages.extend(drain_peer_messages(&peer_inbox));
+        // #474: drained through the interactive path's own `drain`, so a body the fold has already
+        // presented is not injected a second time as this turn's input — and the ones that ARE
+        // injected are marked presented, so `fold_peer_inbox` does not present them again.
+        messages.extend(crate::peer_wake::drain(&peer_inbox, &prep.peer_inbox_state));
         let initial_len = messages.len();
         // #611 Stage 2: seed the root goal from this session's task prompt, exactly as `-p` does.
         // Idempotent, so a held session that answers several turns seeds once. Best-effort and
@@ -2829,24 +2835,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
-}
-
-/// #464: take the inbound peer bodies the inbox thread queued since the last turn and shape them
-/// as the user messages the next model request must carry.
-///
-/// The inbox thread journals each inbound frame (`Session::record_peer_message`) but the turn
-/// loop owns `messages` and is blocked on stdin when the frame lands. Queuing the body here is
-/// what makes the receive path end at the model instead of at the transcript. Arrival order is
-/// preserved; an empty queue yields an empty vec (so the caller can `extend` unconditionally).
-pub(crate) fn drain_peer_messages(inbox: &std::sync::Mutex<Vec<String>>) -> Vec<Message> {
-    std::mem::take(&mut *inbox.lock_ok())
-        .into_iter()
-        .map(|body| Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: body }],
-            is_meta: false,
-        })
-        .collect()
 }
 
 /// Unlink the peer socket and registry entry on `SIGTERM` — the M6 gate's teardown asserts each
@@ -9488,20 +9476,25 @@ mod deny_tests {
 mod peer_turn_context_tests {
     use super::*;
 
-    fn queue_with(bodies: &[&str]) -> std::sync::Mutex<Vec<String>> {
-        std::sync::Mutex::new(bodies.iter().map(|body| (*body).to_string()).collect())
+    /// #474: the held loop's queue is the shared `PeerMsg` queue now, so the fixture builds the
+    /// same arrivals the listener pushes.
+    fn queue_with(bodies: &[&str]) -> std::sync::Mutex<Vec<crate::peer_wake::PeerMsg>> {
+        std::sync::Mutex::new(
+            bodies
+                .iter()
+                .map(|body| crate::peer_wake::PeerMsg::new("A", body, "uds:/tmp/a.sock"))
+                .collect(),
+        )
     }
 
     /// #464: queued inbound peer bodies become non-meta user text messages in arrival order, and
     /// the drain empties the queue so a later turn cannot replay the same message.
     #[test]
     fn queued_peer_bodies_fold_into_the_next_turn_once() {
-        let queue = queue_with(&[
-            "<peer-message from=\"A\" identity=\"unverified\">\nfirst\n</peer-message>",
-            "<peer-message from=\"A\" identity=\"unverified\">\nsecond\n</peer-message>",
-        ]);
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue = queue_with(&["first", "second"]);
 
-        let folded = drain_peer_messages(&queue);
+        let folded = crate::peer_wake::drain(&queue, &state);
 
         assert_eq!(folded.len(), 2);
         for message in &folded {
@@ -9514,19 +9507,17 @@ mod peer_turn_context_tests {
         assert_eq!(
             folded[0].content,
             vec![ContentBlock::Text {
-                text: "<peer-message from=\"A\" identity=\"unverified\">\nfirst\n</peer-message>"
-                    .to_string()
+                text: jack_core::session::peer_message_text("A", "first", "uds:/tmp/a.sock")
             }]
         );
         assert_eq!(
             folded[1].content,
             vec![ContentBlock::Text {
-                text: "<peer-message from=\"A\" identity=\"unverified\">\nsecond\n</peer-message>"
-                    .to_string()
+                text: jack_core::session::peer_message_text("A", "second", "uds:/tmp/a.sock")
             }]
         );
         assert!(
-            drain_peer_messages(&queue).is_empty(),
+            crate::peer_wake::drain(&queue, &state).is_empty(),
             "a drained queue must not replay the same peer message on the following turn"
         );
     }
@@ -9535,7 +9526,8 @@ mod peer_turn_context_tests {
     /// nothing, so the held loop's normal path is byte-identical to before #464.
     #[test]
     fn an_idle_inbox_adds_no_messages() {
-        assert!(drain_peer_messages(&queue_with(&[])).is_empty());
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        assert!(crate::peer_wake::drain(&queue_with(&[]), &state).is_empty());
     }
 }
 
