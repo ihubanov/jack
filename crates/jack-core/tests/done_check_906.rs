@@ -405,6 +405,7 @@ impl MemorySink for RecordingSink {
             held: 0,
             held_verdicts: Vec::new(),
             unjudged: 0,
+            unverified: 0,
         })
     }
 }
