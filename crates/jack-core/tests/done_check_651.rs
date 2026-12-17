@@ -337,9 +337,20 @@ async fn an_invented_criterion_cannot_conclude_the_turn() {
                 "Edit",
                 serde_json::json!({ "file_path": "hello.html" }),
             ))
+            // Three claims in a row spend the execution-evidence pre-check's own cap
+            // (`EXECUTION_EVIDENCE_MAX_REJECTIONS`); a fourth claim is then the one the task's
+            // OWN stated end-state check refuses, because `derived` is `None` (all criteria
+            // dropped) and the pre-check is capped.
+            //
+            // #430: the stub's dry tail is a transport-empty burst (no stop reason), which #430
+            // now ends on its own ladder naming the transport failures. Before #430 that tail
+            // walked back into the gate after the retries, and the end-state refusal happened to
+            // fire there; scripting the extra claim keeps this row measuring #651's span-filter
+            // refusal rather than the transport ending.
             .with_script(text_turn("Done — the code looks clean."))
             // The correction turn, and its own claim: the loop caps at one, then stops.
             .with_script(text_turn("Done — the code looks clean."))
+            .with_script(text_turn("Done."))
             .with_script(text_turn("Done.")),
     );
     let deriver = Scripted::new(vec![Some(vec![DerivedCriterion::citing(
