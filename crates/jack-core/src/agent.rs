@@ -38807,9 +38807,10 @@ mod tests {
             "the re-show must name itself in --debug: {mine:#?}"
         );
         assert!(
-            mine.iter().any(|line| line.contains("#434 ask-reseat-skipped")
-                && line.contains("reason=unfolded-midturn")
-                && line.contains("synthetic=false")),
+            mine.iter()
+                .any(|line| line.contains("#434 ask-reseat-skipped")
+                    && line.contains("reason=unfolded-midturn")
+                    && line.contains("synthetic=false")),
             "the skip (no synthesized block out-ranking the ask) must stay named: {mine:#?}"
         );
 
