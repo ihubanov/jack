@@ -7809,20 +7809,34 @@ mod egress_tests {
     }
 
     /// #487: "not measured" is not "written". A read-back that could not run leaves the write
-    /// **unconfirmed**, which is a failure — an unobserved write is never rounded up to success.
-    /// The gate above proves "asked and absent"; this proves "could not ask at all", a distinct
-    /// path (`ran=false`) that must not fall through to `Ok`.
+    /// **unconfirmed** — an unobserved write is never rounded up to success.
+    ///
+    /// #485 retargeted this: when the node ACCEPTED the submit and the read-back could not run
+    /// (embed outage and no id lookup possible either), the honest outcome is "accepted by the
+    /// node, not verified" — an `Ok` whose `confirmation()` is `AcceptedUnverified`, **not** a
+    /// failed write and never a `Committed` one. This test still pins the #487 half: the write is
+    /// not reported as written (`new_present != Some(true)`) and nothing counts it as durable.
+    /// It asserts the *absence of a committed verdict*, not a `Rejected`.
     #[test]
-    fn an_unmeasurable_read_back_reports_failed_not_written() {
+    fn an_unmeasurable_read_back_is_accepted_unverified_never_reported_written() {
         let submit = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        // Nothing answers the embed, so the read-back cannot run at all.
+        // Nothing answers the embed (and the node is gone before the id lookup), so the
+        // read-back cannot verify the write by any route.
         let (endpoint, _) = serve_scripted(vec![submit]);
         let t = transport(&endpoint);
-        let err = t
+        let readback = t
             .commit_now(&RememberRequest::new("a fact"))
-            .expect_err("an unmeasured read-back must not report the write as written");
-        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
-        assert!(err.to_string().contains("could not run"), "{err}");
+            .expect("an accepted write we cannot verify is not a failed write (#485)");
+        assert_eq!(
+            readback.confirmation(),
+            crate::write_audit::Confirmation::AcceptedUnverified,
+            "the node accepted it; only the proof is missing: {readback:?}"
+        );
+        assert_ne!(
+            readback.new_present,
+            Some(true),
+            "an unmeasured read-back must never report the write as written: {readback:?}"
+        );
     }
 
     /// #487 + #456: a replacement whose WITNESS read fails is **still a confirmed write**. The

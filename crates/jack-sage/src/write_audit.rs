@@ -184,23 +184,9 @@ impl Readback {
             ),
             // #485: the node accepted the write; only the proof is missing. This is NOT a failed
             // write — `None` so the submit returns Ok, and the wording the model sees comes from
-            // [`Self::unverified_note`]/the turn receipt, never from the "not stored" string.
+            // the turn receipt, never from the "not stored" string.
             Confirmation::AcceptedUnverified => None,
         }
-    }
-
-    /// The model-facing note for an **accepted but unverified** write (#485), or `None` when the
-    /// write was verified (or genuinely missing).
-    ///
-    /// The wording must never say "not stored" and never say "re-send": the node took the write,
-    /// and telling the model to re-send it is exactly what made it duplicate landed writes.
-    #[must_use]
-    pub fn unverified_note(&self) -> Option<&'static str> {
-        (self.confirmation() == Confirmation::AcceptedUnverified).then_some(
-            "the node accepted this write but it could not be verified: the embedding service was \
-             unavailable and there was no memory id to look up (or that lookup failed too). The \
-             record is accepted by the node, not verified — do not re-send it.",
-        )
     }
 }
 
