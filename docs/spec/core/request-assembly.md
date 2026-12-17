@@ -154,6 +154,15 @@ back into force as the binding limit:
   what the request appends after the fold. A step past the budget therefore does not fold again
   until the tail has regrown, so folds stay far rarer than steps and the stable prefix keeps the
   provider's prompt cache hot.
+* **The cap trim has hysteresis and the continuation re-anchors its boundary (#407/#431).** The cap
+  is the trigger, not the target: a tail at or under the cap is left byte-identical, and one that
+  crosses it is released down to a low-water mark (three quarters of the cap). Trimming only to the
+  cap evicted exactly the round that overran it, so the head moved one round per continued request
+  and the provider's byte-prefix cache missed on each (measured ~30% cached against ~97%). A trim
+  the head does not follow would pull the evicted rounds back on the next slice, so the
+  continuation arm sets the anchor at `plan.cut + trimmed` — the post-trim head. The tail therefore
+  crosses the cap, is trimmed well below it, and regrows; the #333/#339 protection (the step in
+  flight and the recent read window) is the only overtake of the cap that is allowed.
 
 ### §6.2 Recall never blocks a request
 
