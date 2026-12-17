@@ -728,4 +728,51 @@ mod tests {
         // Every other cause keeps the plain marker.
         assert_eq!(hold_marker(Hold::Busy, 2), marker(2));
     }
+
+    /// #474: one peer message, delivered mid-turn, must reach the model **exactly once** and start
+    /// no extra turn.
+    ///
+    /// The arrival is recorded in two places that never told each other what was shown: the inbox
+    /// state, which the mid-turn fold turns into its own `[peer inbox]` block, and this wake queue,
+    /// which the idle loop reads to open a turn. The message the turn in flight had already put in
+    /// front of the model was therefore still sitting in the queue when the turn ended, so the wake
+    /// opened a second `machine-turn` on the same body — the third of the three deliveries the
+    /// issue measures (transcript row, inbox block, new turn).
+    #[test]
+    fn a_message_the_turn_already_presented_starts_no_second_turn() {
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+
+        // The peer speaks MID-TURN: the inbox records the item (so the fold can present it) and the
+        // wake queue takes the same body (so an idle session would be woken by it).
+        state.record("dev", "/tmp/dev.sock", "do not merge !115");
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "do not merge !115",
+            "uds:/tmp/dev.sock",
+        ));
+
+        // The turn in flight folds it in as its own block and marks it presented — the model has
+        // now read this message.
+        let shown: Vec<u64> = state.unpresented().iter().map(|item| item.id).collect();
+        assert_eq!(shown.len(), 1, "one item to present");
+        state.mark_presented(&shown);
+
+        // The turn ends. A message the model has already seen owes no turn, so the idle loop must
+        // find nothing to wake on — the reported third delivery was exactly this wake.
+        assert!(
+            pending(&queue).is_none(),
+            "the message already reached the model as its inbox block, so waking on it delivers \
+             it a second time and starts an extra turn"
+        );
+
+        // And it must not be carried as the input of whatever turn comes next either: draining it
+        // would put the same words in the model's context a second time.
+        let carried = drain(&queue);
+        assert!(
+            carried.is_empty(),
+            "the presented message must not ride the next turn's input as well: {} message(s)",
+            carried.len()
+        );
+    }
 }
