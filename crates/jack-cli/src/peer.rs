@@ -385,13 +385,18 @@ impl SessionPeer {
     /// observed receive path acknowledges `delivered` **and** journals the frame as a
     /// `<peer-message …>` user record. The ack is written regardless, so a journaling failure is
     /// reported by `on_message` (to stderr) rather than silently masquerading as a lost peer.
+    ///
+    /// #474: the second argument is the id of the inbox item this arrival was recorded as, or
+    /// `None` when the session holds no inbox state. It is the ONLY identity the two stores can
+    /// agree on: the queue that wakes the turn and the item the fold presents are the same
+    /// arrival, and `(from, text)` would collapse two identical messages into one.
     pub fn bind(
         mut self,
         config_home: &Path,
         session_id: &str,
         cwd: &Path,
         name: Option<String>,
-        on_message: impl Fn(Frame) + Send + Sync + 'static,
+        on_message: impl Fn(Frame, Option<u64>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
         // The path (#168 `--messaging-socket-path`, or the per-uid default) was resolved by
@@ -450,6 +455,10 @@ impl SessionPeer {
             // longer asked to ack at all.
             let peer_inbox = self.peer_inbox.clone();
             inbox.serve(move |frame| {
+                // #474: the id of the item this arrival was recorded as, when there is one — the
+                // identity the wake queue and the fold share. `None` only when the session holds
+                // no inbox state at all.
+                let mut item_id = None;
                 if let Some(inbox_state) = &peer_inbox {
                     let Frame::Message {
                         from,
@@ -462,6 +471,7 @@ impl SessionPeer {
                     };
                     let socket = jack_peer::client::socket_path(reply_to).to_owned();
                     let item = inbox_state.record(from, &socket, text);
+                    item_id = Some(item.id);
                     // The receipt names the item's own state and item count, so a sender learns
                     // both that it arrived and how it was taken — the "queued, not yet read"
                     // gap of #844 was a sender unable to tell delivery from silence.
@@ -475,7 +485,7 @@ impl SessionPeer {
                     let _ = jack_peer::client::send(&socket, &receipt);
                     inbox_state.mark_receipted(item.id);
                 }
-                on_message(frame);
+                on_message(frame, item_id);
             });
         }
         // No serve call consumes the callback on the refusing targets. The `?` above returns
@@ -573,7 +583,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("jack-cli-peer-home-{}", std::process::id()));
         let socket = scratch_socket("cleanup-takeover");
         let peer = SessionPeer::paths(&home, Some(&socket))
-            .bind(&home, "session-340", Path::new("/"), None, |_f| {})
+            .bind(&home, "session-340", Path::new("/"), None, |_f, _id| {})
             .unwrap();
         // The armed signal clone is what exits; the bound value is only one of the clones.
         let armed = peer.clone();
@@ -804,7 +814,7 @@ mod tests {
         let peer = SessionPeer::paths(&home, Some(&socket))
             // Launched without `--name`: the entry has no name at all, which is the state a
             // `/resume` or a first ask has to be able to fill.
-            .bind(&home, "session-755", Path::new("/work"), None, |_f| {})
+            .bind(&home, "session-755", Path::new("/work"), None, |_f, _id| {})
             .unwrap();
         let path = peer.registry_path.clone();
         assert_eq!(
@@ -892,7 +902,7 @@ mod tests {
                 "session-333",
                 Path::new("/work"),
                 Some("busy-333".to_string()),
-                move |_frame| {
+                move |_frame, _id| {
                     // Announce that the callback is IN, then block as a mid-turn does.
                     let _ = entered_tx.send(());
                     let _ = gate_rx.lock().unwrap().recv();
