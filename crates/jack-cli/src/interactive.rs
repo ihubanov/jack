@@ -5904,7 +5904,13 @@ pub async fn run_interactive(
                 // slash intercepts below are skipped rather than run on text the peer did not
                 // type, and the turn is rendered `<peer:name>` instead of as the operator's own.
                 let peer_is_wake = peer_woke.is_some();
-                history.extend(crate::peer_wake::drain(&peer_inbox, &peer_inbox_state));
+                // #507: a body drained into this turn is untrusted input for it, the same claim
+                // `fold_peer_inbox` arms (`UntrustedPeer`). Carried here and latched on the agent
+                // only at the point the turn is certain to run — exactly as `bang_untrusted` —
+                // so a skipped turn can never leave the origin armed for the next operator turn.
+                let drained = crate::peer_wake::drain(&peer_inbox, &peer_inbox_state);
+                let peer_drain_untrusted = drained.untrusted.clone();
+                history.extend(drained.messages);
                 let start = history.len();
                 if let Some((from, body)) = &peer_woke {
                     ui.emit(UiEvent::PeerTurn {
@@ -6188,6 +6194,16 @@ pub async fn run_interactive(
                     // unapplied, and sending the raw prompt would hand the model the very
                     // delimiters the escape exists to neutralise. Refuse the turn instead.
                     if !swapped {
+                        // #507: the peer bodies drained above are ALREADY in `history`, so the
+                        // turn that runs next carries them whatever this refusal does. Arm the
+                        // peer origin for it too, or the skipped-turn escape would hand that
+                        // text to the operator's next turn under `Operator`.
+                        if let Some(peer) = peer_drain_untrusted.clone() {
+                            agent.latch_next_turn_untrusted(
+                                jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                                peer,
+                            );
+                        }
                         ui.emit(UiEvent::Error {
                             message: "jack: refused the ! review turn — the escaped prompt did \
                                       not match the turn text, so the raw shell output was not sent."
@@ -6212,10 +6228,32 @@ pub async fn run_interactive(
                             is_meta: true,
                         }),
                 );
-                // #486 part 2 security low: arm the untrusted origin only now, with the turn
-                // about to run, so a skipped turn can never leave it for the next operator turn.
+                // #507: a drained peer body is untrusted input for this turn — the same
+                // `UntrustedPeer` origin `fold_peer_inbox` arms. Latched here, with the turn about
+                // to run, for the same reason as the `!` review origin: a skipped turn must not
+                // leave it armed for the next operator turn.
+                //
+                // `latch_next_turn_untrusted` keeps ONE slot, so when an operator `!` review and a
+                // peer arrival land in the same turn the peer claim wins (an unverified stranger is
+                // the stronger claim — see `note_untrusted` in agent.rs) and both named-path texts
+                // are merged so neither set of paths slips through.
                 if let Some((origin, untrusted)) = bang_untrusted.take() {
-                    agent.latch_next_turn_untrusted(origin, untrusted);
+                    match peer_drain_untrusted {
+                        Some(peer) => {
+                            let mut merged = peer;
+                            merged.merge(untrusted);
+                            agent.latch_next_turn_untrusted(
+                                jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                                merged,
+                            );
+                        }
+                        None => agent.latch_next_turn_untrusted(origin, untrusted),
+                    }
+                } else if let Some(peer) = peer_drain_untrusted {
+                    agent.latch_next_turn_untrusted(
+                        jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                        peer,
+                    );
                 }
                 std::thread::spawn(move || {
                     let result = match tokio::runtime::Builder::new_current_thread()

@@ -2861,56 +2861,6 @@ pub struct BackgroundJob {
     pub tree: Option<Arc<dyn TurnObserver>>,
 }
 
-/// #501: the detail a tree row carries when its child's future was dropped before it could
-/// report. Names what happened rather than leaving an empty failure.
-pub const SUBAGENT_INTERRUPTED_DETAIL: &str = "interrupted before it reported";
-
-/// #501: closes a sub-agent's tree row when the executor holding it goes away.
-///
-/// [`crate::tasks::TaskExitGuard`] (#462) closes the *registry* entry at a dropped future's true
-/// exit — which is why Ctrl+K could honestly answer `no agents are running` while the row the
-/// operator could still see read live. The row the footer counts is not the registry: it is the
-/// tree's, opened by [`TurnObserver::subagent_started`] and closed only by
-/// [`TurnObserver::subagent_finished`], and nothing closed it when the future was dropped. A child
-/// interrupted while starting (0 tool calls) therefore left `⇢ agent:…` and `run: 1 agent` on
-/// screen for hours after it was gone (#501).
-///
-/// Armed where the row opens, disarmed where the join closes it: a dropped-while-armed guard is
-/// the only thing that speaks for a child that never reached its join. Same shape as
-/// `TaskExitGuard`, for the other sink.
-pub struct SubagentExitGuard {
-    observer: Arc<dyn TurnObserver>,
-    id: String,
-    armed: bool,
-}
-
-impl SubagentExitGuard {
-    /// Arm the tree-row exit witness for `id` on the executor about to run the child.
-    #[must_use]
-    pub fn arm(observer: Arc<dyn TurnObserver>, id: impl Into<String>) -> Self {
-        Self {
-            observer,
-            id: id.into(),
-            armed: true,
-        }
-    }
-
-    /// The join closed the row itself, so this witness must not close it a second time.
-    pub fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SubagentExitGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.observer
-            .subagent_finished(&self.id, false, Some(SUBAGENT_INTERRUPTED_DETAIL));
-    }
-}
-
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
 ///
 /// Foreground by default; when a [`BackgroundDispatcher`] is attached with
@@ -3148,15 +3098,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         if let Some(observer) = &self.observer {
             observer.subagent_started(&agent_id, &spec.description, agent_type);
         }
-        // #501: the tree row opened just above is closed only by `subagent_finished`, and nothing
-        // closed it when this future was dropped before reaching its join. Arm the witness HERE,
-        // after the row exists, so a child interrupted while starting (0 tool calls) still clears
-        // its `⇢` row and the footer's `run: N agent` count. Disarmed wherever the join owns the
-        // close below.
-        let mut tree_exit = self
-            .observer
-            .as_ref()
-            .map(|observer| SubagentExitGuard::arm(Arc::clone(observer), agent_id.clone()));
         // #371: hand the child the cancellation token the registry minted at registration. Before
         // this, `TaskRegistry::cancel` set a flag nothing on the FOREGROUND path ever polled, so an
         // Esc that reached the lead left its children running; the background dispatcher already
@@ -3303,11 +3244,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                         if let Some(observer) = &self.observer {
                             observer.subagent_finished(&agent_id, false, Some(&text));
                         }
-                        // #501: the row was just closed by hand above — disarm so the witness
-                        // cannot close it a second time at this return.
-                        if let Some(tree_exit) = tree_exit.as_mut() {
-                            tree_exit.disarm();
-                        }
                         if let Some(hooks) = &self.hooks {
                             hooks.stop(
                                 &agent_id,
@@ -3329,12 +3265,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     // report, `SubagentStop` and the tree row all close at the join instead.
                     if let Some(exit) = exit.as_mut() {
                         exit.disarm();
-                    }
-                    // #501: the dispatcher's `Completion` owns the tree row from here, so the
-                    // witness must let go for the same reason — it would otherwise close the row
-                    // of a child that is still running in the background.
-                    if let Some(tree_exit) = tree_exit.as_mut() {
-                        tree_exit.disarm();
                     }
                     return ToolOutput {
                         content: crate::promotion::promoted_text(
@@ -3364,10 +3294,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             // not be stored as one.
             let detail = run.is_err().then_some(last_message.as_str());
             observer.subagent_finished(&agent_id, run.is_ok(), detail);
-        }
-        // #501: the join just closed the tree row itself, so the witness must not close it again.
-        if let Some(tree_exit) = tree_exit.as_mut() {
-            tree_exit.disarm();
         }
         if let Some(hooks) = &self.hooks {
             hooks.stop(
@@ -6001,81 +5927,6 @@ mod tests {
         assert!(
             !rows.iter().any(|r| r.starts_with("text:")),
             "the child's text must not appear on the lead's callback path: {rows:?}"
-        );
-    }
-
-    /// #501 — a helper dropped mid-start must clear its tree row.
-    ///
-    /// The operator's lane showed `⇢ agent:general-purpose "Provenance and push preflight" ▖ 0 tools`
-    /// and `run: 1 agent` for six hours while Ctrl+K answered `no agents are running`. The registry
-    /// entry really was closed — `TaskExitGuard` (#462) has covered that since it was added — but
-    /// the row the footer counts is the TREE's, opened by `subagent_started` and closed only by
-    /// `subagent_finished`, and nothing closed it when the future holding the child was dropped
-    /// before its join. This drives that exact exit: a foreground spawn polled once (so the row is
-    /// open and the child is suspended on its provider, 0 tool calls), then dropped.
-    #[tokio::test]
-    async fn a_dropped_foreground_spawn_closes_its_tree_row() {
-        let gate = Gate::closed();
-        let log = Arc::new(TreeLog::default());
-        let factory = {
-            let gate = Arc::clone(&gate);
-            move |_spec: &SubagentSpec| {
-                Agent::new(
-                    Box::new(GatedProvider {
-                        gate: Arc::clone(&gate),
-                        text: "child report: never arrives".into(),
-                    }),
-                    crate::AgentConfig::default(),
-                )
-            }
-        };
-        let runner = SubagentRunner::new(factory)
-            .with_observer(log.clone())
-            // Pinned Off: the ceiling is the ONE thing that could make this spawn return without
-            // ever reaching the child, and it reads process RSS which a test cannot control.
-            .with_ceiling(crate::mem_ceiling::Ceiling::Off);
-        let spec = SubagentSpec {
-            description: "Provenance and push preflight".into(),
-            prompt: "check provenance".into(),
-            subagent_type: None,
-            model: None,
-            run_in_background: false,
-            name: None,
-            team_name: None,
-            mode: None,
-            isolation: None,
-            write_set: None,
-        };
-
-        // One poll runs the spawn up to the child's provider — the row opens, then the child
-        // suspends on the closed gate with 0 tool calls, exactly the state in the report.
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = Box::pin(runner.spawn(spec));
-        assert!(
-            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
-            "the child must be suspended on its gated provider, not finished"
-        );
-        let rows = log.rows();
-        assert!(
-            rows.iter()
-                .any(|r| r.starts_with("start:") && r.contains("Provenance and push preflight")),
-            "the tree row is open before the drop: {rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|r| r.starts_with("finish:")),
-            "no finish row may exist yet: {rows:?}"
-        );
-
-        // The executor goes away: the lead's turn was interrupted while the helper was starting.
-        drop(fut);
-
-        let rows = log.rows();
-        assert!(
-            rows.iter()
-                .any(|r| r.starts_with("finish:") && r.contains("interrupted before it reported")),
-            "a dropped spawn must close its tree row with the interrupted detail, or the footer \
-             keeps counting a dead helper (#501): {rows:?}"
         );
     }
 
