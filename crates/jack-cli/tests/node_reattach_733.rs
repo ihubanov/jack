@@ -53,8 +53,10 @@ const RUN_DEADLINE: Duration = Duration::from_secs(240);
 const RECALL_ROUNDS: usize = 3;
 
 /// The foreign-node arm's own round budget: recalls `0..FOREIGN_ROUNDS`, then the closing text round
-/// AT `FOREIGN_ROUNDS`. It is wider than [`RECALL_ROUNDS`] because that arm drives rounds to wait
-/// out a product backoff and must not run past the end of the recall script (#160).
+/// AT `FOREIGN_ROUNDS`. Kept wider than [`RECALL_ROUNDS`] so the arm still has scripted recalls to
+/// drain after the re-probe witness appears (#160, #498). The probe itself is no longer waited out
+/// by pacing rounds — the arm now binds the listener before the free first probe and waits on the
+/// stub's own record — so this is a drain ceiling, not a clock.
 const FOREIGN_ROUNDS: usize = 11;
 
 /// The content each node answers with. Distinct per node on purpose — the recalled text is what
@@ -906,11 +908,46 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
     write_sentinel(&home, node_a.pid, &node_a.addr);
     let old_url = format!("http://{}", node_a.addr);
 
-    // A deliberate budget of recall rounds: this arm drives rounds (see the loop below) and must not
-    // run off the end of the recall script, which would quietly stop the recalls.
+    // A deliberate budget of recall rounds: this arm drives rounds (see below) and must not run off
+    // the end of the recall script, which would quietly stop the recalls.
     let gateway = Gateway::start_with_recall_rounds(FOREIGN_ROUNDS);
     let stderr_path = dir.join("stderr.log");
-    let mut session = spawn_session(&home, &old_url, &gateway, &stderr_path);
+    // #498: the ONLY thing in this session that may dial the SAGE wire is the model's own
+    // `sage_recall` call, which the gateway releases round by round. Two background producers are
+    // disarmed on purpose, because each dials the node from a thread no assertion can see:
+    //
+    // * the cross-session decisions tier (`JACK_SAGE_MEMORY_TIER`, default ON): its
+    //   `SageDecisionRecall::recall_decisions` spawns a `jack-sage-decisions` thread that calls
+    //   `SageSurface::recall` (sage.rs) — a real wire recall that can run its own `try_reattach`
+    //   probe — and the same tier is also consulted synchronously while a request is assembled;
+    // * the #699 memory prefetch (`JACK_MEMORY_PREFETCH`, default ON): a second background thread.
+    //
+    // Either could spend the FIRST re-probe while nothing is bound on the old address — the first
+    // probe is FREE (`ReattachState::default()` leaves `next_probe: None`, so `probe_due` answers
+    // true), and a refused dial leaves NO witness at all (`addr_answers` returns false on
+    // `ConnectionRefused`; the stub records `PROBE` only after a successful `accept`). That is
+    // exactly the `foreign.probes() == 0` this arm was reported for. Both switches only add
+    // producers to the mid-turn lane, so with them off the re-attach path is still exercised in
+    // full — on the one recall this test releases itself.
+    //
+    // `JACK_SAGE_BIN` points at a path that cannot exist so the `ensure()` arm of `try_reattach`
+    // can NEVER start a real node (and rewrite the sentinel) in a residual window, whatever
+    // `sage-gui` the host happens to have on PATH: with the foreign answering, `ensure()` refuses
+    // on its own ("a SAGE node is listening … not Jack's"), and with nothing answering it fails to
+    // find a binary instead of provisioning one. The node under test is the memory tier; nothing
+    // may stand up a second one behind the stub's back (#104).
+    let dead_bin = dir.join("no-such-sage-gui");
+    let mut session = spawn_session_with(
+        &home,
+        &old_url,
+        &gateway,
+        &stderr_path,
+        &[
+            ("JACK_SAGE_MEMORY_TIER", "off"),
+            ("JACK_MEMORY_PREFETCH", "off"),
+            ("JACK_SAGE_BIN", dead_bin.to_str().expect("bin path")),
+        ],
+    );
 
     allow(&gateway, &mut session, &stderr_path, 0);
     wait_for(
@@ -919,68 +956,82 @@ fn a_foreign_node_answering_on_the_old_port_is_never_re_attached() {
         "asked the attached node to recall",
         || node_a.recalls_served() > 0,
     );
+    // #498: wait for the child to be PARKED on the gate before the kill. Model request 1 carries
+    // round 0's tool result and is recorded BEFORE it is released, so `seen() >= 2` proves round 0
+    // — the recall AND the whole request-1 assembly that follows it — is over. Without this wait
+    // the kill landed in the middle of that assembly, and a re-probe fired in the window where
+    // node A was gone and the foreign listener was not bound yet. Arm 1 has always had this wait;
+    // this arm did not, and it was the hole #498 named.
+    wait_for(&mut session, &stderr_path, "sent model request 1", || {
+        gateway.seen() >= 2
+    });
 
     let old_pid = node_a.pid;
     drop(node_a);
     wait_gone(old_pid);
 
-    // A FOREIGN node answers on the OLD PORT — the address the sentinel names — while the
-    // sentinel's pid is dead. This is exactly the #207 shape the re-probe must refuse.
+    // The foreign listener and the sentinel rewrite, ordered BEFORE the first degraded recall.
     //
-    // It runs in `refuse` mode on purpose. A foreign node that SERVED recalls would heal the wire
-    // by accident: recall would never degrade, no re-probe would run, and the ownership check
-    // would never be consulted — the test would pass without exercising #207 at all. Refusing the
-    // memory lanes keeps Jack lost, so the re-probe runs and must turn the stranger down.
-    let foreign = start_node_mode(&dir, "foreign", &old_addr, "FOREIGN-733", "refuse");
-    write_sentinel(&home, old_pid, &foreign.addr);
-
-    allow(&gateway, &mut session, &stderr_path, 1);
-    wait_for(&mut session, &stderr_path, "reported the lost node", || {
-        std::fs::read_to_string(&stderr_path)
-            .unwrap_or_default()
-            .contains("memory node LOST")
-    });
-
-    // Round 2's recall is the last one that can run a re-probe, and the probe is gated by a backoff
-    // (one step, then doubling), so a fixed sleep can expire while the probe is still held off —
-    // that is the flake this test was reported for (#160): the assert read a record the probe had
-    // not written yet. Wait for the ownership DIAL itself, and let the deadline be the only thing
-    // that fails a run which genuinely never probed.
-    //
-    // Driving the rounds is what makes that wait work: a recall is the only thing that can run a
-    // probe, and a probe that is still inside its backoff needs a LATER recall to run on.
-    //
-    // The pace must clear the backoff STEP, not just the poll interval. `probe_due` admits one probe
-    // and then doubles the wait from `REATTACH_BASE` (1 s), so a round released every few 20 ms
-    // looks burns the whole budget inside the first second: measured on the ARM build host,
-    // round-per-4th-
-    // look (~80 ms) consumed all 11 rounds in ~880 ms with zero probes and ran to the deadline.
-    // One round per 1.1 s crosses each 1 s step with a round to spare, and 11 rounds cover the
-    // 1/2/4 s steps long past the point a working probe would have dialled.
-    let mut next = 2usize;
-    let mut last = Instant::now();
-    wait_for(
-        &mut session,
-        &stderr_path,
-        "the re-probe examined the foreign address",
-        || {
-            if foreign.probes() > 0 {
-                return true;
-            }
-            if last.elapsed() >= Duration::from_millis(1_100) && next < FOREIGN_ROUNDS {
-                gateway.release(next);
-                next += 1;
-                last = Instant::now();
-            }
-            false
-        },
-    );
-
-    // Drain to the script's closing text round so the turn ends and the session exits.
-    for n in next..=FOREIGN_ROUNDS {
-        gateway.release(n);
-    }
-    let run = finish(session, &stderr_path);
+    // `JACK733_BAD_ORDER` is a test-only switch that reverses that order on purpose: it runs
+    // round 1 — the first degraded recall, whose probe is FREE — with NOTHING bound on the old
+    // address, drives the rest of the script, and only then stands the foreign up. So the free
+    // probe is spent on a dead address, no later dial can witness, `foreign.probes()` stays 0,
+    // and the arm fails on its real assertion. It exists to prove the fix and is never set in a
+    // normal run.
+    let bad_order = std::env::var_os("JACK733_BAD_ORDER").is_some();
+    let foreign;
+    let run = if bad_order {
+        write_sentinel(&home, old_pid, &old_addr);
+        allow(&gateway, &mut session, &stderr_path, 1);
+        wait_for(&mut session, &stderr_path, "reported the lost node", || {
+            std::fs::read_to_string(&stderr_path)
+                .unwrap_or_default()
+                .contains("memory node LOST")
+        });
+        for n in 2..=FOREIGN_ROUNDS {
+            gateway.release(n);
+        }
+        let run = finish(session, &stderr_path);
+        foreign = start_node_mode(&dir, "foreign", &old_addr, "FOREIGN-733", "refuse");
+        run
+    } else {
+        // A FOREIGN node answers on the OLD PORT — the address the sentinel names — while the
+        // sentinel's pid is dead. This is exactly the #207 shape the re-probe must refuse.
+        //
+        // It runs in `refuse` mode on purpose. A foreign node that SERVED recalls would heal the
+        // wire by accident: recall would never degrade, no re-probe would run, and the ownership
+        // check would never be consulted — the test would pass without exercising #207 at all.
+        // Refusing the memory lanes keeps Jack lost, so the re-probe runs and must turn the
+        // stranger down.
+        foreign = start_node_mode(&dir, "foreign", &old_addr, "FOREIGN-733", "refuse");
+        write_sentinel(&home, old_pid, &foreign.addr);
+        allow(&gateway, &mut session, &stderr_path, 1);
+        wait_for(&mut session, &stderr_path, "reported the lost node", || {
+            std::fs::read_to_string(&stderr_path)
+                .unwrap_or_default()
+                .contains("memory node LOST")
+        });
+        // #498: the FIRST degraded recall runs `try_reattach` INLINE — `report_lost` prints the
+        // LOST line and the ownership dial runs in the same synchronous call — and the first probe
+        // is FREE, so with the listener already bound the dial reaches it on that very recall.
+        // Waiting on the stub's own record is waiting on the real condition: no backoff to outrun,
+        // no wall-clock pace to pick, nothing left for the deadline to mask. (The old pace-and-
+        // release loop could not recover from a spent first probe anyway: the ladder doubles past
+        // 8 s while the loop spent its whole round budget in ~10 s, then idled to RUN_DEADLINE —
+        // which is why a run that merely fell behind was indistinguishable from one that never
+        // probed.)
+        wait_for(
+            &mut session,
+            &stderr_path,
+            "the re-probe examined the foreign address",
+            || foreign.probes() > 0,
+        );
+        // Drain to the script's closing text round so the turn ends and the session exits.
+        for n in 2..=FOREIGN_ROUNDS {
+            gateway.release(n);
+        }
+        finish(session, &stderr_path)
+    };
 
     // The positive witness: the ownership check really did look at that address. Without this,
     // "never adopted" would be indistinguishable from "never examined", and the test would pass
