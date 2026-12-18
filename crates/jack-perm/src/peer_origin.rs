@@ -611,7 +611,10 @@ pub fn untrusted_denies_in(
             extra_roots,
             escaped_relative,
         };
-        if named.as_ref().is_some_and(|text| text.refuses(origin, operand, &candidate, &ctx)) {
+        if named
+            .as_ref()
+            .is_some_and(|text| text.refuses(origin, operand, &candidate, &ctx))
+        {
             return Some(denial(
                 &trimmed,
                 origin,
