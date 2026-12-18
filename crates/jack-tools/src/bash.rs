@@ -1857,6 +1857,9 @@ fn spawn_background(
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
     // #827: the shim ahead of the toolchain, on this child's `PATH` only.
     apply_shim_path(&mut spawn, shim_path);
+    // #385: no secret-bearing variable is inherited by the child. Applied after the env helpers
+    // above so nothing they set can be mistaken for an inherited credential.
+    crate::child_env::apply_child_env_scrub(&mut spawn);
     // #745: its own SESSION — which subsumes the own-process-group this used to do (#431/#396):
     // `setsid` leaves the shell as leader of a fresh group whose id is its pid, so the job is still
     // addressable by group when it ends, AND the shell no longer holds the TUI's controlling
@@ -2203,6 +2206,9 @@ fn run(
     apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
     // #827: the shim ahead of the toolchain, on this child's `PATH` only.
     apply_shim_path(&mut spawn, shim_path);
+    // #385: no secret-bearing variable is inherited by the child. Applied after the env helpers
+    // above so nothing they set can be mistaken for an inherited credential.
+    crate::child_env::apply_child_env_scrub(&mut spawn);
     // #745: its own SESSION, which subsumes the own-process-group this used to be (#396). A
     // timeout or an exit still kills the descendants, because `setsid` leaves the shell as leader
     // of a fresh group whose id is its pid — and unlike a bare `process_group(0)` it also detaches
