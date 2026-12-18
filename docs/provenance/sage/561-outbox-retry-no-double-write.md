@@ -95,3 +95,35 @@ egress tests passing UNCHANGED on the Jetson:
 `test result: ok. 107 passed; 0 failed` (egress suite), `352 passed; 0 failed` (`jack-sage --lib`),
 `2 passed; 0 failed` (`outbox_retry_no_double_write`), `99 passed; 0 failed` (`jack-cli sage::tests`),
 `1970 passed; 0 failed` (`jack-core --lib`).
+
+**Security's 2026-12-18T17:47Z re-review — findings B2 and B3.** Two defects remained in the
+finding-1 and finding-3 work above.
+
+* **B2 — the content probe was content-only.** `write_readback` matched on
+  `record.content.trim() == request.content.trim()` with no time bound, so a store already holding
+  the same text from an earlier turn (a re-stated fact, or the same text in another domain) let a
+  spooled `Unconfirmed` record retire as committed without ever being submitted. Fix: the wire
+  record carries `created_at` (`WireMemoryRecord.created_at`), and `write_readback_since` now
+  matches a same-content record ONLY when `record_since(&record.created_at, after_epoch_s)` holds
+  — `created_at >= spool_time - OUTBOX_READBACK_SKEW_SECONDS` (300 s: the 60 s read deadline plus
+  clock skew), read from the spool filename's leading unix-nanos field by the new
+  `outbox::spooled_at_seconds` (mtime fallback; `None` only when neither yields a time). An older
+  record, or one with an absent/unparseable `created_at`, is ABSENT → submit.
+* **B3 — the dead-letter set was too wide.** `drain_outbox` dead-lettered every
+  `SubmitClass::Fail | GrantMissing`, but `Fail` is every non-2xx that is not 202 / the fence /
+  403 `missing_write_grant` — a plain 502, a fence-less 503, a 504, a 429, a 408. A restarting or
+  throttling node killed the record permanently instead of retrying. Fix: the new
+  `is_definite_refusal(status, class)` dead-letters only a non-fence 4xx other than 408 and 429,
+  plus `GrantMissing`; 5xx and 429/408 stay spooled for the backoff. `classify_submit` is
+  unchanged — the predicate over `(status, class)` was the smallest change.
+
+Tests (RED at the unmodified head, GREEN after the fix, both proven on the Jetson):
+`a_spooled_retry_must_not_retire_against_an_older_identical_record` (+ the hit-side control
+`…still_retires_against_a_record_created_at_the_spool_time`),
+`a_transient_5xx_or_throttle_must_keep_the_record_spooled`, and
+`a_definite_4xx_refusal_is_dead_lettered` in
+`crates/jack-sage/tests/outbox_retry_no_double_write.rs`; unit-level
+`only_a_definite_refusal_dead_letters`, `an_older_record_does_not_retire_the_spool` and
+`the_rfc3339_parser_reads_offsets_and_fractional_seconds` in
+`crates/jack-sage/src/wire.rs::outbox_b2_b3_tests`. Negative control: reverting the B3 predicate or
+the B2 time bound in the copied Jetson tree turns the matching test red on its exact assertion.

@@ -1762,6 +1762,101 @@ fn spooled_content(body: &[u8]) -> Option<String> {
     (!content.is_empty()).then_some(content)
 }
 
+/// #561 B2: how far a node record's `created_at` may precede the spooled filename's timestamp and
+/// still count as the write that spooled (#561 security finding B2).
+///
+/// The slow-node submit that gets spooled is one the client timed out on after [`submit_once`]'s
+/// 60 s read deadline, so the node's `created_at` can be up to that deadline EARLIER than the
+/// spool stamp — and the client and node clocks are not guaranteed identical. 300 s (5 minutes)
+/// covers the deadline plus generous clock skew. Anything older than that is a DIFFERENT record
+/// (a re-stated fact, or the same text recorded earlier in another domain), so a content match
+/// alone must not retire the spooled write.
+const OUTBOX_READBACK_SKEW_SECONDS: i64 = 300;
+
+/// #561 B2: whether a node record's RFC 3339 `created_at` is recent enough to be the write a spool
+/// queued at `after_epoch_s` represented.
+///
+/// With no bound (`None`) this is the pre-B2 behaviour: any content match counts. With a bound, a
+/// record must carry a parseable `created_at` at or after `after_epoch_s - OUTBOX_READBACK_SKEW_SECONDS`.
+/// A missing or unparseable `created_at` does NOT match — the prescription is "retire only when a
+/// same-content record exists with `created_at >= spool_time - skew`", so an unprovable match
+/// submits rather than silently retiring a write the store may not hold.
+fn record_since(created_at: &str, after_epoch_s: Option<i64>) -> bool {
+    let Some(bound) = after_epoch_s else {
+        return true;
+    };
+    parse_rfc3339_epoch_seconds(created_at)
+        .is_some_and(|epoch_s| epoch_s >= bound.saturating_sub(OUTBOX_READBACK_SKEW_SECONDS))
+}
+
+/// Parse the RFC 3339 timestamp the node serialises for `time.Time` into seconds since the Unix
+/// epoch. Accepts `Z`/`z` or `±HH:MM` and an optional fractional second; `None` for anything else
+/// (no lenient fallback — a guessed time would misjudge whether a record predates the spool).
+fn parse_rfc3339_epoch_seconds(timestamp: &str) -> Option<i64> {
+    let timestamp = timestamp.trim();
+    let (date, rest) = timestamp
+        .split_once('T')
+        .or_else(|| timestamp.split_once(' '))?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, offset_s) =
+        if let Some(clock) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (clock, 0_i64)
+        } else {
+            let at = rest.rfind(['+', '-'])?;
+            let (clock, offset) = rest.split_at(at);
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let (hours, minutes) = offset.get(1..)?.split_once(':')?;
+            let hours: i64 = hours.parse().ok()?;
+            let minutes: i64 = minutes.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (clock, sign * (hours * 3_600 + minutes * 60))
+        };
+    let mut clock = clock.split(':');
+    let hours: i64 = clock.next()?.parse().ok()?;
+    let minutes: i64 = clock.next()?.parse().ok()?;
+    let seconds: i64 = clock.next()?.split('.').next()?.parse().ok()?;
+    if clock.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    Some(
+        days_from_civil(year, month, day) * 86_400 + hours * 3_600 + minutes * 60 + seconds
+            - offset_s,
+    )
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// #561 B3: whether a submit refusal is a DEFINITE refusal of this body — one a retry cannot
+/// change — rather than a momentary node state (a restarting or throttling node).
+///
+/// Security's prescription: dead-letter only the classes that cannot succeed on a retry —
+/// a non-fence 4xx excluding 408 (timeout) and 429 (too many requests) — plus `GrantMissing`
+/// (this identity may not write the domain). Everything else stays spooled for the backoff:
+/// 5xx (502/503/504), 429, 408, and the fence itself.
+fn is_definite_refusal(status: u16, class: SubmitClass) -> bool {
+    if class == SubmitClass::GrantMissing {
+        return true;
+    }
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
 /// #556: the transport error for a node that failed to answer — **slow** is told apart from **gone**.
 ///
 /// The operator's session was told "SAGE node unreachable" while the node was alive and merely slow
@@ -3316,12 +3411,28 @@ impl HttpSageTransport {
         request: &RememberRequest,
         accepted_id: Option<&str>,
     ) -> crate::write_audit::Readback {
+        self.write_readback_since(request, accepted_id, None)
+    }
+
+    /// [`Self::write_readback`], bounded in time by a spooled record's own write time (#561 B2).
+    ///
+    /// A content match alone is not evidence that THIS write landed: the store may already hold
+    /// the same text from an earlier turn (a re-stated fact, or the same text in another domain).
+    /// When `after_epoch_s` is given, a same-content record only counts as the write when its own
+    /// `created_at` is not earlier than `after_epoch_s - OUTBOX_READBACK_SKEW_SECONDS`.
+    fn write_readback_since(
+        &self,
+        request: &RememberRequest,
+        accepted_id: Option<&str>,
+        after_epoch_s: Option<i64>,
+    ) -> crate::write_audit::Readback {
         let query = RecallRequest::new(request.content.clone());
         let mut readback = crate::write_audit::Readback::default();
         let landed = |records: &[WireMemoryRecord]| {
             records.iter().any(|record| {
                 accepted_id.is_some_and(|id| record.memory_id == id)
-                    || record.content.trim() == request.content.trim()
+                    || (record.content.trim() == request.content.trim()
+                        && record_since(&record.created_at, after_epoch_s))
             })
         };
         let Ok((embedding, space)) = self.recall_embed(&query) else {
@@ -3725,9 +3836,16 @@ impl HttpSageTransport {
             // is skipped. It is the only check the #125 spool can need, and it costs an embed plus
             // a query per record.
             if record.intent == crate::outbox::SpoolIntent::Unconfirmed {
+                // #561 B2: a content match alone is NOT proof this write landed — the store may
+                // already hold the same text from an earlier turn (a re-stated fact, or the same
+                // text in another domain). Bound the match by the spool's own write time, read off
+                // its filename, so only a same-content record created around that attempt can
+                // retire it; anything older is absent and gets submitted.
+                let spooled_at = crate::outbox::spooled_at_seconds(&record.path);
                 match spooled_content(&record.body).map(|content| {
                     let probe = RememberRequest::new(content);
-                    self.write_readback(&probe, None).confirmation()
+                    self.write_readback_since(&probe, None, spooled_at)
+                        .confirmation()
                 }) {
                     Some(crate::write_audit::Confirmation::Committed)
                     | Some(crate::write_audit::Confirmation::Held)
@@ -3753,10 +3871,11 @@ impl HttpSageTransport {
                 crate::outbox::delivered(&record.path);
                 continue;
             }
-            // #561 finding 3: a permanent refusal is NOT slowness. `Fail` and `GrantMissing` will
-            // refuse the identical body again forever, so the record is dead-lettered with a
-            // visible notice instead of being retried without end.
-            if matches!(class, SubmitClass::Fail | SubmitClass::GrantMissing) {
+            // #561 B3: a DEFINITE refusal is not slowness — a non-fence 4xx (except 408/429) or a
+            // `GrantMissing` will refuse the identical body again forever, so the record is
+            // dead-lettered with a visible notice instead of being retried without end. A 5xx, a
+            // 429 or a 408 is a restarting or throttling node and stays spooled for the backoff.
+            if is_definite_refusal(status, class) {
                 let reason =
                     format!("the node permanently refused this write (HTTP {status}: {parsed})");
                 eprintln!("{}", outbox_dead_letter_log(&record.path, &reason));
@@ -9466,6 +9585,105 @@ mod recall_dedupe_arm {
             assert!(
                 !recall_dedupe_enabled_from(Some(raw)),
                 "{raw:?} is a falsy spelling and must opt the arm out"
+            );
+        }
+    }
+}
+
+/// #561 B2/B3: the two judgements security's re-review asked for, asserted directly so a
+/// regression in the predicate cannot hide behind an integration test that happens to pass.
+#[cfg(test)]
+mod outbox_b2_b3_tests {
+    use super::*;
+
+    /// B3: dead-letter ONLY the refusals a retry cannot change. A restarting or throttling node
+    /// answers 502/503/504/429/408 and must keep the record spooled for the backoff.
+    #[test]
+    fn only_a_definite_refusal_dead_letters() {
+        for status in [400, 403, 404, 409, 422] {
+            assert!(
+                is_definite_refusal(status, SubmitClass::Fail),
+                "a non-fence {status} is a definite refusal and must dead-letter"
+            );
+        }
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_definite_refusal(status, SubmitClass::Fail),
+                "{status} is a moment of node state (a restart, a throttle, a timeout) and must \
+                 stay spooled for the backoff, not be dead-lettered"
+            );
+        }
+        assert!(
+            is_definite_refusal(403, SubmitClass::GrantMissing),
+            "a missing_write_grant refuses the identical body forever and must dead-letter"
+        );
+    }
+
+    /// B2: a content match only proves the write landed when the record was created around the
+    /// spool time. A record older than the skew bound is a DIFFERENT record (a re-stated fact, or
+    /// the same text in another domain), so it must read as ABSENT -> submit.
+    #[test]
+    fn an_older_record_does_not_retire_the_spool() {
+        let spool = 1_800_000_000_i64;
+        let at_spool = "2027-01-15T08:00:00Z";
+        assert_eq!(
+            parse_rfc3339_epoch_seconds(at_spool),
+            Some(spool),
+            "the RFC 3339 parser must read the node's timestamp exactly"
+        );
+        assert!(
+            record_since(at_spool, Some(spool)),
+            "a record created AT the spool time is the write itself"
+        );
+        assert!(
+            record_since(at_spool, Some(spool + 120)),
+            "a record 2 min before the spool stamp is still within the skew bound"
+        );
+        assert!(
+            !record_since("2027-01-14T08:00:00Z", Some(spool)),
+            "a record a day BEFORE the spool is a different record and must not retire it"
+        );
+        assert!(
+            !record_since("", Some(spool)),
+            "an absent created_at cannot prove the record is this write; it must submit"
+        );
+        assert!(
+            record_since("", None),
+            "with no bound (a non-spooled read-back) the pre-B2 behaviour is unchanged"
+        );
+    }
+
+    /// The RFC 3339 parser accepts the offsets and fractional seconds the node may send, and
+    /// refuses a malformed stamp rather than guessing one.
+    #[test]
+    fn the_rfc3339_parser_reads_offsets_and_fractional_seconds() {
+        assert_eq!(parse_rfc3339_epoch_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_epoch_seconds("1970-01-01T01:00:00+01:00"),
+            Some(0),
+            "a positive offset is subtracted to yield UTC"
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_seconds("1969-12-31T23:00:00-01:00"),
+            Some(0),
+            "a negative offset is added to yield UTC"
+        );
+        assert_eq!(
+            parse_rfc3339_epoch_seconds("2026-12-18T17:47:00.123456789Z"),
+            Some(1_797_616_020),
+            "a fractional second rounds down to whole seconds"
+        );
+        let bad = [
+            "",
+            "not-a-date",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T25:00:00Z",
+        ];
+        for stamp in bad {
+            assert_eq!(
+                parse_rfc3339_epoch_seconds(stamp),
+                None,
+                "{stamp:?} is not a valid RFC 3339 stamp and must be refused, not guessed"
             );
         }
     }

@@ -186,6 +186,36 @@ fn spool_with(dir: &Path, tool: &str, body: &[u8], intent: SpoolIntent) -> Optio
     None
 }
 
+/// When a spool file was written, in seconds since the Unix epoch (#561 finding B2).
+///
+/// The name [`spool_with`] writes is `<unix-nanos>-<pid>-<n>.json`, so the stamp is the leading
+/// zero-padded field and the queue's own sort order is that stamp. The drain needs it to bound
+/// its content read-back in time: a node record of the same text that predates this attempt is a
+/// DIFFERENT record (a re-stated fact, or the same text in another domain), so it must not retire
+/// the spooled write.
+///
+/// A file whose name carries no timestamp (hand-placed, or a foreign name) falls back to its
+/// filesystem mtime — the write happened no later than that — so a spool still gets a usable
+/// bound. `None` only when neither source yields a time.
+#[must_use]
+pub fn spooled_at_seconds(path: &Path) -> Option<i64> {
+    let from_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split('-').next())
+        .and_then(|stamp| stamp.parse::<i64>().ok())
+        .filter(|nanos| *nanos >= 0)
+        .map(|nanos| nanos / 1_000_000_000);
+    if from_name.is_some() {
+        return from_name;
+    }
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs() as i64)
+}
+
 /// One spooled write, read back off disk.
 #[derive(Debug, Clone)]
 pub struct Spooled {
