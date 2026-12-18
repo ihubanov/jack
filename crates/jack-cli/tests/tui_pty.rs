@@ -23747,6 +23747,65 @@ fn gate163_a_cold_start_is_input_live_before_the_node_judge_and_mcp_finish() {
     sess.quit();
 }
 
+/// gate926 — ACCEPTANCE (#428): the startup vitals pass does not hold the composer.
+///
+/// `run_fast()` read the whole transcript store inline during session setup: on the reported lane
+/// that was 12.7 s before the first frame and a 24.5 s median resume step, so a prompt typed at
+/// launch sat unprocessed until the pass finished. The pass now runs on its own thread and the
+/// `jack ready` boundary joins it, so the input path never waits on a store read.
+///
+/// `JACK428_HOLD_VITALS` blocks the pass deterministically — no dependence on how slow a store
+/// happens to be: the child writes `<hold>/vitals-ready` and then waits for `<hold>/vitals-go`.
+/// While it is held, the composer must still take a key. Before the change the pass sat between
+/// the key reader and the event loop, so the key queued and never painted.
+#[test]
+fn gate926_the_startup_vitals_pass_does_not_hold_the_composer() {
+    let _serial = pty_lock();
+    let home = scratch_home("jack-tui-pty-vitals428");
+    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate165)");
+    seed_tiny_judge_store(&home);
+    let hold = home.join("vitals-hold");
+    std::fs::create_dir_all(&hold).expect("hold dir (gate165)");
+
+    let base = serve_sse("REPLY_428");
+    let sess = Session::start_perm(
+        &base,
+        &home,
+        &[("JACK428_HOLD_VITALS", hold.to_str().expect("hold path"))],
+    );
+
+    // The pass is demonstrably mid-flight: the seam wrote its ready file.
+    let ready = hold.join("vitals-ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(INPUT_DEADLINE_881);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the vitals pass never reached the hold (#428): the seam did not run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+    }
+
+    // While it is held, the composer is input-live and the key reaches it.
+    sess.send(b"z");
+    let live = sess.wait_for(INPUT_DEADLINE_881, |s| {
+        s.grid_text().contains('z') && s.composer_row_index().is_some()
+    });
+    let grid = sess.grid_text();
+    // Release the hold BEFORE asserting, so a failing gate cannot leave the child wedged.
+    let _ = std::fs::write(hold.join("vitals-go"), b"go");
+    assert!(
+        live,
+        "the composer did not accept a key while the startup vitals pass was still running (#428) \
+         — the pass is holding the input path:\n{grid}"
+    );
+    assert!(
+        sess.composer_row().contains('z'),
+        "the key echoed outside the composer row (#428): composer = {:?}\n{grid}",
+        sess.composer_row()
+    );
+    sess.quit();
+}
+
 /// #886: the prompt typed mid-load, and the answer the mock model gives it. Two DIFFERENT markers:
 /// the prompt's own text echoes into the transcript, so a shared marker would let the answer wait
 /// below pass on the echo while the model had not been reached at all.

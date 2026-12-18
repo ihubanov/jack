@@ -2881,7 +2881,21 @@ pub const SUBAGENT_INTERRUPTED_DETAIL: &str = "interrupted before it reported";
 pub struct SubagentExitGuard {
     observer: Arc<dyn TurnObserver>,
     id: String,
-    armed: bool,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// #501: a handle to disarm a [`SubagentExitGuard`] from another owner of the same row.
+///
+/// The #470 stopper closes an aborted adopted helper's row itself; it holds one of these so the
+/// guard does not close the same row a second time.
+#[derive(Clone)]
+pub struct SubagentExitDisarm(Arc<std::sync::atomic::AtomicBool>);
+
+impl SubagentExitDisarm {
+    /// Mark the paired guard as already handled, so its `Drop` does nothing.
+    pub fn disarm(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SubagentExitGuard {
@@ -2891,19 +2905,26 @@ impl SubagentExitGuard {
         Self {
             observer,
             id: id.into(),
-            armed: true,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
     /// The join closed the row itself, so this witness must not close it a second time.
     pub fn disarm(&mut self) {
-        self.armed = false;
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// #501: a handle another owner of the same row (the #470 stopper) can use to disarm this
+    /// guard.
+    #[must_use]
+    pub fn disarm_handle(&self) -> SubagentExitDisarm {
+        SubagentExitDisarm(Arc::clone(&self.armed))
     }
 }
 
 impl Drop for SubagentExitGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.observer
@@ -3323,6 +3344,17 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                             is_error: true,
                             outcome: None,
                         };
+                    }
+                    // #470: the entry registered `background: false` because this child held the
+                    // lead's turn. It no longer does — it is running detached now — so flip the
+                    // row into the detached half of the registry. `running_background` and
+                    // `live_background` both filter on that flag, so without the flip a helper that
+                    // IS running off the turn was absent from the very view that exists to show
+                    // detached work (the footer's background-task rows and its count). The flag
+                    // also drives Esc's `cancel_foreground_tasks` (#371), which would otherwise
+                    // reach a child that had already left the lead's turn.
+                    if let Some(tasks) = self.tasks.as_ref() {
+                        tasks.set_background(&agent_id);
                     }
                     // The dispatcher now witnesses this entry's exit, so this guard must let go:
                     // it would otherwise record a live promoted child `Failed` on return. The
@@ -6756,6 +6788,27 @@ mod tests {
             other => panic!("expected tool result, got {other:?}"),
         }
         assert_eq!(tasks.running(), 1, "the promoted child is still running");
+        // #470: the promoted child is DETACHED now, so it must be in the detached half of the
+        // registry — the set `running_background` counts and `live_background` lists. It was
+        // registered `background: false` because it held the lead's turn; promotion moved it off
+        // that turn, and an entry that keeps the foreground flag is invisible to the very view
+        // that exists to show background work (the footer's background-task rows, and the Ctrl-K
+        // sweep that names those rows).
+        assert_eq!(
+            tasks.running_background(),
+            1,
+            "the promoted child left the lead's turn, so it must count as background"
+        );
+        let promoted = tasks.live_background();
+        assert_eq!(
+            promoted.len(),
+            1,
+            "the promoted child must be listed as a background row"
+        );
+        assert!(
+            promoted[0].background,
+            "the accepted entry is the detached one: {promoted:?}"
+        );
         assert!(
             channel.is_empty(),
             "no report until the child actually finishes"
