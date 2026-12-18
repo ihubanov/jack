@@ -3004,6 +3004,20 @@ pub(crate) fn config_home() -> PathBuf {
     )
 }
 
+/// Non-refusing trust query for the inspection surfaces (#382): true only when the cwd is
+/// recorded trusted; a corrupt/missing record or an untrusted cwd is `false`.
+///
+/// [`workspace_trust`] cannot be reused here: it returns `Err(ExitCode)` for a non-interactive
+/// untrusted workspace, and the ruling on #382 is that an inspection must NOT refuse — it reports
+/// what it found and names the trust step instead of spawning a project-controlled server.
+#[cfg(feature = "live-transport")]
+pub(crate) fn cwd_is_trusted() -> bool {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    trust::TrustStore::open(&config_home())
+        .map(|store| store.trust_for(&cwd) == WorkspaceTrust::Trusted)
+        .unwrap_or(false)
+}
+
 /// Resolve the workspace trust (#188) and, on a first-run untrusted **interactive TTY**, ask —
 /// default **no**. Every other untrusted case REFUSES: a `-p` run, or any path without a TTY,
 /// prints the named refusal and exits non-zero **without reading stdin**, so a scripted run can
