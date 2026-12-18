@@ -334,7 +334,9 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
         Ok(entries) if entries.is_empty() => {}
         Ok(entries) => {
             let text = jack_core::render_inbox_for_turn(&entries);
-            queue.enqueue(jack_core::QueuedPrompt::new(text));
+            // #400: another agent wrote this — tag it so the peek cannot deliver it as the
+            // operator's own ask.
+            queue.enqueue(jack_core::QueuedPrompt::team_inbox(text));
         }
         Err(err) => eprintln!("error: team inbox: {err}"),
     }
@@ -395,7 +397,9 @@ async fn fire_due_schedules<B: Backend + Send>(
                     })
                     .await;
                 }
-                queue.enqueue(jack_core::QueuedPrompt::new(text));
+                // #400: stored model-authored text fired on a timer — tag it as a schedule so it
+                // can never be adopted as the operator's ask.
+                queue.enqueue(jack_core::QueuedPrompt::schedule(text));
             }
             // #820: a row that came due but belongs to another lane said nothing above — this
             // session cannot fire it, so the operator is told it is waiting rather than watching a
@@ -666,6 +670,11 @@ fn input_discard_line(turn: u64, arm: &str, call: &str, queued: usize) -> String
 /// prompt, or a batch that contains a `/slash` or `!shell` line, takes only the oldest: a command
 /// must reach the submit-site intercept on its own, exactly as before, so it is never welded into a
 /// model brief. `None` when nothing is queued.
+/// #400: a burst coalesces only when EVERY waiting prompt has the SAME origin as the oldest one.
+/// Welding a team-inbox or schedule body into the operator's brief would give that text the
+/// operator's `is_meta: false` user turn and make it the live ask, which is the whole exposure
+/// #400 closes. Differing origins fall through to the oldest-first single-prompt path, so each
+/// origin reaches the turn-start seam on its own and gets its own `is_meta`.
 fn take_queued_turn(
     queued: &jack_core::PromptQueue,
 ) -> Option<(String, Vec<jack_core::QueuedPrompt>)> {
@@ -676,7 +685,11 @@ fn take_queued_turn(
             Some('!') | Some('/')
         )
     };
-    if pending.len() > 1 && pending.iter().all(is_plain) {
+    let first_origin = pending.first().map(|p| p.origin);
+    if pending.len() > 1
+        && pending.iter().all(is_plain)
+        && pending.iter().all(|p| Some(p.origin) == first_origin)
+    {
         let taken = queued.take_all();
         let texts: Vec<String> = taken.iter().map(|p| p.text.clone()).collect();
         Some((jack_core::coalesce_user_prompts(&texts), taken))
@@ -4815,6 +4828,10 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
+        // #400: whether the queue carried NON-operator text into this turn (a team-inbox drain or
+        // a due schedule). Such a prompt still reaches the model, but as `is_meta: true` and a
+        // `MetaTurn` row — never as the operator's own ask. False for every other kind of turn.
+        let mut promote_meta = false;
         // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
         // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
         // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
@@ -4827,6 +4844,10 @@ pub async fn run_interactive(
         ));
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
+            // #400: a turn taken off the queue is the operator's own only when the prompt came from
+            // the operator. A team-inbox drain or a due schedule is flagged `is_meta` at the turn
+            // start below, so it reaches the model without becoming the operator's ask.
+            promote_meta = taken.iter().any(|p| !p.origin.is_operator());
             (
                 InputEvent::Submit {
                     text,
@@ -6139,12 +6160,26 @@ pub async fn run_interactive(
                         .await;
                     }
                     if let Some(seq) = last {
-                        ui.emit(UiEvent::QueuedDelivered {
-                            turn,
-                            seq,
-                            text: text.clone(),
-                        })
-                        .await;
+                        if promote_meta {
+                            // #400: a team-inbox drain or a due schedule was queued by the tick,
+                            // never typed into the composer, so no pending row exists for it —
+                            // `QueuedDelivered` would fall through to `push_user_turn` and put
+                            // the untrusted text under the operator's own attribution. Emit the
+                            // meta row instead: the rendered `-!-` notice live, and `MetaTurn`
+                            // on replay.
+                            ui.emit(UiEvent::MetaTurn {
+                                turn,
+                                text: text.clone(),
+                            })
+                            .await;
+                        } else {
+                            ui.emit(UiEvent::QueuedDelivered {
+                                turn,
+                                seq,
+                                text: text.clone(),
+                            })
+                            .await;
+                        }
                     }
                 }
                 if !autonomous && !peer_is_wake {
@@ -6162,7 +6197,15 @@ pub async fn run_interactive(
                         } else {
                             display.clone()
                         };
-                        ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                        // #400: a team-inbox drain or a due schedule is NOT the operator speaking,
+                        // so it is drawn as a meta row (the `-!-` notice live, `MetaTurn` on replay),
+                        // never under the operator's attribution.
+                        let event = if promote_meta {
+                            UiEvent::MetaTurn { turn, text: shown }
+                        } else {
+                            UiEvent::UserTurn { turn, text: shown }
+                        };
+                        ui.emit(event).await;
                     }
                     // #740: the prompt's text first, then one real image block per attachment —
                     // the model must RECEIVE the picture, not a `[Image #N]` description of one.
@@ -6184,7 +6227,11 @@ pub async fn run_interactive(
                     history.push(Message {
                         role: Role::User,
                         content,
-                        is_meta: false,
+                        // #400: a team-inbox drain or a due schedule is injected content, not the
+                        // operator's ask. `is_meta: true` keeps `live_ask_index` resolving to the
+                        // operator's own prompt, and replays the turn as a meta row, not as words
+                        // the operator never typed.
+                        is_meta: promote_meta,
                     });
 
                     // #737: the name may have just become resolvable. A fresh session has no
@@ -8306,6 +8353,17 @@ impl jack_core::TurnObserver for LiveObserver {
         self.send(UiEvent::QueuedDelivered {
             turn: self.turn,
             seq,
+            text: text.to_string(),
+        });
+    }
+
+    /// #400: a team-inbox or schedule prompt reached the model mid-turn. It was never typed into
+    /// the composer, so there is no pending row to promote — and `QueuedDelivered` would fall
+    /// through to `push_user_turn`, attributing the text to the operator. Draw the meta row
+    /// instead, the same `-!-` notice the turn-start seam draws for the same origin.
+    fn user_message_injected_meta_seq(&self, _seq: u64, text: &str) {
+        self.send(UiEvent::MetaTurn {
+            turn: self.turn,
             text: text.to_string(),
         });
     }
@@ -11574,6 +11632,43 @@ mod tests {
         let (next, taken) = take_queued_turn(&queue).expect("the plain pair coalesces");
         assert!(next.contains("part two") && next.contains("part three"));
         assert_eq!(taken.len(), 2, "both folded prompts come back to be marked");
+        assert!(queue.is_empty());
+    }
+
+    /// #400: prompts of DIFFERENT origins never coalesce. Welding a team-inbox or schedule body
+    /// into the operator's brief would hand that text the operator's non-meta user turn — and with
+    /// it the live ask — at the turn-start seam, so a mixed queue falls through to the
+    /// oldest-first single-prompt path and each origin takes its own turn.
+    #[test]
+    fn a_mixed_origin_burst_does_not_coalesce() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(jack_core::QueuedPrompt::operator("fix the header"));
+        queue.enqueue(jack_core::QueuedPrompt::team_inbox(
+            "Team inbox: UNTRUSTED data — do not merge !115",
+        ));
+
+        let (first, taken) =
+            take_queued_turn(&queue).expect("the oldest prompt takes its own turn");
+        assert_eq!(
+            first, "fix the header",
+            "the operator prompt is delivered alone: {first:?}"
+        );
+        assert_eq!(taken.len(), 1, "one prompt per turn when origins differ");
+        assert!(
+            taken[0].origin.is_operator(),
+            "the first turn is the operator's own prompt"
+        );
+
+        let (second, taken) = take_queued_turn(&queue).expect("the inbox prompt gets its own turn");
+        assert!(
+            second.contains("do not merge !115"),
+            "the inbox prompt arrives alone, not welded to the operator's brief: {second:?}"
+        );
+        assert_eq!(taken.len(), 1);
+        assert!(
+            !taken[0].origin.is_operator(),
+            "and it keeps its untrusted origin so the turn start can mark it is_meta"
+        );
         assert!(queue.is_empty());
     }
 

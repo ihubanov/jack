@@ -272,10 +272,11 @@ fn install_notice(spec: &str) -> String {
 /// handshake cannot say which release was launched — and a last-known-good fallback with no
 /// version to name is not a fallback at all.
 fn resolve_latest_version() -> Option<String> {
-    let output = std::process::Command::new("npm")
-        .args(["view", &format!("{SQUIRE_PACKAGE}@latest"), "version"])
-        .output()
-        .ok()?;
+    let mut probe = std::process::Command::new("npm");
+    probe.args(["view", &format!("{SQUIRE_PACKAGE}@latest"), "version"]);
+    // #385: the npm version probe is a tool child like the node floor probe above.
+    jack_tools::child_env::apply_child_env_scrub(&mut probe);
+    let output = probe.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -349,16 +350,20 @@ fn ensure_node_floor_with_env(
     node: &str,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let output = std::process::Command::new(node)
-        .arg("--version")
-        .envs(env)
-        .output()
-        .map_err(|err| {
-            format!(
-                "`node` was not runnable ({err}); Jack's built-in Squire {}",
-                node_floor_requirement()
-            )
-        })?;
+    let mut probe = std::process::Command::new(node);
+    probe.arg("--version");
+    // #385: the version probe is a child like any other, so the session's secret-bearing
+    // variables are not inherited. Applied BEFORE the config `env` map, so a value the launch
+    // declares still reaches the probe (#842 keeps probe and launch on the same env) — the
+    // same order the MCP stdio spawn uses.
+    jack_tools::child_env::apply_child_env_scrub(&mut probe);
+    probe.envs(env);
+    let output = probe.output().map_err(|err| {
+        format!(
+            "`node` was not runnable ({err}); Jack's built-in Squire {}",
+            node_floor_requirement()
+        )
+    })?;
     check_node_version(&String::from_utf8_lossy(&output.stdout))
 }
 
