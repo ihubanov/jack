@@ -132,11 +132,19 @@ pub const COMMANDS: &[Command] = &[
         usage: Some("/rename [name]"),
         alias_of: None,
     },
+    // #546: `/version` is the name an operator reaches for when they want to know the build, so it
+    // is an ALIAS of `/status` — one handler, two spellings, and the menu/`/help` carry both.
+    Command {
+        name: "/version",
+        description: "show the running build and this session's identity (alias of /status)",
+        usage: None,
+        alias_of: Some("/status"),
+    },
     // #737: the full identity of the session this terminal is in — the whole id and the
-    // transcript path, which the one-row header cannot carry.
+    // transcript path, which the one-row header cannot carry. #546: also the RUNNING build stamp.
     Command {
         name: "/status",
-        description: "show this session's full id and transcript path",
+        description: "show the running build, this session's full id and transcript path",
         usage: None,
         alias_of: None,
     },
