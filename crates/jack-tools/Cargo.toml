@@ -76,9 +76,7 @@ reqwest = { workspace = true, optional = true }
 # starting a browser awaits, so the slot is a tokio Mutex held across that await (a std one would
 # not be `Send`). Optional and tied to `webfetch`, because a build with no HTTP client has no host
 # to wait for.
-# #391: `net` is for `tokio::net::lookup_host` in WebFetch's SSRF guard — the destination is
-# resolved and validated at connect time, not just parsed from the URL string.
-tokio = { version = "1", features = ["time", "sync", "net"], optional = true }
+tokio = { version = "1", features = ["time", "sync"], optional = true }
 
 # #396: `kill(-pgid, SIGKILL)` for a shell's process group, so a command a background agent
 # started cannot outlive Jack's exit or a tool timeout. Unix only — the bounded pipe drain (the
