@@ -2547,7 +2547,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     }
 
     if let Some(tool) = cli.check_permission.clone() {
-        return check_permission(&tool, cli.input.as_deref()).await;
+        return check_permission(&tool, cli.input.as_deref(), &cli.add_write_dir).await;
     }
 
     if cli.redact_stdin {
@@ -3164,10 +3164,14 @@ fn session_plan(
 /// credential floor refuse this*, not *what does the session's policy say*, and a permissive inner
 /// engine makes any `deny` attributable to the floor alone. Nothing is executed — the tool is never
 /// constructed and never called.
-async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
+async fn check_permission(
+    tool: &str,
+    input_json: Option<&str>,
+    add_write_dir: &[PathBuf],
+) -> ExitCode {
     use jack_perm::{
         BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext,
-        PermissionEngine, PermissionRequest, RulesEngine, WorkspaceTrust,
+        PermissionEngine, PermissionRequest, RulesEngine, WorkspaceTrust, WriteScopeEngine,
     };
 
     let input: Value = match input_json {
@@ -3183,9 +3187,16 @@ async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
     // #778: the built-in-redirect floor is part of the shipped policy, so the test surface must
     // show it — a caller asking "what does Jack decide" gets the same answer the session would.
     // `allow_all` underneath keeps any `deny` attributable to a floor rather than to a rule.
-    let engine = CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(Arc::new(
-        RulesEngine::allow_all(),
-    ))));
+    // #381: the write-scope gate goes on the same chain, ABOVE the credential floor, so
+    // `--check-permission Write` outside the workspace answers `ask` here exactly as it would in a
+    // live session; a deny from the floor under it still wins (the gate checks its inner verdict
+    // first), and an `--add-write-dir` root pre-approves the write.
+    let engine = WriteScopeEngine::new(
+        Arc::new(CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(
+            Arc::new(RulesEngine::allow_all()),
+        )))),
+        add_write_dir.to_vec(),
+    );
     let request = PermissionRequest {
         call_id: "check-permission".into(),
         tool: tool.to_string(),

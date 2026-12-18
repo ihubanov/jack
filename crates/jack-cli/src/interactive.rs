@@ -2722,8 +2722,16 @@ pub async fn run_interactive(
     let mode_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(
         permission_mode == Some("bypassPermissions"),
     ));
+    // #381: the write-scope gate sits INSIDE `UiEngine` so its Ask reaches the TUI permission
+    // dialog the operator answers, and OUTSIDE `policy` so a `Deny` from the policy under it still
+    // wins (the gate checks its inner verdict first). `ModeGatedEngine` wraps the whole thing, so a
+    // live `shift+tab` bypass still short-circuits to allow-all before the ask. `--add-dir` roots
+    // are NOT consulted here — reading is not writing; `--add-write-dir` is the write grant.
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
-        inner: policy,
+        inner: Arc::new(jack_perm::WriteScopeEngine::new(
+            policy,
+            add_write_dir.to_vec(),
+        )),
         asks: ask_tx,
     });
     let gated: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
@@ -2756,19 +2764,7 @@ pub async fn run_interactive(
     );
     let engine: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
-            // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
-            // credential floor, the same place the `-p` rail puts it. A Write/Edit whose target is
-            // outside the workspace and outside any `--add-write-dir` root ASKS the operator, which
-            // on this surface is the TUI permission dialog the `UiEngine` below already serves. A
-            // `Deny` from anything under it still wins (the gate checks its inner verdict first).
-            // Disarmed only under the launch's bypass mode, where every prompt is already off.
-            Arc::new(
-                jack_perm::WriteScopeEngine::new(
-                    Arc::new(CredentialStoreEngine::new(gated)),
-                    add_write_dir.to_vec(),
-                )
-                .enabled(!bypass.load(std::sync::atomic::Ordering::SeqCst)),
-            ),
+            Arc::new(CredentialStoreEngine::new(gated)),
             local_build_forbidden,
         )
         .allow(local_build_allow.clone()),

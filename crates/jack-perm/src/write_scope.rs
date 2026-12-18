@@ -119,6 +119,9 @@ impl WriteScopeEngine {
     /// The ask reason when this request writes outside every permitted root, `None` when the write
     /// is inside the workspace (or an `--add-write-dir` root) or the tool is not a write.
     fn ask_reason(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
         if !WRITE_TOOLS.contains(&request.tool.as_str()) {
             return None;
         }
