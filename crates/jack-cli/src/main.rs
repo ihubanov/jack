@@ -3192,9 +3192,9 @@ async fn check_permission(
     // live session; a deny from the floor under it still wins (the gate checks its inner verdict
     // first), and an `--add-write-dir` root pre-approves the write.
     let engine = WriteScopeEngine::new(
-        Arc::new(CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(
-            Arc::new(RulesEngine::allow_all()),
-        )))),
+        Arc::new(CredentialStoreEngine::new(Arc::new(
+            BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all())),
+        ))),
         add_write_dir.to_vec(),
     );
     let request = PermissionRequest {

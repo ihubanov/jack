@@ -96,7 +96,12 @@ fn a_write_inside_the_workspace_is_untouched() {
 fn add_write_dir_pre_approves_the_write() {
     let (ws, outside) = roots("write-dir");
     let root = outside.display().to_string();
-    let verdict = decision(&ws, &["--add-write-dir", &root], "Write", &outside.join("note.md"));
+    let verdict = decision(
+        &ws,
+        &["--add-write-dir", &root],
+        "Write",
+        &outside.join("note.md"),
+    );
     assert_eq!(
         verdict["decision"], "allow",
         "--add-write-dir is the explicit write pre-approval: {verdict}"
@@ -109,7 +114,12 @@ fn add_dir_alone_stays_read_only_for_writes() {
     let (ws, outside) = roots("read-dir");
     let root = outside.display().to_string();
     // `--add-dir` widens READING only. The write side must still ask.
-    let verdict = decision(&ws, &["--add-dir", &root], "Write", &outside.join("note.md"));
+    let verdict = decision(
+        &ws,
+        &["--add-dir", &root],
+        "Write",
+        &outside.join("note.md"),
+    );
     assert_eq!(
         verdict["decision"], "ask",
         "an --add-dir root is read-only for writes and must not pre-approve one: {verdict}"

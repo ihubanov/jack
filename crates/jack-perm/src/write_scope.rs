@@ -262,9 +262,7 @@ mod tests {
     }
 
     async fn verdict(engine: &WriteScopeEngine, tool: &str, input: Value) -> Decision {
-        engine
-            .evaluate(&request(tool, input), &ctx("/w"))
-            .await
+        engine.evaluate(&request(tool, input), &ctx("/w")).await
     }
 
     #[tokio::test]
@@ -391,7 +389,8 @@ mod tests {
     async fn a_disarmed_gate_defers_to_the_inner_engine() {
         // A `bypassPermissions` launch (`--no-guardrails`) turns every prompt off: an armed gate
         // would ask, and an `Ask` with no approver fails closed — the opposite of bypass.
-        let e = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new()).enabled(false);
+        let e =
+            WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new()).enabled(false);
         assert_eq!(
             e.evaluate(&request("Write", write("/elsewhere/x")), &ctx("/w"))
                 .await,
