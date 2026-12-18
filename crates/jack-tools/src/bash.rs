@@ -3671,11 +3671,10 @@ mod tests {
         let mut ctx_with_add_dir = ctx.clone();
         ctx_with_add_dir.allowed_roots = vec![read_only.clone()];
         let spec_with_add_dir = sandbox_spec(&ctx_with_add_dir);
-        let read_widened = spec_with_add_dir
-            .allow_read
-            .iter()
-            .any(|root| root == &read_only_canon);
-        assert!(read_widened, "--add-dir widens the read roots");
+        assert!(
+            spec_with_add_dir.allow_read.contains(&read_only_canon),
+            "--add-dir widens the read roots"
+        );
         assert_eq!(
             spec_with_add_dir.allow_write, expected,
             "--add-dir does not widen the write roots"
