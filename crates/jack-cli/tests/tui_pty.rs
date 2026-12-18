@@ -25656,3 +25656,168 @@ fn gate928_version_is_the_status_command() {
     witness("`/version` resolved to /status and printed the session report");
     sess.quit();
 }
+
+/// #547 PROOF — a TIMESTAMPED trace of a `!` command on the real pty: when the output row first
+/// paints, when the review's model request arrives, and whether the composer still takes a
+/// keystroke while that review is pending. The gateway holds its reply for 3 s so the pending
+/// window is observable.
+#[test]
+fn probe547_bang_output_and_review_timestamps() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind trace gateway");
+    let addr = listener.local_addr().expect("trace gateway addr");
+    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&arrivals);
+    let body = text_turn_body("REVIEW547_DONE");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
+            rec.lock().unwrap().push(Instant::now());
+            // Hold the review reply so the pending window is wide enough to probe.
+            std::thread::sleep(Duration::from_secs(3));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    let base = format!("http://{addr}");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    let t_submit = Instant::now();
+    sess.submit_prompt("!echo PROBE547OUT");
+
+    // (1) when the output row first paints — polled on its OWN clock.
+    let mut t_output: Option<Duration> = None;
+    while t_submit.elapsed() < Duration::from_secs(20) {
+        if sess.grid_text().contains("PROBE547OUT") {
+            t_output = Some(t_submit.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+    // (2) when the review's model request arrives — awaited INDEPENDENTLY of the output, so the
+    //     figure is real even when it lands after the paint.
+    let mut t_request: Option<Instant> = None;
+    while t_submit.elapsed() < Duration::from_secs(20) {
+        if let Some(at) = arrivals.lock().unwrap().first().copied() {
+            t_request = Some(at);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+    witness(&format!(
+        "547-trace submit->output_ms={:?} submit->model_request_ms={:?}",
+        t_output.map(|d| d.as_millis()),
+        t_request.map(|i| i.saturating_duration_since(t_submit).as_millis())
+    ));
+    assert!(
+        t_output.is_some(),
+        "the `!` command's output never rendered (#547):\n{}",
+        sess.grid_text()
+    );
+
+    // (3) WHILE the review is pending (the gateway holds its reply 3 s after arrival), does the
+    //     composer still take a keystroke? Send `z` inside that window and poll for the echo.
+    let before_hold_end = 3u64;
+    let mut echo_ms: Option<u128> = None;
+    if let Some(req_at) = t_request {
+        let since = req_at.elapsed();
+        if since < Duration::from_secs(before_hold_end) {
+            let t_key = Instant::now();
+            sess.send(b"z");
+            while t_key.elapsed() < Duration::from_millis(1500)
+                && req_at.elapsed() < Duration::from_secs(before_hold_end)
+            {
+                if sess.composer_row().contains('z') || sess.composer_block().contains('z') {
+                    echo_ms = Some(t_key.elapsed().as_millis());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+            }
+        }
+    }
+    witness(&format!(
+        "547-trace composer_accepts_key_while_review_pending={} echo_ms={:?}",
+        echo_ms.is_some(),
+        echo_ms
+    ));
+    sess.quit();
+}
+
+/// #547: the `!` review runs in the BACKGROUND and lands as a non-blocking suggestion row, never
+/// a foreground turn. The discriminator is `ctrl+y` — the chord the row names
+/// (`ComposerKey::AcceptSuggestion`): it must insert the review's one-line suggestion into the
+/// composer. A foreground review TURN shows its reply in the transcript but leaves nothing to
+/// accept, so this assertion is RED on the #354 shape and GREEN only on the background one.
+#[test]
+fn gate547_bang_review_lands_as_a_suggestion_row_accepted_by_ctrl_y() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway");
+    let addr = listener.local_addr().expect("gateway addr");
+    let body = text_turn_body("REVIEW547_DONE");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            if is_judge_request(&raw) {
+                answer_judge(&mut sock);
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    let base = format!("http://{addr}");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    sess.submit_prompt("!echo GATE547OUT");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("GATE547OUT")),
+        "the `!` command's output never rendered:\n{}",
+        sess.grid_text()
+    );
+
+    // (1) the review's one-line suggestion reaches the bar — a non-blocking row, so the operator
+    //     is still at the prompt when it lands.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("REVIEW547_DONE")),
+        "the background review never landed on the suggestion row:\n{}",
+        sess.grid_text()
+    );
+
+    // (2) `ctrl+y` accepts it into the composer.
+    sess.send(&[0x19]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_block().contains("REVIEW547_DONE")),
+        "ctrl+y did not insert the review's suggestion into the composer:\n{}",
+        sess.grid_text()
+    );
+    witness("`!` review landed as a suggestion row and `ctrl+y` accepted it into the composer");
+    sess.quit();
+}

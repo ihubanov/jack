@@ -135,6 +135,11 @@ mod brain;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
+// #547: the `!`-command review runs in the BACKGROUND over a CHEAP context and lands as a
+// one-line suggestion row, never a foreground turn. The pure part — the prompt and the row
+// folding — lives here so it is testable without a terminal.
+#[cfg(feature = "tui")]
+mod bang_suggest;
 // User keybinding overrides merged over the pinned key table (T-49).
 #[cfg(feature = "tui")]
 mod keybindings;

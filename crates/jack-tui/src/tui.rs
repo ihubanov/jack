@@ -1428,6 +1428,13 @@ pub struct TuiUi<B: Backend> {
     /// update reminder is not this turn's business: it belongs to the session and stands until the
     /// operator restarts.
     ambient_notice: Mutex<Option<String>>,
+    /// #547: the pending `!`-command **suggestion** — one line the background review produced.
+    ///
+    /// NOT a dialog and NOT a turn: the operator keeps typing, and the row simply sits on the
+    /// identity bar until it is accepted (the live `ctrl+y` chord the row names) or SUPERSEDED.
+    /// The driver owns the supersede rule (a new prompt or a new `!` clears it); this slot only
+    /// holds what the last background review said.
+    suggestion: Mutex<Option<String>>,
     /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
     /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
     /// animation deterministically; the offset is derived from it by [`marquee_window`].
@@ -1993,6 +2000,7 @@ impl<B: Backend> TuiUi<B> {
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
             ambient_notice: Mutex::new(None),
+            suggestion: Mutex::new(None),
             marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
@@ -4235,6 +4243,50 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// #547: the pending `!`-command **suggestion** — the one line a background review produced.
+    ///
+    /// Deliberately NOT a [`UiEvent`] and NOT a dialog: the review runs on its own thread beside
+    /// the session, so the value arrives whenever it arrives and the operator's typing is never
+    /// gated on it. A plain setter is the same shape [`Self::set_ambient_notice`] uses, and for
+    /// the same reason — an event emitted from a background thread competes with the turn loop's
+    /// own ordering for no gain.
+    ///
+    /// `None` clears it: that is the SUPERSEDE half of #547, applied by the driver when a new
+    /// prompt or a new `!` makes the old suggestion no longer about anything.
+    pub fn set_suggestion(&self, message: Option<String>) {
+        let shortened = message.as_deref().map(crate::notice::shorten);
+        {
+            let mut slot = self.suggestion.lock().unwrap();
+            if *slot == shortened {
+                return;
+            }
+            *slot = shortened;
+        }
+        self.draw();
+    }
+
+    /// #547: the pending suggestion text, for the `ctrl+y` accept.
+    ///
+    /// `None` when there is nothing to accept, which is the answer the key reader reports as a
+    /// notice rather than eating the chord silently.
+    #[must_use]
+    pub fn suggestion_text(&self) -> Option<String> {
+        self.suggestion.lock().unwrap().clone()
+    }
+
+    /// #547: TAKE the pending suggestion — the `ctrl+y` accept path.
+    ///
+    /// Taking rather than reading is the point: accepting CONSUMES the row, so a second `ctrl+y`
+    /// answers "no suggestion to accept" instead of pasting the same line in twice. `None` when
+    /// nothing is pending.
+    pub fn take_suggestion(&self) -> Option<String> {
+        let taken = self.suggestion.lock().unwrap().take();
+        if taken.is_some() {
+            self.draw();
+        }
+        taken
+    }
+
     /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
     /// so the caller can keep one timer and never measure the bar itself.
     ///
@@ -4618,7 +4670,25 @@ impl<B: Backend> TuiUi<B> {
         let hints = self.keymap.lock().unwrap().context_hints();
         let tip = self.tip_slot.lock().unwrap().map(|(_, text, _)| text);
         let notices = self.notices.lock().unwrap().clone();
-        let entries = crate::status::context_entries(&hints, tip, &notices);
+        let mut entries = crate::status::context_entries(&hints, tip, &notices);
+        // #547: the `!`-review suggestion LEADS the context row. It is the one entry here that
+        // answers a question the operator just asked (what does this output mean), so it sits
+        // ahead of the standing hints and is the first thing the fitter protects — a suggestion
+        // trimmed away by the bar is a review the operator never saw.
+        //
+        // The chord comes from the LIVE keymap (T-50), never a hardcoded string: a rebound accept
+        // key renames itself here, so the row cannot advertise a chord that does nothing. With no
+        // binding at all the row still shows the suggestion, labelled plainly, rather than lying.
+        if let Some(suggestion) = self.suggestion.lock().unwrap().clone() {
+            let chord = self
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::AcceptSuggestion)
+                .map(|key| key.label())
+                .unwrap_or_else(|| "accept".to_string());
+            entries.insert(0, format!("{chord} \u{2192} {suggestion}"));
+        }
         if entries.is_empty() {
             return None;
         }
@@ -8312,7 +8382,18 @@ impl<B: Backend> TuiUi<B> {
             // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
             // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
             // conversation by exactly the line it draws — never more.
-            let status_h = self.status_lines();
+            // #547: a pending `!`-review suggestion must be VISIBLE. The row it lives on is
+            // `context_line`, which is refined to the bar's SECOND row — and `status_lines()` is
+            // `1` by default, so a suggestion that landed there would sit in the slot and never
+            // paint. The operator cannot accept a row that was never drawn, so the bar spends the
+            // extra row for as long as one is pending and drops straight back when it is taken or
+            // superseded. With no suggestion this is `status_lines()` bit for bit, so every frame
+            // that carries none is byte-identical to what it drew before.
+            let status_h = if self.suggestion.lock().unwrap().is_some() {
+                self.status_lines().max(2)
+            } else {
+                self.status_lines()
+            };
             // #792: the `AskUserQuestion` dialog is no longer painted OVER the transcript — it takes
             // its own region below the status bar, so the assistant text that explains what is
             // being decided stays readable above it. Its rows come out of the transcript's `Min(1)`
