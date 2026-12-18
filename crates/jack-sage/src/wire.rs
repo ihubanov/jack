@@ -3187,8 +3187,16 @@ impl HttpSageTransport {
         request: &RememberRequest,
         schedule: &[Duration],
     ) -> Result<(Value, crate::write_audit::Readback), SageError> {
-        let accepted = self.submit_capturing(tool, request, schedule)?;
-        let readback = self.confirm_write(request, &accepted);
+        let (accepted, class) = self.submit_capturing_classified(tool, request, schedule)?;
+        let mut readback = self.confirm_write(request, &accepted);
+        // #485: the node answered `Indeterminate` (HTTP 202 / `status:"indeterminate"`) — it took
+        // the write, but the tx is still fenced/in-flight and the node reconciles it by `tx_hash`.
+        // A read-back that runs before the tx lands therefore finds nothing, and that is NOT proof
+        // the record is missing: it is "accepted by the node, not verified". Without this, every
+        // 202 submit told the model "not stored … re-send it", and sessions re-sent landed writes.
+        if matches!(class, SubmitClass::Indeterminate) {
+            readback.accepted_unverified = true;
+        }
         self.audit_write(
             accepted.get("memory_id").and_then(Value::as_str),
             None,
@@ -3671,6 +3679,22 @@ impl HttpSageTransport {
         request: &RememberRequest,
         schedule: &[Duration],
     ) -> Result<Value, SageError> {
+        self.submit_capturing_classified(tool, request, schedule)
+            .map(|(value, _class)| value)
+    }
+
+    /// [`Self::submit_capturing`] plus the class the node's final answer was classified as (#485).
+    ///
+    /// The class is threaded out so the read-back can tell a **committed** 2xx (`Ok`) from an
+    /// `Indeterminate` one (HTTP 202 / `status:"indeterminate"`): the latter means the node took
+    /// the write but its signer fence may still be holding the tx, so a read-back that finds
+    /// nothing yet is NOT a missing record — it is "accepted by the node, not verified".
+    fn submit_capturing_classified(
+        &self,
+        tool: &str,
+        request: &RememberRequest,
+        schedule: &[Duration],
+    ) -> Result<(Value, SubmitClass), SageError> {
         let body = self.submit_body(request)?;
         // #909: the domain this body carries, kept here as well so a refusal can NAME it. Same
         // function `submit_body` uses, so the two cannot disagree about what was asked for.
@@ -3702,12 +3726,15 @@ impl HttpSageTransport {
             if let Some(refused) = domain_claim_error(tool, status, &parsed, &domain) {
                 return Err(refused);
             }
-            match classify_submit(status, &parsed) {
+            let class = classify_submit(status, &parsed);
+            match class {
                 // 2xx, not indeterminate (or an empty/200 body): the write committed.
-                SubmitClass::Ok => return Ok(parsed),
+                SubmitClass::Ok => return Ok((parsed, class)),
                 // The tx MAY have committed and there is no idempotency key for non-task memory:
                 // resubmitting would double-write. The node reconciles by `tx_hash` — stop.
-                SubmitClass::Indeterminate => return Ok(parsed),
+                // #485: the class is returned so the read-back treats a miss as "accepted by the
+                // node, not verified" rather than "not stored … re-send it".
+                SubmitClass::Indeterminate => return Ok((parsed, class)),
                 SubmitClass::Held => {
                     if retries < schedule.len() {
                         retries += 1;
@@ -7265,6 +7292,55 @@ mod egress_tests {
         assert!(
             detail.contains("did not find the record"),
             "an id lookup that misses must be reported as Missing: {detail}"
+        );
+    }
+
+    /// #485 (RED on main, GREEN after the fix): the live symptom — every submit answers HTTP 202
+    /// (`status:"indeterminate"`) while the node's signer fence still holds the tx, so the read-back
+    /// runs before the tx lands and finds nothing (`new_present=false`, `new_held=false`).
+    ///
+    /// The node ACCEPTED the write; only the proof is missing. This must NOT be reported as "not
+    /// stored … re-send it" — it must read as accepted-but-not-verified (`AcceptedUnverified`, so
+    /// `unconfirmed_reason()` is `None` and `commit_now` returns `Ok`).
+    ///
+    /// On main `Readback::confirmation` took `if self.ran { Missing }` before any acceptance signal,
+    /// so `commit_now` returned `Err(Rejected)` with "did not find the record" and the model re-sent
+    /// a write the node had already taken.
+    #[test]
+    fn an_indeterminate_accepted_write_is_not_reported_as_a_failed_write() {
+        let (endpoint, _seen) = serve_write_node(
+            &http_response("202 Accepted", r#"{"status":"indeterminate"}"#),
+            None,
+        );
+        let t = transport(&endpoint);
+        let readback = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect("a 202 (Indeterminate) submit is never a failed write");
+        assert_eq!(
+            readback.confirmation(),
+            crate::write_audit::Confirmation::AcceptedUnverified,
+            "a fenced/in-flight tx is accepted-unverified, not missing: {readback:?}"
+        );
+        assert!(
+            readback.unconfirmed_reason().is_none(),
+            "the accepted write must not carry a \"not stored … re-send it\" reason: {:?}",
+            readback.unconfirmed_reason()
+        );
+    }
+
+    /// The control for the test above: the SAME empty read-back after a plain 2xx (`Ok`) submit is a
+    /// genuine miss and must still be reported missing — a fix that laundered every empty read-back
+    /// would hide a write the store really did lose.
+    #[test]
+    fn a_plain_ok_submit_whose_read_back_misses_is_still_reported_missing() {
+        let (endpoint, _seen) = serve_write_node(&accepted_submit(), None);
+        let t = transport(&endpoint);
+        let err = t
+            .commit_now(&RememberRequest::new("a fact"))
+            .expect_err("a plain 2xx submit the store does not have is NOT a written record");
+        assert!(
+            err.to_string().contains("did not find the record"),
+            "a measured miss keeps the missing wording: {err}"
         );
     }
 
