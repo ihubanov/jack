@@ -650,6 +650,86 @@ still stands, and running it again proves nothing new.
 pipeline has already rejected is not a tree to verify, and a green check of a red branch reports
 the wrong thing. Fix the red, then verify."##;
 
+/// **#442 shape 2 — the invented yield.** The "Confirm before you change" bullet above is the ONE
+/// yield instruction in the model-facing prompt text, and it is unconditional: every session's
+/// assembled prompt carries it. That is right for a brief that leaves the change to the agent's
+/// own judgement, and wrong for a brief that has already granted the approval the bullet would
+/// wait for — the operator writes "Implement directly … This message is your explicit approval to
+/// proceed without yielding", the model still reads "stop and yield the turn for approval", and
+/// the turn ends on an invented "say go and I'll implement" with the stated, approved next step
+/// outstanding.
+///
+/// The markers are the bullet's own first line and the bullet that follows it, so the surgery is
+/// anchored on the shipped bytes rather than on a re-typed copy of the clause.
+/// `the_confirm_pause_markers_still_anchor_the_shipped_overlay` fails if either stop moves.
+const CONFIRM_BEFORE_CHANGE_START: &str = "- **Confirm before you change.**";
+/// The bullet immediately after the confirm pause — the end anchor of the replacement.
+const CONFIRM_BEFORE_CHANGE_END: &str = "- **Stay on the machine the task names.**";
+
+/// The bullet that stands in for the confirm pause when this turn's brief carries the grant.
+/// It keeps the rule's place in the overlay instead of deleting it, because what changes is who
+/// already said yes — not whether the agent asks before it edits.
+pub const BRIEF_IS_THE_APPROVAL: &str =
+    "- **This turn's brief is the approval.** The brief for this \
+turn asks for the work directly, so it IS the confirmation this rule would otherwise wait for: do \
+the work instead of ending the turn to ask for a go-ahead.";
+
+/// Phrases in a brief that grant the approval the confirm-first bullet waits for (#442).
+///
+/// Narrow on purpose, and drawn from the two briefs verified on the issue: 1cdb4e51 line 1249
+/// ("Implement directly … This message is your explicit approval to proceed without yielding")
+/// and 2f4ce701 line 20745 ("Implement directly without yielding"). A brief that merely describes
+/// the work grants nothing — the overlay's confirm pause stands for it.
+const BRIEF_APPROVAL_PHRASES: &[&str] = &[
+    "explicit approval to proceed",
+    "implement directly",
+    "without yielding",
+];
+
+/// Whether this turn's brief already carries the explicit approval the confirm-first rule would
+/// otherwise end the turn to wait for (#442).
+///
+/// Matched case-insensitively on the brief's own words. A brief with no such grant — the common
+/// case — returns `false` and leaves the assembled prompt byte-identical.
+#[must_use]
+pub fn brief_grants_approval(brief: &str) -> bool {
+    let lower = brief.to_ascii_lowercase();
+    BRIEF_APPROVAL_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// The system prompt for THIS turn, given the brief that opened it (#442).
+///
+/// A brief carrying the approval grant (see [`brief_grants_approval`]) replaces the confirm-pause
+/// bullet with [`BRIEF_IS_THE_APPROVAL`], so the rendered prompt no longer tells the model to stop
+/// and yield for approval it has already been given. Every other byte is untouched, and a brief
+/// without the grant returns the assembled prompt as it is.
+///
+/// Both stops must be found, in order, or the prompt is returned unchanged: a reflow that moves
+/// the markers loses the suppression, and `a_brief_that_grants_approval_drops_the_yield_clause`
+/// goes red rather than the surgery silently cutting the wrong text.
+#[must_use]
+pub fn for_brief(assembled: &str, brief: &str) -> String {
+    if !brief_grants_approval(brief) {
+        return assembled.to_string();
+    }
+    let Some(start) = assembled.find(CONFIRM_BEFORE_CHANGE_START) else {
+        return assembled.to_string();
+    };
+    let rest = &assembled[start..];
+    let Some(offset) = rest.find(CONFIRM_BEFORE_CHANGE_END) else {
+        return assembled.to_string();
+    };
+    let end = start + offset;
+    format!(
+        "{}{}\n{}",
+        &assembled[..start],
+        BRIEF_IS_THE_APPROVAL,
+        &assembled[end..]
+    )
+}
+
 /// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
 /// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
 /// the "common" bullets shown are the active set, so the section is always present.
@@ -1628,5 +1708,117 @@ mod tests {
                 "the operating discipline is missing the #426 rule `{expected}`:\n{assembled}"
             );
         }
+    }
+
+    /// #442 shape 2: the RED test. A brief that grants the approval the confirm-first rule waits
+    /// for MUST NOT leave the yield clause in the rendered prompt for that turn. Without the fix
+    /// `for_brief` is a pass-through (or absent) and the assembled prompt still carries "stop and
+    /// yield the turn for approval", which is the one instruction the model obeyed in the
+    /// 1cdb4e51 transcript: it planned, then ended on "say go and I'll implement".
+    #[test]
+    fn a_brief_that_grants_approval_drops_the_yield_clause() {
+        let assembled = assemble(&facts());
+        // The control: the shipped overlay really is the source.
+        assert!(
+            assembled.contains("then stop and yield the turn for approval"),
+            "the confirm-first yield clause must be in the shipped prompt for this test to mean \
+             anything:\n{assembled}"
+        );
+        for brief in [
+            "Implement directly; no graph subtasks; scratch not in /tmp. This message is your \
+             explicit approval to proceed without yielding.",
+            "The test must fail on main. Then fix and PR 'Relates to #413: ...'. Implement directly \
+             without yielding.",
+        ] {
+            let got = for_brief(&assembled, brief);
+            assert!(
+                !got.contains("yield the turn for approval"),
+                "a brief granting explicit approval must not be told to yield — brief: {brief}\n\
+                 rendered prompt:\n{got}"
+            );
+            assert!(
+                !got.contains("Confirm before you change"),
+                "the whole confirm-pause bullet goes, not just its first line: {got}"
+            );
+        }
+    }
+
+    /// The other direction: a brief that grants nothing leaves the rendered prompt byte-identical,
+    /// so every ordinary turn's prompt is untouched by this change.
+    #[test]
+    fn a_brief_without_the_grant_leaves_the_prompt_byte_identical() {
+        let assembled = assemble(&facts());
+        for brief in [
+            "",
+            "Fix the failing test in prompt.rs.",
+            "What does the parse function return for an empty input?",
+        ] {
+            assert_eq!(
+                for_brief(&assembled, brief),
+                assembled,
+                "no grant, no change to the prompt (brief: {brief:?})"
+            );
+        }
+    }
+
+    /// The suppression replaces the bullet rather than deleting it: the rule's place in the overlay
+    /// stays, and what it says is that the brief already supplied the yes. The rest of the overlay
+    /// — every other bullet — must survive the surgery untouched.
+    #[test]
+    fn the_granted_brief_prompt_keeps_the_rest_of_the_overlay() {
+        let assembled = assemble(&facts());
+        let got = for_brief(&assembled, "Implement directly without yielding.");
+        assert!(
+            got.contains(BRIEF_IS_THE_APPROVAL),
+            "the substitute bullet must be present:\n{got}"
+        );
+        for kept in [
+            "# Operating discipline",
+            "Stay on the machine the task names.",
+            "Produce -> Check -> Correct.",
+            "Stop, or keep watching.",
+        ] {
+            assert!(
+                got.contains(kept),
+                "the surgery must leave the rest of the overlay intact, missing `{kept}`"
+            );
+        }
+        // The bullet before and after are still separated by one bullet, not fused.
+        assert!(
+            !got.contains("unambiguous edit; if you are unsure"),
+            "the old bullet body must be gone entirely:\n{got}"
+        );
+    }
+
+    /// The surgery is anchored on the shipped bytes, so this pins both stops: a reflow that moves
+    /// either them makes the suppression silently no-op, and this test goes red first.
+    #[test]
+    fn the_confirm_pause_markers_still_anchor_the_shipped_overlay() {
+        assert!(
+            SPEC_OPERATING_DISCIPLINE.contains(CONFIRM_BEFORE_CHANGE_START),
+            "the start marker is gone from the shipped overlay"
+        );
+        let start = SPEC_OPERATING_DISCIPLINE
+            .find(CONFIRM_BEFORE_CHANGE_START)
+            .expect("start marker");
+        let end = SPEC_OPERATING_DISCIPLINE
+            .find(CONFIRM_BEFORE_CHANGE_END)
+            .expect("end marker");
+        assert!(end > start, "the end marker must follow the start marker");
+        let clause = &SPEC_OPERATING_DISCIPLINE[start..end];
+        assert!(
+            clause.contains("yield the turn for approval"),
+            "the span between the markers must still be the confirm-pause bullet:\n{clause}"
+        );
+    }
+
+    /// The phrase list is the verified briefs' own words, matched case-insensitively.
+    #[test]
+    fn the_approval_grant_is_matched_case_insensitively() {
+        assert!(brief_grants_approval(
+            "This message is your EXPLICIT APPROVAL TO PROCEED without yielding."
+        ));
+        assert!(brief_grants_approval("Implement Directly."));
+        assert!(!brief_grants_approval("implement the fix and report back."));
     }
 }
