@@ -520,7 +520,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// #497: a prompt preview that is safe to write to the `--debug` sink.
 ///
 /// Bounded to [`INPUT_PREVIEW_CAP`] characters and masked wherever the text looks like something
-/// the log must not carry: a credential shape (through `jack_core::redact::redact_secrets`), or a
+/// the log must not carry: a credential shape (through `jack_core::redact::redact_for_log`), or a
 /// token that looks like an address, a URL or a dotted hostname. Over-masking is deliberate — the
 /// log is a file the operator, and any log shipper, can read, and a preview that loses a word of
 /// legibility costs far less than a LAN address or a token in a report.
@@ -530,7 +530,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// caller logs the character count regardless, so the line is still complete when the preview is
 /// useless.
 fn input_preview(text: &str) -> String {
-    let scrubbed = jack_core::redact::redact_secrets(text);
+    let scrubbed = jack_core::redact::redact_for_log(text);
     let masked: Vec<String> = scrubbed
         .split_whitespace()
         .map(|token| {
@@ -4513,36 +4513,44 @@ pub async fn run_interactive(
     // The layer-2 vital is first: it is the line most likely to be a fault, so it must not wait
     // behind a node that may be slow to answer.
     //
-    // #428: the startup vitals pass is taken HERE, after the first frame is up (a fresh session
-    // painted at the top, a resumed session on reading its history), not before the screen is
-    // taken. Over a 17k-chunk transcript the pass spent 12.7 s before anything was painted
-    // (`vitals: transcript-vectors 17472 of 17479` in the #428 log), so the operator stared at a
-    // black pane for the whole pass. The value is still the same single line and still joins the
-    // startup notices as a transcript row, delivered first — it is computed just before the row
-    // is sent, so nothing may capture it earlier. Its step line brackets the pass at this site.
+    // #428: the startup vitals pass runs OFF the input path. It reads the whole transcript store
+    // (496 MB / 17k chunks in the reported lane) and measured 12.7 s inline, which is long enough
+    // that the session could not answer a submitted prompt until it finished. The pass now runs on
+    // its own thread and its row is sent when it lands; setup does not wait for it. Its step line
+    // brackets the pass at this site, so the overlap log still shows the cost.
     //
-    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
-    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
-    // reports: it lands above the TUI on the primary screen and is discarded with it.
+    // #870 item 2: the value is TAKEN rather than printed, and joins the startup notices below as a
+    // transcript row. A raw `eprintln!` here is exactly the wall the issue reports: it lands above
+    // the TUI on the primary screen and is discarded with it.
     let vitals_step = std::time::Instant::now();
     crate::startup_overlap::log_step("vitals", "start", None);
-    let startup_vital = crate::vitals::startup_line_once();
-    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
-
-    // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
-    // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
-    // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
-    let startup_row = startup_vital.is_some();
-    if let Some(vital) = startup_vital {
-        let _ = tree_tx.send(UiEvent::Notice {
-            level: if startup_notice_is_fault(&vital) {
-                jack_tui::NoticeLevel::Warn
-            } else {
-                jack_tui::NoticeLevel::Info
-            },
-            message: vital,
-        });
-    }
+    let vitals_tx = tree_tx.clone();
+    // Whether the pass produced a row, read by the settle hook below so it knows whether to close
+    // the startup narrative with the ready row.
+    let vitals_row_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let vitals_row_flag = std::sync::Arc::clone(&vitals_row_sent);
+    let vitals_handle = std::thread::Builder::new()
+        .name("jack-startup-vitals".to_string())
+        .spawn(move || {
+            let startup_vital = crate::vitals::startup_line_once();
+            crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
+            if let Some(vital) = startup_vital {
+                vitals_row_flag.store(true, std::sync::atomic::Ordering::Release);
+                let _ = vitals_tx.send(UiEvent::Notice {
+                    level: if startup_notice_is_fault(&vital) {
+                        jack_tui::NoticeLevel::Warn
+                    } else {
+                        jack_tui::NoticeLevel::Info
+                    },
+                    message: vital,
+                });
+            }
+        })
+        .ok();
+    // A `Mutex<Option<_>>` rather than a bare handle: the settle hook below is an `Fn`, and
+    // `JoinHandle::join` consumes the handle, so the hook takes it out through the lock.
+    let vitals_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+        std::sync::Mutex::new(vitals_handle);
     // #299 part C: the once-a-day update check, on its own thread so nothing about it delays the
     // session. It only ever READS the signed manifest and compares versions — the install is
     // deferred to the next launch — so its answer is a standing footer reminder, not an action.
@@ -4603,10 +4611,21 @@ pub async fn run_interactive(
         // a gate must look for `jack ready`, not for either prefix.
         deferred_notices.deliver_then(deliver, move || {
             ui.set_memory_health(crate::vitals::memory_health_line());
+            // #428: the vitals thread is joined HERE, inside the settle hook, so the `jack ready`
+            // boundary still lands after the vitals row — the ordering pty gates depend on. With
+            // the setup overlap on (the default) this hook runs on the notice-sink thread, not the
+            // input path, so a slow store read no longer holds the composer.
+            if let Some(handle) = vitals_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = handle.join();
+            }
             // Emitted from the SETTLE hook, not per line: `deliver` runs once per startup
             // notice, so a row placed in it repeated for every one of them (a launch with two
             // notices printed `jack ready` twice). The settle hook runs after all of them.
-            if startup_row {
+            if vitals_row_sent.load(std::sync::atomic::Ordering::Acquire) {
                 let _ = ready_tx.send(UiEvent::Notice {
                     level: jack_tui::NoticeLevel::Info,
                     message: READY_ROW.to_string(),
@@ -4780,24 +4799,16 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
-        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
-        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
-        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/relay-91.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
-                reports_inbox.count(),
-                relayed_by_turn,
-                relayed_upto,
-                ui.composer_text().trim().is_empty(),
-            );
-        }
+        // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
+        // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
+        // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
+        jack_provider::debug::log(&format!(
+            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+            reports_inbox.count(),
+            relayed_by_turn,
+            relayed_upto,
+            ui.composer_text().trim().is_empty(),
+        ));
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
@@ -5111,22 +5122,13 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
-                // #91: temporary instrumentation — the relay branch fires but the lead count stays
-                // at 2, so name what the turn STARTS with. Remove once green.
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/relay-91.log")
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        f,
-                        "turn-start: autonomous={} fold_empty={} text_empty={}",
-                        autonomous,
-                        relay_reports.is_empty(),
-                        text.trim().is_empty(),
-                    );
-                }
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
+                jack_provider::debug::log(&format!(
+                    "relay-91 turn-start: autonomous={} fold_empty={} text_empty={}",
+                    autonomous,
+                    relay_reports.is_empty(),
+                    text.trim().is_empty(),
+                ));
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -5986,6 +5988,7 @@ pub async fn run_interactive(
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
                             // token to `<id>`, which would defeat the whole point of asking.
+                            // #546: and WHICH BUILD is running — the compile-time stamp.
                             "status" => {
                                 let sid = session
                                     .as_ref()
@@ -5997,9 +6000,7 @@ pub async fn run_interactive(
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
                                 ui.emit(UiEvent::Report {
-                                    text: format!(
-                                        "session: {shown}\nid: {sid}\ntranscript: {path}"
-                                    ),
+                                    text: status_report(&shown, &sid, &path),
                                 })
                                 .await;
                                 None
@@ -6923,42 +6924,25 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
-                // #91: temporary instrumentation — an autonomous relay that ends with no request
-                // needs its outcome named. Remove once green.
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
                 if autonomous {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/relay-91.log")
-                    {
-                        use std::io::Write as _;
-                        let (what, turns, msgs) = match outcome.as_ref() {
-                            None => ("cancelled".to_string(), 0, 0),
-                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
-                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
-                        };
-                        let _ = writeln!(
-                            f,
-                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
-                        );
-                    }
+                    let (what, turns, msgs) = match outcome.as_ref() {
+                        None => ("cancelled".to_string(), 0, 0),
+                        Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                        Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
+                    };
+                    jack_provider::debug::log(&format!(
+                        "relay-91 turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
+                    ));
                 }
                 match outcome {
                     None => {
                         // #91: temporary instrumentation — an autonomous relay that ends with no
                         // outcome never asked the lead. Remove once green.
                         if autonomous {
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/relay-91.log")
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    f,
-                                    "turn-end: autonomous YES, outcome = None (cancelled)"
-                                );
-                            }
+                            jack_provider::debug::log(
+                                "relay-91 turn-end: autonomous YES, outcome = None (cancelled)",
+                            );
                         }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
@@ -8643,6 +8627,23 @@ async fn resume_into<U: Ui>(
 /// that a collision in one folder is not a practical concern, short enough to fit beside a name.
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// The `/status` report body (#737, #546).
+///
+/// A plain text block emitted as a `Report`, never a `Notice`: `notice::shorten` would rewrite the
+/// full uuid to `<id>`, which is the one fact the command exists to print.
+///
+/// #546 adds the RUNNING build stamp — the binary this process IS, not whatever is on disk or on
+/// `PATH`. `build_stamp()` is compile-time (`option_env!`), so it names the build rather than the
+/// checkout, and it is the same string the start banner and `--version` carry: nothing is
+/// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
+/// check, a separate piece) appends without touching the ones above.
+fn status_report(shown: &str, sid: &str, path: &str) -> String {
+    format!(
+        "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
+        jack_tui::build_stamp::build_stamp()
+    )
 }
 
 /// #737: the display name of the session this terminal is in.
@@ -10559,6 +10560,25 @@ mod tests {
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
 
+    /// #546: the `/status` report names the RUNNING build — the stamp this binary was compiled
+    /// with, so an operator can see inside Jack which version they are on. The issue's RED test:
+    /// before the change the report carried only session/id/transcript and this assertion failed.
+    #[test]
+    fn status_report_carries_the_running_build_stamp() {
+        let report = status_report("demo", "abc", "/tmp/t.jsonl");
+        assert!(
+            report.contains(jack_tui::build_stamp::version()),
+            "the report must name the running version: {report:?}"
+        );
+        assert!(
+            report.contains(&jack_tui::build_stamp::build_stamp()),
+            "the report must carry the whole stamp (commit, date, dirty): {report:?}"
+        );
+        assert!(report.contains("session: demo"), "{report:?}");
+        assert!(report.contains("id: abc"), "{report:?}");
+        assert!(report.contains("transcript: /tmp/t.jsonl"), "{report:?}");
+    }
+
     /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the
     /// review turn off — an unset variable and any other value keep it.
     #[test]
@@ -11476,6 +11496,24 @@ mod tests {
                 "a token assignment",
                 "access_token=tok-abcdef123 end",
                 "tok-abcdef123",
+            ),
+            // #526: the three credential shapes this preview leaked to the --debug file because
+            // `input_preview` screened through `redact_secrets` (the model-surface redactor)
+            // instead of `redact_for_log`. All three values must be absent from the preview.
+            (
+                "a mixed-case prefixed password assignment",
+                "DbPassword=hunter2",
+                "hunter2",
+            ),
+            (
+                "a lowercase prefixed api key assignment",
+                "use my_api_key=abc123 here",
+                "abc123",
+            ),
+            (
+                "a prefixed password in mapping form",
+                "DB_PASSWORD: hunter2",
+                "hunter2",
             ),
         ];
         for (what, prompt, secret) in secrets {

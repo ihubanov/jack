@@ -227,6 +227,10 @@ mod herdr_cmd;
 // instead of waiting for a wrapper to run `herdr register`. UNCONDITIONAL for the same reason as
 // `herdr_cmd`: jack-herdr is dep-light, so the default rustc-1.87 build stays green.
 mod herdr_launch;
+// #470: the poll witness for an adopted background helper — gated with `subagents`, its only
+// caller, so a default build compiles it nowhere.
+#[cfg(feature = "live-transport")]
+mod adopt_probe;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]

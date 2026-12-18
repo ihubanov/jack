@@ -245,7 +245,11 @@ fn judge_command(command: &str) -> Option<RedirectRule> {
 /// order — two copies would drift, and the rule that wins for `sleep 600` would stop being the rule
 /// that wins for `bash -c 'sleep 600'`.
 fn judge(command: &str) -> Option<RedirectRule> {
-    let stripped = without_quoted(command);
+    // #479: one view for both rules — quotes AND heredoc bodies blanked. It used to be a
+    // quote-only strip, so a poll loop written INTO a heredoc (`cat > f <<'EOF' … while … sleep 45
+    // … EOF`) read as a live wait and wait-convert armed a watcher on a command that exits at once.
+    // `code_only` keeps a body handed to an executor (`bash <<'EOF'`), so those still refuse.
+    let stripped = code_only(command);
     if is_headless_browser(&stripped) {
         return Some(RedirectRule::Browser);
     }
@@ -284,38 +288,6 @@ fn is_headless_browser(command: &str) -> bool {
         .iter()
         .any(|bin| names_program(command, bin))
         && BROWSER_FLAGS.iter().any(|flag| command.contains(flag))
-}
-
-/// Blank out `'…'` and `"…"` spans (#868 review).
-///
-/// A word in a message is not a word in the command: `git commit -m 'avoid sleep 300 in loops'`
-/// names a sleep it does not run, and `--grep 'for now'` names a loop it does not open. Both used
-/// to count — the first as a refusal, the second as the bail that let `sleep 600; git log --grep
-/// 'for now'` through. Quoted characters become spaces, which also keeps `'a''b'` from fusing two
-/// operands into one word.
-fn without_quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 1);
-    let mut quote: Option<char> = None;
-    for c in text.chars() {
-        let quoted = quote.is_some();
-        match quote {
-            Some(open) => {
-                if c == open {
-                    quote = None;
-                }
-            }
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None => {}
-        }
-        // Outside a quote the character stands; the quote marks and everything inside them become
-        // one blank each, so two operands never fuse across a removed span.
-        out.push(if quoted || c == '\'' || c == '"' {
-            ' '
-        } else {
-            c
-        });
-    }
-    out
 }
 
 /// The quoted spans that ARE commands, so they are judged rather than blanked (#868 review).
@@ -546,7 +518,7 @@ fn is_bare_sleep_wait(command: &str) -> bool {
     // reader `is_sleep_poll_loop` accepts, so it was allowed while an identical `sleep 120` on its
     // own was refused. Bailed on the RULE instead, that loop falls here and is refused on the
     // sleep, which is the property that holds the turn open.
-    if is_sleep_poll_loop(&without_quoted(command)) {
+    if is_sleep_poll_loop(&code_only(command)) {
         return false;
     }
     // The two reviewed matchers, merged: the LONGEST nap in the command (unit suffixes parsed, and
@@ -828,6 +800,11 @@ fn feeds_an_executor(line: &str) -> bool {
 fn code_only(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut delimiter: Option<String> = None;
+    // #479: the quote state runs ACROSS lines, as it did in the quote-only view this now replaces.
+    // `git commit -m "line one
+    // sleep 590
+    // line three"` is one quoted span, and a per-line reset would read the middle line as code.
+    let mut quote: Option<char> = None;
     let mut first = true;
     for line in command.split('\n') {
         if !first {
@@ -842,7 +819,8 @@ fn code_only(command: &str) -> String {
             out.extend(line.chars().map(|_| ' '));
             continue;
         }
-        let (code, opened) = blank_quotes(line);
+        let (code, opened, carried) = blank_quotes(line, quote);
+        quote = carried;
         // A heredoc WRITTEN to a file is data; one handed to a shell is RUN, so its digits still
         // count. `feeds_an_executor` reads the opener, and the body stays code when it does.
         let executed = feeds_an_executor(&code);
@@ -856,10 +834,10 @@ fn code_only(command: &str) -> String {
     out
 }
 
-/// One line with quoted spans blanked, plus the heredoc delimiter it opens (`<<'EOF'`) if any.
-fn blank_quotes(line: &str) -> (String, Option<String>) {
+/// One line with quoted spans blanked, plus the heredoc delimiter it opens (`<<'EOF'`) if any, plus
+/// the quote that is still OPEN at the end of the line (carried into the next one by `code_only`).
+fn blank_quotes(line: &str, mut quote: Option<char>) -> (String, Option<String>, Option<char>) {
     let mut out = String::with_capacity(line.len());
-    let mut quote: Option<char> = None;
     let mut delimiter: Option<String> = None;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -925,7 +903,7 @@ fn blank_quotes(line: &str) -> (String, Option<String>) {
             out.push(c);
         }
     }
-    (out, delimiter)
+    (out, delimiter, quote)
 }
 
 #[cfg(test)]
@@ -1066,6 +1044,46 @@ mod tests {
         ] {
             assert_eq!(refused_rule(cmd), None, "heredoc body must allow: {cmd}");
         }
+    }
+
+    /// #479: a heredoc that only WRITES a poll script is not a wait — not even a loop written
+    /// inside it. The sleep rule was heredoc-aware, but the poll rule still read the raw text, so
+    /// the loop in the body was refused and wait-convert armed a watcher on a command that exits
+    /// at once. `cat > /tmp/watch-mr269.sh <<'EOF' … while … sleep 45 … done … EOF; chmod +x …`
+    #[test]
+    fn a_poll_loop_written_into_a_heredoc_is_not_a_wait() {
+        let script = "cat > /tmp/watch-mr269.sh <<'EOF'\n\
+#!/bin/sh\n\
+while true; do\n\
+  s=$(glab api projects/7/pipelines/14339 | head -1)\n\
+  echo \"poll: $s\"\n\
+  case \"$s\" in success|failed) break;; esac\n\
+  sleep 45\n\
+done\n\
+EOF\n\
+chmod +x /tmp/watch-mr269.sh && echo written";
+        assert_eq!(
+            refused_rule(script),
+            None,
+            "a heredoc that only writes a poll script waits for nothing: {script}"
+        );
+        // The other write shapes are data too.
+        for cmd in [
+            "tee /tmp/poll.sh <<'EOF'\nwhile true; do sleep 30; curl -s u; done\nEOF",
+            "cat >> /tmp/poll.sh <<EOF\nfor i in $(seq 1 40); do sleep 45; glab api x; done\nEOF",
+        ] {
+            assert_eq!(
+                refused_rule(cmd),
+                None,
+                "a written heredoc poll loop must allow: {cmd}"
+            );
+        }
+        // ...and one FED to a shell is still run, so its loop is still refused.
+        assert_eq!(
+            refused_rule("bash <<'EOF'\nwhile true; do sleep 30; curl -s u; done\nEOF"),
+            Some(RedirectRule::SleepPoll),
+            "an executed heredoc poll loop must still refuse"
+        );
     }
 
     /// A heredoc handed to a SHELL is run, not merely written, so its `sleep` still naps this

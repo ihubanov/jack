@@ -162,6 +162,15 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         // completion notification and `SubagentStop` carry, so start, end and report all name one
         // spawn.
         log_background_line("start", &job.handle, &job.agent_type, "");
+        // #501: the tree row was opened by `subagent_started` at dispatch, and only
+        // `subagent_finished` closes it — which `Completion::report` fires at the join below. A
+        // task dropped before that join closed its *registry* entry (`TaskExitGuard`, armed inside
+        // the task) but left the row the footer counts: `run: 1 agent` and the `⇢` row outlived a
+        // helper the key already reported gone. Armed HERE, outside the async block, so even a
+        // task whose future is dropped unpolled (a runtime shutdown) still closes the row.
+        let mut tree_exit = tree.as_ref().map(|tree| {
+            jack_core::agents::SubagentExitGuard::arm(Arc::clone(tree), job.handle.id.clone())
+        });
         self.0.spawn(async move {
             // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
             // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
@@ -272,6 +281,12 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             // #577: read the child's typed result HERE, while the run's own `Agent` is still in
             // scope — `Completion` takes the job apart, and `RunResult` carries only messages.
             let brief = child.brief();
+            // #501: the join below closes the tree row itself (`Completion::report` →
+            // `subagent_finished`), so this witness must let go — it would otherwise close the
+            // row a second time when the task ends normally.
+            if let Some(tree_exit) = tree_exit.as_mut() {
+                tree_exit.disarm();
+            }
             Completion {
                 handle: job.handle,
                 channel: job.channel,
@@ -311,10 +326,24 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         let slot = StopSlot::new();
         let tasks = job.tasks.clone();
         let tree = job.tree.clone();
+        // #501: the tree row was opened by `subagent_started` when this spawn was dispatched (or
+        // when the foreground run promoted), and only `subagent_finished` closes it — which
+        // `Completion::report` fires at the join below. Arm the witness HERE, outside the task, so
+        // a future dropped before that join (an abort, a runtime shutdown) closes the row the
+        // footer counts instead of leaving `run: 1 agent` up for hours (#501).
+        let mut tree_exit = tree.as_ref().map(|tree| {
+            jack_core::agents::SubagentExitGuard::arm(Arc::clone(tree), job.handle.id.clone())
+        });
+        // The #470 stopper closes the row itself on abort; it disarms this witness first so the
+        // row is closed exactly once.
+        let tree_disarm = tree_exit.as_ref().map(|guard| guard.disarm_handle());
         // #470 review (1): the token `Bash` polls. Signalled BEFORE the abort, so a blocking tool
         // can kill its own process group instead of being dropped mid-wait.
         let token = tasks.as_ref().and_then(|tasks| tasks.cancellation(&id));
-        let spawned = self.0.spawn({
+        // #470: the probe wraps the WHOLE spawned task, not the inner `job.run` — parked outside
+        // the async block it observes the one thing the log could not show: a task the runtime
+        // dropped, or never polled at all.
+        let adopt_task = {
             let slot = Arc::clone(&slot);
             async move {
                 // #462: the dispatcher now owns this entry's exit. The foreground path disarmed
@@ -328,6 +357,10 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 // The job landed on its own; retire the slot so a later cancel has nothing to
                 // abort (and a store that has not run yet cannot write a dead handle back).
                 slot.retire();
+                // #501: the join below closes the tree row itself, so the witness must let go.
+                if let Some(tree_exit) = tree_exit.as_mut() {
+                    tree_exit.disarm();
+                }
                 Completion {
                     handle: job.handle,
                     channel: job.channel,
@@ -339,12 +372,16 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 }
                 .report(outcome);
             }
-        });
+        };
+        let spawned = self
+            .0
+            .spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
         slot.store(spawned);
         if let Some(tasks) = &tasks {
             let stop_id = id.clone();
             let slot = Arc::clone(&slot);
             let rt = self.0.clone();
+            let tree_disarm = tree_disarm.clone();
             tasks.set_stopper(
                 id,
                 Arc::new(move || {
@@ -359,11 +396,18 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     let slot = Arc::clone(&slot);
                     let tree = tree.clone();
                     let stop_id = stop_id.clone();
+                    let tree_disarm = tree_disarm.clone();
                     rt.spawn(async move {
                         tokio::time::sleep(ADOPT_ABORT_GRACE).await;
                         // `take` is `None` once the task retired (it landed on its own inside the
                         // grace), so a finished run is never touched.
                         if let Some(handle) = slot.take() {
+                            // #501: the abort drops the task, which would let the tree-row
+                            // witness close the row with #501's interrupted detail; disarm it
+                            // first so THIS is the single, cancelled close.
+                            if let Some(disarm) = &tree_disarm {
+                                disarm.disarm();
+                            }
                             handle.abort();
                             // #470: an aborted future never reaches `Completion::report`, so the
                             // tree row the dispatcher opened would stay counted in the footer
@@ -547,14 +591,11 @@ impl Completion {
         // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
         // reversing these two would let the driver wake, find nothing, and sleep past the
         // report until the next unrelated event.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/relay-91.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(f, "deposit: id={} terminal=true", self.handle.id);
-        }
+        // #538: #91 relay probe — the debug sink, not an unconditional append to a fixed /tmp path.
+        jack_provider::debug::log(&format!(
+            "relay-91 deposit: id={} terminal=true",
+            self.handle.id
+        ));
         self.channel.notify(CompletionNotification {
             handle: self.handle.clone(),
             report,
@@ -5036,6 +5077,96 @@ mod tests {
         assert!(
             slot.take().is_none(),
             "a retired slot must refuse a store that raced its exit"
+        );
+    }
+
+    /// #501 (second path) — a BACKGROUND child whose task is dropped before it joins must close
+    /// its tree row.
+    ///
+    /// The #510 `SubagentExitGuard` covers the FOREGROUND spawn (`SubagentRunner::spawn`), but a
+    /// background child — a `run_in_background` dispatch or a promoted foreground run handed to
+    /// [`RuntimeDispatcher::adopt`] — opens the same tree row (`subagent_started`, emitted by
+    /// `spawn_background` / the foreground spawn) and closes it only at `Completion::report`'s
+    /// `subagent_finished`. When the executor holding it goes away before that join (an abort, a
+    /// runtime shutdown, a panic), `TaskExitGuard` (#462) closes the *registry* entry — which is
+    /// why Ctrl+K could honestly answer `no agents are running` — but the row the footer counts
+    /// stayed open: `run: 1 agent` and the `⇢` row outlived a helper the key already reported gone
+    /// for hours (#501).
+    ///
+    /// Nothing here aborts through the #470 stopper: this is the drop no stopper sees — the
+    /// runtime that owns the task going away with the child still parked in its first round.
+    #[test]
+    fn a_dropped_background_child_closes_its_tree_row() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let gate = Gate::new();
+        let entered = Arc::new(AtomicBool::new(false));
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::ToolCallDelta {
+                id: "c1".into(),
+                name: Some("Bash".into()),
+                arguments_json: json!({ "command": "sleep 300" }).to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+        let child = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            Box::new(ParkedRunner {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let tree = RecordingTree::new();
+        let channel = NotificationChannel::new();
+
+        // Its own runtime, so the test decides exactly when the task's future is dropped — the
+        // worker/session runtime going away with a background child still parked.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a worker runtime");
+        rt.block_on(async {
+            RuntimeDispatcher::new(rt.handle().clone())
+                .dispatch(BackgroundJob {
+                    handle: jack_core::SpawnHandle::new("bg-501-ghost", "ghost helper"),
+                    child,
+                    prompt: "do the work".into(),
+                    channel,
+                    hooks: None,
+                    agent_type: "general-purpose".into(),
+                    tasks: None,
+                    tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+                })
+                .expect("handing the job to an open runtime cannot be refused");
+            // Let the child reach its parked tool call, so it is genuinely alive when the runtime
+            // goes away — not a child that had already finished.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the background child never reached its first round, so dropping it proves nothing"
+        );
+
+        // The runtime goes away with the child still parked: its future is dropped, never joined.
+        drop(rt);
+
+        assert!(
+            tree.rows()
+                .iter()
+                .any(|row| row.starts_with("finish:bg-501-ghost:")),
+            "a background child dropped before its join must close its tree row, or `run: 1 agent` \
+             and the `⇢` row outlive the helper (#501); recorded rows: {:?}",
+            tree.rows()
         );
     }
 }

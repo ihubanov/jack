@@ -1163,12 +1163,8 @@
           "path": "crates/jack-tui/src/tui.rs"
         },
         {
-          "name": "JACK_TUI_TEST_PANIC_INLINE",
-          "path": "crates/jack-cli/src/interactive.rs"
-        },
-        {
-          "name": "JACK_TUI_TEST_PANIC_THREAD",
-          "path": "crates/jack-cli/src/interactive.rs"
+          "name": "JACK_TUI_READING_WIDTH",
+          "path": "crates/jack-tui/src/tui.rs"
         },
         {
           "name": "JACK_UPDATE_PUBLIC_KEY",

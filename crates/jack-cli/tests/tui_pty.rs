@@ -11285,7 +11285,7 @@ fn a_prompt_queued_at_cancel_time_is_delivered_at_the_next_turn() {
     // THE GATE: the queued line must still reach a request after the cancel — with no further
     // keystrokes, because the cancel is what the operator did instead of typing again.
     await_or_block!(
-        sess.wait_until(|s| captured.lock().unwrap().iter().any(|b| b.contains(KEPT))),
+        sess.wait_until(|_s| captured.lock().unwrap().iter().any(|b| b.contains(KEPT))),
         "the prompt queued when the turn was cancelled never reached a later request (#306a):\n{}",
         sess.grid_text()
     );
@@ -18186,9 +18186,42 @@ TABLE_END_717";
         compared >= 3,
         "only {compared} bordered row(s) — the header or body rows were not drawn:\n{region}"
     );
-    for cell in ["Artifact", "Honest status", "block cache"] {
+    // A phrase inside a cell can straddle two SCREEN rows of that cell — the table wraps each cell
+    // inside its own column — so the region's raw text can never match a multi-word cell as
+    // written. Reassemble each COLUMN's text (the pieces of that column down the table's screen
+    // rows, joined in order) and match the phrases there: the assertion is about the fitting not
+    // having DROPPED a cell, not about where the wrap happened to fall. #549 widened the table to
+    // the pane, which moved a wrap point from "block cache" onto its own screen row.
+    let mut columns: Vec<String> = Vec::new();
+    for row in block {
+        let trimmed = row.trim_end();
+        let body = trimmed.strip_prefix("\u{2502} ").unwrap_or(trimmed);
+        if !body.contains('\u{2502}') {
+            continue; // a rule row carries no cell bars to split on
+        }
+        let pieces: Vec<&str> = body.split('\u{2502}').collect();
+        // A bordered row opens and closes with a bar, so the CELLS are the interior pieces.
+        for (c, piece) in pieces[1..pieces.len().saturating_sub(1)].iter().enumerate() {
+            if columns.len() <= c {
+                columns.resize(c + 1, String::new());
+            }
+            columns[c].push_str(piece);
+            columns[c].push(' ');
+        }
+    }
+    let flat = columns
+        .iter()
+        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for cell in [
+        "Artifact",
+        "Honest status",
+        "block cache",
+        "the os clipboard bridge",
+    ] {
         assert!(
-            region.contains(cell),
+            flat.contains(cell),
             "cell {cell:?} is missing — the fitting dropped text:\n{region}"
         );
     }
@@ -19650,6 +19683,26 @@ fn gate130_the_header_names_the_session_and_status_prints_the_whole_identity() {
     assert!(
         flat.contains(&format!("{id}.jsonl")),
         "`/status` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
+    );
+    // (4) #546: `/status` names the RUNNING build — the compile-time stamp this binary was built
+    //     with. ```build: jack <version> (<sha> <date>)``` is wider than the pane and wraps like
+    //     the path above, so it is asserted on the same whitespace-joined view.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("build:")),
+        "`/status` printed no build line; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    let flat: String = grid.split_whitespace().collect();
+    let stamp = jack_tui::build_stamp::build_stamp();
+    assert!(
+        flat.contains(&format!("build:{}", stamp.replace(' ', ""))),
+        "`/status` did not print the running build stamp {stamp:?}; grid:\n{grid}"
+    );
+    assert!(
+        flat.contains(&format!("build:jack{}", jack_tui::build_stamp::version())),
+        "`/status` did not name the running version {:?}; grid:\n{grid}",
+        jack_tui::build_stamp::version()
     );
 }
 
@@ -23747,6 +23800,65 @@ fn gate163_a_cold_start_is_input_live_before_the_node_judge_and_mcp_finish() {
     sess.quit();
 }
 
+/// gate926 — ACCEPTANCE (#428): the startup vitals pass does not hold the composer.
+///
+/// `run_fast()` read the whole transcript store inline during session setup: on the reported lane
+/// that was 12.7 s before the first frame and a 24.5 s median resume step, so a prompt typed at
+/// launch sat unprocessed until the pass finished. The pass now runs on its own thread and the
+/// `jack ready` boundary joins it, so the input path never waits on a store read.
+///
+/// `JACK428_HOLD_VITALS` blocks the pass deterministically — no dependence on how slow a store
+/// happens to be: the child writes `<hold>/vitals-ready` and then waits for `<hold>/vitals-go`.
+/// While it is held, the composer must still take a key. Before the change the pass sat between
+/// the key reader and the event loop, so the key queued and never painted.
+#[test]
+fn gate926_the_startup_vitals_pass_does_not_hold_the_composer() {
+    let _serial = pty_lock();
+    let home = scratch_home("jack-tui-pty-vitals428");
+    std::fs::create_dir_all(home.join("sage")).expect("scratch home (gate165)");
+    seed_tiny_judge_store(&home);
+    let hold = home.join("vitals-hold");
+    std::fs::create_dir_all(&hold).expect("hold dir (gate165)");
+
+    let base = serve_sse("REPLY_428");
+    let sess = Session::start_perm(
+        &base,
+        &home,
+        &[("JACK428_HOLD_VITALS", hold.to_str().expect("hold path"))],
+    );
+
+    // The pass is demonstrably mid-flight: the seam wrote its ready file.
+    let ready = hold.join("vitals-ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(INPUT_DEADLINE_881);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the vitals pass never reached the hold (#428): the seam did not run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+    }
+
+    // While it is held, the composer is input-live and the key reaches it.
+    sess.send(b"z");
+    let live = sess.wait_for(INPUT_DEADLINE_881, |s| {
+        s.grid_text().contains('z') && s.composer_row_index().is_some()
+    });
+    let grid = sess.grid_text();
+    // Release the hold BEFORE asserting, so a failing gate cannot leave the child wedged.
+    let _ = std::fs::write(hold.join("vitals-go"), b"go");
+    assert!(
+        live,
+        "the composer did not accept a key while the startup vitals pass was still running (#428) \
+         — the pass is holding the input path:\n{grid}"
+    );
+    assert!(
+        sess.composer_row().contains('z'),
+        "the key echoed outside the composer row (#428): composer = {:?}\n{grid}",
+        sess.composer_row()
+    );
+    sess.quit();
+}
+
 /// #886: the prompt typed mid-load, and the answer the mock model gives it. Two DIFFERENT markers:
 /// the prompt's own text echoes into the transcript, so a shared marker would let the answer wait
 /// below pass on the echo while the model had not been reached at all.
@@ -25417,5 +25529,70 @@ fn gate925_a_non_key_event_does_not_answer_the_trust_dialog_and_y_trusts() {
         record.display()
     );
     witness("trust dialog survived focus/mouse/SIGWINCH; `y` trusted the workspace and wrote the record");
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// #538 — the #91 relay probe must not append unbounded lines to /tmp/relay-91.log
+// ---------------------------------------------------------------------------
+
+/// #538: the #91 relay probe appended to a FIXED `/tmp/relay-91.log` on EVERY idle pass of EVERY
+/// session, with no flag and no bound — 1.68 GB (29.1 M lines) on a tmpfs laptop, which is RAM.
+/// It now goes to the debug sink, which is a no-op unless `--debug` / `--debug-file` is on.
+///
+/// The deterministic half of the RED arm: no production source may name that path at all. On
+/// main the literal is present in three files; with the fix it is gone.
+#[test]
+fn relay_91_probe_never_opens_a_fixed_tmp_log() {
+    // <repo> root, resolved from this crate's manifest dir (`crates/jack-cli`).
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in [
+        "crates/jack-cli/src/interactive.rs",
+        "crates/jack-cli/src/subagents.rs",
+        "crates/jack-core/src/team.rs",
+    ] {
+        let path = repo.join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert!(
+            !text.contains("/tmp/relay-91.log"),
+            "#538: {rel} still names the fixed /tmp/relay-91.log path (the unbounded /tmp append)"
+        );
+    }
+}
+
+/// #538: behaviour, not just the literal. An interactive session with `--debug-file` must land
+/// the relay probe in THAT file (the debug sink) — so the probe is not deleted, it is routed.
+///
+/// The `/tmp` half of this witness is the source scan above, NOT a byte count: `/tmp/relay-91.log`
+/// is a shared path that sessions on older binaries are still appending to on the same machine, so
+/// a delta measured around this one pty session would flake on someone else's write.
+#[test]
+fn relay_91_probe_lands_in_the_debug_sink() {
+    let _serial = pty_lock();
+    let home = private_home("538-relay91");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+
+    let sess = boot_accept(
+        &serve_sse("ok"),
+        &home,
+        &[],
+        &["--debug-file", debug_s.as_str()],
+    );
+    // The guard probe fires on EVERY idle pass, so it lands on the first idle pass of the session.
+    let landed = sess.wait_until(|_| {
+        std::fs::read_to_string(&debug)
+            .unwrap_or_default()
+            .contains("relay-91 guard:")
+    });
+    assert!(
+        landed,
+        "#538: the relay probe never reached the --debug-file sink — it is not going through \
+         `jack_provider::debug::log`. debug file:\n{}",
+        std::fs::read_to_string(&debug).unwrap_or_default()
+    );
+
+    witness("relay probe went to the --debug-file sink (no fixed /tmp append)");
     sess.quit();
 }
