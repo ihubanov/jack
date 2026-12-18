@@ -839,10 +839,7 @@ impl ToolRunner for ChildMessageRunner {
             };
         }
         // #538: #91 relay probe — the debug sink, not an unconditional append to a fixed /tmp path.
-        jack_provider::debug::log(&format!(
-            "relay-91 deposit: from={} to={}",
-            self.from, name
-        ));
+        jack_provider::debug::log(&format!("relay-91 deposit: from={} to={}", self.from, name));
         self.reports.notify(CompletionNotification {
             handle: SpawnHandle::new(self.from.clone(), self.description.clone()),
             report: message,
