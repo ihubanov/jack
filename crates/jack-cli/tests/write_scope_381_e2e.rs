@@ -32,6 +32,7 @@
 //! binary the same way.
 #![cfg(feature = "live-transport")]
 
+mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -223,10 +224,13 @@ fn serve(first_turn: String) -> String {
             std::thread::spawn(move || {
                 let raw = read_full_request(&mut sock);
                 let text = String::from_utf8_lossy(&raw).to_string();
-                // #838: the stop-axis judge rides the session's own base URL, so its request
-                // arrives here too. Answer it as JSON and take no index, or the scripted `Write`
-                // turn would be handed to the judge instead of the session.
-                if text.contains("/v1/judge") {
+                // #838/#278/#364: the stop-axis judge rides the session's own base URL, so from #278
+                // on its request is an ordinary `POST /v1/messages` carrying a forced
+                // `answer_checks` tool — NOT `/v1/judge`. Keying on the path alone let the judge
+                // take index 0 and be handed the scripted `Write` turn, so the session's real first
+                // turn got `done_sse()` and the gate was never reached (the exact trap `common::
+                // is_judge_request` documents). Answer it as JSON and take no index.
+                if common::is_judge_request(&text) {
                     let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(reply.as_bytes());
                     let _ = sock.flush();
