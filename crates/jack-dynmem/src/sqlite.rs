@@ -398,9 +398,21 @@ pub fn reindex_from_jsonl(
                 .map_err(|e| bad(&path, e))?;
         }
     }
+    // #535: a live session addresses a row by its rowid (`ChunkText::Rowid`), so every surviving id
+    // has to go back to the rowid it had. Reassigning one would make a session that is already open
+    // read another memory's text for the row it was holding.
+    let rowids: std::collections::HashMap<String, i64> = {
+        let mut stmt = tx
+            .prepare("SELECT id, rowid FROM chunks")
+            .map_err(|e| bad(&path, e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| bad(&path, e))?;
+        rows.filter_map(Result::ok).collect()
+    };
     tx.execute("DELETE FROM chunks", [])
         .map_err(|e| bad(&path, e))?;
-    let (imported, restored_vectors, _) = migrate_with(&tx, jsonl.as_ref())?;
+    let (imported, restored_vectors, _) = migrate_with(&tx, jsonl.as_ref(), &rowids)?;
     let total: i64 = tx
         .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
         .map_err(|e| bad(&path, e))?;
@@ -418,6 +430,60 @@ pub fn reindex_from_jsonl(
         restored_vectors,
         quarantined,
     })
+}
+
+/// Rows the index holds and the flat store has no line for (#534).
+///
+/// A verified index is the write target (`reads_from_index`), so every chunk written since the
+/// switch exists only in the index: `chunks.jsonl` is frozen at what the parity gate saw. A drift
+/// rebuild imports the flat store and deletes everything else, so these rows have to be read out
+/// and merged back BEFORE the wipe — otherwise the memory is gone with no trace and no backup.
+///
+/// # Errors
+/// Propagates a database failure, and an index that will not open at all (the operator's fall-back
+/// notice is carried as the error, so the caller aborts the rebuild rather than wiping blind).
+pub fn index_only_rows(
+    dir: impl AsRef<Path>,
+    jsonl: impl AsRef<Path>,
+) -> std::io::Result<Vec<Row>> {
+    let jsonl_ids: std::collections::HashSet<String> =
+        crate::migration::jsonl_ids(jsonl)?.into_iter().collect();
+    let db = match open(dir) {
+        Open::Ok(db) => db,
+        Open::FellBack(notice) => return Err(std::io::Error::other(notice)),
+    };
+    Ok(db
+        .rows()?
+        .into_iter()
+        .map(|(_, row)| row)
+        .filter(|row| !jsonl_ids.contains(&row.id))
+        .collect())
+}
+
+/// Copy the index aside before a rebuild wipes it (#534), so a repair gone wrong is recoverable.
+///
+/// `VACUUM INTO` rather than a file copy: the live index keeps a `-wal` beside it, and a bare copy
+/// of the main file misses every page that has not been checkpointed — a backup that silently
+/// lacks the newest rows is not a backup. The name carries the second and the pid so two rebuilds
+/// cannot overwrite one another's evidence. Best effort by contract: `Ok(None)` means there was no
+/// index to copy, which is the fresh-install case and not a failure.
+///
+/// # Errors
+/// Propagates a database failure.
+pub fn backup_index(dir: impl AsRef<Path>) -> std::io::Result<Option<PathBuf>> {
+    let path = index_path(dir.as_ref());
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let dest = dir.as_ref().join(format!(
+        "{INDEX_FILE}.drift-{}-{}",
+        now_unix(),
+        std::process::id()
+    ));
+    let conn = connect(&path, true).map_err(|e| bad(&path, e))?;
+    conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])
+        .map_err(|e| bad(&path, e))?;
+    Ok(Some(dest))
 }
 
 /// The current time as SECONDS SINCE THE EPOCH, for the `last_reindex` marker.
@@ -1530,6 +1596,7 @@ pub fn migrate_from_jsonl_reporting(
 fn migrate_with(
     tx: &rusqlite::Transaction<'_>,
     jsonl: &Path,
+    rowids: &std::collections::HashMap<String, i64>,
 ) -> std::io::Result<(usize, usize, usize)> {
     use std::io::BufRead;
 
@@ -1538,6 +1605,9 @@ fn migrate_with(
     let mut imported = 0;
     let mut restored = 0;
     let mut skipped = 0;
+    // The highest rowid any surviving row still needs, so a row the index never had can be given a
+    // rowid that cannot collide with a kept one later in the file.
+    let mut next_free = rowids.values().copied().max().unwrap_or(0);
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
@@ -1609,10 +1679,25 @@ fn migrate_with(
             skipped += 1;
             continue;
         }
+        // #535: a row the index already had goes back under the rowid it had, so a session holding a
+        // `ChunkText::Rowid` locator keeps reading its own memory and never another's. A row the
+        // index did NOT have takes a rowid ABOVE every kept one: a plain auto-assigned rowid would
+        // land on a kept rowid the loop has not reached yet — a jsonl row appended after the switch
+        // sits BEFORE the rescued index-only rows in the file — and the later kept insert would die
+        // on the UNIQUE constraint over `chunks.rowid`.
+        let kept_rowid = rowids.get(&row.id).copied();
+        let rowid = match kept_rowid {
+            Some(rowid) => rowid,
+            None => {
+                next_free += 1;
+                next_free
+            }
+        };
         tx.execute(
-            "INSERT INTO chunks(id, session_id, producer, model, created_at, meta, text, vec, vec_dim) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO chunks(rowid, id, session_id, producer, model, created_at, meta, text, \
+             vec, vec_dim) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
+                rowid,
                 row.id,
                 row.session_id,
                 row.producer,
@@ -1620,7 +1705,11 @@ fn migrate_with(
                 row.created_at,
                 row.meta,
                 row.text,
-                if row.vec.is_empty() { None } else { Some(&row.vec) },
+                if row.vec.is_empty() {
+                    None
+                } else {
+                    Some(&row.vec)
+                },
                 row.vec_dim,
             ],
         )
@@ -1628,7 +1717,6 @@ fn migrate_with(
         imported += 1;
         // #227: a sparse row has no vector, so it needs no `vec0` row either.
         if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
-            let rowid = tx.last_insert_rowid();
             ensure_vec_table(tx, dim as usize).map_err(|e| std::io::Error::other(e.to_string()))?;
             tx.execute(
                 &format!(
@@ -1642,6 +1730,39 @@ fn migrate_with(
         }
     }
     Ok((imported, restored, skipped))
+}
+
+/// One index row as a `chunks.jsonl` line (#534) — the inverse of [`row_from_json`].
+///
+/// An index-only row (one read from a verified index whose flat store never got a line) is written
+/// back into the store before a drift rebuild, so the rebuild imports it like any other row instead
+/// of deleting it. `session_id` is a column in the index and a `meta.sessionId` in the line, so a
+/// row carrying one is put back the way [`row_from_json`] lifts it out.
+#[must_use]
+pub fn row_to_json(row: &Row) -> String {
+    let mut meta: serde_json::Value = row
+        .meta
+        .as_deref()
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(session) = row.session_id.as_deref() {
+        if !meta.is_object() {
+            meta = serde_json::json!({});
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.entry("sessionId")
+                .or_insert_with(|| serde_json::Value::String(session.to_string()));
+        }
+    }
+    serde_json::json!({
+        "id": row.id,
+        "text": row.text,
+        "vec": decode_vec(&row.vec),
+        "model": row.model,
+        "producer": row.producer,
+        "meta": meta,
+    })
+    .to_string()
 }
 
 /// One `chunks.jsonl` line as a [`Row`] — the import's parse, matching the JSONL loader's shape and

@@ -25,6 +25,7 @@ JACK_BUILD_DATE	never		unset	none		baked at build time
 JACK_BUILD_DIRTY	never		unset	none		baked at build time
 JACK_BUILD_VERSION	never		unset	none		baked at build time
 JACK_CAP_ESCAPE	experimental	1	on	none	trials ending on an empty max_tokens round, escape on vs the shipped two-round end	a budget never stops the job (#153): an unattended run escalates the reasoning overflow (effort, thinking OFF, fresh context) instead of ending it
+JACK_CHILD_ENV_ALLOW	never		unset	none		the operator's escape hatch: comma-separated variable NAMES a tool or MCP child keeps (#385)
 JACK_CHILD_MAX_MODEL_REQUESTS	never		unset	none		value knob: unset means no override
 JACK_CHILD_MAX_TOOL_CALLS	never		unset	none		value knob: unset means no override
 JACK_CHILD_MAX_WALL_SECS	never		unset	none		value knob: unset means no override
@@ -213,9 +214,11 @@ JACK_TUI_CLOCK	never		unset	none		a capture harness pins the clock value
 JACK_TUI_CLOCK_ZONE	never		local	none		selects local or utc rendering
 JACK_TUI_ELAPSED_MS	never		unset	none		a capture harness pins the elapsed time
 JACK_TUI_EPOCH	never		unset	none		a capture harness pins the instant
+JACK_TUI_READING_WIDTH	experimental		unset	#549		value knob: unset keeps the ROW_WRAP reading cap, `full` folds prose at the pane width
 JACK_TUI_TEST_PANIC_INLINE	never		unset	none		a test harness knob
 JACK_TUI_TEST_PANIC_THREAD	never		unset	none		a test harness knob
 JACK_UPDATE_PUBLIC_KEY	never		unset	none		value knob: unset means no override — the compiled-in key is used
+JACK_UPDATE_SIGNING_KEY	never		unset	none		an Actions secret that signs releases; no lane ever holds it (#299)
 JACK_UPDATE_URL	never		unset	none		value knob: unset means no override — the latest release asset is used
 JACK_VERIFY_CI_WAITING	proven		on	none	true CI-run evidence accepted and a pending run ending the turn, against 12-41 'Not verified yet' rounds per turn	
 JACK_VERIFY_CONFIRM	experimental		on	none	wrong verifications caught by the confirm pass	

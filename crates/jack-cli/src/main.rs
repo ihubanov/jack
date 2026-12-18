@@ -227,6 +227,10 @@ mod herdr_cmd;
 // instead of waiting for a wrapper to run `herdr register`. UNCONDITIONAL for the same reason as
 // `herdr_cmd`: jack-herdr is dep-light, so the default rustc-1.87 build stays green.
 mod herdr_launch;
+// #470: the poll witness for an adopted background helper — gated with `subagents`, its only
+// caller, so a default build compiles it nowhere.
+#[cfg(feature = "live-transport")]
+mod adopt_probe;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -2404,6 +2408,7 @@ async fn run(mut cli: Cli) -> ExitCode {
         return dump::dump_system_prompt(
             cli.json,
             cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
             cli.model.as_deref(),
             &cli.add_dir,
             system_override(&cli).as_deref(),
@@ -2998,6 +3003,20 @@ pub(crate) fn config_home() -> PathBuf {
             .as_deref(),
         &home,
     )
+}
+
+/// Non-refusing trust query for the inspection surfaces (#382): true only when the cwd is
+/// recorded trusted; a corrupt/missing record or an untrusted cwd is `false`.
+///
+/// [`workspace_trust`] cannot be reused here: it returns `Err(ExitCode)` for a non-interactive
+/// untrusted workspace, and the ruling on #382 is that an inspection must NOT refuse — it reports
+/// what it found and names the trust step instead of spawning a project-controlled server.
+#[cfg(feature = "live-transport")]
+pub(crate) fn cwd_is_trusted() -> bool {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    trust::TrustStore::open(&config_home())
+        .map(|store| store.trust_for(&cwd) == WorkspaceTrust::Trusted)
+        .unwrap_or(false)
 }
 
 /// Resolve the workspace trust (#188) and, on a first-run untrusted **interactive TTY**, ask —

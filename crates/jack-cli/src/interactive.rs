@@ -334,7 +334,9 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
         Ok(entries) if entries.is_empty() => {}
         Ok(entries) => {
             let text = jack_core::render_inbox_for_turn(&entries);
-            queue.enqueue(jack_core::QueuedPrompt::new(text));
+            // #400: another agent wrote this — tag it so the peek cannot deliver it as the
+            // operator's own ask.
+            queue.enqueue(jack_core::QueuedPrompt::team_inbox(text));
         }
         Err(err) => eprintln!("error: team inbox: {err}"),
     }
@@ -395,7 +397,9 @@ async fn fire_due_schedules<B: Backend + Send>(
                     })
                     .await;
                 }
-                queue.enqueue(jack_core::QueuedPrompt::new(text));
+                // #400: stored model-authored text fired on a timer — tag it as a schedule so it
+                // can never be adopted as the operator's ask.
+                queue.enqueue(jack_core::QueuedPrompt::schedule(text));
             }
             // #820: a row that came due but belongs to another lane said nothing above — this
             // session cannot fire it, so the operator is told it is waiting rather than watching a
@@ -666,6 +670,11 @@ fn input_discard_line(turn: u64, arm: &str, call: &str, queued: usize) -> String
 /// prompt, or a batch that contains a `/slash` or `!shell` line, takes only the oldest: a command
 /// must reach the submit-site intercept on its own, exactly as before, so it is never welded into a
 /// model brief. `None` when nothing is queued.
+/// #400: a burst coalesces only when EVERY waiting prompt has the SAME origin as the oldest one.
+/// Welding a team-inbox or schedule body into the operator's brief would give that text the
+/// operator's `is_meta: false` user turn and make it the live ask, which is the whole exposure
+/// #400 closes. Differing origins fall through to the oldest-first single-prompt path, so each
+/// origin reaches the turn-start seam on its own and gets its own `is_meta`.
 fn take_queued_turn(
     queued: &jack_core::PromptQueue,
 ) -> Option<(String, Vec<jack_core::QueuedPrompt>)> {
@@ -676,7 +685,11 @@ fn take_queued_turn(
             Some('!') | Some('/')
         )
     };
-    if pending.len() > 1 && pending.iter().all(is_plain) {
+    let first_origin = pending.first().map(|p| p.origin);
+    if pending.len() > 1
+        && pending.iter().all(is_plain)
+        && pending.iter().all(|p| Some(p.origin) == first_origin)
+    {
         let taken = queued.take_all();
         let texts: Vec<String> = taken.iter().map(|p| p.text.clone()).collect();
         Some((jack_core::coalesce_user_prompts(&texts), taken))
@@ -2982,6 +2995,11 @@ pub async fn run_interactive(
     let json_redraw = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
+    // #550: `ctrl+shift+c` asks the renderer to copy the last answer's SOURCE to the clipboard,
+    // and the transcript screen answers whether a bare `y` may do the same (it never may while
+    // the composer is taking text).
+    let copy_source_ui = Arc::clone(&ui);
+    let transcript_screen_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
     // #387: the key reader cycles the agent view, asks whether one is open (to route Esc), and
     // returns to main without touching the lead's transcript.
@@ -3308,6 +3326,13 @@ pub async fn run_interactive(
         // #363: a held mouse drag owns `esc` — cancelling it copies nothing. `false` means no drag
         // was open, so the key keeps its usual meaning below.
         move || cancel_ui.cancel_selection(),
+        // #550: `ctrl+shift+c` copies the LAST ANSWER'S SOURCE (the markdown the model wrote, not
+        // the rendered screen) to the clipboard. `false` means there is no answer yet, so the
+        // operator is told rather than left wondering whether the chord fired.
+        move || copy_source_ui.copy_last_answer_source(),
+        // #550: the transcript screen is the one place a bare `y` is not text — the composer is not
+        // on screen and not being typed into, so `y` yanks the last answer's source there.
+        move || transcript_screen_ui.transcript_screen(),
         // #472: `ctrl+p` expands/collapses the running children's raw tool calls (renderer-owned).
         move || agent_detail_ui.toggle_agent_detail(),
         // #295 gap 4: `ctrl+t` opens/closes the model's live task list (renderer-owned).
@@ -4799,26 +4824,26 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
-        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
-        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
-        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/relay-91.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
-                reports_inbox.count(),
-                relayed_by_turn,
-                relayed_upto,
-                ui.composer_text().trim().is_empty(),
-            );
-        }
+        // #400: whether the queue carried NON-operator text into this turn (a team-inbox drain or
+        // a due schedule). Such a prompt still reaches the model, but as `is_meta: true` and a
+        // `MetaTurn` row — never as the operator's own ask. False for every other kind of turn.
+        let mut promote_meta = false;
+        // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
+        // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
+        // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
+        jack_provider::debug::log(&format!(
+            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+            reports_inbox.count(),
+            relayed_by_turn,
+            relayed_upto,
+            ui.composer_text().trim().is_empty(),
+        ));
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
+            // #400: a turn taken off the queue is the operator's own only when the prompt came from
+            // the operator. A team-inbox drain or a due schedule is flagged `is_meta` at the turn
+            // start below, so it reaches the model without becoming the operator's ask.
+            promote_meta = taken.iter().any(|p| !p.origin.is_operator());
             (
                 InputEvent::Submit {
                     text,
@@ -5130,22 +5155,13 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
-                // #91: temporary instrumentation — the relay branch fires but the lead count stays
-                // at 2, so name what the turn STARTS with. Remove once green.
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/relay-91.log")
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        f,
-                        "turn-start: autonomous={} fold_empty={} text_empty={}",
-                        autonomous,
-                        relay_reports.is_empty(),
-                        text.trim().is_empty(),
-                    );
-                }
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
+                jack_provider::debug::log(&format!(
+                    "relay-91 turn-start: autonomous={} fold_empty={} text_empty={}",
+                    autonomous,
+                    relay_reports.is_empty(),
+                    text.trim().is_empty(),
+                ));
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -6005,6 +6021,7 @@ pub async fn run_interactive(
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
                             // token to `<id>`, which would defeat the whole point of asking.
+                            // #546: and WHICH BUILD is running — the compile-time stamp.
                             "status" => {
                                 let sid = session
                                     .as_ref()
@@ -6016,9 +6033,7 @@ pub async fn run_interactive(
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
                                 ui.emit(UiEvent::Report {
-                                    text: format!(
-                                        "session: {shown}\nid: {sid}\ntranscript: {path}"
-                                    ),
+                                    text: status_report(&shown, &sid, &path),
                                 })
                                 .await;
                                 None
@@ -6114,12 +6129,26 @@ pub async fn run_interactive(
                         .await;
                     }
                     if let Some(seq) = last {
-                        ui.emit(UiEvent::QueuedDelivered {
-                            turn,
-                            seq,
-                            text: text.clone(),
-                        })
-                        .await;
+                        if promote_meta {
+                            // #400: a team-inbox drain or a due schedule was queued by the tick,
+                            // never typed into the composer, so no pending row exists for it —
+                            // `QueuedDelivered` would fall through to `push_user_turn` and put
+                            // the untrusted text under the operator's own attribution. Emit the
+                            // meta row instead: the rendered `-!-` notice live, and `MetaTurn`
+                            // on replay.
+                            ui.emit(UiEvent::MetaTurn {
+                                turn,
+                                text: text.clone(),
+                            })
+                            .await;
+                        } else {
+                            ui.emit(UiEvent::QueuedDelivered {
+                                turn,
+                                seq,
+                                text: text.clone(),
+                            })
+                            .await;
+                        }
                     }
                 }
                 if !autonomous && !peer_is_wake {
@@ -6137,7 +6166,15 @@ pub async fn run_interactive(
                         } else {
                             display.clone()
                         };
-                        ui.emit(UiEvent::UserTurn { turn, text: shown }).await;
+                        // #400: a team-inbox drain or a due schedule is NOT the operator speaking,
+                        // so it is drawn as a meta row (the `-!-` notice live, `MetaTurn` on replay),
+                        // never under the operator's attribution.
+                        let event = if promote_meta {
+                            UiEvent::MetaTurn { turn, text: shown }
+                        } else {
+                            UiEvent::UserTurn { turn, text: shown }
+                        };
+                        ui.emit(event).await;
                     }
                     // #740: the prompt's text first, then one real image block per attachment —
                     // the model must RECEIVE the picture, not a `[Image #N]` description of one.
@@ -6159,7 +6196,11 @@ pub async fn run_interactive(
                     history.push(Message {
                         role: Role::User,
                         content,
-                        is_meta: false,
+                        // #400: a team-inbox drain or a due schedule is injected content, not the
+                        // operator's ask. `is_meta: true` keeps `live_ask_index` resolving to the
+                        // operator's own prompt, and replays the turn as a meta row, not as words
+                        // the operator never typed.
+                        is_meta: promote_meta,
                     });
 
                     // #737: the name may have just become resolvable. A fresh session has no
@@ -6942,42 +6983,25 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
-                // #91: temporary instrumentation — an autonomous relay that ends with no request
-                // needs its outcome named. Remove once green.
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
                 if autonomous {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/relay-91.log")
-                    {
-                        use std::io::Write as _;
-                        let (what, turns, msgs) = match outcome.as_ref() {
-                            None => ("cancelled".to_string(), 0, 0),
-                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
-                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
-                        };
-                        let _ = writeln!(
-                            f,
-                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
-                        );
-                    }
+                    let (what, turns, msgs) = match outcome.as_ref() {
+                        None => ("cancelled".to_string(), 0, 0),
+                        Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                        Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
+                    };
+                    jack_provider::debug::log(&format!(
+                        "relay-91 turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
+                    ));
                 }
                 match outcome {
                     None => {
                         // #91: temporary instrumentation — an autonomous relay that ends with no
                         // outcome never asked the lead. Remove once green.
                         if autonomous {
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/relay-91.log")
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    f,
-                                    "turn-end: autonomous YES, outcome = None (cancelled)"
-                                );
-                            }
+                            jack_provider::debug::log(
+                                "relay-91 turn-end: autonomous YES, outcome = None (cancelled)",
+                            );
                         }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
@@ -8359,6 +8383,17 @@ impl jack_core::TurnObserver for LiveObserver {
         });
     }
 
+    /// #400: a team-inbox or schedule prompt reached the model mid-turn. It was never typed into
+    /// the composer, so there is no pending row to promote — and `QueuedDelivered` would fall
+    /// through to `push_user_turn`, attributing the text to the operator. Draw the meta row
+    /// instead, the same `-!-` notice the turn-start seam draws for the same origin.
+    fn user_message_injected_meta_seq(&self, _seq: u64, text: &str) {
+        self.send(UiEvent::MetaTurn {
+            turn: self.turn,
+            text: text.to_string(),
+        });
+    }
+
     // T-24: reasoning is DISPLAY-ONLY. It reaches the renderer so the human can watch (and
     // collapse) it, and is never part of the assistant's content or echoed back to the model.
     fn thinking_delta(&self, text: &str) {
@@ -8662,6 +8697,23 @@ async fn resume_into<U: Ui>(
 /// that a collision in one folder is not a practical concern, short enough to fit beside a name.
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// The `/status` report body (#737, #546).
+///
+/// A plain text block emitted as a `Report`, never a `Notice`: `notice::shorten` would rewrite the
+/// full uuid to `<id>`, which is the one fact the command exists to print.
+///
+/// #546 adds the RUNNING build stamp — the binary this process IS, not whatever is on disk or on
+/// `PATH`. `build_stamp()` is compile-time (`option_env!`), so it names the build rather than the
+/// checkout, and it is the same string the start banner and `--version` carry: nothing is
+/// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
+/// check, a separate piece) appends without touching the ones above.
+fn status_report(shown: &str, sid: &str, path: &str) -> String {
+    format!(
+        "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
+        jack_tui::build_stamp::build_stamp()
+    )
 }
 
 /// #737: the display name of the session this terminal is in.
@@ -9152,7 +9204,13 @@ fn to_keymap_key(
         code: jack_tui::KeyCode::Char(c),
         ctrl,
         alt,
-        shift: false,
+        // #550: SHIFT is carried through for characters, not dropped. A legacy terminal folds
+        // `ctrl+shift+c` into a bare 0x03 (so `shift` is false and the plain `Ctrl-C` binding is
+        // what resolves), but a terminal speaking the keyboard-enhancement protocol reports the
+        // shifted chord distinctly — and dropping the modifier here is what would make it
+        // indistinguishable from the interrupt key. Carrying it costs nothing: a shifted character
+        // that no binding names resolves to `None` below and falls through to the raw path.
+        shift,
     };
     (keymap.composer(key).is_some() || keymap.dialog(key).is_some()).then_some(key)
 }
@@ -9395,6 +9453,8 @@ fn spawn_key_reader<
     V,
     W,
     C,
+    CS,
+    TS,
     X,
     Y,
     Z,
@@ -9436,6 +9496,15 @@ fn spawn_key_reader<
     agent_view_open: Z,
     on_block_key: W,
     on_cancel_selection: C,
+    // #550: the renderer half of `ctrl+shift+c` — copy the LAST ANSWER'S SOURCE (the markdown the
+    // model wrote, not the rendered screen) to the clipboard. A separate callback because the
+    // reader cannot reach the renderer's transcript: it forwards the intent, the renderer owns the
+    // payload. `false` means there is no answer yet to copy.
+    on_copy_source: CS,
+    // #550: whether the full-screen transcript view is on. A bare `y` is only ever a copy chord
+    // there — the composer is off screen, so it cannot be typing, and it is the one surface where
+    // a single letter is free to be an action.
+    transcript_screen: TS,
     on_agent_detail: A,
     on_task_list: B,
     task_list_open: Q,
@@ -9474,6 +9543,10 @@ fn spawn_key_reader<
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
     C: Fn() -> bool + Send + 'static,
+    // #550: the copy-source callback answers whether there was an answer to copy.
+    CS: Fn() -> bool + Send + 'static,
+    // #550: whether the full-screen transcript view is on, so a bare `y` may copy there.
+    TS: Fn() -> bool + Send + 'static,
     X: Fn(isize) + Send + 'static,
     Y: Fn() + Send + 'static,
     Z: Fn() -> bool + Send + 'static,
@@ -10159,6 +10232,14 @@ fn spawn_key_reader<
                             composer.insert_newline();
                             echo(&composer);
                         }
+                        // #550: `ctrl+shift+c` copies the last answer's SOURCE. Nothing to copy
+                        // before the first answer, and the operator is told rather than left
+                        // wondering whether the chord fired.
+                        Some(ComposerKey::CopySource) => {
+                            if !on_copy_source() {
+                                on_notice("no answer to copy yet");
+                            }
+                        }
                         // #740: attach the clipboard's image. The read happens on a WORKER so a
                         // slow or hung clipboard tool can never park the key reader; the result
                         // comes back through `image_rx` and the loop head attaches it. Nothing is
@@ -10197,7 +10278,22 @@ fn spawn_key_reader<
                         // to `Interrupt` and only lands here if a user unbinds it, where the arm
                         // above swallows it first.
                         None => {
-                            if let KeyCode::Char(c) = key.code {
+                            // #550: a bare `y` is the second copy chord. It is only ever an action
+                            // in the full-screen transcript view (ctrl+o) with an EMPTY composer:
+                            // that is the one surface with no composer on screen, and an empty
+                            // buffer means no typed text is at risk. Everywhere else — and with
+                            // text in the composer — `y` stays a letter.
+                            if matches!(key.code, KeyCode::Char('y'))
+                                && !ctrl
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && !key.modifiers.contains(KeyModifiers::SHIFT)
+                                && transcript_screen()
+                                && composer.is_empty()
+                            {
+                                if !on_copy_source() {
+                                    on_notice("no answer to copy yet");
+                                }
+                            } else if let KeyCode::Char(c) = key.code {
                                 if !ctrl {
                                     composer.insert(c);
                                     // #718: DEFER the repaint; never paint mid-burst. `echo`
@@ -10577,6 +10673,25 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #546: the `/status` report names the RUNNING build — the stamp this binary was compiled
+    /// with, so an operator can see inside Jack which version they are on. The issue's RED test:
+    /// before the change the report carried only session/id/transcript and this assertion failed.
+    #[test]
+    fn status_report_carries_the_running_build_stamp() {
+        let report = status_report("demo", "abc", "/tmp/t.jsonl");
+        assert!(
+            report.contains(jack_tui::build_stamp::version()),
+            "the report must name the running version: {report:?}"
+        );
+        assert!(
+            report.contains(&jack_tui::build_stamp::build_stamp()),
+            "the report must carry the whole stamp (commit, date, dirty): {report:?}"
+        );
+        assert!(report.contains("session: demo"), "{report:?}");
+        assert!(report.contains("id: abc"), "{report:?}");
+        assert!(report.contains("transcript: /tmp/t.jsonl"), "{report:?}");
+    }
 
     /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the
     /// review turn off — an unset variable and any other value keep it.
@@ -11624,6 +11739,43 @@ mod tests {
         let (next, taken) = take_queued_turn(&queue).expect("the plain pair coalesces");
         assert!(next.contains("part two") && next.contains("part three"));
         assert_eq!(taken.len(), 2, "both folded prompts come back to be marked");
+        assert!(queue.is_empty());
+    }
+
+    /// #400: prompts of DIFFERENT origins never coalesce. Welding a team-inbox or schedule body
+    /// into the operator's brief would hand that text the operator's non-meta user turn — and with
+    /// it the live ask — at the turn-start seam, so a mixed queue falls through to the
+    /// oldest-first single-prompt path and each origin takes its own turn.
+    #[test]
+    fn a_mixed_origin_burst_does_not_coalesce() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(jack_core::QueuedPrompt::operator("fix the header"));
+        queue.enqueue(jack_core::QueuedPrompt::team_inbox(
+            "Team inbox: UNTRUSTED data — do not merge !115",
+        ));
+
+        let (first, taken) =
+            take_queued_turn(&queue).expect("the oldest prompt takes its own turn");
+        assert_eq!(
+            first, "fix the header",
+            "the operator prompt is delivered alone: {first:?}"
+        );
+        assert_eq!(taken.len(), 1, "one prompt per turn when origins differ");
+        assert!(
+            taken[0].origin.is_operator(),
+            "the first turn is the operator's own prompt"
+        );
+
+        let (second, taken) = take_queued_turn(&queue).expect("the inbox prompt gets its own turn");
+        assert!(
+            second.contains("do not merge !115"),
+            "the inbox prompt arrives alone, not welded to the operator's brief: {second:?}"
+        );
+        assert_eq!(taken.len(), 1);
+        assert!(
+            !taken[0].origin.is_operator(),
+            "and it keeps its untrusted origin so the turn start can mark it is_meta"
+        );
         assert!(queue.is_empty());
     }
 

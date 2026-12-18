@@ -325,6 +325,8 @@ fn session_path_with(shell: &str) -> Option<String> {
         .args(["-lic", "printf %s \"$PATH\""])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // #385: the profile-sourcing probe is a tool child like any other.
+    crate::child_env::apply_child_env_scrub(&mut command);
     #[cfg(unix)]
     crate::bash::apply_own_session(&mut command);
     let output = command.output().ok()?;
@@ -343,6 +345,8 @@ fn node_version_on(path: Option<&str>) -> Option<String> {
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // #385: the version probe is a tool child too.
+    crate::child_env::apply_child_env_scrub(&mut command);
     if let Some(path) = path {
         command.env("PATH", path);
     }
@@ -536,6 +540,10 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     ensure_squire_tmpdir(&tmpdir)?;
     let mut command = Command::new("npx");
     command.args(args_for(version, port));
+    // #385: the bundled server is a tool child — a third-party `npx` launch has no business
+    // seeing the session's credentials. Applied BEFORE the explicit env overrides below, so
+    // TMPDIR/PATH/DISPLAY still reach it.
+    crate::child_env::apply_child_env_scrub(&mut command);
     apply_squire_tmpdir(&mut command, &tmpdir);
     if let Some(path) = &path {
         command.env("PATH", path);

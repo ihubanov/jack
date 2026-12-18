@@ -35,7 +35,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -167,6 +167,53 @@ const JACK_GUTTER: &str = "\u{2502} ";
 /// because the same figure is the *content* width a folded answer row may keep (#584): the pane's
 /// width minus this is what [`fold_answer_spans`] may consume before it must break.
 const JACK_GUTTER_WIDTH: usize = 2;
+/// #549: the environment variable an operator sets to lift the answer READING cap. `ROW_WRAP` is a
+/// measure rather than a law — a 200-column prose row is hard to track back to its left edge, so a
+/// wide pane's paragraphs break at 96 cells. An operator who wants every cell of a wide terminal
+/// had no way to say so. Set this to `full` (or `0`) and [`TuiUi::answer_fold_budget`] stops
+/// clamping at the constant and folds prose at the pane's own content width. Unset, or any other
+/// value, keeps the cap the committed tui-parity captures are recorded at. Tables never consult
+/// the cap either way (#549): they are sized to the pane, not to a reading measure.
+const READING_WIDTH_ENV: &str = "JACK_TUI_READING_WIDTH";
+
+/// #549: has the operator lifted the answer reading cap? `JACK_TUI_READING_WIDTH=full` (or `0`)
+/// means "use the whole pane for prose too"; anything else keeps the `ROW_WRAP` cap.
+fn reading_width_uncapped() -> bool {
+    std::env::var(READING_WIDTH_ENV).is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("full") || v == "0"
+    })
+}
+
+/// #549: is this transcript row part of a markdown TABLE grid? Such a row is exempt from the
+/// reading-cap fold: `render_table` already sized it to the pane, and folding it at the cap would
+/// re-squeeze the columns the fix widened and split its bars from their neighbours'.
+///
+/// Exact for every row `render_table` emits, because a grid row is CLOSED: a rule row runs from a
+/// left corner (`\u{250c}` / `\u{251c}` / `\u{2514}`) to a right one (`\u{2510}` / `\u{2524}` /
+/// `\u{2518}`), and a header or body row from the cell bar (`\u{2502}`) to the closing cell bar.
+/// BOTH ends are required, and that is what makes the test exact:
+///
+/// - a BLOCKQUOTE opens with the same `\u{2502}` lead-in (#189) but has no closing bar, so it is
+///   prose and keeps folding at the reading cap — matching on the leading glyph alone would exempt
+///   every quote in a reply;
+/// - a fenced code block of box-drawing art is drawn behind `CODE_INDENT`, so it can carry these
+///   glyphs but never lead with one.
+fn is_table_row(line: &Line<'static>) -> bool {
+    let mut glyphs = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .filter(|c| !c.is_whitespace());
+    let Some(first) = glyphs.next() else {
+        return false;
+    };
+    let Some(last) = glyphs.next_back() else {
+        return false;
+    };
+    matches!(first, '\u{2502}' | '\u{250c}' | '\u{251c}' | '\u{2514}')
+        && matches!(last, '\u{2502}' | '\u{2510}' | '\u{2524}' | '\u{2518}')
+}
 /// A one-glyph marker for the exchange rule above a user turn; [`decorate_row`] expands it to the
 /// pane width at draw time, so the transcript stores a single-row line rather than a
 /// width-dependent run of glyphs.
@@ -641,6 +688,24 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// unterminated line cannot hand the renderer a 64 KiB row.
 const TAIL_LINES: usize = 400;
 
+/// #555: FNV-1a over a byte slice, for a tail view's content-derived version.
+///
+/// The tail's version drives the pane cache's key and the unseen pill, so it must move whenever
+/// the bytes the pane would draw move. Its byte COUNT does not: above [`TAIL_BYTES`] every read is
+/// exactly the cap, and a same-length rewrite is invisible to it. A hash is cheap (one multiply
+/// and one xor per byte) and one pass over at most 64 KiB, and it changes whenever the content
+/// does.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 /// #460: make one line of untrusted job output safe to put in a span.
 ///
 /// A background shell or monitor writes arbitrary bytes to its output file. `String::from_utf8_lossy`
@@ -775,11 +840,11 @@ struct AgentTranscript {
 
 impl AgentTranscript {
     /// Commit the streaming assistant message (if any) and point the next one at the tail.
-    fn finish_assistant(&mut self, theme: &Theme, fold_budget: usize) {
+    fn finish_assistant(&mut self, theme: &Theme, fold_budget: usize, layout_width: usize) {
         if self.assistant_buf.is_empty() {
             return;
         }
-        self.render_assistant(theme, false, fold_budget);
+        self.render_assistant(theme, false, fold_budget, layout_width);
         self.assistant_buf.clear();
         self.assistant_start = self.lines.len();
     }
@@ -800,7 +865,13 @@ impl AgentTranscript {
     /// `fold_budget` is the same pane-derived column budget main folds at (#584), handed in by the
     /// caller rather than stored here: this view's rows are never copied through [`join_rows`], so
     /// it needs the row SHAPE and not the break kinds.
-    fn render_assistant(&mut self, theme: &Theme, clipped: bool, fold_budget: usize) {
+    fn render_assistant(
+        &mut self,
+        theme: &Theme,
+        clipped: bool,
+        fold_budget: usize,
+        layout_width: usize,
+    ) {
         if self.assistant_buf.is_empty() {
             return;
         }
@@ -815,8 +886,12 @@ impl AgentTranscript {
         // The production renderer (T-29); `render_markdown` is `#[cfg(test)]`-only. The agent
         // view keeps no block cache by design, so hand it a throwaway one. The width is the fold
         // budget the rows are drawn at (#717): a table must fit the same pane its prose folds in.
+        //
+        // #549: the layout width is the PANE's content width, NOT the reading cap — a table is a
+        // grid, and fitting it to a 96-cell prose measure squeezed it into two thirds of a wide
+        // row. Prose still folds at `fold_budget`.
         let body =
-            render_markdown_cached(message, theme, fold_budget, &mut MarkdownCache::default());
+            render_markdown_cached(message, theme, layout_width, &mut MarkdownCache::default());
         if body.is_empty() {
             return;
         }
@@ -832,7 +907,15 @@ impl AgentTranscript {
         // agent transcript carries no fold table (its rows are never copied through `join_rows`), so
         // the break KIND is not recorded here — only the row shape matters.
         for line in body {
-            for (row, _kind) in fold_answer_spans(&line.spans, fold_budget) {
+            // #549: a table row is exempt from the fold here for the same reason it is on main's
+            // path — `render_table` already laid it out to the pane, and folding it at the reading
+            // cap would re-squeeze the grid the fix just widened.
+            let rows = if is_table_row(&line) {
+                vec![(line.spans.clone(), FoldKind::Line)]
+            } else {
+                fold_answer_spans(&line.spans, fold_budget)
+            };
+            for (row, _kind) in rows {
                 let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
                 spans.extend(row);
                 out.push(Line::from(spans));
@@ -869,9 +952,16 @@ impl AgentTranscript {
 
     /// Commit a tool call header row (the same one-line summary the pinned tree uses) and remember
     /// where it is, so the result can be appended directly beneath it.
-    fn push_tool_call(&mut self, call_id: &str, summary: &str, theme: &Theme, fold_budget: usize) {
+    fn push_tool_call(
+        &mut self,
+        call_id: &str,
+        summary: &str,
+        theme: &Theme,
+        fold_budget: usize,
+        layout_width: usize,
+    ) {
         self.finish_thinking(theme);
-        self.finish_assistant(theme, fold_budget);
+        self.finish_assistant(theme, fold_budget, layout_width);
         let style = Style::default().fg(theme.resolve(Token::DimDetail));
         self.lines
             .push(Line::from(Span::styled(format!("  {summary}"), style)));
@@ -1190,6 +1280,76 @@ struct SelectionView {
 /// was taken at. Named so the field's type stays legible (and under `clippy::type_complexity`).
 type Snapshot = (u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>);
 
+/// #555: everything the transcript pane's painted cells depend on.
+///
+/// The live-row tick repaints the whole frame at 60 Hz for the spinner's fade on the status row,
+/// and while it does the transcript holds still. A pane painted from these inputs is byte-identical
+/// to the last one, so it is copied from [`PaneCache`] instead of re-derived. `area` is in the key
+/// because the pane is bottom-anchored (#472) and moves as the conversation grows; `focus` because
+/// the keyboard focus marker swaps one row's glyph in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneKey {
+    /// The rectangle the cells were painted into.
+    area: Rect,
+    /// The pane's inner width: the window is wrapped at this width.
+    width: u16,
+    /// First transcript line in the visible window.
+    start: usize,
+    /// One past the last transcript line in the visible window.
+    end: usize,
+    /// Rows of the first windowed line scrolled above the pane.
+    scroll: u16,
+    /// The transcript version the rows were read at (main's own, or an agent view's).
+    version: u64,
+    /// The row carrying the keyboard focus marker, which swaps its glyph.
+    focus: Option<usize>,
+    /// Which view's rows the window was cut from, so a main view and an agent view that happen
+    /// to share a version number never reuse each other's cells.
+    view: View,
+}
+
+/// #555: the transcript pane as last painted, and the inputs it was painted from.
+///
+/// On the measured profile the main thread burned ~5% of a core across a 15 s model wait, and the
+/// hot symbols were all ratatui's text render path: `Paragraph::render` re-wrapping the visible
+/// window and `Buffer::set_stringn` re-segmenting every grapheme, paid once per 16.7 ms tick for a
+/// status row that was the only thing that changed. Caching the pane's cells keeps the tick's cost
+/// bounded by the status row instead of the transcript. The selection read-back below still reads
+/// the frame buffer, so it sees exactly what a fresh paint would have put there.
+struct PaneCache {
+    key: PaneKey,
+    /// The theme the colours were resolved against: a theme switch changes every cell.
+    theme: Theme,
+    /// The pane's cells, row-major over `key.area`.
+    cells: Vec<Cell>,
+}
+
+impl PaneCache {
+    /// Read the pane's cells out of a frame buffer that was just painted.
+    fn capture(buf: &Buffer, area: Rect) -> Vec<Cell> {
+        let mut cells = Vec::with_capacity((area.width as usize) * (area.height as usize));
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                cells.push(buf[(x, y)].clone());
+            }
+        }
+        cells
+    }
+
+    /// Copy the cached cells back into the frame buffer at the pane's rectangle.
+    fn blit(&self, buf: &mut Buffer) {
+        let area = self.key.area;
+        let width = area.width.max(1) as usize;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let x = area.x + (i % width) as u16;
+            let y = area.y + (i / width) as u16;
+            if let Some(dst) = buf.cell_mut((x, y)) {
+                *dst = cell.clone();
+            }
+        }
+    }
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -1217,6 +1377,10 @@ pub struct TuiUi<B: Backend> {
     /// reports on a long-lived lane. Every mutation bumps [`TuiUi::transcript_version`], so an
     /// unchanged frame reuses this snapshot by bumping a refcount instead of copying.
     snapshot: Mutex<Option<Snapshot>>,
+    /// #555: the transcript pane's cells as last painted, with the inputs they were painted from.
+    /// A live-row tick repaints the whole frame at 60 Hz while the transcript holds still; this
+    /// lets the tick copy the pane instead of re-wrapping and re-segmenting it.
+    pane_cache: Mutex<Option<PaneCache>>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
@@ -1335,6 +1499,16 @@ pub struct TuiUi<B: Backend> {
     /// lines that actually changed.
     #[cfg(test)]
     heights_measured: AtomicU64,
+    /// #555: transcript-pane paints performed since construction. A tick that changes nothing in
+    /// the pane must reuse [`PaneCache`] instead of repainting, and this counter is what makes
+    /// that claim testable — the profile's hot symbols are all inside this paint.
+    #[cfg(test)]
+    pane_paints: AtomicU64,
+    /// #555: frames the renderer produced (a `draw` that ran past the frame-live gate), so the
+    /// tick-cost guard can show the 60 Hz tick still paints a frame every pass while the
+    /// transcript pane itself is reused.
+    #[cfg(test)]
+    draws: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -1628,6 +1802,12 @@ pub struct TuiUi<B: Backend> {
     /// withheld until the message ends. Buffering the whole message and rendering only at
     /// `AssistantTextDone` held back plain text and left a completed turn blank (gate7/gate8).
     assistant_buf: Mutex<String>,
+    /// #550: the **SOURCE** of the last answer the model wrote — the raw markdown, byte-for-byte
+    /// as [`TuiUi::assistant_buf`] accumulated it, recorded on the unclipped render so a streaming
+    /// frame's clipped tail can never become the copy. This is what `Ctrl-Shift-C` puts on the
+    /// clipboard: a mouse selection copies the RENDERED text (gutter glyphs, fold joins, band
+    /// padding), which is the screen's and not the model's. Empty until an answer lands.
+    last_answer_source: Mutex<String>,
     /// The transcript length at which the current assistant message's rendering begins. A re-render
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
@@ -1889,6 +2069,7 @@ impl<B: Backend> TuiUi<B> {
             transcript: Mutex::new(Vec::new()),
             fold_rows: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
+            pane_cache: Mutex::new(None),
             answer_width: Mutex::new(0),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
@@ -1911,6 +2092,10 @@ impl<B: Backend> TuiUi<B> {
             renders: AtomicU64::new(0),
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
+            #[cfg(test)]
+            pane_paints: AtomicU64::new(0),
+            #[cfg(test)]
+            draws: AtomicU64::new(0),
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
@@ -1989,6 +2174,7 @@ impl<B: Backend> TuiUi<B> {
             slash_plugin_commands: Mutex::new(Vec::new()),
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
+            last_answer_source: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             draft_span: Mutex::new(None),
             thinking_buf: Mutex::new(String::new()),
@@ -2617,6 +2803,19 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn heights_measured(&self) -> u64 {
         self.heights_measured.load(Ordering::Relaxed)
+    }
+
+    /// #555: transcript-pane paints performed, for the tick-cost guard test.
+    #[cfg(test)]
+    fn pane_paints(&self) -> u64 {
+        self.pane_paints.load(Ordering::Relaxed)
+    }
+
+    /// #555: frames `draw` produced, for the tick-cost guard test. `tick` calls `draw` directly,
+    /// so `frames_painted` (raised by `paint` on an event) does not count them.
+    #[cfg(test)]
+    fn draws(&self) -> u64 {
+        self.draws.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -3267,6 +3466,23 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// #550: copy the last answer's **SOURCE** to the clipboard (OSC 52, plus a clipboard tool when
+    /// one is present) — what `Ctrl-Shift-C` asks for. A mouse selection copies the RENDERED text
+    /// (gutter glyphs, fold joins, band padding); this copies what the model wrote. Returns whether
+    /// anything was copied: there is nothing to copy before the first answer, and the caller says so
+    /// rather than claiming a copy of nothing.
+    pub fn copy_last_answer_source(&self) -> bool {
+        let text = self.last_answer_source.lock().unwrap().clone();
+        if text.trim().is_empty() {
+            return false;
+        }
+        self.copy_to_clipboard(&text);
+        let chars = text.chars().count();
+        *self.copy_hint.lock().unwrap() = Some((format!("copied {chars} chars"), Instant::now()));
+        self.draw();
+        true
+    }
+
     /// Cancel a mouse drag in progress (#363): drop the selection without copying anything, so the
     /// `Esc` that cancels a drag leaves no highlight and writes no clipboard. Returns whether a
     /// drag was actually open — the caller lets an `Esc` with no drag keep its other meanings.
@@ -3401,7 +3617,15 @@ impl<B: Backend> TuiUi<B> {
                 left = heights.get(line).copied().unwrap_or(1).max(1);
             }
         }
+        // #550: a rendered row is padded out to the pane — the user band glues spaces to the right
+        // edge to paint its background — and those pad spaces are the SCREEN's, not the text's.
+        // Drop them per line so a mouse copy pastes the words the operator selected and not a rail
+        // of blank cells behind them.
         join_rows(&rows, &a, &b)
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Copy `text` to the user's clipboard (#343): emit OSC 52 to the terminal, and — when a
@@ -5359,7 +5583,11 @@ impl<B: Backend> TuiUi<B> {
         // #717: tables fit the pane, so the renderer needs the same content width the rows fold
         // at. Read before the cache guard — `answer_fold_budget` takes its own lock, and the
         // file's order puts it outside the cache.
-        let available = self.answer_fold_budget();
+        //
+        // #549: the width is the PANE's content width, not the reading cap. `render_table` fits a
+        // grid to whatever it is handed, and handing it the 96-cell prose measure squeezed a wide
+        // pane's tables into two thirds of the row while the rest sat empty.
+        let available = self.answer_layout_width();
         let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, available, &mut cache)
@@ -5437,7 +5665,16 @@ impl<B: Backend> TuiUi<B> {
             // wide for the pane is folded, and every fold is prefixed with the same gutter, so a
             // wrapped reply hangs under its own lead-in instead of restarting at column 0
             // (#295/U8). The fold breaks at a word boundary where there is one (#584).
-            for (row, kind) in fold_answer_spans(&line.spans, budget) {
+            //
+            // #549: a TABLE row is exempt. It was already laid out to the PANE's content width by
+            // `render_table` (not to the reading cap), so folding it here would re-squeeze the grid
+            // and split its `\u{2502}` bars from their neighbours' — the rows must stay whole.
+            let rows = if is_table_row(&line) {
+                vec![(line.spans.clone(), FoldKind::Line)]
+            } else {
+                fold_answer_spans(&line.spans, budget)
+            };
+            for (row, kind) in rows {
                 // #738/#790: the `irc` reply's FIRST row carries `[hh:mm] <jack> ` itself and every
                 // later row (a fold, or a new paragraph line) hangs under `cont`; the default theme
                 // keeps its accent gutter on every row.
@@ -5500,6 +5737,16 @@ impl<B: Backend> TuiUi<B> {
     /// interleaved output and erases it — the tool-call line between two text messages, the defect
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
+        {
+            // #550: the answer has stopped streaming, so `assistant_buf` is the model's markdown
+            // byte-for-byte — before any gutter glyph, fold join or band padding the pane draws.
+            // Record it as the copy source; `Ctrl-Shift-C` must paste the model's text, not the
+            // screen's, and a streaming frame's clipped tail must never become the payload.
+            let source = self.assistant_buf.lock().unwrap().clone();
+            if !source.trim().is_empty() {
+                *self.last_answer_source.lock().unwrap() = source;
+            }
+        }
         // #478: a deferred render still owed for this block must land before the buffer it reads
         // is cleared, or the streamed text would be sealed away unrendered.
         self.flush_stream_render();
@@ -6851,9 +7098,15 @@ impl<B: Backend> TuiUi<B> {
     /// [`TAIL_LINES`]. A missing file is not an error: a job is spawned before it prints, so the
     /// view says it is waiting rather than showing nothing at all.
     ///
-    /// The version is the file's byte count, which is what lets the pane's existing unseen-pill
-    /// bookkeeping notice that output arrived while the view is pinned — the same mechanism an
-    /// agent transcript's own version drives.
+    /// The version is a hash of the bytes read (FNV-1a, [`fnv1a`]), which is what lets the pane's
+    /// existing unseen-pill bookkeeping notice that output arrived while the view is pinned — the
+    /// same mechanism an agent transcript's own version drives.
+    ///
+    /// It is a CONTENT hash, not the byte count the first cut used: above [`TAIL_BYTES`] every read
+    /// is exactly 64 KiB, so a length-derived version froze and the pane cache served the same
+    /// cells forever — an opened shell/monitor tail stopped following its job. A same-length
+    /// rewrite below the cap was equally invisible. A hash still changes whenever the content
+    /// does, so the pill still fires.
     fn tail_lines(&self, tail: &TailView) -> (Vec<Line<'static>>, u64) {
         let theme = self.theme.lock().unwrap().clone();
         let body = Style::default().fg(theme.resolve(Token::StatusText));
@@ -6895,7 +7148,7 @@ impl<B: Backend> TuiUi<B> {
                 );
             }
         };
-        let version = bytes.len() as u64;
+        let version = fnv1a(&bytes);
         let text = String::from_utf8_lossy(&bytes);
         let mut lines: Vec<&str> = text.lines().collect();
         if lines.len() > TAIL_LINES {
@@ -7467,9 +7720,31 @@ impl<B: Backend> TuiUi<B> {
         }
         // A degenerate pane (width <= the gutter) would otherwise underflow; one cell is the
         // smallest budget that still makes progress.
-        width
-            .saturating_sub(JACK_GUTTER_WIDTH)
-            .clamp(1, tool_render::ROW_WRAP)
+        let content = width.saturating_sub(JACK_GUTTER_WIDTH).max(1);
+        // #549: the cap is a reading preference the operator can lift (`JACK_TUI_READING_WIDTH`).
+        // Unlifted, a wide pane keeps breaking at `ROW_WRAP` exactly as the tui-parity captures
+        // record it.
+        if reading_width_uncapped() {
+            content
+        } else {
+            content.min(tool_render::ROW_WRAP)
+        }
+    }
+
+    /// #549: the width a markdown TABLE is laid out at — the pane's content width, NOT clamped to
+    /// the reading cap. A table is a grid, not prose: breaking a 120-cell grid into a 96-cell
+    /// measure squeezes its columns into short wrapped fragments while the right third of the
+    /// terminal sits empty, and there is nothing to "read comfortably" about a table cut in two.
+    /// The operator asked for tables to use the full row, deliberately irrespective of the cap.
+    ///
+    /// Falls back to `ROW_WRAP` before the first frame, for the same reason
+    /// [`Self::answer_fold_budget`] does: headless and pre-draw renders have no pane to fit.
+    fn answer_layout_width(&self) -> usize {
+        let width = *self.answer_width.lock().unwrap() as usize;
+        if width == 0 {
+            return tool_render::ROW_WRAP;
+        }
+        width.saturating_sub(JACK_GUTTER_WIDTH).max(1)
     }
 
     /// Record the transcript pane's inner width as last drawn (#584), so the NEXT answer is folded
@@ -7501,11 +7776,17 @@ impl<B: Backend> TuiUi<B> {
     /// the issue measures. Every mutation bumps [`TuiUi::transcript_version`], so the clone is only
     /// paid when the content actually moved; otherwise the previous snapshot is reused by bumping a
     /// refcount. The lock order is the file's usual one — version, then transcript, then folds.
-    fn snapshot(&self) -> (Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>) {
+    ///
+    /// #555: the returned `u64` is the version the RETURNED rows were read at, so a frame can key
+    /// everything it derives from them — the pane cache, the height table — on one version rather
+    /// than re-reading [`TuiUi::transcript_version`] later and possibly seeing a newer one. A write
+    /// landing between the two reads would otherwise label the OLD rows with the NEW version, and
+    /// the pane cache would blit them for every tick that follows.
+    fn snapshot(&self) -> (Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>, u64) {
         let version = *self.transcript_version.lock().unwrap();
         if let Some((cached, rows, folds)) = self.snapshot.lock().unwrap().as_ref() {
             if *cached == version {
-                return (Arc::clone(rows), Arc::clone(folds));
+                return (Arc::clone(rows), Arc::clone(folds), *cached);
             }
         }
         let (rows, folds) = {
@@ -7514,7 +7795,7 @@ impl<B: Backend> TuiUi<B> {
             (Arc::new(rows.clone()), Arc::new(folds.clone()))
         };
         *self.snapshot.lock().unwrap() = Some((version, Arc::clone(&rows), Arc::clone(&folds)));
-        (rows, folds)
+        (rows, folds, version)
     }
 
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
@@ -7527,8 +7808,15 @@ impl<B: Backend> TuiUi<B> {
     /// [`TuiUi::bump_transcript_append`] proved untouched and re-wraps only the changed suffix, so
     /// the per-frame cost tracks what changed rather than how long the conversation is.
     fn heights(&self, width: u16) -> Vec<u16> {
-        let width = width.max(1);
         let version = *self.transcript_version.lock().unwrap();
+        self.heights_at(width, version)
+    }
+
+    /// [`TuiUi::heights`] keyed on an explicit transcript version (#555): a frame that already
+    /// read its rows at `version` passes that same value so the height table it builds is the one
+    /// the rows it painted call for, rather than one re-read after a write could have landed.
+    fn heights_at(&self, width: u16, version: u64) -> Vec<u16> {
+        let width = width.max(1);
         if *self.heights_key.lock().unwrap() == (version, width) {
             return self.line_heights.lock().unwrap().clone();
         }
@@ -7582,6 +7870,8 @@ impl<B: Backend> TuiUi<B> {
         if !self.frame_live.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        #[cfg(test)]
+        self.draws.fetch_add(1, Ordering::Relaxed);
         // #771: advance the one-time tip cursor for THIS frame before anything can return early.
         // Doing it here (not in the shortcut-view draws) means the tips still cycle when a pager
         // or the full transcript is up, so a hold always expires and a tip can never stick.
@@ -7615,13 +7905,28 @@ impl<B: Backend> TuiUi<B> {
         // reuses the previous tables instead of copying the whole history. An agent view keeps its
         // own captured lines and no folds. #295/U8: the fold table is read in lockstep with
         // whichever rows it belongs to.
-        let (transcript, fold_rows, agent_version) = match agent_lines {
-            Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+        //
+        // #555: `frame_version` is the version these rows were READ AT, carried alongside them so
+        // the pane key and the unseen-pill bookkeeping below use the same number the rows came
+        // from rather than re-reading `transcript_version` after a write could have moved it. A
+        // frame therefore has exactly ONE version, from one end to the other.
+        let (transcript, fold_rows, agent_version, frame_version) = match agent_lines {
+            Some((lines, version)) => (
+                Arc::new(lines),
+                Arc::new(Vec::new()),
+                Some(version),
+                version,
+            ),
             None => match tail_view {
-                Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+                Some((lines, version)) => (
+                    Arc::new(lines),
+                    Arc::new(Vec::new()),
+                    Some(version),
+                    version,
+                ),
                 None => {
-                    let (rows, folds) = self.snapshot();
-                    (rows, folds, None)
+                    let (rows, folds, version) = self.snapshot();
+                    (rows, folds, None, version)
                 }
             },
         };
@@ -8339,11 +8644,11 @@ impl<B: Backend> TuiUi<B> {
                     .map(|line| wrapped_height(line, inner.width))
                     .collect()
             } else {
-                self.heights(inner.width)
+                self.heights_at(inner.width, frame_version)
             };
             let total: usize = heights.iter().map(|h| *h as usize).sum();
-            let view = inner.height as usize;
-            let tail = total.saturating_sub(view);
+            let view_rows = inner.height as usize;
+            let tail = total.saturating_sub(view_rows);
             let pinned_offset = {
                 let mut off = self.scroll_offset.lock().unwrap();
                 let selecting = self.selection.lock().unwrap().is_some();
@@ -8362,8 +8667,7 @@ impl<B: Backend> TuiUi<B> {
             // Output that arrived while the view is pinned raises the pill; the frame itself does
             // not move, because the offset above is absolute.
             {
-                let version =
-                    agent_version.unwrap_or_else(|| *self.transcript_version.lock().unwrap());
+                let version = frame_version;
                 let mut seen = self.seen_version.lock().unwrap();
                 if version != *seen {
                     let pinned = self.scroll_offset.lock().unwrap().is_some();
@@ -8392,18 +8696,6 @@ impl<B: Backend> TuiUi<B> {
                     .unwrap()
                     .and_then(|focused| self.block_start(focused))
             };
-            let window: Vec<Line<'static>> = transcript[start..end]
-                .iter()
-                .enumerate()
-                .map(|(offset, line)| {
-                    let row = decorate_row(line.clone(), inner.width, &theme);
-                    if focus_start == Some(start + offset) {
-                        mark_focus_row(row)
-                    } else {
-                        row
-                    }
-                })
-                .collect();
             // #472: bottom-anchor the transcript against the pinned activity pane.
             //
             // The pane is `Min(1)`, so a conversation shorter than the space it is given is drawn
@@ -8434,7 +8726,53 @@ impl<B: Backend> TuiUi<B> {
                 height: chunks[2].height.saturating_sub(pad_below),
                 ..chunks[2]
             };
-            paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+            // #555: the live-row tick repaints the whole frame at 60 Hz while the transcript holds
+            // still. The pane's cells are a pure function of the key below (and the theme), so a
+            // hit copies the last paint instead of re-wrapping and re-segmenting it; a miss paints
+            // once and captures the cells for the ticks that follow.
+            let pane_key = PaneKey {
+                area: pane_area,
+                width: inner.width,
+                start,
+                end,
+                scroll: inner_scroll,
+                version: frame_version,
+                focus: focus_start,
+                view: view.clone(),
+            };
+            let mut painted = false;
+            {
+                let cache = self.pane_cache.lock().unwrap();
+                if let Some(cached) = cache.as_ref() {
+                    if cached.key == pane_key && cached.theme == theme {
+                        cached.blit(f.buffer_mut());
+                        painted = true;
+                    }
+                }
+            }
+            if !painted {
+                let window: Vec<Line<'static>> = transcript[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| {
+                        let row = decorate_row(line.clone(), inner.width, &theme);
+                        if focus_start == Some(start + offset) {
+                            mark_focus_row(row)
+                        } else {
+                            row
+                        }
+                    })
+                    .collect();
+                paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+                #[cfg(test)]
+                self.pane_paints.fetch_add(1, Ordering::Relaxed);
+                let cells = PaneCache::capture(f.buffer_mut(), pane_area);
+                *self.pane_cache.lock().unwrap() = Some(PaneCache {
+                    key: pane_key,
+                    theme: theme.clone(),
+                    cells,
+                });
+            }
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
             // before the pill/chrome overlays, so those never leak into a copy.
@@ -12310,6 +12648,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         ),
                     ]));
                     transcript.assistant_start = transcript.lines.len();
+                    // #555: `version` is the agent view's pane-cache key, so a row pushed straight
+                    // into the transcript must bump it like `render_assistant`/`push_tool_call` do —
+                    // otherwise the opening brief row is never painted while the cache holds.
+                    transcript.version = transcript.version.wrapping_add(1);
                 }
             }
             UiEvent::AgentToolCall {
@@ -12341,11 +12683,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let theme = self.theme.lock().unwrap().clone();
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 let fold_budget = self.answer_fold_budget();
+                let layout_width = self.answer_layout_width();
                 transcripts.entry(agent_id).or_default().push_tool_call(
                     &call_id,
                     &summary,
                     &theme,
                     fold_budget,
+                    layout_width,
                 );
             }
             UiEvent::AgentToolFinished { .. } => {}
@@ -12359,14 +12703,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 }
                 transcript.assistant_buf.push_str(&text);
                 let fold_budget = self.answer_fold_budget();
-                transcript.render_assistant(&theme, true, fold_budget);
+                let layout_width = self.answer_layout_width();
+                transcript.render_assistant(&theme, true, fold_budget, layout_width);
             }
             UiEvent::AgentThinkingDelta { agent_id, text } => {
                 let theme = self.theme.lock().unwrap().clone();
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 let transcript = transcripts.entry(agent_id).or_default();
                 if transcript.thinking_buf.is_empty() {
-                    transcript.finish_assistant(&theme, self.answer_fold_budget());
+                    let fold_budget = self.answer_fold_budget();
+                    let layout_width = self.answer_layout_width();
+                    transcript.finish_assistant(&theme, fold_budget, layout_width);
                     transcript.thinking_start = transcript.lines.len();
                 }
                 transcript.thinking_buf.push_str(&text);
@@ -12390,7 +12737,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 if let Some(transcript) = transcripts.get_mut(&agent_id) {
                     transcript.finish_thinking(&theme);
-                    transcript.finish_assistant(&theme, self.answer_fold_budget());
+                    transcript.finish_assistant(
+                        &theme,
+                        self.answer_fold_budget(),
+                        self.answer_layout_width(),
+                    );
                 }
             }
             UiEvent::AgentFinished {
@@ -13320,6 +13671,79 @@ mod tests {
             ui.selection_text(after),
             text_before,
             "the copied text changed when the view scrolled under a fixed selection"
+        );
+    }
+
+    /// #550: the copy key puts the last answer's **SOURCE** on the clipboard — the markdown the
+    /// model wrote, not the rendered row. A mouse selection copies the screen's text (gutter glyphs,
+    /// fold joins, band padding); this is what `Ctrl-Shift-C` (or a bare `y` in the transcript view)
+    /// must paste instead.
+    #[tokio::test]
+    async fn copy_last_answer_source_copies_the_raw_markdown_not_the_rendered_row() {
+        const SOURCE: &str = "Ping\n\n- one\n- two";
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        assert!(
+            !ui.copy_last_answer_source(),
+            "before the first answer there is nothing to copy and the call must say so"
+        );
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: SOURCE.into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        assert_eq!(
+            ui.last_answer_source.lock().unwrap().as_str(),
+            SOURCE,
+            "the copy source must be the model's markdown, byte-for-byte: no gutter glyph, no \
+             fold join and no band padding from the rendered row"
+        );
+        assert!(
+            ui.copy_last_answer_source(),
+            "once an answer has landed the copy reports that it copied"
+        );
+    }
+
+    /// #550: the user band glues spaces to the pane's right edge to paint its background. Those
+    /// are the SCREEN's cells, not the operator's text, so a mouse copy across a banded row must
+    /// not paste a rail of blank cells behind the words.
+    #[tokio::test]
+    async fn a_banded_user_row_copies_without_trailing_pad_spaces() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "fix the failing test".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let user = rows
+            .iter()
+            .position(|r| r.starts_with(USER_PROMPT))
+            .unwrap_or_else(|| panic!("the prompt row is missing: \n{screen}"));
+        let area = ui
+            .selection_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the transcript pane must be drawn")
+            .area;
+        ui.on_mouse(MouseHint::Down(area.x, user as u16));
+        ui.on_mouse(MouseHint::Drag(area.x + area.width - 1, user as u16));
+        let sel = ui
+            .selection
+            .lock()
+            .unwrap()
+            .expect("a drag must open a selection");
+        let text = ui.selection_text(sel);
+        assert!(
+            text.contains("fix the failing test"),
+            "the words the operator selected must be in the copy: {text:?}"
+        );
+        assert!(
+            !text.lines().any(|line| line.ends_with(' ')),
+            "the band's pad spaces leaked into the copy: {text:?}"
         );
     }
 
@@ -15608,6 +16032,76 @@ mod tests {
             .filter(|(_, c)| *c == bar)
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// #549: a table whose cells FIT the pane is laid out at the pane's width — the reading cap
+    /// that folds PROSE at `ROW_WRAP` must not squeeze it into two thirds of a wide row. Measured
+    /// through the real render path at a 200-column pane, because the defect is not in `render_table`
+    /// (which already fits whatever budget it is given) but in the budget the answer renderer hands
+    /// it: `answer_fold_budget` clamped to the `ROW_WRAP` constant, so every table fitted 96 cells
+    /// whatever the terminal was, and every table ROW was then folded again at that same cap.
+    ///
+    /// The fixture's natural width is ~121 cells: wider than the cap, comfortably inside the pane.
+    /// Under the cap its middle column is squeezed to a dozen cells and its cells wrap over several
+    /// screen rows while the right third of the terminal sits empty.
+    #[tokio::test]
+    async fn a_fitting_table_uses_the_full_pane_width_not_the_reading_cap() {
+        let ui = TuiUi::new(TestBackend::new(200, 40));
+        // The pane width is recorded by the DRAW path (`note_answer_width`), and the assistant
+        // block is folded when its delta arrives — so one frame must draw at the 200-column pane
+        // before the reply streams, or the block is folded at the pre-draw `ROW_WRAP` fallback and
+        // the measurement would be about the fallback rather than about this pane.
+        let _ = frame(&ui);
+        let doc = "| Artifact | What it's for | Honest status |\n\
+                   |---|---|---|\n\
+                   | the transcript fold table | deciding where a long answer row breaks, one row at a time | unverified against a live pane |";
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: doc.to_string(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        let rows: Vec<&str> = text.lines().collect();
+        let top = rows
+            .iter()
+            .position(|r| r.contains('\u{250c}'))
+            .unwrap_or_else(|| panic!("no table was drawn on the 200-column pane:\n{text}"));
+        let bottom = rows
+            .iter()
+            .position(|r| r.contains('\u{2514}'))
+            .unwrap_or_else(|| panic!("the table has no bottom rule:\n{text}"));
+        // The table's own width, read off its top rule: the gutter that prefixes an answer row
+        // sits BEFORE the corner, so what is measured here is the table alone.
+        let rule = rows[top];
+        let start = rule
+            .find('\u{250c}')
+            .expect("the rule carries a top-left corner");
+        let end = rule
+            .find('\u{2510}')
+            .expect("the rule carries a top-right corner");
+        // `end` is the BYTE index the 3-byte corner starts at, so the slice must stop at its end
+        // (`..=end` would cut through the glyph and panic on the non-char boundary).
+        let width = rule[start..end + '\u{2510}'.len_utf8()].chars().count();
+        assert!(
+            width > tool_render::ROW_WRAP,
+            "a table whose cells fit a 200-column pane was laid out at {width} cells — the \
+             {}-cell reading cap — leaving the right third of the row empty:\n{text}",
+            tool_render::ROW_WRAP
+        );
+        assert!(
+            width <= 200,
+            "the table is {width} cells on a 200-cell pane:\n{text}"
+        );
+        // Because it fit, each of its rows is ONE screen row: top rule, header, separator, the one
+        // body row, bottom rule. A cap-squeezed table wraps its cells and draws more lines; a grid
+        // re-folded by the prose fold would draw more still.
+        assert_eq!(
+            bottom - top + 1,
+            5,
+            "a fitting table must draw each of its rows on one line:\n{text}"
+        );
     }
 
     /// The reported failure, verbatim in shape (#717): a three-column table of the kind an answer
@@ -20123,15 +20617,23 @@ mod tests {
     fn an_unchanged_frame_reuses_the_transcript_snapshot() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.push_line("first");
-        let (rows, _) = ui.snapshot();
-        let again = ui.snapshot().0;
+        let (rows, _, version) = ui.snapshot();
+        let (again, _, again_version) = ui.snapshot();
+        assert_eq!(
+            version, again_version,
+            "an unchanged frame must report the same version it took"
+        );
         assert!(
             Arc::ptr_eq(&rows, &again),
             "an unchanged frame must reuse the snapshot, not re-copy the history"
         );
         // A real mutation bumps the version, so the next frame must NOT reuse the stale table.
         ui.push_line("second");
-        let (grown, _) = ui.snapshot();
+        let (grown, _, grown_version) = ui.snapshot();
+        assert!(
+            grown_version > version,
+            "the snapshot must report the version its rows were read at"
+        );
         assert!(
             !Arc::ptr_eq(&rows, &grown),
             "an appended row must invalidate the snapshot"
@@ -20276,6 +20778,233 @@ mod tests {
             shown.contains("HELD_LINE_TEXT"),
             "the tick did not paint the held delta, so the streamed text lags its arrival: \
              {shown:?}"
+        );
+    }
+
+    // --- #555: a tick that changed nothing in the transcript must not repaint it ----------------
+
+    /// #555: 60 idle ticks across a model wait must paint the transcript pane at most ONCE.
+    ///
+    /// The measured profile of a 15 s model wait put ~35% of the main thread's cycles in ratatui's
+    /// text layout (`unicode_width::str_width` rfold, grapheme segmentation, `LineTruncator`,
+    /// `WordWrapper`) and ~11% in `Buffer::diff` — every 16.7 ms tick re-wrapped and re-segmented
+    /// the visible transcript for a status row that was the only thing moving. `TuiUi::tick` is
+    /// unconditional by design (#783), so the fix reuses the pane's cells when its inputs hold.
+    ///
+    /// The guard: ticks with an unchanged transcript, geometry and theme must still produce frames
+    /// but add at most one pane paint. Remove the cache hit and `pane_paints` tracks `draws`
+    /// one-for-one — the failing shape.
+    #[tokio::test]
+    async fn idle_ticks_reuse_the_transcript_pane_instead_of_repainting_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for i in 0..6 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: format!("transcript row {i} with enough words to wrap at eighty columns\n"),
+            })
+            .await;
+        }
+        // Settle: one tick warms the pane cache.
+        ui.tick();
+        let draws_before = ui.draws();
+        let paints_before = ui.pane_paints();
+        for _ in 0..60 {
+            ui.tick();
+        }
+        let draws = ui.draws() - draws_before;
+        let paints = ui.pane_paints() - paints_before;
+        assert!(
+            draws >= 60,
+            "the tick must still drive a frame every pass (#783): only {draws} of 60 drew"
+        );
+        assert!(
+            paints <= 1,
+            "60 unchanged ticks repainted the transcript pane {paints} times; the pane cache is \
+             not being hit (expected at most 1)"
+        );
+    }
+
+    /// #555 finding 1: the pane key's version must be the version the SNAPSHOT's rows were read
+    /// at — never a fresher one read later in the same frame.
+    ///
+    /// `draw` takes its rows from a version-keyed snapshot and then reads `transcript_version`
+    /// AGAIN to build the pane key. A write that lands between those two reads paints the OLD
+    /// rows under the NEWER version, so the next frame finds a key match and blits a pane the
+    /// write never reached. The status guard is the seam: `draw` reads `status` immediately after
+    /// its snapshot, so the draw thread parks there while this thread rewrites a row in place.
+    #[test]
+    fn a_write_between_the_snapshot_and_the_pane_key_still_reaches_the_screen() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.push_line("FIRST_ROW");
+        let version = *ui.transcript_version.lock().unwrap();
+        // Held for the whole of the draw thread's trip past its snapshot.
+        let status = ui.status.lock().unwrap();
+        std::thread::scope(|scope| {
+            let draw = scope.spawn(|| ui.draw());
+            for _ in 0..2_000 {
+                let taken = ui
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(v, _, _)| *v == version);
+                if taken {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let taken = ui
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(v, _, _)| *v == version);
+            assert!(taken, "the draw thread never took its snapshot");
+            // An in-place edit of the SAME length: same row count, same wrapped heights, same
+            // viewport window. Only the version moves — which is what makes this the stale key.
+            ui.splice_block(0, 1, &[Line::from("SECOND_ROW")]);
+            drop(status);
+            draw.join().unwrap();
+        });
+        let text = frame(&ui);
+        assert!(
+            text.contains("SECOND_ROW"),
+            "a write that landed inside a frame must be on screen by the next one:\n{text}"
+        );
+    }
+
+    /// #555 finding 2: a tail's version must track its CONTENT, not its byte count.
+    ///
+    /// Above [`TAIL_BYTES`] the read is always exactly 64 KiB, so a length-derived version freezes
+    /// and the pane cache serves the same cells forever — an opened shell/monitor tail stops
+    /// following the job. Below the cap a same-length rewrite is equally invisible.
+    #[test]
+    fn a_tail_version_changes_when_its_content_changes() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        let path = tmp_output("tail-version", b"AAAAAAAA\n");
+        let tail = TailView {
+            id: "s1".into(),
+            kind: crate::KIND_SHELL.into(),
+            label: "SAME_LENGTH_REWRITE".into(),
+            output_path: Some(path.clone()),
+        };
+        let (_, before) = ui.tail_lines(&tail);
+        // Same byte count, different bytes.
+        std::fs::write(&path, b"BBBBBBBB\n").unwrap();
+        let (_, rewritten) = ui.tail_lines(&tail);
+        assert_ne!(
+            before, rewritten,
+            "a same-length edit of the tail must move its version, or the pane freezes"
+        );
+
+        // Past the cap every read is exactly TAIL_BYTES, so only the content can move it.
+        let mut body = vec![b'a'; TAIL_BYTES as usize];
+        body.extend_from_slice(b"TAIL_ONE\n");
+        std::fs::write(&path, &body).unwrap();
+        let (_, capped) = ui.tail_lines(&tail);
+        body.extend_from_slice(b"TAIL_TWO\n");
+        std::fs::write(&path, &body).unwrap();
+        let (_, grown) = ui.tail_lines(&tail);
+        assert_ne!(
+            capped, grown,
+            "output appended past the 64 KiB cap must still move the tail's version"
+        );
+    }
+
+    /// #555 finding 4: the other half of the guard — a transcript that MOVED must invalidate the
+    /// cache, so a hit can never serve a pane the transcript has left behind.
+    #[tokio::test]
+    async fn a_transcript_change_between_ticks_repaints_the_pane() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.push_line("CACHED_ROW_TEXT");
+        ui.tick();
+        assert!(
+            painted(&ui).contains("CACHED_ROW_TEXT"),
+            "precondition: the first row must be on screen"
+        );
+        let paints_before = ui.pane_paints();
+        // A transcript edit with no draw of its own: only the version moves, so the next tick has
+        // to notice it. `push_line` is the same mutation every streaming append goes through.
+        ui.push_line("FRESH_ROW_AFTER_CHANGE");
+        ui.tick();
+        let repainted = ui.pane_paints() - paints_before;
+        assert!(
+            repainted >= 1,
+            "a transcript change must invalidate the pane cache, not hit it"
+        );
+        assert!(
+            painted(&ui).contains("FRESH_ROW_AFTER_CHANGE"),
+            "the row written between ticks must reach the screen:\n{:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #555 finding 4 (tail half): the guard that fails today — a tail whose file changed at the
+    /// SAME byte length must invalidate the pane cache and repaint. `tail_lines` deriving its
+    /// version from `bytes.len()` means the key holds, the cache blits the old cells, and the
+    /// opened shell/monitor pane stops following its job.
+    #[tokio::test]
+    async fn a_tail_content_change_repaints_the_pane() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("tail-invalidate", b"TAIL_AAAA\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "s1",
+                "TAIL_ROWS",
+                crate::KIND_SHELL,
+                Some(path.clone()),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        ui.tick();
+        assert!(
+            painted(&ui).contains("TAIL_AAAA"),
+            "precondition: the first tail line must be on screen"
+        );
+        let paints_before = ui.pane_paints();
+        std::fs::write(&path, b"TAIL_BBBB\n").unwrap();
+        ui.tick();
+        let repainted = ui.pane_paints() - paints_before;
+        assert!(
+            repainted >= 1,
+            "a tail whose content changed must invalidate the pane cache, not hit it"
+        );
+        assert!(
+            painted(&ui).contains("TAIL_BBBB"),
+            "the tail's new content must reach the screen:\n{:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #555 finding 3: the child's opening `kind · label` brief row must bump the agent
+    /// transcript's version like every other mutator does.
+    ///
+    /// `AgentStarted` pushed straight into `AgentTranscript.lines`, leaving `version` untouched, so
+    /// an agent view whose pane cache was keyed on the pre-brief version kept serving the empty
+    /// pane and the brief row never appeared.
+    #[tokio::test]
+    async fn an_agent_started_brief_row_bumps_the_agent_version() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-brief".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let transcripts = ui.agent_transcripts.lock().unwrap();
+        let transcript = transcripts.get("spawn-brief").expect("child transcript");
+        assert!(
+            !transcript.lines.is_empty(),
+            "precondition: the brief row must have been pushed"
+        );
+        assert_eq!(
+            transcript.version, 1,
+            "the #387 brief row must bump the transcript version (it was left at {})",
+            transcript.version
         );
     }
 

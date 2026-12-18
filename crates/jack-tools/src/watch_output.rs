@@ -2313,6 +2313,8 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
     crate::bash::apply_scratch_tmpdir(&mut command_builder, spec.ctx.scratch_tmpdir.as_deref());
     // #827: a watch that reaches a compiler meets the same floor `Bash` does.
     crate::bash::apply_shim_path(&mut command_builder, spec.ctx.shim_path.as_deref());
+    // #385: a watched command is a tool child too, so no secret-bearing variable is inherited.
+    crate::child_env::apply_child_env_scrub(&mut command_builder);
     if spec.confined {
         let sandbox = crate::bash::sandbox_spec(&spec.ctx);
         crate::bash::apply_confinement(&mut command_builder, &sandbox)?;
