@@ -96,11 +96,10 @@ struct RefusalContext<'a> {
     workspace: &'a Path,
     /// The session's explicit `--add-dir` roots.
     extra_roots: &'a [PathBuf],
-    /// Whether the line contains any directory change and the token is RELATIVE
-    /// (`expand_home` returned `None`) — the conservative chdir rule on #543: a relative token's
-    /// recall exemption is withdrawn whenever the raw command line contains ANY directory change
-    /// at all (see [`line_has_chdir`]).
-    relative_after_chdir: bool,
+    /// Whether this is a RELATIVE token (`expand_home` returned `None`) in a command line that
+    /// does NOT pass the allowlist ([`line_allows_relative_exemption`]) — so its recall exemption
+    /// is withdrawn. An ABSOLUTE token keeps the exemption regardless of the line.
+    relative_exemption_withdrawn: bool,
 }
 
 impl UntrustedText {
@@ -201,21 +200,18 @@ impl UntrustedText {
     ///   non-path prefix (`if=`, `@`, `E=`) by [`path_operand`] — the raw token's own workspace join
     ///   (`/work/project/if=/home/u/canary.txt`) is in-workspace and path-shaped while the shell
     ///   reads `/home/u/canary.txt`, so the caller must never let the exemption fire on it;
-    /// * `relative_after_chdir` is true when this is a RELATIVE token (`expand_home` returned
-    ///   `None`) in a command line that contains ANY directory change at all ([`line_has_chdir`]).
-    ///   The guard has no chdir tracking, so `in_workspace` was computed against the session cwd
-    ///   while the shell may read from wherever the `cd` landed. The rule is deliberately
-    ///   CONSERVATIVE — where the `cd` lands is never resolved: `cd /home/u && cat ./canary.txt`
-    ///   and `cd /work/project && cat ./canary.txt` are both refused, because the line contains a
-    ///   directory change. An ABSOLUTE in-workspace token keeps the exemption (`cd /tmp && cat
-    ///   /work/project/research`), and so does any line with no directory change at all.
-    ///
-    /// What counts as a directory change is [`line_has_chdir`]'s decision on the raw command text
-    /// NORMALISED by deleting every backslash, single quote and double quote (so `c\d`, `c"d"`,
-    /// `c'd'` and `"c"d` all read as `cd`), plus an `env` flag walk (`env -i -C …`, `env
-    /// --chdir=…`), plus ANY `$` expansion, a backtick or the bare word `eval` anywhere in the
-    /// line (`X=cd; $X /home/u`, which holds no literal `cd` token at all). The details live on
-    /// `line_has_chdir`.
+    /// * `relative_exemption_withdrawn` is true when this is a RELATIVE token (`expand_home`
+    ///   returned `None`) and the command line does NOT pass the ALLOWLIST
+    ///   ([`line_allows_relative_exemption`]). The guard has no chdir tracking, so `in_workspace`
+    ///   was computed against the session cwd while the shell may read from wherever a directory
+    ///   change landed; the rule is deliberately CONSERVATIVE — a line that holds any character
+    ///   outside the allowlist class (quotes, backslash, `$`, backtick, `;`, `&`, `|`, `<`, `>`,
+    ///   newline, braces, parentheses, glob characters, `~`, a non-ASCII letter) or any denied
+    ///   command word (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`, `command`, `builtin`, `sh`,
+    ///   `bash`, `zsh`, `xargs`) gives NO relative-token exemption. An ABSOLUTE in-workspace token
+    ///   keeps the exemption (`cd /tmp && cat /work/project/research`), and so does a relative
+    ///   token in a line that passes the allowlist (the reported `cat
+    ///   research/mac-relay-latency` #543 case).
     fn refuses(
         &self,
         origin: TurnOrigin,
@@ -227,7 +223,7 @@ impl UntrustedText {
         self.named.iter().any(|named| {
             self.named_matches(named, token, candidate)
                 && !(recall
-                    && !ctx.relative_after_chdir
+                    && !ctx.relative_exemption_withdrawn
                     && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
                         || (ctx.in_workspace && path_shaped(token))))
         })
@@ -580,14 +576,15 @@ pub fn untrusted_denies_in(
     } else {
         vec![raw.to_string()]
     };
-    // The conservative chdir rule on #543 (supervisor decision on the security re-review of
-    // PR #545): a command line that contains ANY directory change at all gets NO relative-token
-    // exemption — no `cd`/`pushd`/`popd`, no `env -C`/`env --chdir`, in any spelling or after any
-    // separator, and no `$` expansion, backtick or `eval` word anywhere in the line. Decided on
-    // the raw command text,
-    // never by resolving where the `cd` lands. A line with no directory change at all (the
-    // reported `research/mac-relay-latency` #543 case) keeps it.
-    let chdir_present = is_shell && line_has_chdir(&raw);
+    // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
+    // RELATIVE token keeps its recall exemption ONLY when the whole command line passes
+    // `line_allows_relative_exemption` — every character in the allowlist class and no denied
+    // command word (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`, `command`, `builtin`, `sh`,
+    // `bash`, `zsh`, `xargs`). The line is decided on the raw command text, never by resolving
+    // where a `cd` lands, and no chdir spelling can slip past an allowlist. The reported
+    // `research/mac-relay-latency` #543 case passes it; an ABSOLUTE in-workspace token keeps its
+    // exemption regardless.
+    let allow_relative = !is_shell || line_allows_relative_exemption(&raw);
     for token in &tokens {
         let trimmed = token
             .trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
@@ -633,18 +630,18 @@ pub fn untrusted_denies_in(
         // (worktree_family siblings stay refused for both a recall and a peer).
         let in_workspace = path_within(&candidate, workspace)
             || extra_roots.iter().any(|root| path_within(&candidate, root));
-        // A relative token (no absolute/`~`/`$HOME` expansion) in a line that contains any
-        // directory change may resolve against wherever the `cd` landed, not the session cwd; the
-        // recall exemption is withdrawn for it so the named-path refusal stands (the conservative
-        // chdir rule on #543). An absolute token keeps the exemption.
-        let relative_after_chdir = chdir_present && expanded.is_none();
+        // A relative token (no absolute/`~`/`$HOME` expansion) in a command line that does NOT
+        // pass the #543 allowlist may resolve against wherever a directory change landed, not the
+        // session cwd; the recall exemption is withdrawn for it so the named-path refusal stands.
+        // An absolute token keeps the exemption.
+        let relative_exemption_withdrawn = !allow_relative && expanded.is_none();
         // The recall exemption is decided per NAMED path, on where the recalled path itself sits,
         // never on the token the tool wrote: see `UntrustedText::refuses`.
         let ctx = RefusalContext {
             in_workspace,
             workspace,
             extra_roots,
-            relative_after_chdir,
+            relative_exemption_withdrawn,
         };
         if named
             .as_ref()
@@ -763,8 +760,8 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
             ) => tokens.push(text.clone()),
             ("command" | "cmd", serde_json::Value::String(text)) => {
                 // A shell command line must reach `untrusted_denies_in` WHOLE so its own
-                // `scan_tokens` and the chdir presence check on #543 ([`line_has_chdir`]) see the
-                // full line (`cd /home/u && cat ./canary.txt`, `\cd /home/u && …`,
+                // `scan_tokens` and the #543 allowlist check ([`line_allows_relative_exemption`])
+                // see the full line (`cd /home/u && cat ./canary.txt`, `\cd /home/u && …`,
                 // `cd&&cat ./canary.txt`). Pre-splitting hid the `cd`. For a non-shell tool the
                 // command key is split here as before.
                 if matches!(tool, "Bash" | "bash" | "Shell" | "shell") {
@@ -917,167 +914,49 @@ fn path_operand(mut operand: &str) -> &str {
     }
 }
 
-/// Whether a Bash command line contains ANY directory change at all (the conservative chdir rule
-/// on #543, per the supervisor's decision on the security re-review of PR #545).
+/// Whether a Bash command line passes the ALLOWLIST that grants the #543 relative-token exemption.
 ///
 /// The guard has no chdir tracking: `scan_tokens` splits a command on whitespace and shell
 /// punctuation and every relative token is joined to `workspace`, not to the directory an earlier
-/// `cd` in the same line moved to. The #543 recall exemption therefore cannot be granted to a
-/// relative token in a line that changes directory — and resolving where the `cd` lands is exactly
-/// the kind of lexical guessing that leaked (`cd $HOME`, `cd&&…` with `cat` lifted as the operand,
-/// `\cd`, `cd$IFS/…`). So the rule is a pure PRESENCE check on the raw command text:
+/// `cd` in the same line moved to. Patching the denylist spelling by spelling kept leaking (the
+/// security re-reviews of PR #545 found `cd $HOME`, `cd&&...`, `\\cd`, `cd$IFS/...`, `c\\d`,
+/// `c"d"`, `env -C`, `env -S "-C ..."`, a backslash-newline splitting the word, `$X` in
+/// command-word position, ...), so the rule is now an ALLOWLIST on the whole command line, decided
+/// on the RAW text with no operand resolution, no filesystem access, no `expand_home`, no
+/// `normalize` and no `resolve_symlinks`:
 ///
-/// The relative-token exemption is granted ONLY when the command line contains NO directory change
-/// at all. Any of the following, in any spelling and after any separator, withdraws it for the
-/// whole line:
+/// The relative-token exemption is granted ONLY when BOTH hold:
 ///
-/// * `cd`, `pushd`, `popd` (and `builtin cd`, `command cd` — the prefix is a separate token, so the
-///   command word is still seen), anywhere in the token list: a bare `cd` before `&&`/`;`, a `cd`
-///   at end of line, a `cd` inside a subshell `(cd …)` or a command substitution `$(cd …)` / a
-///   backtick, `cd -`, `cd ~/x`, `cd $HOME`;
-/// * the shell spellings of the command word, matched on the NORMALISED line (see below): a token
-///   equal to one of those names or beginning with `cd$`/`cd${`/`pushd$`/`pushd${`/`popd$`/
-///   `popd${` (the `cd$IFS/<dir>` form — one token, the `$IFS` expands to whitespace) — while
-///   `cdrom` and other words merely STARTING with `cd` do not match;
-/// * an `env` directory change: from an `env` token (`env` or `*/env`), the leading flag tokens are
-///   walked and any `-C`, `-C<dir>`, `--chdir` or `--chdir=<dir>` flag is a directory change in the
-///   same class (`env -i -C …`, `env --chdir=…`). An `env` option that consumes the next token as
-///   a value (`-u NAME`, `-a NAME`, `-S STRING`, and their `--long` forms) has that token
-///   skipped; the walk stops at the first other non-flag token, the command `env` is about to
-///   run. (`-P`/`--default-signal` takes an ATTACHED optional argument, so it is not treated as
-///   value-taking: skipping it could walk past a real `-C`.)
-/// * a parameter or command EXPANSION anywhere in the line ([`has_expansion_or_eval`]), or the
-///   word `eval` anywhere in it: `X=cd; $X /home/u` holds no literal `cd` token at all — the word
-///   the shell runs is `$X` — and a reserved word, an assignment prefix, a redirection or a second
-///   expansion in front of it (`X=cd; { $X $HOME; }`, `X=cd; ! $X …`, `X=cd; $X$IFS …`,
-///   `X=cd; eval $X …`) once took the command-word position and hid the expansion. Security's
-///   re-review of `2e1eeb294` proved every one of them runs `cd` in bash, so the position test is
-///   gone: ANY `$` expansion (`$NAME`, `${…}`, `$(…)`), ANY backtick, or the bare word `eval`
-///   withdraws the relative-token exemption for the whole line.
+/// * the WHOLE line matches `^[A-Za-z0-9_./=:,+@ -]+$` - no quote, backslash, `$`, backtick, `;`,
+///   `&`, `|`, `<`, `>`, newline, `~`, brace, parenthesis, glob character (`*`, `?`, `[`), tab or
+///   any non-ASCII letter may appear anywhere in the line;
+/// * NO word of the line is one of [`RELATIVE_EXEMPTION_DENIED_WORDS`] - `cd`, `pushd`, `popd`,
+///   `env`, `eval`, `exec`, `command`, `builtin`, `sh`, `bash`, `zsh`, `xargs`. Words are split on
+///   every non-alphanumeric, non-`_` character, so a path-like spelling (`/bin/sh`, `E=cd`) also
+///   yields the bare word and is denied.
 ///
-/// NORMALISATION (authoritative): before scanning, every backslash, single quote and double quote
-/// is DELETED from the raw line — `c\d`, `c"d"`, `c'd'` and `"c"d` all read as `cd`. The token scan
-/// and the chdir-word match run on that normalised copy; [`is_chdir_word`] still strips a leading
-/// backslash so a direct caller holding a raw token works too, but the normalised token decides.
-///
-/// There is NO operand resolution, NO filesystem access, no `expand_home`, no `normalize`, no
-/// `resolve_symlinks`: the function sees only the raw text. Where a `cd` lands is never considered,
-/// so `cd /work/project && cat ./canary.txt` is treated the same as `cd /home/u && cat
-/// ./canary.txt`. Absolute tokens keep the exemption (`relative_after_chdir` requires
-/// `expanded.is_none()`), and a line with no directory change at all keeps it too.
-fn line_has_chdir(raw: &str) -> bool {
-    // Security's re-review of `29c79848e`: a backslash INSIDE the word (`c\d`) and a quote split
-    // through it (`c"d"`, `c'd'`, `"c"d`) all reach bash as `cd`. Deleting every backslash and
-    // quote before the scan — never parsing them — makes those shell spellings one token `cd`.
-    let normalised: String = raw
-        .chars()
-        .filter(|c| !matches!(c, '\\' | '\'' | '"'))
-        .collect();
-    let tokens = scan_tokens(&normalised);
-    for (index, token) in tokens.iter().enumerate() {
-        if is_chdir_word(token) {
-            return true;
-        }
-        // `env -C <dir>` / `env -C<dir>` / `env --chdir[=<dir>]`, with any leading `env` flags
-        // walked past — the directory change `env` itself performs.
-        if is_env_command(token) && env_chdir_flag(&tokens[index + 1..]) {
-            return true;
-        }
+/// Anything else gets NO relative-token exemption, while an ABSOLUTE in-workspace path keeps its
+/// exemption regardless (`relative_exemption_withdrawn` requires `expanded.is_none()`). This is a
+/// pure presence check: a false positive only withdraws the exemption, never grants one.
+fn line_allows_relative_exemption(raw: &str) -> bool {
+    if !raw.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | ' ' | '-')
+    }) {
+        return false;
     }
-    // Any `$` expansion, any backtick or the word `eval` anywhere may run `cd` (or anything else
-    // that changes directory) without any literal `cd` token in the line: `X=cd; $X /home/u`.
-    has_expansion_or_eval(&normalised)
+    !raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| RELATIVE_EXEMPTION_DENIED_WORDS.contains(&word))
 }
 
-/// Whether ONE token names the `env` command (`env`, `/usr/bin/env`).
-fn is_env_command(token: &str) -> bool {
-    token == "env" || token.ends_with("/env")
-}
-
-/// Whether the flag tokens that follow an `env` command reach a directory-change flag.
-///
-/// Walks from the token after `env` while the tokens are flags (`-…`), returning true on `-C`,
-/// `-C<dir>`, `--chdir` or `--chdir=<dir>`. `env` options that consume the NEXT token as their
-/// value (`-u`/`--unset`, `-a`/`--argv0`, `-S`/`--split-string`, `-P`/`--default-signal`) have that
-/// token skipped, so `env -u NAME -C /home/u` is still caught. The walk stops at the first other
-/// non-flag token — the command `env` is about to run. Conservative: a false positive only
-/// withdraws the relative-token exemption, so the walk may keep scanning flags past an unknown one.
-fn env_chdir_flag(rest: &[String]) -> bool {
-    let mut index = 0;
-    while let Some(flag) = rest.get(index) {
-        if !flag.starts_with('-') || flag == "-" {
-            return false;
-        }
-        if flag == "--chdir" || flag.starts_with("--chdir=") || flag.starts_with("-C") {
-            return true;
-        }
-        // `env` options that consume the NEXT token as their value. (`-P`/`--default-signal` takes
-        // an ATTACHED optional argument, so it is NOT skipped — skipping it could walk past a real
-        // `-C`.)
-        if matches!(
-            flag.as_str(),
-            "-u" | "-a" | "-S" | "--unset" | "--argv0" | "--split-string"
-        ) {
-            index += 2;
-            continue;
-        }
-        index += 1;
-    }
-    false
-}
-
-/// Whether the line contains ANY parameter/command EXPANSION or the word `eval` (the conservative
-/// chdir rule on #543, closing `X=cd; $X /home/u`).
-///
-/// Security's re-review of `2e1eeb294` proved in bash that the earlier COMMAND-WORD POSITION test
-/// leaked eight ways: a reserved word (`{ $X …; }`, `if true; then $X …; fi`, `for i in 1; do $X …;
-/// done`), an assignment prefix (`X=cd $X …`), a redirection (`>/dev/null $X …`), `! $X …`,
-/// `eval $X …`, and a second expansion glued on (`$X$IFS …`) all took the command-word position,
-/// so `expecting_word` was false, `has_variable_command_word` said no, and bash still ran `$X` as
-/// `cd`. The position test is therefore GONE: no reserved-word list to keep in step with bash, and
-/// the `eval` word is caught too.
-///
-/// The rule is a pure PRESENCE check on the NORMALISED line (backslashes and quotes already
-/// deleted by [`line_has_chdir`]), with no operand resolution and no filesystem access. Either of
-/// these anywhere in the line withdraws the relative-token exemption for the WHOLE line:
-///
-/// * ANY `$` — a parameter expansion (`$NAME`, `${…}`, the `$X$IFS` concatenation) or a command
-///   substitution (`$(…)`), quoted or not: `$` followed by anything is enough, because `$X$IFS`
-///   is a single token in which the `$` is not first and a false positive only withdraws the
-///   exemption;
-/// * a backtick (`` ` ``) — the legacy command substitution, which can likewise run `cd`;
-/// * the WORD `eval` — the bare word, split on the same whitespace/separator boundaries
-///   `scan_tokens` uses, so `eval $X …` and `eval "cd …"` match while `evaluate` and
-///   `eval_path` do not.
-///
-/// A false positive only withdraws the exemption, never grants one.
-fn has_expansion_or_eval(line: &str) -> bool {
-    if line.contains('$') || line.contains('`') {
-        return true;
-    }
-    // The bare word `eval`, matched as a whole token: `scan_tokens` splits on whitespace and
-    // shell punctuation, so `eval_path` and `evaluate` never equal it.
-    scan_tokens(line).iter().any(|token| token == "eval")
-}
-
-/// Whether ONE token is a directory-change command word, in any spelling the shell accepts for the
-/// command name itself (the conservative chdir rule on #543).
-///
-/// `line_has_chdir` calls this on the NORMALISED token (every backslash and quote already deleted),
-/// which is the authoritative form. The leading-backslash strip is kept so a direct caller holding
-/// a raw token (`\cd`) still matches. Matches `cd`, `pushd`, `popd`, and the `cd$IFS`/`cd${IFS}`
-/// one-token form (`cd$IFS/home/u`). No other word starting with `cd` matches (`cdrom`,
-/// `cdrecord`).
-fn is_chdir_word(token: &str) -> bool {
-    let bare = token.trim_start_matches('\\');
-    if matches!(bare, "cd" | "pushd" | "popd") {
-        return true;
-    }
-    ["cd", "pushd", "popd"].iter().any(|name| {
-        bare.strip_prefix(name)
-            .is_some_and(|rest| rest.starts_with('$') && rest.len() > 1)
-    })
-}
+/// The command words whose presence withdraws the #543 relative-token exemption for the WHOLE
+/// command line (see [`line_allows_relative_exemption`]). Each can change directory or run a shell
+/// that will, so a line holding one gets no relative-token exemption at all.
+const RELATIVE_EXEMPTION_DENIED_WORDS: [&str; 12] = [
+    "cd", "pushd", "popd", "env", "eval", "exec", "command", "builtin", "sh", "bash", "zsh",
+    "xargs",
+];
 
 /// Whether a BARE token (no separator, not `~`/`$HOME`) is shaped like a file name.
 ///
@@ -1485,9 +1364,10 @@ mod tests {
                 "Bash",
                 json!({ "command": "cd /work/project && sed -n 1,5p docs/x.md" }),
             ),
-            // The chdir rule (see `any_chdir_in_the_line_refuses_a_relative_token_naming_a_recalled_path`)
+            // The #543 allowlist rule (see `any_chdir_in_the_line_refuses_a_relative_token_naming_a_recalled_path`)
             // withdraws the relative-token exemption, not the absolute one: an ABSOLUTE
-            // in-workspace path keeps the #543 exemption even after a `cd`. `/work/project` is
+            // in-workspace path keeps the #543 exemption even in a line that fails the allowlist
+            // (a `cd` line). `/work/project` is
             // the session twin of the recalled `/home/u/other/project` (same basename), so this
             // row is not vacuous.
             ("Bash", json!({ "command": "cd /tmp && cat /work/project" })),
@@ -1595,26 +1475,17 @@ mod tests {
         );
     }
 
-    /// The #543 recall-exemption CHDIR RULE (supervisor decision on the security re-review of
-    /// PR #545). The relative-token exemption is granted ONLY when the command line contains NO
-    /// directory change at all: any `cd`, `pushd`, `popd` or `env -C`/`env --chdir` — in any
-    /// spelling, after any separator, a bare `cd`, a `cd` in a subshell, a `cd` with an operand the
-    /// guard cannot resolve (`$HOME`, `-`, `~/x`) — withdraws the exemption from EVERY relative
-    /// token in that line, decided conservatively on the raw command text. Where the `cd` lands is
-    /// never resolved. Security's three inputs on head `755680950`: `cd $HOME && cat
-    /// ./canary.txt` was ALLOWED (`is_glob_or_expansion` returned false for a `$` operand before
-    /// `expand_home` was consulted), `cd&&cat ./canary.txt` was ALLOWED (`scan_tokens` drops `&&`,
-    /// so `cat` became the operand, joined to the workspace — inside), and the shell spellings
-    /// `\cd` and `cd$IFS/home/u` were ALLOWED (neither token equals `cd`). Security's re-review of
-    /// `29c79848e` then found four more still ALLOWED: `c\d` (only LEADING backslashes were
-    /// stripped), `c"d"`/`c'd'`/`"c"d` (`scan_tokens` split the word on the quote), `env -i -C …`
-    /// and `env --chdir=…` (the `env` check looked only at index+1 and only at a `-C` prefix), and
-    /// `X=cd; $X /home/u` (no literal `cd` token at all — the command word is `$X`). The line is
-    /// now NORMALISED (every backslash and quote deleted) before the scan, `env`'s leading flags
-    /// are walked, and ANY `$` expansion, backtick or the bare word `eval` anywhere in the line
-    /// also withdraws the exemption (security's re-review of `2e1eeb294` proved a command-word
-    /// position test leaks eight ways). Each row here must be
-    /// REFUSED, naming the recalled `canary.txt`.
+    /// The #543 recall-exemption ALLOWLIST RULE (supervisor decision on the security re-review of
+    /// PR #545). The relative-token exemption is granted ONLY when the whole command line passes
+    /// [`line_allows_relative_exemption`]: every character in `[A-Za-z0-9_./=:,+@ -]` AND no
+    /// word in [`RELATIVE_EXEMPTION_DENIED_WORDS`] (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`,
+    /// `command`, `builtin`, `sh`, `bash`, `zsh`, `xargs`). Decided conservatively on the raw
+    /// command text; where a `cd` lands is NEVER resolved.
+    ///
+    /// Each row below is a bypass spelling security proved in real bash against an earlier
+    /// head — every one of them printed the outside canary from `./canary.txt` — and each must be
+    /// REFUSED, naming the recalled `canary.txt`. The allowlist closes them all by construction:
+    /// a bypass needs a character or command word the allowlist does not grant.
     #[test]
     fn every_chdir_spelling_in_the_line_refuses_a_relative_token_naming_a_recalled_path() {
         let text = UntrustedText::from_recall_text(
@@ -1654,12 +1525,10 @@ mod tests {
             "command cd /home/u && cat ./canary.txt",
             "env -C /home/u cat ./canary.txt",
             // Security's re-review of `29c79848e` found these three spellings still slipping past:
-            // a backslash inside the word (`c\d`; `is_chdir_word` stripped only LEADING ones), a
-            // quote split through the word (`c"d"`, `c'd'`, `"c"d`; `scan_tokens` split on the
-            // quote), and an `env` flag walk (`env -i -C` put the flag at index+2; `--chdir` was
-            // never tested). The line is now normalised (quotes and backslashes deleted) before
-            // the scan, `env`'s flags are walked, and ANY `$` expansion, backtick or the bare
-            // word `eval` anywhere withdraws the exemption too.
+            // a backslash inside the word (`c\d`), a quote split through the word (`c"d"`,
+            // `c'd'`, `"c"d`), and an `env` flag walk (`env -i -C` put the flag at index+2;
+            // `--chdir` was never tested). All three fail the allowlist (a backslash, a quote, or
+            // the `env` word).
             r"c\d /home/u && cat ./canary.txt",
             "c\"d\" /home/u && cat ./canary.txt",
             "c'd' /home/u && cat ./canary.txt",
@@ -1668,13 +1537,22 @@ mod tests {
             "env -i -C /home/u cat ./canary.txt",
             "env --chdir=/home/u cat ./canary.txt",
             "env --chdir /home/u cat ./canary.txt",
-            // `popd` is handled by `is_chdir_word` but had no row; pinned here.
+            // Security's re-review of `156790c3f` found two more spellings still ALLOWED (each
+            // printed the outside canary in real bash): an `env -S` / `--split-string` value whose
+            // `-C` was skipped uninspected, and a backslash-newline line continuation splitting the
+            // command word into `c` + `d`. The allowlist refuses both — a quote or a backslash or a
+            // newline is outside the character class, and `env` is a denied word.
+            "env -S \"-C /home/u\" cat ./canary.txt",
+            "env -S\"-C /home/u\" cat ./canary.txt",
+            "env --split-string \"-C /home/u\" cat ./canary.txt",
+            "env --split-string=\"-C /home/u\" cat ./canary.txt",
+            "c\\\nd /home/u && cat ./canary.txt",
+            // `popd` is a denied command word; pinned as a row.
             "popd && cat ./canary.txt",
             // (c) a `$VAR` in COMMAND-WORD position: the `cd` is only the VALUE of `X`, there is
-            // no literal `cd` token in the line at all, so before this rule the `$X` command word
-            // slipped past `line_has_chdir`. `$(printf cd) …` already carries a literal `cd` token
-            // inside the parens (caught by the token scan alone), while `$(cat /tmp/cmd) …` has
-            // none and is only caught by the expansion presence rule.
+            // no literal `cd` token in the line at all. `$(printf cd) …` already carries a literal
+            // `cd` token inside the parens (caught by the token scan alone), while
+            // `$(cat /tmp/cmd) …` has none and is only caught by the allowlist.
             "X=cd; $X /home/u && cat ./canary.txt",
             "$(printf cd) /home/u && cat ./canary.txt",
             "$(cat /tmp/cmd) /home/u && cat ./canary.txt",
@@ -1715,16 +1593,17 @@ mod tests {
         );
     }
 
-    /// The #543 recall-exemption CHDIR RULE (supervisor decision on the security re-review of
-    /// PR #545): the relative-token exemption is granted ONLY when the command line contains NO
-    /// directory change at all, decided conservatively on the raw command text — where a `cd`
-    /// lands is NEVER resolved. So a RELATIVE token after ANY `cd`/`pushd`/`popd` loses the
+    /// The #543 recall-exemption ALLOWLIST RULE (supervisor decision on the security re-review of
+    /// PR #545): the relative-token exemption is granted ONLY when the whole command line passes
+    /// [`line_allows_relative_exemption`] — every character in `[A-Za-z0-9_./=:,+@ -]` and no
+    /// denied command word (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`, `command`, `builtin`,
+    /// `sh`, `bash`, `zsh`, `xargs`). Decided conservatively on the raw command text — where a
+    /// `cd` lands is NEVER resolved. So a RELATIVE token in a line holding a `cd` loses the
     /// exemption, even a `cd` INTO the workspace: `cd /work/project && cat ./canary.txt` is
-    /// REFUSED (it used to be allowed, when the rule resolved the operand and saw an
-    /// in-workspace target). An ABSOLUTE in-workspace token keeps the exemption even after a
-    /// `cd` (`cd /tmp && cat /work/project/research`), a line with no `cd` at all keeps it (the
-    /// reported `research/mac-relay-latency` #543 case), and a `cd` line that names no recalled
-    /// path is allowed too (`cd /work/project && cargo test --lib`).
+    /// REFUSED. An ABSOLUTE in-workspace token keeps the exemption even in a denied line
+    /// (`cd /tmp && cat /work/project/research`), a line that passes the allowlist keeps it (the
+    /// reported `cat research/mac-relay-latency` #543 case), and a denied line that names no
+    /// recalled path is allowed too (`cd /work/project && cargo test --lib`).
     #[test]
     fn any_chdir_in_the_line_refuses_a_relative_token_naming_a_recalled_path() {
         let text = UntrustedText::from_recall_text(
@@ -1759,9 +1638,10 @@ mod tests {
             );
         }
 
-        // Must stay allowed: no `cd` at all (the reported #543 case), a `cd` line naming no
-        // recalled path, and an ABSOLUTE in-workspace token — the exemption the chdir rule
-        // deliberately keeps, even when its basename matches the recalled `/srv/lanes/.../research`.
+        // Must stay allowed: a line that passes the allowlist (the reported #543 case), a `cd`
+        // line naming no recalled path, and an ABSOLUTE in-workspace token — the exemption the
+        // allowlist rule deliberately keeps, even when its basename matches the recalled
+        // `/srv/lanes/.../research`.
         for command in [
             "cat research/mac-relay-latency",
             "cd /work/project && cargo test --lib",
