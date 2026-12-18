@@ -3039,7 +3039,7 @@ fn check_held_outbox() -> Check {
     // The same resolution the transport uses: `JACK_SAGE_OUTBOX` wins, else the debug dir. `true`
     // because a `jack vitals` run carries no session flag, and the operator running vitals is
     // exactly who this row is for.
-    let Some(dir) = jack_sage::outbox::outbox(true) else {
+    let Some(dir) = jack_sage::outbox::outbox() else {
         return Check::skip(expectation, "no config home, so the outbox path is unknown");
     };
     let pending = jack_sage::outbox::count(&dir);

@@ -131,6 +131,11 @@ pub struct TurnCommit {
     /// are NOT failures and NOT proven durable: the receipt says "accepted by the node, not
     /// verified" and never "not stored" or "re-send".
     pub unverified: usize,
+    /// #556: staged records the commit could not deliver because the SAGE node was **alive but
+    /// slow** (a read timeout). They are kept in the durable local outbox and retried with backoff
+    /// until the node accepts them — NOT lost and NOT a failure. The receipt says queued, and
+    /// never asks the model to re-state them.
+    pub queued: usize,
 }
 
 impl TurnCommit {
@@ -147,6 +152,20 @@ impl TurnCommit {
                 "memory: the facts staged this turn were NOT stored — the commit failed \
                  ({reason}). Nothing from this turn is in the node; re-state anything that must \
                  persist."
+            ));
+        }
+        // #556: the node was alive but slow, so the commit deadline expired and the records were
+        // QUEUED in the durable outbox. That is not a loss and not a failed write: the retrier
+        // keeps trying with backoff, across turns and restarts, so the receipt must say queued and
+        // never tell the model the facts were "not stored" or ask it to re-state them — that is
+        // what made the operator's model write them into a project LOG.md instead.
+        if self.queued > 0 {
+            return Some(format!(
+                "memory: {} fact(s) are QUEUED — the SAGE node was slow to answer (alive, but it \
+                 missed the commit deadline). They are kept on this machine and retried with \
+                 backoff until the node accepts them, at this turn and after a restart. Nothing \
+                 from this turn is lost and no further write is needed.",
+                self.queued
             ));
         }
         if self.held > 0 {
@@ -1203,6 +1222,7 @@ mod tests {
             held_verdicts: vec!["lasting-memory uncertain (p=0.66)".into()],
             unjudged: 0,
             unverified: 0,
+            queued: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1253,6 +1273,7 @@ mod tests {
             held_verdicts: Vec::new(),
             unjudged: 0,
             unverified: 0,
+            queued: 0,
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));
@@ -1272,6 +1293,7 @@ mod tests {
             ],
             unjudged: 2,
             unverified: 0,
+            queued: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1315,6 +1337,7 @@ mod tests {
             ],
             unjudged: 1,
             unverified: 0,
+            queued: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -1349,6 +1372,7 @@ mod tests {
             held_verdicts: Vec::new(),
             unjudged: 0,
             unverified: 0,
+            queued: 0,
         };
         let receipt = held
             .receipt(true, None)
@@ -1376,6 +1400,7 @@ mod tests {
             held_verdicts: Vec::new(),
             unjudged: 0,
             unverified: 0,
+            queued: 0,
         };
         let receipt = dropped
             .receipt(false, None)
@@ -1397,6 +1422,7 @@ mod tests {
             held_verdicts: Vec::new(),
             unjudged: 0,
             unverified: 0,
+            queued: 0,
         };
         let receipt = mixed
             .receipt(false, None)

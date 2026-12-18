@@ -42,14 +42,19 @@ use crate::SageError;
 /// Env override for the outbox directory (`JACK_SAGE_OUTBOX`).
 pub const OUTBOX_ENV: &str = "JACK_SAGE_OUTBOX";
 
-/// The directory used when `--debug` is on and [`OUTBOX_ENV`] names none.
+/// The directory name under the config home when [`OUTBOX_ENV`] names none.
 pub const OUTBOX_DIR_NAME: &str = "sage-outbox";
 
-/// Resolve the outbox directory: a non-empty [`OUTBOX_ENV`] wins; otherwise `debug` selects
-/// `<config-home>/debug/sage-outbox`. `None` disables the outbox entirely.
+/// Resolve the outbox directory: a non-empty [`OUTBOX_ENV`] wins; otherwise
+/// `<config-home>/sage-outbox`. `None` only when there is no home to resolve against.
+///
+/// #556: the outbox is **unconditional**. It used to exist only under `--debug`, which is why the
+/// operator's session — run without `--debug` — had nowhere to keep the facts a slow node never
+/// answered: a deadline dropped them with "NOT stored, re-state". A durable queue for pending
+/// writes is not debug data, so it is always resolved, in one place, and `sage` and `vitals` read
+/// the same directory.
 #[must_use]
 pub fn outbox_from(
-    debug: bool,
     get: impl Fn(&[&str]) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
@@ -59,20 +64,17 @@ pub fn outbox_from(
     {
         return Some(PathBuf::from(path));
     }
-    if !debug {
-        return None;
-    }
     let home = home?;
     let config_home =
         jack_config::resolve_config_home(get(jack_config::CONFIG_DIR_KEYS).as_deref(), home);
-    Some(config_home.join("debug").join(OUTBOX_DIR_NAME))
+    Some(config_home.join(OUTBOX_DIR_NAME))
 }
 
 /// Resolve from the real process environment.
 #[must_use]
-pub fn outbox(debug: bool) -> Option<PathBuf> {
+pub fn outbox() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    outbox_from(debug, jack_config::env_first_set, home.as_deref())
+    outbox_from(jack_config::env_first_set, home.as_deref())
 }
 
 /// Spool one write. Returns the file it wrote, or `None` when the spool failed — which must never
@@ -216,31 +218,34 @@ mod tests {
         dir
     }
 
-    /// The env override wins over `--debug`, and an empty/blank override falls through to it.
+    /// The env override wins, and an empty/blank override falls through to the default.
     #[test]
     fn the_env_path_wins_and_blank_falls_through() {
         let home = Path::new("/home/tester");
         let set = |keys: &[&str]| (keys == [OUTBOX_ENV]).then(|| "/scratch/ob".to_string());
         assert_eq!(
-            outbox_from(true, set, Some(home)).unwrap(),
+            outbox_from(set, Some(home)).unwrap(),
             PathBuf::from("/scratch/ob")
         );
 
         let blank = |keys: &[&str]| (keys == [OUTBOX_ENV]).then(String::new);
         assert_eq!(
-            outbox_from(true, blank, Some(home)).unwrap(),
-            home.join(".jack").join("debug").join(OUTBOX_DIR_NAME),
-            "a blank override must not disable the debug default (the absent config key falls \
-             back to the default home)"
+            outbox_from(blank, Some(home)).unwrap(),
+            home.join(".jack").join(OUTBOX_DIR_NAME),
+            "a blank override must not disable the default (the absent config key falls back to \
+             the default home)"
         );
+        // #556: the outbox no longer depends on `--debug`. There is no debug flag to pass, and a
+        // session run WITHOUT `--debug` (the operator's) must still have somewhere to queue a write
+        // a slow node never answered. Only an absent home disables it.
         assert_eq!(
-            outbox_from(false, blank, Some(home)),
+            outbox_from(blank, None),
             None,
-            "off without debug"
+            "no home at all is the only off switch"
         );
     }
 
-    /// The config dir key moves the debug default with it, so a scratch home keeps its own queue.
+    /// The config dir key moves the default with it, so a scratch home keeps its own queue.
     #[test]
     fn the_config_dir_key_moves_the_debug_default() {
         let home = Path::new("/home/tester");
@@ -248,8 +253,8 @@ mod tests {
             (keys == jack_config::CONFIG_DIR_KEYS).then(|| "/scratch/cfg".to_string())
         };
         assert_eq!(
-            outbox_from(true, get, Some(home)).unwrap(),
-            PathBuf::from("/scratch/cfg/debug").join(OUTBOX_DIR_NAME)
+            outbox_from(get, Some(home)).unwrap(),
+            PathBuf::from("/scratch/cfg").join(OUTBOX_DIR_NAME)
         );
     }
 

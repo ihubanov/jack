@@ -3185,6 +3185,7 @@ impl SageMemorySink {
                         held_verdicts,
                         unjudged,
                         unverified: counts.unverified,
+                        queued: counts.queued,
                     }
                 })
                 // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
@@ -3206,6 +3207,7 @@ impl SageMemorySink {
                     held_verdicts: Vec::new(),
                     unjudged: 0,
                     unverified: counts.unverified,
+                    queued: counts.queued,
                 }),
                 // A failed grounded commit must SAY so rather than report a bare drop count: the
                 // grounded facts the model believes it kept are the ones at risk.
@@ -7347,7 +7349,10 @@ mod tests {
         // The model's `remember_fact` staged this fact for the turn-end commit (nothing on the
         // wire yet).
         assert!(
-            matches!(surface.remember(&json!({ "fact": fact })), Outcome::Ok { .. }),
+            matches!(
+                surface.remember(&json!({ "fact": fact })),
+                Outcome::Ok { .. }
+            ),
             "the fact must stage"
         );
         assert_eq!(

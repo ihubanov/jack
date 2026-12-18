@@ -40,7 +40,7 @@
 //!   fixture) — [`synthesise_filter_note`] composes the observed sentence shape.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -85,6 +85,12 @@ pub const STARTUP_DRAIN_MAX: usize = 32;
 /// How many records the **clean-exit** drain attempts. Smaller than the startup cap: this one runs
 /// on the exiting thread with a human waiting, and the next session's startup drain gets the rest.
 pub const EXIT_DRAIN_MAX: usize = 8;
+
+/// #556: the first pause before the outbox retrier re-attempts a queued write.
+pub const OUTBOX_RETRY_FIRST_MS: u64 = 1_000;
+/// #556: the ceiling on ONE backoff pause. There is deliberately NO ceiling on the number of
+/// attempts: a slow node must delay a write, never drop it, so a retry budget would be the bug.
+pub const OUTBOX_RETRY_MAX_MS: u64 = 30_000;
 /// The recall **outcome feedback** RPC (#695): `POST /v1/memory/{memory_id}/outcome` with
 /// `{"outcome":"helped"|"hurt"|"unused"}` (node v11.25.11+; `api/rest/memory_outcome.go`).
 ///
@@ -1152,9 +1158,9 @@ impl HttpSageConfig {
             write_audit_path: crate::write_audit::audit_path(false),
             embed_api_key: jack_config::Secret::from_env(jack_config::EMBED_API_KEY_KEYS),
             recall_timeout: recall_post_timeout(),
-            // The env path only; the `--debug` default is filled by
-            // `HttpSageTransport::enable_write_audit`, where the session's debug sink is known.
-            outbox_path: crate::outbox::outbox(false),
+            // #556: unconditional now — a pending write has to survive a slow node whether or not
+            // the debug sink is on. `enable_write_audit` re-resolves with the same rule.
+            outbox_path: crate::outbox::outbox(),
         }))
     }
 
@@ -1440,6 +1446,12 @@ pub struct HttpSageTransport {
     decider: Option<ReplacementDecider>,
     /// #345: the seeded source of the additive jitter on held-retry sleeps.
     jitter: RetryJitter,
+    /// #556: whether the outbox retrier thread is already running, shared by every clone so one
+    /// process never starts two retriers on the same queue.
+    retrying: Arc<AtomicBool>,
+    /// #556: one outbox walk at a time. The retrier thread and the per-write drain both walk the
+    /// same directory; without this both could submit one spooled record and delete it twice.
+    drain_lock: Arc<Mutex<()>>,
 }
 
 /// The caller's decision function, named to keep `ReplacementDecider`'s field type readable
@@ -1696,6 +1708,33 @@ fn outbox_spool_log(path: &Option<std::path::PathBuf>) -> String {
     }
 }
 
+/// The queue line (#556): said when a commit timed out against a node that was ALIVE but slow, so
+/// the record was kept in the durable outbox and will be retried instead of reported lost.
+fn outbox_queue_log(path: &Option<std::path::PathBuf>) -> String {
+    match path {
+        Some(path) => format!(
+            "sage-submit: node slow, commit QUEUED at {} (will retry until the node accepts it)",
+            path.display()
+        ),
+        None => "sage-submit: node slow, commit could NOT be queued (no outbox)".to_string(),
+    }
+}
+
+/// #556: the transport error for a node that failed to answer — **slow** is told apart from **gone**.
+///
+/// The operator's session was told "SAGE node unreachable" while the node was alive and merely slow
+/// (a read timeout at load 62), and the report destroyed their trust in the store. A refusal or an
+/// unresolvable host is the node being absent; anything else that failed on a deadline is the node
+/// being slow, and the message says that instead. One helper so every call site words it the same.
+pub(crate) fn transport_error(endpoint: &str, err: impl std::fmt::Display) -> SageError {
+    let err = err.to_string();
+    if crate::http::is_timeout(&err) {
+        SageError::Transport(format!("SAGE node slow at {endpoint}: {err}"))
+    } else {
+        SageError::Transport(format!("SAGE node unreachable at {endpoint}: {err}"))
+    }
+}
+
 /// The node's verdict on one would-be write (`POST /v1/memory/pre-validate`, #461).
 ///
 /// `accepted` alone is not enough to act on: a **duplicate** is realised as a rejection (the dedup
@@ -1758,6 +1797,8 @@ impl HttpSageTransport {
             applied_replacements: Arc::new(Mutex::new(Vec::new())),
             decider: None,
             jitter: RetryJitter::system(),
+            retrying: Arc::new(AtomicBool::new(false)),
+            drain_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -1792,9 +1833,10 @@ impl HttpSageTransport {
             );
         }
         // #125: the same rule for the held-write outbox — an explicit `JACK_SAGE_OUTBOX` already
-        // resolved in the config wins, and `--debug` otherwise selects the session's debug dir.
+        // resolved in the config wins. #556: the outbox itself is unconditional, so the fallback
+        // no longer depends on `--debug` (the operator's session ran without it).
         if self.config.outbox_path.is_none() {
-            self.config.outbox_path = crate::outbox::outbox(debug);
+            self.config.outbox_path = crate::outbox::outbox();
         }
         self
     }
@@ -1941,12 +1983,8 @@ impl HttpSageTransport {
         // #344: sign the path the request will actually carry (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if response.status != 200 {
             // The node answered: the embedding *service* it fronts is the failing dependency.
             return Err(SageError::EmbeddingUnavailable {
@@ -2078,12 +2116,7 @@ impl HttpSageTransport {
         self.ensure_egress(&url)?;
         let response =
             crate::http::request_timeout(&url, "POST", &headers, body, self.config.recall_timeout)
-                .map_err(|e| {
-                    SageError::Transport(format!(
-                        "SAGE node unreachable at {}: {e}",
-                        self.config.endpoint
-                    ))
-                })?;
+                .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if response.status != 200 {
             return Err(SageError::Rejected {
                 tool: "sage_recall".into(),
@@ -2488,12 +2521,8 @@ impl HttpSageTransport {
         let url = format!("{}{SEARCH_PATH}", self.config.endpoint);
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if response.status != 200 {
             return Err(SageError::Rejected {
                 tool: "sage_recall".into(),
@@ -2587,12 +2616,8 @@ impl HttpSageTransport {
         // names, so it is what must be signed (#344).
         let headers = self.auth_headers("GET", signed_path(&url), &[])?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "GET", &headers, &[])
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         Ok((response.status, parsed))
     }
@@ -2612,12 +2637,8 @@ impl HttpSageTransport {
             })?;
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         Ok((response.status, parsed))
     }
@@ -2861,12 +2882,8 @@ impl HttpSageTransport {
         // #344: sign the path the request line actually carries (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if !(200..300).contains(&response.status) {
             return Err(SageError::Rejected {
                 tool: "sage_remember".into(),
@@ -3565,12 +3582,8 @@ impl HttpSageTransport {
         // #344: sign the path the request will actually carry (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         let status = response.status;
         if !(200..300).contains(&status) {
@@ -3627,6 +3640,12 @@ impl HttpSageTransport {
         let Some(dir) = self.config.outbox_path.as_deref() else {
             return;
         };
+        // #556: the retrier thread walks this queue alongside the per-write drain, and both would
+        // submit the same spooled record and remove it twice. One walk at a time, shared by every
+        // clone; a drain that cannot take the lock just skips — the record is safe on disk.
+        let Ok(_draining) = self.drain_lock.try_lock() else {
+            return;
+        };
         for record in crate::outbox::pending(dir).into_iter().take(max) {
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
@@ -3657,7 +3676,15 @@ impl HttpSageTransport {
             return;
         }
         let this = self.clone();
-        std::thread::spawn(move || this.drain_outbox(STARTUP_DRAIN_MAX));
+        std::thread::spawn(move || {
+            this.drain_outbox(STARTUP_DRAIN_MAX);
+            // #556: a record a previous session queued against a slow node is still on disk after
+            // a restart. One attempt at startup is not enough — the node may still be slow — so the
+            // backoff retrier takes over the remainder instead of leaving it for the next write.
+            if this.outbox_pending() > 0 {
+                this.spawn_outbox_retry();
+            }
+        });
     }
 
     /// The **clean-exit** drain (#125): the same walk, synchronously and more tightly capped.
@@ -3668,6 +3695,76 @@ impl HttpSageTransport {
     /// Callers use it only on a clean exit, never on a fatal one.
     pub fn drain_outbox_now(&self) {
         self.drain_outbox(EXIT_DRAIN_MAX);
+    }
+
+    /// #556: how many records are waiting in the durable outbox (0 when none is armed).
+    fn outbox_pending(&self) -> usize {
+        self.config
+            .outbox_path
+            .as_deref()
+            .map_or(0, crate::outbox::count)
+    }
+
+    /// #556: keep a record whose commit hit a node that was **alive but slow** in the durable
+    /// outbox, and make sure the retrier is running.
+    ///
+    /// Returns `false` when there is nowhere to queue it (no outbox directory, or the spool
+    /// failed) — then the caller must still report the loss, because nothing else will.
+    fn queue_slow_write(&self, request: &RememberRequest) -> bool {
+        let Some(dir) = self.config.outbox_path.as_deref() else {
+            eprintln!("{}", outbox_queue_log(&None));
+            return false;
+        };
+        let Ok(body) = self.submit_body(request) else {
+            return false;
+        };
+        let path = crate::outbox::spool(dir, "sage_remember", &body);
+        eprintln!("{}", outbox_queue_log(&path));
+        if path.is_none() {
+            return false;
+        }
+        self.spawn_outbox_retry();
+        true
+    }
+
+    /// #556: start the backoff retrier that drives a queued write into the node.
+    ///
+    /// At most one retrier per process: the latch is shared by every clone. Unlike the startup
+    /// drain this does NOT give up after one attempt per record — a node that is slow stays slow
+    /// for minutes, and a retry budget would drop exactly the write this issue is about. Only the
+    /// PAUSE between attempts is capped ([`OUTBOX_RETRY_MAX_MS`]); the attempts themselves have no
+    /// ceiling.
+    pub fn spawn_outbox_retry(&self) {
+        if self.config.outbox_path.is_none() {
+            return;
+        }
+        if self.retrying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || this.retry_outbox_loop());
+    }
+
+    /// The retrier body (#556): attempt the queue, sleep with doubling backoff, repeat until the
+    /// queue is empty. A clean exit hands the queue to the next session's startup drain; a restart
+    /// at any point leaves every undelivered record on disk.
+    fn retry_outbox_loop(&self) {
+        let mut pause_ms = OUTBOX_RETRY_FIRST_MS;
+        loop {
+            self.drain_outbox(usize::MAX);
+            if self.outbox_pending() == 0 {
+                // Clear the latch BEFORE the final check, so a record queued in the gap either
+                // finds the latch free (and starts a fresh retrier) or is seen by this check.
+                self.retrying.store(false, Ordering::SeqCst);
+                if self.outbox_pending() == 0 || self.retrying.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                pause_ms = OUTBOX_RETRY_FIRST_MS;
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(pause_ms));
+            pause_ms = pause_ms.saturating_mul(2).min(OUTBOX_RETRY_MAX_MS);
+        }
     }
 
     /// The retry/classification loop shared by every submit, returning the node's final parsed
@@ -3820,12 +3917,8 @@ impl HttpSageTransport {
         // is silently dropped. Derive the signed path from the URL, as every call site now does.
         let headers = self.auth_headers("POST", signed_path(url), body)?;
         self.ensure_egress(url)?;
-        let response = crate::http::request(url, "POST", &headers, body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(url, "POST", &headers, body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         Ok((response.status, parsed))
     }
@@ -3878,12 +3971,8 @@ impl HttpSageTransport {
         let url = format!("{}{path}", self.config.endpoint);
         let headers = self.auth_headers("GET", signed_path(&url), &[])?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "GET", &headers, &[])
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if response.status != 200 {
             return Err(classify_board_refusal(
                 response.status,
@@ -4220,7 +4309,7 @@ impl SageTransport for HttpSageTransport {
         let mut counts = crate::client::StagedCommit::default();
         let mut refused = 0usize;
         let mut first_error: Option<SageError> = None;
-        for request in &pending {
+        for (index, request) in pending.iter().enumerate() {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
@@ -4236,6 +4325,25 @@ impl SageTransport for HttpSageTransport {
                     | crate::write_audit::Confirmation::Unconfirmed => counts.committed += 1,
                 },
                 Err(err) => {
+                    // #556: the node was ALIVE and merely slow — it took the connection and did
+                    // not answer inside the deadline. A budget delays a write, it never drops one:
+                    // this record and every one behind it are QUEUED in the durable outbox and
+                    // retried with backoff, not reported lost. Every remaining record would pay the
+                    // same deadline against a node that is already slow, so they are queued without
+                    // re-submitting.
+                    if err.is_slow_timeout() {
+                        for rest in &pending[index..] {
+                            if self.queue_slow_write(rest) {
+                                counts.queued += 1;
+                            } else {
+                                refused += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(err.clone());
+                                }
+                            }
+                        }
+                        break;
+                    }
                     refused += 1;
                     let unreachable = err.is_transport() || err.is_embedding_unavailable();
                     if first_error.is_none() {
@@ -4288,7 +4396,7 @@ impl SageTransport for HttpSageTransport {
             ..crate::client::StagedCommit::default()
         };
         let mut first_error: Option<SageError> = None;
-        for request in &grounded {
+        for (index, request) in grounded.iter().enumerate() {
             match self.commit_now(request) {
                 Ok(readback) => match readback.confirmation() {
                     crate::write_audit::Confirmation::Held => counts.held += 1,
@@ -4296,6 +4404,18 @@ impl SageTransport for HttpSageTransport {
                     _ => counts.committed += 1,
                 },
                 Err(err) => {
+                    // #556: a slow node delays the write, never drops it. The grounded records
+                    // still to try are queued in the durable outbox and retried with backoff.
+                    if err.is_slow_timeout() {
+                        for rest in &grounded[index..] {
+                            if self.queue_slow_write(rest) {
+                                counts.queued += 1;
+                            } else if first_error.is_none() {
+                                first_error = Some(err.clone());
+                            }
+                        }
+                        break;
+                    }
                     let unreachable = err.is_transport() || err.is_embedding_unavailable();
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -4984,12 +5104,8 @@ impl HttpSageTransport {
         // #344: sign the path the request will actually carry (endpoint prefix included).
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let detail = response.body_text();
         // #523: read the body before calling a 2xx "registered" — the node answers a newly
         // registered principal with 201 + `{"status":"pending_review","approval_required":true}`.
@@ -5032,12 +5148,8 @@ impl HttpSageTransport {
         })?;
         let headers = self.auth_headers("POST", signed_path(&url), &body)?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "POST", &headers, &body)
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let detail = response.body_text();
         Ok(classify_outcome(response.status, &detail))
     }
@@ -5087,12 +5199,8 @@ impl HttpSageTransport {
         );
         let headers = self.auth_headers("GET", signed_path(&url), &[])?;
         self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
-            SageError::Transport(format!(
-                "SAGE node unreachable at {}: {e}",
-                self.config.endpoint
-            ))
-        })?;
+        let response = crate::http::request(&url, "GET", &headers, &[])
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         if response.status != 200 {
             return Err(SageError::Rejected {
                 tool: "sage_lessons".into(),
