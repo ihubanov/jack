@@ -107,6 +107,13 @@ mod tests {
     /// The `--debug` sink is process-wide and FIRST-WINS, so this test module reads the one
     /// `jack-cli` already installs for its other `--debug` assertions (see
     /// `crate::deferred::tests::debug_sink`) rather than racing a second sink.
+    ///
+    /// `jack_provider::debug::log` is a no-op when no sink is installed, so every test must
+    /// install it BEFORE the probe under test logs anything: `prime_sink` does that.
+    fn prime_sink() {
+        let _ = crate::deferred::tests::captured_lines();
+    }
+
     fn lines_naming(spawn_id: &str) -> Vec<String> {
         crate::deferred::tests::captured_lines()
             .into_iter()
@@ -116,6 +123,7 @@ mod tests {
 
     #[test]
     fn the_first_poll_of_an_adopted_task_is_logged_with_its_spawn_id() {
+        prime_sink();
         let spawn_id = "aa5b42a2-c500-4e58-a72d-2202b4650e0b";
         let mut probe = Box::pin(AdoptProbe::new(spawn_id, std::future::pending::<()>()));
         let waker = futures_util::task::noop_waker();
@@ -131,6 +139,7 @@ mod tests {
 
     #[test]
     fn a_dropped_never_polled_task_is_logged_as_not_polled() {
+        prime_sink();
         let spawn_id = "d8f8ed6f-111a-406f-8d9f-696f94ae3a4d";
         drop(AdoptProbe::new(spawn_id, std::future::pending::<()>()));
         let lines = lines_naming(spawn_id);
@@ -143,6 +152,7 @@ mod tests {
 
     #[test]
     fn a_landed_run_is_logged_as_polled_and_landed() {
+        prime_sink();
         let spawn_id = "8a92f317-control-0000-0000-000000000000";
         let mut probe = Box::pin(AdoptProbe::new(spawn_id, std::future::ready(7u8)));
         let waker = futures_util::task::noop_waker();
