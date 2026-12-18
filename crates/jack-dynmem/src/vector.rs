@@ -1229,6 +1229,25 @@ fn verify_parity(dir: &Path, db: &crate::sqlite::Database, jsonl: &Path) -> Resu
     Err(last)
 }
 
+/// Recompute the sparse score `search` ranked one hit by, so the gate can compare SCORES rather
+/// than only id sequences (#531).
+///
+/// `search` answers in hits, not scores, so the value is re-derived: [`Bm25Query::new`] over the
+/// store's own [`CorpusStats`], with `doc_len` from `stats.len` — the value the ranker passes on
+/// both arms (see [`search_scoped`] and [`index_rank`]). Same expression, same order, so the value
+/// is bit-identical to the one the ranker used. `stats.len` is index-aligned with `chunks`, and the
+/// hit borrows its chunk out of that list, so the slot is found by pointer identity rather than a
+/// second id lookup.
+fn parity_hit_score(store: &VectorStore, bm25: &Bm25Query, hit: &SearchHit<'_>) -> f64 {
+    let doc_len = store
+        .chunks
+        .iter()
+        .position(|chunk| std::ptr::eq(chunk, hit.chunk))
+        .and_then(|i| store.stats.len.get(i).copied())
+        .unwrap_or(0);
+    bm25.score(&hit.text, doc_len)
+}
+
 fn verify_parity_once(
     dir: &Path,
     db: &crate::sqlite::Database,
@@ -1327,12 +1346,11 @@ fn verify_parity_once(
         // variant of the index side, so a fix that lived only in the probe could make parity pass
         // while live SQLite recall still ranked differently — the gate would then hide the very
         // difference it exists to catch. Same entry point on both stores, same `None` query.
-        let ranked: Vec<String> = search(&indexed, None, &query, PARITY_WINDOW)
-            .iter()
-            .map(|h| h.id().to_string())
-            .collect();
+        let indexed_hits = search(&indexed, None, &query, PARITY_WINDOW);
+        let flat_hits = search(&flat, None, &query, PARITY_WINDOW);
+        let ranked: Vec<String> = indexed_hits.iter().map(|h| h.id().to_string()).collect();
         let got: Vec<String> = ranked.iter().take(PARITY_K).cloned().collect();
-        let want: Vec<String> = search(&flat, None, &query, PARITY_WINDOW)
+        let want: Vec<String> = flat_hits
             .iter()
             .take(PARITY_K)
             .map(|h| h.id().to_string())
@@ -1340,6 +1358,39 @@ fn verify_parity_once(
         // Store order is the expectation: every store hit must be ranked by the index.
         let Some(missing) = want.iter().find(|id| !ranked.contains(id)) else {
             if got == want {
+                continue;
+            }
+            // #531: the gate exists to catch the #314 defect — two stores ranking with DIFFERENT
+            // SCORERS, which moves a hit because its SCORE differs. A swap between two hits the
+            // ranker scored EXACTLY EQUAL is not that: `order_desc` is stable on ties, so a tie is
+            // broken by candidate order, and the two stores hold their chunks in different orders
+            // after a rescue-and-rebuild (the rescued index-only row is APPENDED to chunks.jsonl
+            // while #535 keeps its rowid in the index). So the two top-`k` are compared as ID →
+            // SCORE maps, not as id sequences: the SET must match (a different hit in the top `k`
+            // is a misrank, tie or not), and every id both sides rank must carry the SAME score
+            // (a swap among equal scores is a reorder, a swap of unequal scores is the defect).
+            // Only the top `k` is compared, exactly where the id compare looked — a reorder below
+            // the `k` line is the window's business, not a parity break for `k`. Each side is
+            // scored for its own hits with the same `Bm25Query` constructor the ranker uses and the
+            // `doc_len` its own ranker passed, so "equal" is bit-for-bit: no tolerance is being
+            // widened, and a real scorer difference is still a misrank.
+            let index_bm25 = Bm25Query::new(&query, &indexed.stats, BM25_K1, BM25_B);
+            let store_bm25 = Bm25Query::new(&query, &flat.stats, BM25_K1, BM25_B);
+            let index_scores: HashMap<&str, f64> = indexed_hits
+                .iter()
+                .take(PARITY_K)
+                .map(|h| (h.id(), parity_hit_score(&indexed, &index_bm25, h)))
+                .collect();
+            let store_scores: HashMap<&str, f64> = flat_hits
+                .iter()
+                .take(PARITY_K)
+                .map(|h| (h.id(), parity_hit_score(&flat, &store_bm25, h)))
+                .collect();
+            let tied = index_scores.len() == store_scores.len()
+                && index_scores
+                    .iter()
+                    .all(|(id, score)| store_scores.get(id) == Some(score));
+            if tied {
                 continue;
             }
             outcome = Err(format!(
