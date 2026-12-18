@@ -1857,6 +1857,9 @@ pub async fn run_interactive(
     messaging_socket_path: Option<&Path>,
     skip_permissions: bool,
     add_dir: &[PathBuf],
+    // #381: `--add-write-dir` roots — pre-approving a Write/Edit outside the workspace. Separate
+    // from `add_dir` on purpose: an `--add-dir` root is readable only, never a write grant.
+    add_write_dir: &[PathBuf],
     system: Option<&str>,
     system_append: Option<&str>,
     allowed_tools: &[String],
@@ -2753,7 +2756,19 @@ pub async fn run_interactive(
     );
     let engine: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
-            Arc::new(CredentialStoreEngine::new(gated)),
+            // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
+            // credential floor, the same place the `-p` rail puts it. A Write/Edit whose target is
+            // outside the workspace and outside any `--add-write-dir` root ASKS the operator, which
+            // on this surface is the TUI permission dialog the `UiEngine` below already serves. A
+            // `Deny` from anything under it still wins (the gate checks its inner verdict first).
+            // Disarmed only under the launch's bypass mode, where every prompt is already off.
+            Arc::new(
+                jack_perm::WriteScopeEngine::new(
+                    Arc::new(CredentialStoreEngine::new(gated)),
+                    add_write_dir.to_vec(),
+                )
+                .enabled(!bypass.load(std::sync::atomic::Ordering::SeqCst)),
+            ),
             local_build_forbidden,
         )
         .allow(local_build_allow.clone()),
