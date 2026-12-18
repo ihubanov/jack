@@ -148,7 +148,7 @@ fn mark_seen(seen: Option<&SeenIds>, id: &str) -> bool {
 /// other-uid refusal is testable without root: the caller names the path and the offending
 /// mode/uid in its error.
 #[cfg(unix)]
-fn parent_is_acceptable(meta: &std::fs::Metadata, uid: u32, path: &Path) -> Result<(), String> {
+pub fn parent_is_acceptable(meta: &std::fs::Metadata, uid: u32, path: &Path) -> Result<(), String> {
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }

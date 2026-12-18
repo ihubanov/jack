@@ -44,6 +44,8 @@ pub use client::{
     RECEIPT_TIMEOUT,
 };
 pub use frame::Frame;
+#[cfg(unix)]
+pub use inbox::parent_is_acceptable;
 pub use inbox::{PeerInbox, SocketIdentity};
 pub use official::{
     envelope, from_mode, parse_receipt, OfficialEnvelope, OfficialMessage, OfficialReceipt,
