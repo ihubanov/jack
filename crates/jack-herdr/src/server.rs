@@ -32,6 +32,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -295,6 +297,73 @@ impl Producer {
     }
 }
 
+/// Bind `path` owner-only (`0600`) with no permissive window (#383).
+///
+/// `UnixListener::bind` creates the inode with `0777 & !umask` — `0755` under the default `022` —
+/// so binding in place and chmod-ing afterwards leaves a window in which another local user could
+/// open the socket; on the `/tmp` fallback path any local user can reach it. Moving the
+/// process-wide umask is not free (it is global state another thread would race), so the socket is
+/// bound inside a private `0700` directory, narrowed to `0600`, and then `rename`d onto `path`:
+/// `rename(2)` is atomic, so the socket never exists at `path` with a wider mode.
+///
+/// A path that already exists is refused exactly as `bind` refused it, and the existing file is
+/// left untouched — a `rename` would otherwise overwrite it (the pre-existing "already in use"
+/// contract is load-bearing: `herdr_launch` refuses before running herdr).
+#[cfg(unix)]
+fn bind_owner_only(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    // One private staging directory per bind, same parent so the rename stays on one filesystem.
+    // The name is deliberately SHORT: `sun_path` is 104 bytes on macOS and the caller's own path
+    // was already sized against that budget (`herdr_launch` has a test for it), so a long scratch
+    // name would push the bind past the limit. `pid` + a per-process counter is unique and 15 bytes.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let scratch = parent.join(format!(
+        ".jh{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    // `DirBuilder::mode` is masked by the umask, so narrow it explicitly too.
+    if let Err(e) = std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    let staged = scratch.join("s");
+    let listener = match UnixListener::bind(&staged) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    // Same refusal `bind` gives for a path already in use, checked BEFORE the rename so the
+    // pre-existing file is not replaced (the "already in use" contract is load-bearing).
+    if std::fs::symlink_metadata(path).is_ok() {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("{} already exists", path.display()),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&staged, path) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    // The staging directory is empty now; removing it just drops the scratch name.
+    let _ = std::fs::remove_dir(&scratch);
+    Ok(listener)
+}
+
 /// A bound, listening server. Dropping it removes the socket file.
 pub struct Server {
     producer: Producer,
@@ -305,10 +374,17 @@ pub struct Server {
 
 impl Server {
     /// Bind `path` (created mode `0600`) and start accepting subscribers in a background thread.
+    ///
+    /// #383: the `0600` holds from the moment the socket appears at `path`, not only after a
+    /// `set_permissions` a moment later. `UnixListener::bind` creates the inode with
+    /// `0777 & !umask`, so under the default `022` it is **0755** for the window between the create
+    /// and the chmod — long enough for another local user to open the socket, and on the `/tmp`
+    /// fallback path any local user can reach it. [`bind_owner_only`] closes that window by
+    /// binding inside a private `0700` directory, narrowing to `0600`, then `rename`-ing onto
+    /// `path` atomically.
     #[cfg(unix)]
     pub fn bind(path: &Path, agent: &str, session: &str) -> std::io::Result<Self> {
-        let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let listener = bind_owner_only(path)?;
         let producer = Producer::new(agent.to_string(), session.to_string(), 1024);
         let accept_producer = producer.clone();
         let _accept = thread::spawn(move || {
@@ -351,6 +427,198 @@ impl Drop for Server {
     }
 }
 
+/// What the kernel can actually establish about the process on the other end of a connection.
+///
+/// #383: the `uid` alone cannot decide anything here. The socket is `0600` owner-only and every
+/// process this session spawns — a Bash tool child, an MCP server child — runs as **the same uid**,
+/// so a uid check passes the attacker. The `pid` is what makes the ancestry walk below possible.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerIdentity {
+    uid: u32,
+    pid: u32,
+}
+
+/// This process's effective uid.
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: `geteuid` takes no argument, has no precondition and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The kernel-reported identity of the peer on `stream`.
+///
+/// Linux spells it `SO_PEERCRED` (pid + uid + gid in one `ucred`); macOS spells the uid with
+/// `getpeereid(2)` and the pid with `getsockopt(LOCAL_PEERPID)` — the darwin arm performs the same
+/// check, it is not a no-op (#357 S3). On any other unix there is no peer credential this crate can
+/// read, so the caller treats the peer as unauthenticated and refuses it the session's controls.
+#[cfg(target_os = "linux")]
+fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a correctly sized `ucred` out-buffer and `len` its byte length; the fd is
+    // a live connected unix socket owned by `stream`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PeerIdentity {
+        uid: cred.uid,
+        pid: cred.pid.max(0) as u32,
+    })
+}
+
+/// macOS arm of [`peer_identity`]: `getpeereid` for the uid, `LOCAL_PEERPID` for the pid.
+#[cfg(target_os = "macos")]
+fn peer_identity(stream: &UnixStream) -> std::io::Result<PeerIdentity> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `euid`/`egid` are valid out-pointers and the fd is a live connected unix socket.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `getpeereid` reports the uid but not the pid, and the pid is what the ancestry walk needs:
+    // `LOCAL_PEERPID` is darwin's spelling of the same kernel credential.
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` is a correctly sized out-buffer and `len` its byte length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::addr_of_mut!(pid).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PeerIdentity {
+        uid: euid,
+        pid: pid.max(0) as u32,
+    })
+}
+
+/// Any other unix: no peer credential this crate can read, so no identity — and the caller fails
+/// closed on that rather than assuming the peer is trustworthy.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn peer_identity(_stream: &UnixStream) -> std::io::Result<PeerIdentity> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no peer credential on this target",
+    ))
+}
+
+/// The parent pid of `pid`, or `None` when the process table cannot answer.
+///
+/// Linux reads `/proc/<pid>/stat`; macOS asks `proc_pidinfo` for the BSD info block. Both spell the
+/// same thing, and `None` is honest: the caller must not read a failure as "not a descendant".
+#[cfg(target_os = "linux")]
+fn ppid_of(pid: u32) -> Option<u32> {
+    // Field 2 (`comm`) is parenthesised and may itself contain spaces AND parentheses, so the only
+    // safe split is at the LAST `)`: after it come `state`, then `ppid` as the second field.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    fields.next()?; // state (field 3)
+    fields.next()?.parse().ok() // ppid (field 4)
+}
+
+/// macOS arm of [`ppid_of`]: `proc_pidinfo(PROC_PIDTBSDINFO)` → `pbi_ppid`.
+#[cfg(target_os = "macos")]
+fn ppid_of(pid: u32) -> Option<u32> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers, so a zeroed value is a valid
+    // out-parameter; `proc_pidinfo` writes at most `size_of` bytes and returns how many it wrote.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    // A short read is not a complete block — same check `sage_node.rs` makes for `starttime`.
+    if rc != size {
+        return None;
+    }
+    Some(info.pbi_ppid)
+}
+
+/// No process-table query on this target — the walk cannot establish anything.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn ppid_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Whether `pid` descends from `ancestor`, by walking the ppid chain up.
+///
+/// A Bash or MCP child is always reached through this chain (the tool spawns a shell, the shell
+/// runs the command), so this is what tells the attacker from the operator.
+#[cfg(unix)]
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut cur = pid;
+    // A real chain here is 2–3 hops; the cap is only a guard against a racing or corrupt process
+    // table turning the walk into a loop.
+    for _ in 0..64 {
+        let Some(parent) = ppid_of(cur) else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        // `0` means "no parent" and `1` (init) cannot be this process: the chain has ended.
+        if parent <= 1 || parent == cur {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Whether this connection may **drive** the session: `say`, `interrupt`, and the HITL replies
+/// that decide a pending tool call (#383).
+///
+/// The producer socket is `0600` and owner-only, but every process the session spawns runs as the
+/// same uid and can reach it, so a Bash or MCP tool child could otherwise read the pending
+/// `permission_request` and answer it `allow` — approving its own action. The kernel reports the
+/// peer pid, and the discriminator is ancestry: a **descendant** of this process is refused, while
+/// the operator's client (herdr-web) is a sibling or a parent and is still allowed.
+///
+/// Fail-closed: no identity, another uid, or an unreadable process table all mean "no authority".
+/// Same pid is allowed — a connection from this very process is our own code (and the in-crate
+/// tests), never a tool child.
+#[cfg(unix)]
+fn may_drive_session(stream: &UnixStream) -> bool {
+    let Ok(peer) = peer_identity(stream) else {
+        return false;
+    };
+    if peer.uid != current_uid() {
+        return false;
+    }
+    let me = std::process::id();
+    if peer.pid == me {
+        return true;
+    }
+    peer.pid != 0 && !descends_from(peer.pid, me) && ppid_of(peer.pid).is_some()
+}
+
 /// Serve one connection: read `hello`, send `ready` + replay, then stream live frames (§4–§6).
 ///
 /// After the handshake the connection keeps **reading** as well as writing (§4): an inbound
@@ -360,6 +628,10 @@ impl Drop for Server {
 /// second fd, which is *not* write atomicity.
 #[cfg(unix)]
 fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<()> {
+    // #383: resolved ONCE, at accept, from the kernel's credential for this connection. A viewer
+    // connection still renders the session (that was always open to any same-uid process); what is
+    // gated is the right to DRIVE it — see `may_drive_session`.
+    let may_drive = may_drive_session(&stream);
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
@@ -423,7 +695,7 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
     // into the connection made that first turn unroutable forever: the turn ran, and the client got
     // no frames for it at all.
     let inbound_producer = producer.clone();
-    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer));
+    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer, may_drive));
 
     // Live: stream frames until the client disconnects. A catch-up connection subscribed
     // before the snapshot, so frames at or below the high-water mark can also arrive on the
@@ -553,6 +825,7 @@ fn serve_inbound(
     writer: &Arc<Mutex<UnixStream>>,
     reader: &mut BufReader<UnixStream>,
     producer: Producer,
+    may_drive: bool,
 ) {
     loop {
         // #855 review: capped, so one giant line cannot grow the buffer without limit. An overrun is
@@ -662,6 +935,25 @@ fn serve_inbound(
             | ClientFrame::Interrupt { .. }
             | ClientFrame::PermissionReply { .. }
             | ClientFrame::QuestionReply { .. } => {
+                // #383: these four DRIVE the session — a `say` is a user turn, and a
+                // `permission_reply`/`question_reply` decides a pending tool call. A connection
+                // whose peer is a descendant of this process is refused here, BY NAME, before
+                // anything reaches the session: a tool child that could approve its own prompt
+                // would have no need of the operator at all. `author` is advisory and is never
+                // what decides this.
+                if !may_drive {
+                    write_shared(
+                        writer,
+                        &error_frame(
+                            "permission_denied",
+                            id,
+                            "this connection may not drive the session: the peer is a descendant \
+                             of this process (a tool child cannot answer its own prompt)"
+                                .into(),
+                        ),
+                    );
+                    continue;
+                }
                 // #874: resolved HERE, per frame. A `say` that arrives before the session has bound
                 // its queue must route to the queue that appears a moment later, rather than to the
                 // `None` this connection happened to open on.
@@ -1633,5 +1925,135 @@ mod tests {
             AgentFrame::Error { code, .. } => assert_eq!(code, "not_routed"),
             other => panic!("expected not_routed, got {other:?}"),
         }
+    }
+
+    /// #383: the attacker's half. Re-entered by the test below through `current_exe` so the client
+    /// is a real CHILD process of the session that bound the socket — which is exactly what a Bash
+    /// or MCP tool child is. It says hello, answers the pending prompt `allow`, and writes what the
+    /// server answered to the file the parent named.
+    #[test]
+    fn a_descendant_cannot_approve_its_own_pending_prompt_helper() {
+        use std::io::{BufRead, Write};
+        let (Ok(sock), Ok(request_id), Ok(out)) = (
+            std::env::var("HERDR383_SOCK"),
+            std::env::var("HERDR383_REQUEST"),
+            std::env::var("HERDR383_OUT"),
+        ) else {
+            return;
+        };
+        let client = connect(Path::new(&sock));
+        let mut w = client.try_clone().unwrap();
+        w.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r = BufReader::new(client.try_clone().unwrap());
+        // Consume `ready` (or a refusal) — the parent judges the reply, not the handshake.
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        w.write_all(
+            encode(&ClientFrame::PermissionReply {
+                request_id,
+                decision: "allow".into(),
+                author: "alice".into(),
+                id: Some("child".into()),
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        // Whatever comes back for the reply: an `error` when it is refused, silence when it is
+        // accepted. The bounded read timeout turns "no refusal" into an empty report, not a hang.
+        let mut answer = String::new();
+        if r.read_line(&mut answer).is_err() {
+            answer.clear();
+        }
+        std::fs::write(out, answer).ok();
+    }
+
+    /// #383 (the RED test): a second same-uid client that is a **descendant** of this session —
+    /// what a Bash or MCP tool child always is — reads the pending prompt and answers it `allow`.
+    /// The reply MUST NOT reach the session, so the prompt stays pending and a tool cannot approve
+    /// itself, and it must be refused by name rather than silently dropped.
+    ///
+    /// The attacker has to be a real child process: a same-process client (the operator, or the
+    /// server's own in-crate tests) is not a descendant, and is still allowed — see the operator
+    /// half of the pair below.
+    #[test]
+    fn a_descendant_cannot_approve_its_own_pending_prompt() {
+        use std::io::Write;
+
+        let path = tmp_sock("descperm");
+        let server = Server::bind(&path, "jack", "s27").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        // The operator's own viewer: same process as the server, so not a descendant.
+        let operator = connect(&path);
+        let mut ow = operator.try_clone().unwrap();
+        ow.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut or = BufReader::new(operator.try_clone().unwrap());
+        match read_frame(&mut or) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready for the operator, got {other:?}"),
+        }
+
+        // The attacker: a child process, spawned from this test binary.
+        let out = std::env::temp_dir().join(format!(
+            "jack-herdr-{}-descperm-out.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let exe = std::env::current_exe().expect("the test binary path");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "server::tests::a_descendant_cannot_approve_its_own_pending_prompt_helper",
+                "--nocapture",
+            ])
+            .env("HERDR383_SOCK", &path)
+            .env("HERDR383_REQUEST", "p1")
+            .env("HERDR383_OUT", &out)
+            .output()
+            .expect("spawn the descendant client");
+        assert!(
+            status.status.success(),
+            "the descendant helper did not run: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let answer = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+
+        // 1. Nothing reached the session: the prompt is still pending, the tool still blocked.
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!(
+                "a descendant's permission_reply allow must NOT reach the session: {other:?}"
+            ),
+        }
+        // 2. And it was refused by name, so the child learns it was refused (not wedged).
+        assert!(
+            answer.contains("permission_denied"),
+            "the descendant must be refused as permission_denied, got: {answer:?}"
+        );
     }
 }
