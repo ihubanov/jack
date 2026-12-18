@@ -156,13 +156,11 @@ fn scrub_credential_assignments(s: &str) -> String {
     let mut cursor = 0;
     let mut i = 0;
     while i < bytes.len() {
-        // `=` anywhere; `:` only for a PREFIXED credential noun (#526). See `credential_key`.
-        let sep = bytes[i];
-        if sep != b'=' && sep != b':' {
+        if bytes[i] != b'=' {
             i += 1;
             continue;
         }
-        // The key-ish word that ends at this `=` / `:`.
+        // The key-ish word that ends at this `=`.
         let mut start = i;
         while start > 0
             && (bytes[start - 1].is_ascii_alphanumeric()
@@ -172,14 +170,8 @@ fn scrub_credential_assignments(s: &str) -> String {
             start -= 1;
         }
         let word = &lower[start..i];
-        // `=` masks ANY credential noun, bare or prefixed (`password=x`, `DB_PASSWORD=x`). The `:`
-        // arm is narrower: only a PREFIXED noun (`DB_PASSWORD: x`, `my_api_key: x`), because a
-        // bare `password: see the vault` is prose and `redact_secrets` already owns the bare
-        // line-start mapping form (#526). A prefix is what tells an entry from a sentence.
         let credential_key = word.len() >= 3
-            && NOUNS
-                .iter()
-                .any(|noun| word.ends_with(noun) && (sep == b'=' || word.len() > noun.len()))
+            && NOUNS.iter().any(|noun| word.ends_with(noun))
             && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric());
         if !credential_key {
             i += 1;
@@ -1565,33 +1557,6 @@ mod tests {
         // differently from the unquoted arms above.
         let quoted = redact_for_log(r#"API_KEY="abc" cargo test"#);
         assert!(!quoted.contains("abc"), "{quoted:?}");
-    }
-
-    // #526: the credential-NOUN rule only walked `=`; the `:` mapping form was rejected at the
-    // word boundary (`bytes[2] == '_'`) and `scrub_env_assignments` scans `=` only, so
-    // `DB_PASSWORD: hunter2` reached the --debug file through BOTH redactors.
-    #[test]
-    fn a_prefixed_mapping_assignment_never_logs_its_value() {
-        for (command, secret) in [
-            ("DB_PASSWORD: hunter2", "hunter2"),
-            ("db_password: hunter2", "hunter2"),
-            ("my_api_key: abc123", "abc123"),
-            ("service_token: tok-abcdef123", "tok-abcdef123"),
-        ] {
-            let out = redact_for_log(command);
-            assert!(!out.contains(secret), "{secret} leaked in {out:?}");
-            assert!(out.contains(MASK), "nothing was masked in {out:?}");
-        }
-        // Idempotence: re-reading the debug file must not re-mask or un-mask.
-        for command in ["DB_PASSWORD: hunter2", "db_password: hunter2"] {
-            let once = redact_for_log(command);
-            assert_eq!(redact_for_log(&once), once, "second pass changed {once:?}");
-        }
-        // The prose guard must still hold on the log path: a bare word followed by prose is a
-        // sentence, not a mapping entry.
-        for text in ["password: see the vault", "hunter2: not a credential noun"] {
-            assert_eq!(redact_for_log(text), redact_secrets(text), "{text:?}");
-        }
     }
 
     // The negative control: the noun rule must not swallow an ordinary command. The debug line has

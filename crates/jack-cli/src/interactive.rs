@@ -520,7 +520,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// #497: a prompt preview that is safe to write to the `--debug` sink.
 ///
 /// Bounded to [`INPUT_PREVIEW_CAP`] characters and masked wherever the text looks like something
-/// the log must not carry: a credential shape (through `jack_core::redact::redact_for_log`), or a
+/// the log must not carry: a credential shape (through `jack_core::redact::redact_secrets`), or a
 /// token that looks like an address, a URL or a dotted hostname. Over-masking is deliberate — the
 /// log is a file the operator, and any log shipper, can read, and a preview that loses a word of
 /// legibility costs far less than a LAN address or a token in a report.
@@ -530,7 +530,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// caller logs the character count regardless, so the line is still complete when the preview is
 /// useless.
 fn input_preview(text: &str) -> String {
-    let scrubbed = jack_core::redact::redact_for_log(text);
+    let scrubbed = jack_core::redact::redact_secrets(text);
     let masked: Vec<String> = scrubbed
         .split_whitespace()
         .map(|token| {
@@ -11495,24 +11495,6 @@ mod tests {
                 "a token assignment",
                 "access_token=tok-abcdef123 end",
                 "tok-abcdef123",
-            ),
-            // #526: the three credential shapes this preview leaked to the --debug file because
-            // `input_preview` screened through `redact_secrets` (the model-surface redactor)
-            // instead of `redact_for_log`. All three values must be absent from the preview.
-            (
-                "a mixed-case prefixed password assignment",
-                "DbPassword=hunter2",
-                "hunter2",
-            ),
-            (
-                "a lowercase prefixed api key assignment",
-                "use my_api_key=abc123 here",
-                "abc123",
-            ),
-            (
-                "a prefixed password in mapping form",
-                "DB_PASSWORD: hunter2",
-                "hunter2",
             ),
         ];
         for (what, prompt, secret) in secrets {

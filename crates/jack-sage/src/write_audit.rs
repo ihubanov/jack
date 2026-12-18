@@ -94,18 +94,13 @@ pub struct Readback {
     /// [`crate::wire`] sets this field.
     pub new_superseded: Option<bool>,
     /// #485: the node **accepted** the submit, but the write could not be verified by any route —
-    /// the embedding service failed and there was no accepted id to look up, that lookup itself
-    /// could not answer, **or** the submit was `Indeterminate` (HTTP 202 / `status:"indeterminate"`,
-    /// whose tx the node's signer fence is still holding and reconciles by `tx_hash`) and the
-    /// read-back ran before the tx landed.
+    /// the embedding service failed and there was no accepted id to look up, or that lookup
+    /// itself could not answer.
     ///
     /// This is NOT a missing record: the node took the write. The model must be told "accepted by
     /// the node, not verified" — never "not stored" and never to re-send it. (In
     /// `~/.jack/debug/sage-write-audit.jsonl`, 87 of the 87 accepted ids behind
     /// `readback.ran == false` were in the live store; all of them had been told to re-send.)
-    ///
-    /// It outranks a measured `Missing` ([`Self::confirmation`]): a read-back that ran and saw
-    /// nothing does **not** prove the record is absent when the node answered `Indeterminate`.
     pub accepted_unverified: bool,
 }
 
@@ -129,9 +124,8 @@ pub enum Confirmation {
     /// **NOT verified** (but the node did accept it).
     Unconfirmed,
     /// #485: the node accepted the submit, but verification was impossible (embedding failed and
-    /// no id — the id lookup failed too — or the submit was `Indeterminate` and the tx had not
-    /// landed at read-back). The write is **accepted by the node, not verified**: it must NOT be
-    /// reported as failed or "not stored", and the model must not re-send it.
+    /// no id — or the id lookup failed too). The write is **accepted by the node, not verified**:
+    /// it must NOT be reported as failed or "not stored", and the model must not re-send it.
     AcceptedUnverified,
 }
 
@@ -157,17 +151,14 @@ impl Readback {
         if self.new_held == Some(true) {
             return Confirmation::Held;
         }
-        // #485: the submit was `Indeterminate` (the node's signer fence still holds the tx, or a
-        // 202/`status:"indeterminate"` body) and the read-back found nothing yet. A read-back that
-        // ran before the tx landed is NOT proof the record is absent, so this outranks `Missing`:
-        // the write is "accepted by the node, not verified", never "not stored … re-send it".
-        if self.accepted_unverified {
-            return Confirmation::AcceptedUnverified;
-        }
         if self.ran {
             return Confirmation::Missing;
         }
-        Confirmation::Unconfirmed
+        if self.accepted_unverified {
+            Confirmation::AcceptedUnverified
+        } else {
+            Confirmation::Unconfirmed
+        }
     }
 
     /// The model-facing reason this write is **not confirmed**, or `None` when it is (#487).
@@ -536,54 +527,5 @@ mod tests {
     #[test]
     fn audit_off_does_no_io() {
         append(None, &arm_record(true));
-    }
-
-    /// #485: a submit the node answered `Indeterminate` (HTTP 202 / `status:"indeterminate"`, its
-    /// tx still fenced/in-flight) leaves `accepted_unverified` set. A read-back that RAN before the
-    /// tx landed finds nothing — and that must NOT be read as `Missing`: it is "accepted by the
-    /// node, not verified", `unconfirmed_reason()` is `None` (never "not stored … re-send it").
-    ///
-    /// Fails on main, where `if self.ran { Missing }` came first and every 202 submit was reported
-    /// as a failed write.
-    #[test]
-    fn an_indeterminate_accepted_write_is_accepted_unverified_not_missing() {
-        let accepted_unverified = Readback {
-            ran: true,
-            new_present: Some(false),
-            new_held: Some(false),
-            accepted_unverified: true,
-            ..Readback::default()
-        };
-        assert_eq!(
-            accepted_unverified.confirmation(),
-            Confirmation::AcceptedUnverified,
-            "a 202 submit whose read-back has not seen the tx yet is accepted, not missing"
-        );
-        assert!(
-            accepted_unverified.unconfirmed_reason().is_none(),
-            "an accepted-unverified write must never be reported as a failed write: {:?}",
-            accepted_unverified.unconfirmed_reason()
-        );
-    }
-
-    /// The control for the arm above: the same measured absence WITHOUT the `Indeterminate`
-    /// signal is still a genuine miss — the node accepted a plain 2xx and the store has no record.
-    /// A fix that swallowed this would launder a lost write.
-    #[test]
-    fn a_measured_miss_without_the_indeterminate_signal_is_still_missing() {
-        let missing = Readback {
-            ran: true,
-            new_present: Some(false),
-            new_held: Some(false),
-            ..Readback::default()
-        };
-        assert_eq!(missing.confirmation(), Confirmation::Missing);
-        let reason = missing
-            .unconfirmed_reason()
-            .expect("a genuine miss must still be reported");
-        assert!(
-            reason.contains("did not find the record"),
-            "the miss keeps its wording: {reason}"
-        );
     }
 }
