@@ -262,11 +262,16 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 /// This is the one place an alias is resolved, so neither a handler nor a match arm is duplicated:
 /// the dispatcher resolves its word once and matches the result. `None` for a name the registry
 /// does not carry, which lets the caller fall through to the skill registry.
+///
+/// The spelling may be given with or without its leading `/` (as [`entry`] accepts): the
+/// interactive dispatcher strips the `/` before it calls this, so a lookup that only matched the
+/// slash form resolved every alias to `None` and left the typed name unmatched.
 #[must_use]
 pub fn canonical(name: &str) -> Option<&'static str> {
+    let want = name.strip_prefix('/').unwrap_or(name);
     COMMANDS
         .iter()
-        .find(|command| command.name == name)
+        .find(|command| command.name.strip_prefix('/') == Some(want))
         .map(|command| command.alias_of.unwrap_or(command.name))
 }
 
@@ -513,6 +518,19 @@ mod tests {
         assert_eq!(canonical("/resume"), Some("/resume"));
         assert_eq!(canonical("/help"), Some("/help"));
         assert_eq!(canonical("/notacommand"), None);
+    }
+
+    /// #546: the interactive dispatcher calls `canonical` with the leading `/` ALREADY stripped, so
+    /// the lookup has to accept the bare spelling too. On the slash-only form every alias resolved
+    /// to `None` and the typed name fell through to `/version is not implemented`.
+    #[test]
+    fn canonical_accepts_the_bare_spelling_the_dispatcher_passes() {
+        assert_eq!(canonical("version"), Some("/status"));
+        assert_eq!(canonical("join"), Some("/resume"));
+        assert_eq!(canonical("server"), Some("/model"));
+        assert_eq!(canonical("status"), Some("/status"));
+        assert_eq!(canonical("help"), Some("/help"));
+        assert_eq!(canonical("notacommand"), None);
     }
 
     /// Every canonical target is itself a registry row, so an alias can never point at a name the

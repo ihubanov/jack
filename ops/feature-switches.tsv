@@ -214,6 +214,7 @@ JACK_TUI_CLOCK	never		unset	none		a capture harness pins the clock value
 JACK_TUI_CLOCK_ZONE	never		local	none		selects local or utc rendering
 JACK_TUI_ELAPSED_MS	never		unset	none		a capture harness pins the elapsed time
 JACK_TUI_EPOCH	never		unset	none		a capture harness pins the instant
+JACK_TUI_READING_WIDTH	experimental		unset	#549		value knob: unset keeps the ROW_WRAP reading cap, `full` folds prose at the pane width
 JACK_TUI_TEST_PANIC_INLINE	never		unset	none		a test harness knob
 JACK_TUI_TEST_PANIC_THREAD	never		unset	none		a test harness knob
 JACK_UPDATE_PUBLIC_KEY	never		unset	none		value knob: unset means no override — the compiled-in key is used
