@@ -25596,3 +25596,63 @@ fn relay_91_probe_lands_in_the_debug_sink() {
     witness("relay probe went to the --debug-file sink (no fixed /tmp append)");
     sess.quit();
 }
+
+/// GATE 928 (#546) — `/version` IS `/status` in the interactive TUI.
+///
+/// The registry carries `/version` as a row aliasing `/status`, and the dispatcher resolves its
+/// word through `jack_tui::slash_menu::canonical` before matching. That lookup was slash-only
+/// while the dispatcher passes the word with the `/` already stripped, so EVERY alias resolved to
+/// `None` and the typed name fell to the catch-all — the operator saw
+/// `/version is not implemented — press Ctrl-C to exit`. The alias table was therefore advertised
+/// by `/help` and the menu yet dead in the only place it is dispatched from.
+///
+/// The gate types `/version` into a REAL session and requires `/status`'s report (the full id and
+/// the transcript path) with NO "not implemented" line anywhere on the grid.
+#[test]
+fn gate928_version_is_the_status_command() {
+    let _serial = pty_lock();
+    const REPLY_546: &str = "T546_VERSION_REPLY";
+    let base = serve_sse(REPLY_546);
+    let home = private_home("546-version-alias");
+    let sess = Session::start_full(&base, &home, &[], true, &[("NO_COLOR", "")], true, None);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    // One real turn, so the session is persisted and `/status` has an id on disk to print — the
+    // same setup gate130 uses.
+    type_and_submit(&sess, "T546VMARK");
+    assert!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}{REPLY_546}"))),
+        "the turn never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    let id = sole_session_id(&home);
+
+    type_and_submit(&sess, "/version");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("transcript:")),
+        "`/version` printed no transcript line — the alias did not reach /status; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("is not implemented"),
+        "`/version` was refused as unimplemented: the alias lookup resolved nothing; grid:\n{grid}"
+    );
+    assert!(
+        grid.contains(&format!("id: {id}")),
+        "`/version` did not print the full session id {id:?}; grid:\n{grid}"
+    );
+    // The path wraps mid-token in the pane, so it is asserted on the whitespace-joined grid.
+    let flat: String = grid.split_whitespace().collect();
+    assert!(
+        flat.contains(&format!("{id}.jsonl")),
+        "`/version` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
+    );
+    witness("`/version` resolved to /status and printed the session report");
+    sess.quit();
+}
