@@ -614,21 +614,43 @@ pub fn open_vector_store_with(
                     // demoted so the next start — or the rebuild just spawned, off this turn —
                     // repairs instead of trusting it. The rebuild is the FULL reindex, not the
                     // additive migration: an index-only row (one whose jsonl line was never written
-                    // or was lost) has to come out too, or parity can never re-verify.
-                    jack_provider::diag::emit(&format!(
-                        "jack: dynmem index {} has drifted from chunks.jsonl ({reason}); serving \
-                         chunks.jsonl and rebuilding the index off this turn",
-                        crate::sqlite::index_path(&store.dir).display()
-                    ));
-                    crate::migration::write(
-                        &store.dir,
-                        &crate::migration::State::ended("failed", Some(reason), 0, 0),
-                    )
-                    .ok();
-                    // Dual-writes stay armed (the index is open, reads are not switched) so a chunk
-                    // written while the rebuild runs lands in both stores.
-                    store.db = Some(db);
-                    spawn_drift_reindex(store.dir.clone());
+                    // or was lost) has to be re-merged into the store, not dropped.
+                    //
+                    // #535: only ONE session may touch the marker. Sibling sessions open the same
+                    // store at the same moment, and a session that cannot own the rebuild must not
+                    // demote a marker whose owner is mid-repair — it stays on the JSONL and leaves
+                    // both the marker and the index to the session that holds the lock.
+                    match crate::migration::try_lock(&store.dir) {
+                        Some(lock) => {
+                            // The probe is dropped before the rebuild is spawned: its thread takes
+                            // the lock itself, so holding it here would deadlock the very rebuild.
+                            // Two siblings can both pass this probe; only one then wins the lock,
+                            // and the loser's rebuild is a no-op — one rebuild, never two.
+                            drop(lock);
+                            jack_provider::diag::emit(&format!(
+                                "jack: dynmem index {} has drifted from chunks.jsonl ({reason}); \
+                                 serving chunks.jsonl and rebuilding the index off this turn",
+                                crate::sqlite::index_path(&store.dir).display()
+                            ));
+                            crate::migration::write(
+                                &store.dir,
+                                &crate::migration::State::ended("failed", Some(reason), 0, 0),
+                            )
+                            .ok();
+                            // Dual-writes stay armed (the index is open, reads are not switched) so
+                            // a chunk written while the rebuild runs lands in both stores.
+                            store.db = Some(db);
+                            spawn_drift_reindex(store.dir.clone());
+                        }
+                        None => {
+                            jack_provider::diag::emit(&format!(
+                                "jack: dynmem index {} has drifted from chunks.jsonl ({reason}); \
+                                 another session already owns the rebuild — serving chunks.jsonl",
+                                crate::sqlite::index_path(&store.dir).display()
+                            ));
+                            store.db = Some(db);
+                        }
+                    }
                 } else if verified {
                     // The marker said verified and the index will not read. That is exactly the
                     // fail-open case: one notice, JSONL, and the marker is demoted so the next start
@@ -1003,9 +1025,77 @@ fn run_migration(dir: PathBuf) {
 /// writes a terminal marker: a success writes the verified marker a later open trusts, and a failure
 /// keeps the drift reason so the next start retries the FULL rebuild rather than falling back to the
 /// additive import.
+/// Merge index-only rows back into the flat store before a drift rebuild (#534).
+///
+/// Returns how many rows were appended. A store with no index file is the fresh-install case and
+/// answers `Ok(0)`; an index that will not open is an `Err`, because rebuilding over a store whose
+/// index could not be read is the wipe this exists to prevent.
+fn rescue_index_only_rows(dir: &Path, jsonl: &Path) -> std::io::Result<usize> {
+    let rows = match crate::sqlite::index_only_rows(dir, jsonl) {
+        Ok(rows) => rows,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut out = String::new();
+    for row in &rows {
+        out.push_str(&crate::sqlite::row_to_json(row));
+        out.push('\n');
+    }
+    // One append under the store's own append discipline, so a session writing at the same moment
+    // cannot interleave into the middle of a line.
+    let mut file = OpenOptions::new().create(true).append(true).open(jsonl)?;
+    file.write_all(out.as_bytes())?;
+    file.sync_all()?;
+    Ok(rows.len())
+}
+
 fn run_rebuild(dir: &Path, jsonl: &Path, total: usize) {
     use crate::migration::State;
     crate::migration::write(dir, &State::running(total)).ok();
+    // #534: a verified index is the WRITE target, so every chunk written since the switch exists
+    // only there — the flat store is frozen at what the parity gate saw. A rebuild imports the flat
+    // store and deletes everything else, so these rows have to go back into the store BEFORE the
+    // wipe, or the memory is gone with no trace. Done first, and aborting the whole rebuild on a
+    // failure to read them: rebuilding from a store that is missing them would be the very loss the
+    // rescue exists to prevent.
+    match rescue_index_only_rows(dir, jsonl) {
+        Ok(rescued) if rescued > 0 => jack_provider::diag::emit(&format!(
+            "jack: dynmem drift rebuild found {rescued} index-only row(s) with no line in \
+             chunks.jsonl; they are being merged back into the store before the rebuild"
+        )),
+        Ok(_) => {}
+        Err(err) => {
+            crate::migration::write(
+                dir,
+                &State::ended(
+                    "failed",
+                    Some(format!(
+                        "{DRIFT_REASON_PREFIX}: the index-only rows could not be rescued, so the \
+                         rebuild was refused rather than lose them: {err}"
+                    )),
+                    0,
+                    total,
+                ),
+            )
+            .ok();
+            return;
+        }
+    }
+    // #534: keep the index itself as evidence before anything deletes from it, so even a rescue
+    // that goes wrong is recoverable.
+    match crate::sqlite::backup_index(dir) {
+        Ok(Some(path)) => jack_provider::diag::emit(&format!(
+            "jack: dynmem index backed up to {} before the drift rebuild",
+            path.display()
+        )),
+        Ok(None) => {}
+        Err(err) => jack_provider::diag::emit(&format!(
+            "jack: dynmem could not back up the index before the drift rebuild: {err}"
+        )),
+    }
     let imported = match crate::sqlite::reindex_from_jsonl(dir, jsonl) {
         Ok(report) => report.imported,
         Err(err) => {
@@ -4372,6 +4462,97 @@ mod tests {
         );
         let _ = std::fs::remove_file(crate::migration::hold_path(&d));
         assert!(wait_verified(&d), "the rebuild re-verifies");
+    }
+
+    /// #534: a drift rebuild must not wipe a memory the index alone holds. Under a verified marker
+    /// `add_chunk` writes only into the index, so every chunk written since the switch has no line
+    /// in `chunks.jsonl`; a rebuild that imports the jsonl alone deletes it with no backup. The row
+    /// `c` is index-only and must still be there — with its text — after a drift on the flat store
+    /// forces the full rebuild.
+    #[test]
+    fn a_drift_rebuild_keeps_an_index_only_row() {
+        let d = seeded("drift-index-only", &["a", "b"]);
+        hold(&d);
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        assert!(crate::migration::is_verified(&d), "the seed migrated");
+
+        // A verified index is the read store, so this write lands in the index alone.
+        let mut verified = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            verified.reads_from_index,
+            "the verified index is the read store"
+        );
+        add_chunk(
+            &mut verified,
+            mk("c", "text of c only in the index", vec![1.0, 0.0]),
+        )
+        .unwrap();
+        assert_eq!(index_rows(&d), 3, "the index-only row is in the index");
+        assert_eq!(lines(&d), 2, "and not in the flat store");
+
+        // The drift: the flat store grows a row the index does not have.
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = std::fs::read_to_string(&jsonl).unwrap();
+        text.push_str(&row_json("d", "text of d", &[1.0, 0.0]));
+        text.push('\n');
+        std::fs::write(&jsonl, text).unwrap();
+
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            wait_verified(&d),
+            "the drift rebuild re-verifies the marker"
+        );
+        assert_eq!(
+            index_rows(&d),
+            4,
+            "#534: the index-only row must survive the rebuild (jsonl-only `d` joined it)"
+        );
+        let after = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        let hits = search(&after, None, "text of c only in the index", 4);
+        assert!(
+            hits.iter().any(|h| h.id() == "c"),
+            "#534: the index-only memory is still recallable: {:?}",
+            hits.iter().map(|h| h.id().to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    /// #535: on a drifted store only the session that owns the rebuild may touch the marker. A
+    /// session that loses the rebuild lock must keep reading the JSONL, leave the marker to its
+    /// owner, and never serve an index that is being rewritten underneath it.
+    #[test]
+    fn a_drifted_open_that_loses_the_rebuild_lock_leaves_the_marker_alone() {
+        let d = seeded("drift-lock-loser", &["a", "b"]);
+        hold(&d);
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        assert!(crate::migration::is_verified(&d), "the seed migrated");
+
+        // The drift: the flat store grows a row the index does not have.
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = std::fs::read_to_string(&jsonl).unwrap();
+        text.push_str(&row_json("c", "text of c", &[1.0, 0.0]));
+        text.push('\n');
+        std::fs::write(&jsonl, text).unwrap();
+
+        // Another session already owns the rebuild.
+        let held = crate::migration::try_lock(&d).expect("the test takes the rebuild lock");
+        let loser = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            !loser.reads_from_index,
+            "#535: a drifted store must not be served from the index"
+        );
+        assert!(
+            crate::migration::is_verified(&d),
+            "#535: the loser must not demote the owner's verified marker"
+        );
+        drop(held);
+
+        // With the lock free the next open rebuilds and re-verifies.
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(!s.reads_from_index);
+        assert!(wait_verified(&d), "the rebuild re-verifies");
+        assert_eq!(index_rows(&d), 3, "one rebuild over all three rows");
     }
 
     /// Requirement 4's dual-write, i.e. the downgrade story: while the index is open but not yet
