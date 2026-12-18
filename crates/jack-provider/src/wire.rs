@@ -259,6 +259,13 @@ fn encode_request_with_knobs(
             None,
         ));
     }
+    // #401: two adjacent `role: "user"` entries are the shape the Messages adapters reject. Jack's
+    // agent loop can produce them: a mid-turn queued operator prompt is pushed as its own user
+    // message right after the trailing tool-result user message (`peek_queued_prompts`). The
+    // in-memory split must stay — `live_ask_index` skips results-bearing turns and `is_meta` marks
+    // injected content — so the WIRE, and only the wire, folds adjacent same-role messages into
+    // one turn, concatenating their content blocks in order.
+    let messages = coalesce_adjacent_roles(messages);
     body.insert("messages".into(), Value::Array(messages));
     body.insert(
         "tools".into(),
@@ -347,6 +354,37 @@ fn role_str(role: Role) -> &'static str {
         Role::User => "user",
         Role::Assistant => "assistant",
     }
+}
+
+/// #401: fold each run of adjacent same-role Messages-wire turns into ONE turn, concatenating
+/// their content blocks in order.
+///
+/// The Messages API requires alternating roles; two consecutive `role: "user"` entries are what
+/// the adapters reject. Jack's agent loop legitimately produces that in memory — a mid-turn
+/// queued operator prompt is its own user message right after the trailing tool-result user
+/// message (`jack-core`'s `peek_queued_prompts`), and the split is load-bearing there
+/// (`live_ask_index` skips results-bearing turns; `is_meta` marks injected content). So the fold
+/// belongs on the wire, and only on the wire: the blocks keep their order and their bytes, only
+/// the message boundary between same-role neighbours is dropped.
+fn coalesce_adjacent_roles(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let same_role = out
+            .last()
+            .is_some_and(|prev| prev["role"] == message["role"]);
+        if same_role {
+            let prev = out.last_mut().expect("checked by `same_role`");
+            let mut merged = prev["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            merged.extend(message["content"].as_array().cloned().unwrap_or_default());
+            prev["content"] = Value::Array(merged);
+        } else {
+            out.push(message);
+        }
+    }
+    out
 }
 
 fn message_json(message: &Message, prefix: Option<&str>) -> Value {
