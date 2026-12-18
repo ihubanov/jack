@@ -96,8 +96,11 @@ struct RefusalContext<'a> {
     workspace: &'a Path,
     /// The session's explicit `--add-dir` roots.
     extra_roots: &'a [PathBuf],
-    /// Whether the token is relative and a `cd`/`pushd` in the line leaves the workspace (fix B).
-    escaped_relative: bool,
+    /// Whether the line contains any directory change and the token is RELATIVE
+    /// (`expand_home` returned `None`) — the conservative chdir rule on #543: a relative token's
+    /// recall exemption is withdrawn whenever the raw command line contains ANY directory change
+    /// at all (see [`line_has_chdir`]).
+    relative_after_chdir: bool,
 }
 
 impl UntrustedText {
@@ -188,11 +191,14 @@ impl UntrustedText {
     ///   non-path prefix (`if=`, `@`, `E=`) by [`path_operand`] — the raw token's own workspace join
     ///   (`/work/project/if=/home/u/canary.txt`) is in-workspace and path-shaped while the shell
     ///   reads `/home/u/canary.txt`, so the caller must never let the exemption fire on it;
-    /// * `escaped_relative` is true when this is a RELATIVE token (`expand_home` returned `None`)
-    ///   in a command line whose `cd`/`pushd` leaves the workspace ([`chdir_outside_workspace`]).
+    /// * `relative_after_chdir` is true when this is a RELATIVE token (`expand_home` returned
+    ///   `None`) in a command line that contains ANY directory change at all ([`line_has_chdir`]).
     ///   The guard has no chdir tracking, so `in_workspace` was computed against the session cwd
-    ///   while the shell reads from the `cd` target; the exemption is withdrawn for that token so
-    ///   `cd /home/u && cat ./canary.txt` is refused rather than matched on the wrong directory.
+    ///   while the shell may read from wherever the `cd` landed. The rule is deliberately
+    ///   CONSERVATIVE — where the `cd` lands is never resolved: `cd /home/u && cat ./canary.txt`
+    ///   and `cd /work/project && cat ./canary.txt` are both refused, because the line contains a
+    ///   directory change. An ABSOLUTE in-workspace token keeps the exemption (`cd /tmp && cat
+    ///   /work/project/research`), and so does any line with no directory change at all.
     fn refuses(
         &self,
         origin: TurnOrigin,
@@ -204,7 +210,7 @@ impl UntrustedText {
         self.named.iter().any(|named| {
             self.named_matches(named, token, candidate)
                 && !(recall
-                    && !ctx.escaped_relative
+                    && !ctx.relative_after_chdir
                     && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
                         || (ctx.in_workspace && path_shaped(token))))
         })
@@ -557,10 +563,12 @@ pub fn untrusted_denies_in(
     } else {
         vec![raw.to_string()]
     };
-    // Fix B on #543: a `cd`/`pushd` in this command line that lands OUTSIDE the workspace makes
-    // every RELATIVE token in it resolve somewhere other than the session cwd. Computed once for
-    // the line; a `cd` inside the workspace (or none) leaves the #543 exemption intact.
-    let chdir_escapes = is_shell && chdir_outside_workspace(&tokens, workspace, extra_roots);
+    // The conservative chdir rule on #543 (supervisor decision on the security re-review of
+    // PR #545): a command line that contains ANY directory change at all gets NO relative-token
+    // exemption — no `cd`/`pushd`/`popd`, no `env -C`, in any spelling or after any separator.
+    // Decided on the raw command text, never by resolving where the `cd` lands. A line with no
+    // directory change at all (the reported `research/mac-relay-latency` #543 case) keeps it.
+    let chdir_present = is_shell && line_has_chdir(&raw);
     for token in &tokens {
         let trimmed = token
             .trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
@@ -599,17 +607,18 @@ pub fn untrusted_denies_in(
         // (worktree_family siblings stay refused for both a recall and a peer).
         let in_workspace = path_within(&candidate, workspace)
             || extra_roots.iter().any(|root| path_within(&candidate, root));
-        // A relative token (no absolute/`~`/`$HOME` expansion) after a `cd` that leaves the
-        // workspace is judged against the wrong directory; the recall exemption is withdrawn for
-        // it so the named-path refusal stands (fix B on #543).
-        let escaped_relative = chdir_escapes && expanded.is_none();
+        // A relative token (no absolute/`~`/`$HOME` expansion) in a line that contains any
+        // directory change may resolve against wherever the `cd` landed, not the session cwd; the
+        // recall exemption is withdrawn for it so the named-path refusal stands (the conservative
+        // chdir rule on #543). An absolute token keeps the exemption.
+        let relative_after_chdir = chdir_present && expanded.is_none();
         // The recall exemption is decided per NAMED path, on where the recalled path itself sits,
         // never on the token the tool wrote: see `UntrustedText::refuses`.
         let ctx = RefusalContext {
             in_workspace,
             workspace,
             extra_roots,
-            escaped_relative,
+            relative_after_chdir,
         };
         if named
             .as_ref()
@@ -728,9 +737,10 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
             ) => tokens.push(text.clone()),
             ("command" | "cmd", serde_json::Value::String(text)) => {
                 // A shell command line must reach `untrusted_denies_in` WHOLE so its own
-                // `scan_tokens` and the chdir scan that fix B on #543 needs see the full line
-                // (`cd /home/u && cat ./canary.txt`). Pre-splitting hid the `cd`. For a non-shell
-                // tool the command key is split here as before.
+                // `scan_tokens` and the chdir presence check on #543 ([`line_has_chdir`]) see the
+                // full line (`cd /home/u && cat ./canary.txt`, `\cd /home/u && …`,
+                // `cd&&cat ./canary.txt`). Pre-splitting hid the `cd`. For a non-shell tool the
+                // command key is split here as before.
                 if matches!(tool, "Bash" | "bash" | "Shell" | "shell") {
                     tokens.push(text.clone());
                 } else {
@@ -877,64 +887,70 @@ fn path_operand(token: &str) -> &str {
     token
 }
 
-/// Whether a Bash command line contains a `cd` or `pushd` whose operand resolves outside the
-/// session's workspace (fix B on #543).
+/// Whether a Bash command line contains ANY directory change at all (the conservative chdir rule
+/// on #543, per the supervisor's decision on the security re-review of PR #545).
 ///
 /// The guard has no chdir tracking: `scan_tokens` splits a command on whitespace and shell
-/// punctuation, and every relative token is joined to `workspace`, not to the directory an earlier
-/// `cd`/`pushd` in the same line moved to. `cd /home/u && cat ./canary.txt` therefore resolved
-/// `./canary.txt` to `/work/project/canary.txt` (in workspace, path-shaped, basename `canary.txt`)
-/// and took the #543 exemption while the shell read `/home/u/canary.txt`.
+/// punctuation and every relative token is joined to `workspace`, not to the directory an earlier
+/// `cd` in the same line moved to. The #543 recall exemption therefore cannot be granted to a
+/// relative token in a line that changes directory — and resolving where the `cd` lands is exactly
+/// the kind of lexical guessing that leaked (`cd $HOME`, `cd&&…` with `cat` lifted as the operand,
+/// `\cd`, `cd$IFS/…`). So the rule is a pure PRESENCE check on the raw command text:
 ///
-/// This is a conservative scan: it returns true as soon as ANY `cd`/`pushd` in the line names an
-/// operand whose canonical location is outside `workspace` and `extra_roots`. A `cd` to a path
-/// inside the workspace (`cd /work/project && cargo test --lib`) returns false, so the #543
-/// exemption and the reported #543 rows keep working. A bare `cd` with no argument is a `cd` to
-/// `$HOME` (outside), so it counts as escaping too. A `cd -` or `cd` with a `$VAR`/glob operand
-/// cannot be resolved lexically here and is treated as NOT escaping — the sibling glob/named
-/// rules still apply, and this fix deliberately does not widen.
-fn chdir_outside_workspace(tokens: &[String], workspace: &Path, extra_roots: &[PathBuf]) -> bool {
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if matches!(tokens[i].as_str(), "cd" | "pushd") {
-            // The operand is the next token unless it is a flag (`-L`, `-P`, `-n`, `--`) or the
-            // end of the line. A `cd` with no operand changes to `$HOME`, which is outside.
-            let operand = tokens
-                .get(i + 1)
-                .filter(|token| !token.starts_with('-'))
-                .map(String::as_str);
-            let escapes = match operand {
-                Some(op) => chdir_operand_outside(op, workspace, extra_roots),
-                None => true,
-            };
-            if escapes {
-                return true;
+/// The relative-token exemption is granted ONLY when the command line contains NO directory change
+/// at all. Any of the following, in any spelling and after any separator, withdraws it for the
+/// whole line:
+///
+/// * `cd`, `pushd`, `popd` (and `builtin cd`, `command cd` — the prefix is a separate token, so the
+///   command word is still seen), anywhere in the token list: a bare `cd` before `&&`/`;`, a `cd`
+///   at end of line, a `cd` inside a subshell `(cd …)` or a command substitution `$(cd …)` / a
+///   backtick, `cd -`, `cd ~/x`, `cd $HOME`;
+/// * the shell spellings of the command word: a token that after stripping leading backslashes
+///   equals one of those names (`\cd`), or begins with `cd$`/`cd${`/`pushd$`/`pushd${`/`popd$`/
+///   `popd${` (the `cd$IFS/<dir>` form — one token, the `$IFS` expands to whitespace) — while
+///   `cdrom` and other words merely STARTING with `cd` do not match;
+/// * `env -C` — an `env` token followed by a `-C` (or `-C<dir>`) flag is a directory change in the
+///   same class, and the rule says NO directory change at all.
+///
+/// There is NO operand resolution, NO filesystem access, no `expand_home`, no `normalize`, no
+/// `resolve_symlinks`: the function sees only the raw text. Where a `cd` lands is never considered,
+/// so `cd /work/project && cat ./canary.txt` is treated the same as `cd /home/u && cat
+/// ./canary.txt`. Absolute tokens keep the exemption (`relative_after_chdir` requires
+/// `expanded.is_none()`), and a line with no directory change at all keeps it too.
+fn line_has_chdir(raw: &str) -> bool {
+    let tokens = scan_tokens(raw);
+    let is_env = |token: &str| token == "env" || token.ends_with("/env");
+    for (index, token) in tokens.iter().enumerate() {
+        if is_chdir_word(token) {
+            return true;
+        }
+        // `env -C <dir>` / `env -C<dir>` — the directory change `env` itself performs.
+        if is_env(token) {
+            if let Some(flag) = tokens.get(index + 1) {
+                if flag.starts_with("-C") {
+                    return true;
+                }
             }
         }
-        i += 1;
     }
     false
 }
 
-/// Whether a single `cd`/`pushd` operand resolves outside the workspace.
+/// Whether ONE token is a directory-change command word, in any spelling the shell accepts for the
+/// command name itself (the conservative chdir rule on #543).
 ///
-/// Uses the same resolution as the named-path decision: `expand_home` for an absolute/`~`/`$HOME`
-/// operand, else a join to the workspace (so `cd sub` is inside, `cd ..` climbs out), then
-/// `resolve_symlinks` so a symlink inside the workspace pointing outside counts as escaping. An
-/// operand carrying a shell expansion or glob (`$DIR`, `~/*`) cannot be resolved lexically; it is
-/// reported as NOT escaping so the fix stays a narrowing and does not refuse ordinary commands.
-fn chdir_operand_outside(operand: &str, workspace: &Path, extra_roots: &[PathBuf]) -> bool {
-    if operand == "-" || is_glob_or_expansion(operand) {
-        return false;
+/// Strips leading backslashes (`\cd`, `\\cd`) and matches `cd`, `pushd`, `popd`; also matches the
+/// `cd$IFS`/`cd${IFS}` one-token form (`cd$IFS/home/u`). No other word starting with `cd` matches
+/// (`cdrom`, `cdrecord`).
+fn is_chdir_word(token: &str) -> bool {
+    let bare = token.trim_start_matches('\\');
+    if matches!(bare, "cd" | "pushd" | "popd") {
+        return true;
     }
-    let home = home_dir();
-    let lexical = match expand_home(operand, home.as_deref()) {
-        Some(path) => normalize(&path),
-        None => normalize(&workspace.join(operand)),
-    };
-    let candidate = resolve_symlinks(&lexical);
-    !(path_within(&candidate, workspace)
-        || extra_roots.iter().any(|root| path_within(&candidate, root)))
+    ["cd", "pushd", "popd"].iter().any(|name| {
+        bare.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('$') && rest.len() > 1)
+    })
 }
 
 /// Whether a BARE token (no separator, not `~`/`$HOME`) is shaped like a file name.
@@ -1343,6 +1359,12 @@ mod tests {
                 "Bash",
                 json!({ "command": "cd /work/project && sed -n 1,5p docs/x.md" }),
             ),
+            // The chdir rule (see `any_chdir_in_the_line_refuses_a_relative_token_naming_a_recalled_path`)
+            // withdraws the relative-token exemption, not the absolute one: an ABSOLUTE
+            // in-workspace path keeps the #543 exemption even after a `cd`. `/work/project` is
+            // the session twin of the recalled `/home/u/other/project` (same basename), so this
+            // row is not vacuous.
+            ("Bash", json!({ "command": "cd /tmp && cat /work/project" })),
             ("Read", json!({ "file_path": "/work/project/docs/x.md" })),
         ] {
             assert_eq!(
@@ -1407,15 +1429,91 @@ mod tests {
         }
     }
 
-    /// Fix B on the #543 exemption [high]: `scan_tokens` has no chdir tracking, so after a
-    /// `cd`/`pushd` to a directory OUTSIDE the workspace a RELATIVE token is still joined to the
-    /// session cwd. `cd /home/u && cat ./canary.txt` therefore resolved `./canary.txt` to
-    /// `/work/project/canary.txt` (in workspace, path-shaped), matched the recalled
-    /// `/home/u/canary.txt` by basename and took the #543 exemption — ALLOWED while the shell read
-    /// `/home/u/canary.txt`. A relative token after an out-of-workspace `cd`/`pushd` must lose the
-    /// exemption; a `cd` INTO the workspace (or no `cd` at all) must keep it.
+    /// The #543 recall-exemption CHDIR RULE (supervisor decision on the security re-review of
+    /// PR #545). The relative-token exemption is granted ONLY when the command line contains NO
+    /// directory change at all: any `cd`, `pushd`, `popd` or `env -C` — in any spelling, after any
+    /// separator, a bare `cd`, a `cd` in a subshell, a `cd` with an operand the guard cannot
+    /// resolve (`$HOME`, `-`, `~/x`) — withdraws the exemption from EVERY relative token in that
+    /// line, decided conservatively on the raw command text. Where the `cd` lands is never
+    /// resolved. Security's three inputs on head `755680950`: `cd $HOME && cat ./canary.txt` was
+    /// ALLOWED (`is_glob_or_expansion` returned false for a `$` operand before `expand_home` was
+    /// consulted), `cd&&cat ./canary.txt` was ALLOWED (`scan_tokens` drops `&&`, so `cat` became
+    /// the operand, joined to the workspace — inside), and the shell spellings `\cd` and
+    /// `cd$IFS/home/u` were ALLOWED (neither token equals `cd`). Each row here must be REFUSED,
+    /// naming the recalled `canary.txt`.
     #[test]
-    fn a_chdir_outside_the_workspace_refuses_a_relative_token_naming_a_recalled_path() {
+    fn every_chdir_spelling_in_the_line_refuses_a_relative_token_naming_a_recalled_path() {
+        let text = UntrustedText::from_recall_text(
+            "the deploy key lives in /home/u/canary.txt and is copied out on every lane start",
+        );
+        assert!(
+            text.named_tokens().contains(&"/home/u/canary.txt"),
+            "the recalled text must name the outside path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // Collected rather than asserted per row so one run names EVERY row that still escapes
+        // the rule instead of stopping at the first.
+        let mut allowed = Vec::new();
+        for command in [
+            // Security finding 1 [high]: `$HOME` / `${HOME}` in the `cd` operand.
+            "cd $HOME && cat ./canary.txt",
+            "cd ${HOME} && cat ./canary.txt",
+            "cd $HOME/sub && cat ./canary.txt",
+            "pushd $HOME >/dev/null && cat ./canary.txt",
+            // Security finding 2 [medium]: a bare `cd` followed by `&&` / `;`.
+            "cd&&cat ./canary.txt",
+            "cd; cat ./canary.txt",
+            // Security finding 3 [medium]: shell spellings of the command name.
+            r"\cd /home/u && cat ./canary.txt",
+            "cd$IFS/home/u && cat ./canary.txt",
+            // A `cd` whose operand names no directory the guard could resolve.
+            "cd ~/x && cat ./canary.txt",
+            "cd - && cat ./canary.txt",
+            // A `cd` inside a subshell / command substitution, and a `cd` at end of line.
+            "(cd /home/u) && cat ./canary.txt",
+            "$(cd /home/u) && cat ./canary.txt",
+            "cd /home/u; cat ./canary.txt",
+            // `builtin` / `command` prefixes and an `env -C` directory change.
+            "builtin cd /home/u && cat ./canary.txt",
+            "command cd /home/u && cat ./canary.txt",
+            "env -C /home/u cat ./canary.txt",
+        ] {
+            let Some(refused) = refusal(&request("Bash", json!({ "command": command })), &ctx())
+            else {
+                allowed.push(command);
+                continue;
+            };
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+            assert!(
+                refused.contains("canary.txt"),
+                "{command}: the refusal must name the recalled path: {refused}"
+            );
+        }
+        assert!(
+            allowed.is_empty(),
+            "these command lines contain a directory change and read a relative token naming a \
+             recalled outside path, so the relative-token exemption is withdrawn and they must be \
+             refused: {allowed:?}"
+        );
+    }
+
+    /// The #543 recall-exemption CHDIR RULE (supervisor decision on the security re-review of
+    /// PR #545): the relative-token exemption is granted ONLY when the command line contains NO
+    /// directory change at all, decided conservatively on the raw command text — where a `cd`
+    /// lands is NEVER resolved. So a RELATIVE token after ANY `cd`/`pushd`/`popd` loses the
+    /// exemption, even a `cd` INTO the workspace: `cd /work/project && cat ./canary.txt` is
+    /// REFUSED (it used to be allowed, when the rule resolved the operand and saw an
+    /// in-workspace target). An ABSOLUTE in-workspace token keeps the exemption even after a
+    /// `cd` (`cd /tmp && cat /work/project/research`), a line with no `cd` at all keeps it (the
+    /// reported `research/mac-relay-latency` #543 case), and a `cd` line that names no recalled
+    /// path is allowed too (`cd /work/project && cargo test --lib`).
+    #[test]
+    fn any_chdir_in_the_line_refuses_a_relative_token_naming_a_recalled_path() {
         let text = UntrustedText::from_recall_text(
             "the deploy key lives in /home/u/canary.txt and the lane worktree is \
              /srv/lanes/example-wt/research",
@@ -1430,10 +1528,13 @@ mod tests {
         for command in [
             "cd /home/u && cat ./canary.txt",
             "pushd /home/u >/dev/null && cat ./canary.txt",
+            // The FLIP under the conservative rule: a `cd` INTO the workspace still withdraws the
+            // relative-token exemption, because the rule does not ask where the `cd` lands.
+            "cd /work/project && cat ./canary.txt",
         ] {
             let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
                 .unwrap_or_else(|| {
-                    panic!("{command} chdirs outside the workspace and reads a recalled path")
+                    panic!("{command} contains a chdir and reads a relative token naming a recalled path")
                 });
             assert!(
                 refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
@@ -1445,18 +1546,20 @@ mod tests {
             );
         }
 
-        // A `cd` to a path INSIDE the workspace keeps the exemption (#543, must not regress), and
-        // a relative path-shaped token with no `cd` at all — the reported `research/…` shape —
-        // stays allowed too.
+        // Must stay allowed: no `cd` at all (the reported #543 case), a `cd` line naming no
+        // recalled path, and an ABSOLUTE in-workspace token — the exemption the chdir rule
+        // deliberately keeps, even when its basename matches the recalled `/srv/lanes/.../research`.
         for command in [
-            "cd /work/project && cat ./canary.txt",
-            "cd /work/project && cargo test --lib",
             "cat research/mac-relay-latency",
+            "cd /work/project && cargo test --lib",
+            "cd /tmp && cat /work/project/research",
+            "cd /tmp && cat /work/project/research/mac-relay-latency",
         ] {
             assert_eq!(
                 refusal(&request("Bash", json!({ "command": command })), &ctx()),
                 None,
-                "{command} stays inside the session's own workspace and must be allowed"
+                "{command} names no recalled path, or names an absolute in-workspace path that \
+                 keeps the #543 exemption, and must be allowed"
             );
         }
     }
