@@ -1720,6 +1720,48 @@ fn outbox_queue_log(path: &Option<std::path::PathBuf>) -> String {
     }
 }
 
+/// The line said when a spooled retry finds its record ALREADY in the store (#561 finding 1): the
+/// earlier submit timed out but had committed, so the retry retires the spooled copy instead of
+/// posting a second one. Pure, so the wording is asserted directly.
+fn outbox_present_log(path: &std::path::Path) -> String {
+    format!(
+        "sage-submit: spooled record at {} is ALREADY in the store (an earlier submit timed out \
+         after committing); retired without resubmitting",
+        path.display()
+    )
+}
+
+/// The line said when a write that names a replacement target cannot be queued (#561 finding 2):
+/// a spooled submit body carries no replacement field (#456), so replaying it would be a plain
+/// insert that never supersedes the old record. The caller reports the loss instead.
+fn outbox_replacement_log(old_id: &str) -> String {
+    format!(
+        "sage-submit: NOT queued — this write replaces `{old_id}`, and a spooled body cannot \
+         carry the four-call supersession protocol; the loss is reported rather than replayed \
+         as a plain insert"
+    )
+}
+
+/// The line said when a queued record is DEAD-LETTERED (#561 finding 3): a permanent refusal, or a
+/// file that cannot be parsed. Said so the operator can see it was given up on, and why, instead
+/// of the retrier spinning on it forever.
+fn outbox_dead_letter_log(path: &std::path::Path, reason: &str) -> String {
+    format!(
+        "sage-submit: spooled record at {} moved to dead-letter — {reason}. It will NOT be \
+         retried; read it from the dead-letter directory if it must be re-stated",
+        path.display()
+    )
+}
+
+/// #561 finding 1: the `content` of a spooled submit body, used to look the record up by content
+/// before a retry resubmits it. `None` when the body carries no usable content — there is then
+/// nothing to look up, and the drain keeps the record spooled rather than risk a duplicate.
+fn spooled_content(body: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let content = parsed.get("content")?.as_str()?.trim().to_string();
+    (!content.is_empty()).then_some(content)
+}
+
 /// #556: the transport error for a node that failed to answer — **slow** is told apart from **gone**.
 ///
 /// The operator's session was told "SAGE node unreachable" while the node was alive and merely slow
@@ -3646,22 +3688,77 @@ impl HttpSageTransport {
         let Ok(_draining) = self.drain_lock.try_lock() else {
             return;
         };
+        // #561 finding 5: the mutex above is per-PROCESS, and the outbox directory is shared by
+        // every Jack process for this user (the fleet runs several lanes). A file lock on the
+        // directory is what actually stops two processes draining the same record: without it
+        // both `pending()` it, both submit it (no idempotency key exists to save us) and both
+        // `delivered()` it. Non-blocking: a drain that cannot take it just skips.
+        let Some(_cross_process) = crate::outbox::DrainLock::try_acquire(dir) else {
+            return;
+        };
+        // #561 finding 3: a file `pending` cannot parse is not a queued write — nothing will ever
+        // deliver it, and left in place it makes the queue look permanently non-empty. Quarantine
+        // it with a notice so the retrier can reach zero.
+        for bad in crate::outbox::unparsable(dir) {
+            let reason = "the spool file could not be parsed as a queued write";
+            eprintln!("{}", outbox_dead_letter_log(&bad, reason));
+            let _ = crate::outbox::dead_letter(dir, &bad, reason);
+        }
         for record in crate::outbox::pending(dir).into_iter().take(max) {
+            // #561 finding 1: a non-task submit carries NO idempotency key (there is no key for
+            // non-task memory — see `submit_class` and `a_fact_submit_carries_no_idempotency_key`),
+            // so a record queued after a submit that TIMED OUT may already be committed on the
+            // node. Resubmitting the identical body there creates a SECOND COPY. The retry
+            // therefore looks the record up BY CONTENT first and retires the spooled copy when it
+            // is already in the store.
+            //
+            // The three outcomes are distinct and none is a guess:
+            //   * present (committed / held / superseded) -> retire the spooled copy;
+            //   * measured absent (404-equivalent: the read-back ran and saw nothing) -> submit,
+            //     because the record really was lost;
+            //   * not measured -> keep it spooled; "we could not tell" is not a licence to risk a
+            //     duplicate, and "accepted, unverified" is not proof the node holds it yet.
+            match spooled_content(&record.body).map(|content| {
+                let probe = RememberRequest::new(content);
+                self.write_readback(&probe, None).confirmation()
+            }) {
+                Some(crate::write_audit::Confirmation::Committed)
+                | Some(crate::write_audit::Confirmation::Held)
+                | Some(crate::write_audit::Confirmation::Superseded) => {
+                    eprintln!("{}", outbox_present_log(&record.path));
+                    crate::outbox::delivered(&record.path);
+                    continue;
+                }
+                Some(crate::write_audit::Confirmation::Missing) => {}
+                // Unconfirmed / AcceptedUnverified, or a body with no usable content to look up:
+                // the record stays spooled for the next drain.
+                _ => continue,
+            }
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
             // already built, and re-entering would drain recursively.
             let Ok((status, parsed)) = self.submit_once(&url, &record.body) else {
                 continue;
             };
-            if matches!(
-                classify_submit(status, &parsed),
-                SubmitClass::Ok | SubmitClass::Indeterminate
-            ) {
+            let class = classify_submit(status, &parsed);
+            if matches!(class, SubmitClass::Ok | SubmitClass::Indeterminate) {
                 crate::outbox::delivered(&record.path);
+                continue;
             }
-            // Anything else — still held, a refusal, a bad answer — stays spooled for the next
-            // drain. One attempt per write is deliberate: the record is safe on disk, so the
-            // fence has to free anyway, and a turn must not sleep through a backlog.
+            // #561 finding 3: a permanent refusal is NOT slowness. `Fail` and `GrantMissing` will
+            // refuse the identical body again forever, so the record is dead-lettered with a
+            // visible notice instead of being retried without end.
+            if matches!(class, SubmitClass::Fail | SubmitClass::GrantMissing) {
+                let reason =
+                    format!("the node permanently refused this write (HTTP {status}: {parsed})");
+                eprintln!("{}", outbox_dead_letter_log(&record.path, &reason));
+                let _ = crate::outbox::dead_letter(dir, &record.path, &reason);
+                continue;
+            }
+            // A `Held` fence is safe to resend (it is checked before signing), so that record
+            // stays spooled for the next drain. One attempt per write is deliberate: the record
+            // is safe on disk, so the fence has to free anyway, and a turn must not sleep through
+            // a backlog.
         }
     }
 
@@ -3715,7 +3812,34 @@ impl HttpSageTransport {
             eprintln!("{}", outbox_queue_log(&None));
             return false;
         };
-        let Ok(body) = self.submit_body(request) else {
+        // #561 finding 2: a queued write must keep its REPLACEMENT and EVIDENCE intent.
+        //
+        // A replacement cannot be replayed from a submit body: `submit_body` carries no
+        // replacement field at all (#456) and the four-call supersession protocol needs the old
+        // id. A queued replacement would come back as a plain INSERT that never supersedes the
+        // old record (and bypasses the `supersession_refusal` guardrail), so it is NOT queued:
+        // the caller reports the loss, and keeping both records stays recoverable.
+        match self.replacement_target(request) {
+            Ok(Some(old_id)) => {
+                eprintln!("{}", outbox_replacement_log(&old_id));
+                return false;
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        // Evidence: the upload happens at commit time (#457) and `submit_body` only forwards an
+        // `evidence_id` already on the request, so the id is attached HERE, at queue time, and
+        // the spooled body carries it. An upload that fails leaves the record unqueued rather
+        // than queued without the evidence link it was written to carry.
+        let armed = if self.config.evidence {
+            match self.with_evidence(request) {
+                Ok(armed) => armed,
+                Err(_) => return false,
+            }
+        } else {
+            request.clone()
+        };
+        let Ok(body) = self.submit_body(&armed) else {
             return false;
         };
         let path = crate::outbox::spool(dir, "sage_remember", &body);
@@ -8304,6 +8428,61 @@ mod egress_tests {
         assert!(
             body.get("evidence_source").is_none(),
             "the source is uploaded out of band, never submitted: {body}"
+        );
+    }
+
+    /// #561 finding 2: a queued write must keep its REPLACEMENT intent. A spooled submit body
+    /// carries no replacement field (#456), so replaying a replacement would land as a plain
+    /// INSERT that never supersedes the old record — the write is refused instead of queued.
+    #[test]
+    fn a_queued_replacement_is_refused_rather_than_replayed_as_a_plain_insert() {
+        let dir = outbox_scratch("replacement");
+        let mut t = transport_with_outbox("http://127.0.0.1:1", &dir);
+        t.config.replaces = true;
+        let mut request = RememberRequest::new("the replacement fact");
+        request.replaces_memory_id = Some("mem-old".into());
+
+        assert!(
+            !t.queue_slow_write(&request),
+            "a replacement cannot be replayed from a spooled body, so it must NOT be queued"
+        );
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "nothing may be spooled for a write the queue cannot faithfully replay"
+        );
+    }
+
+    /// #561 finding 2: a queued write must keep its EVIDENCE intent. The upload happens at commit
+    /// time (#457), so a record queued before that would otherwise carry no `evidence_id` at all
+    /// — the evidence link would be dropped in silence and the retry would land a bare fact.
+    #[test]
+    fn a_queued_write_uploads_its_evidence_and_spools_the_id() {
+        let (endpoint, _seen) = serve_scripted(vec![http_response(
+            "200 OK",
+            r#"{"evidence_id":"ev-queued-1"}"#,
+        )]);
+        let dir = outbox_scratch("evidence");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.evidence = true;
+        let mut request = RememberRequest::new("a fact with evidence");
+        request.evidence_source = Some("datasheet rev B: rated 40 kW".into());
+
+        assert!(
+            t.queue_slow_write(&request),
+            "a slow write with evidence still queues"
+        );
+        let pending = crate::outbox::pending(&dir);
+        assert_eq!(pending.len(), 1, "exactly one record is spooled");
+        let body: Value = serde_json::from_slice(&pending[0].body).unwrap();
+        assert_eq!(
+            body["evidence_id"],
+            json!("ev-queued-1"),
+            "the spooled body must carry the id the queue-time upload returned: {body}"
+        );
+        assert!(
+            body.get("evidence_source").is_none(),
+            "the source is uploaded out of band, never spooled on the submit body: {body}"
         );
     }
 

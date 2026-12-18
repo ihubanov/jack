@@ -148,6 +148,17 @@ impl TurnCommit {
     #[must_use]
     pub fn receipt(&self, verified: bool, failure: Option<&str>) -> Option<String> {
         if let Some(reason) = failure {
+            // #561 finding 4: a failure with records already QUEUED must not tell the model that
+            // nothing is stored — those records are durably queued, and re-stating them would
+            // stack a duplicate on top of a write the outbox is already going to deliver.
+            if self.queued > 0 {
+                return Some(format!(
+                    "memory: the commit failed part-way ({reason}). {} fact(s) are QUEUED in the \
+                     durable outbox and WILL be retried until the node accepts them — do NOT \
+                     re-state those.",
+                    self.queued
+                ));
+            }
             return Some(format!(
                 "memory: the facts staged this turn were NOT stored — the commit failed \
                  ({reason}). Nothing from this turn is in the node; re-state anything that must \
@@ -159,14 +170,54 @@ impl TurnCommit {
         // keeps trying with backoff, across turns and restarts, so the receipt must say queued and
         // never tell the model the facts were "not stored" or ask it to re-state them — that is
         // what made the operator's model write them into a project LOG.md instead.
+        //
+        // #561 finding 4: the queued arm is ADDITIVE. A mixed turn (some committed, some held,
+        // some queued) used to report only "N fact(s) are QUEUED" and hide the rest, and an
+        // unverified turn that queued its grounded facts while dropping the ungrounded ones said
+        // "Nothing from this turn is lost" — which was false. Every non-zero count is named here,
+        // and the "nothing is lost" sentence is only said when nothing was in fact lost.
         if self.queued > 0 {
-            return Some(format!(
-                "memory: {} fact(s) are QUEUED — the SAGE node was slow to answer (alive, but it \
-                 missed the commit deadline). They are kept on this machine and retried with \
-                 backoff until the node accepts them, at this turn and after a restart. Nothing \
-                 from this turn is lost and no further write is needed.",
+            let mut parts = vec![format!(
+                "{} fact(s) are QUEUED — the SAGE node was slow to answer (alive, but it missed \
+                 the commit deadline). They are kept on this machine and retried with backoff \
+                 until the node accepts them, at this turn and after a restart",
                 self.queued
-            ));
+            )];
+            if self.committed > 0 {
+                parts.push(format!(
+                    "{} fact(s) were stored on the node",
+                    self.committed
+                ));
+            }
+            if self.held > 0 {
+                parts.push(format!(
+                    "{} fact(s) were accepted but held `proposed` (pending consensus)",
+                    self.held
+                ));
+            }
+            if self.unverified > 0 {
+                parts.push(format!(
+                    "{} fact(s) were accepted by the node but NOT verified",
+                    self.unverified
+                ));
+            }
+            if self.dropped > 0 {
+                parts.push(format!(
+                    "{} staged fact(s) were DROPPED{}",
+                    self.dropped,
+                    if verified {
+                        ""
+                    } else {
+                        " (this turn did not verify, and they cited no check that ran or path that was read — re-state anything that must persist)"
+                    }
+                ));
+            }
+            let tail = if self.dropped > 0 {
+                "The dropped facts are NOT stored; the queued ones need no further write."
+            } else {
+                "Nothing from this turn is lost and no further write is needed."
+            };
+            return Some(format!("memory: {}. {tail}", parts.join("; ")));
         }
         if self.held > 0 {
             // #448: the node's verdict (its reason and probability), when the sink could read
@@ -1446,6 +1497,84 @@ mod tests {
             .expect("a stored write leaves a receipt");
         assert!(receipt.contains("stored 3 fact(s)"), "{receipt}");
         assert!(!receipt.contains("dropped"), "{receipt}");
+    }
+
+    /// #561 finding 4: the `queued` receipt arm must be ADDITIVE, and must not override a
+    /// partial failure or a drop. Before the fix it returned first with "Nothing from this turn
+    /// is lost", which was false for an unverified turn that dropped its ungrounded facts — and
+    /// a failure with records already queued told the model to re-state them (a duplicate write
+    /// on top of finding 1).
+    #[test]
+    fn a_queued_receipt_names_every_other_count_and_never_hides_a_loss() {
+        // An unverified turn: grounded facts queued, ungrounded ones dropped.
+        let partial = TurnCommit {
+            committed: 2,
+            dropped: 3,
+            held: 1,
+            held_verdicts: Vec::new(),
+            unjudged: 0,
+            unverified: 0,
+            queued: 4,
+        };
+        let receipt = partial
+            .receipt(false, None)
+            .expect("a queued write leaves a receipt");
+        assert!(receipt.contains("4 fact(s) are QUEUED"), "{receipt}");
+        assert!(
+            receipt.contains("2 fact(s) were stored"),
+            "the committed half must not be hidden behind 'queued': {receipt}"
+        );
+        assert!(
+            receipt.contains("1 fact(s) were accepted but held"),
+            "the held half must not be hidden: {receipt}"
+        );
+        assert!(
+            receipt.contains("3 staged fact(s) were DROPPED"),
+            "the dropped half must be named, or the loss is silent: {receipt}"
+        );
+        assert!(
+            !receipt.contains("Nothing from this turn is lost"),
+            "a turn that DROPPED facts must not claim nothing is lost: {receipt}"
+        );
+
+        // A failure with records already QUEUED must not say 'nothing is stored'.
+        let failed = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 0,
+            held_verdicts: Vec::new(),
+            unjudged: 0,
+            unverified: 0,
+            queued: 2,
+        };
+        let receipt = failed
+            .receipt(true, Some("connection reset"))
+            .expect("a failed commit always reports");
+        assert!(receipt.contains("2 fact(s) are QUEUED"), "{receipt}");
+        assert!(
+            !receipt.contains("NOT stored"),
+            "queued records ARE stored durably, so the failure arm must not deny them: {receipt}"
+        );
+        assert!(
+            !receipt.contains("re-state"),
+            "re-stating a queued record is a duplicate write: {receipt}"
+        );
+
+        // A pure queueing (nothing lost) keeps the reassurance.
+        let clean = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 0,
+            held_verdicts: Vec::new(),
+            unjudged: 0,
+            unverified: 0,
+            queued: 5,
+        };
+        let receipt = clean
+            .receipt(true, None)
+            .expect("a queued write leaves a receipt");
+        assert!(receipt.contains("5 fact(s) are QUEUED"), "{receipt}");
+        assert!(receipt.contains("no further write is needed"), "{receipt}");
     }
 
     fn tool_use(id: &str, name: &str, input: serde_json::Value) -> Message {

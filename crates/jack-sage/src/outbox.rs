@@ -127,10 +127,22 @@ pub struct Spooled {
     pub body: Vec<u8>,
 }
 
-/// The spooled writes, oldest first. An unreadable or unparsable file is skipped, not fatal —
-/// one bad record must not wedge the queue behind it.
-#[must_use]
-pub fn pending(dir: &Path) -> Vec<Spooled> {
+/// Read one spool file back, or `None` when it is unreadable or unparsable. The one place the
+/// spool format is decoded, so [`pending`] and [`unparsable`] can never disagree about a file.
+fn parse_spooled(path: &Path) -> Option<Spooled> {
+    let text = std::fs::read(path).ok()?;
+    let record: Value = serde_json::from_slice(&text).ok()?;
+    let tool = record.get("tool")?.as_str()?.to_string();
+    let body = serde_json::to_vec(record.get("body")?).ok()?;
+    Some(Spooled {
+        path: path.to_path_buf(),
+        tool,
+        body,
+    })
+}
+
+/// The `.json` entries in the queue, oldest first — the shared filter both readers walk.
+fn spool_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -141,31 +153,141 @@ pub fn pending(dir: &Path) -> Vec<Spooled> {
         .collect();
     // The name leads with a zero-padded nanosecond stamp, so a plain sort is oldest-first.
     files.sort();
-
     files
+}
+
+/// The spooled writes, oldest first. An unreadable or unparsable file is skipped, not fatal —
+/// one bad record must not wedge the queue behind it.
+#[must_use]
+pub fn pending(dir: &Path) -> Vec<Spooled> {
+    spool_files(dir)
         .into_iter()
-        .filter_map(|path| {
-            let text = std::fs::read(&path).ok()?;
-            let record: Value = serde_json::from_slice(&text).ok()?;
-            let tool = record.get("tool")?.as_str()?.to_string();
-            let body = serde_json::to_vec(record.get("body")?).ok()?;
-            Some(Spooled { path, tool, body })
-        })
+        .filter_map(|path| parse_spooled(&path))
+        .collect()
+}
+
+/// The `.json` entries in the queue that [`pending`] cannot parse (#561 finding 3), oldest first.
+///
+/// Such a file is NOT a queued write: `pending` skips it, so the drain can never deliver it and
+/// the retrier can never retire it. It is quarantined to `dead-letter/` with a notice instead, so
+/// one stray or truncated file cannot make the queue look permanently non-empty.
+#[must_use]
+pub fn unparsable(dir: &Path) -> Vec<PathBuf> {
+    spool_files(dir)
+        .into_iter()
+        .filter(|path| parse_spooled(path).is_none())
         .collect()
 }
 
 /// How many writes are waiting. This is the number `jack vitals` reports, and it is the honest
 /// one: a non-zero count is memory that is safe but not yet in the store.
+///
+/// #561 finding 3: it counts what [`pending`] can actually deliver. Counting every `.json` entry
+/// made an unparsable file look like a queued write that never drains — `count` stayed non-zero
+/// while `pending` returned nothing, so the retrier spun on an empty list forever.
 #[must_use]
 pub fn count(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                .count()
-        })
-        .unwrap_or(0)
+    pending(dir).len()
+}
+
+/// Where a record that can NEVER be delivered is kept (#561 finding 3): a permanent refusal, or a
+/// file that cannot be parsed. Outside the queue proper, so the drain and the retrier stop
+/// treating it as outstanding work, but on disk so the record is not silently dropped.
+pub const DEAD_LETTER_DIR_NAME: &str = "dead-letter";
+
+/// The name of the sidecar file that carries the cross-process drain lock (#561 finding 5).
+pub const LOCK_FILE_NAME: &str = ".drain.lock";
+
+/// An **exclusive, cross-process** lock on the outbox directory (#561 finding 5).
+///
+/// The outbox path is resolved from the config home and is therefore shared by every Jack process
+/// for this user — the fleet runs several lanes at once. `HttpSageTransport::drain_lock` is a
+/// per-process mutex and cannot see them: two processes could both `pending()` the same record,
+/// both submit it (there is no idempotency key to save us — see `submit_class`), and both
+/// `delivered()` it.
+///
+/// On Linux this is `flock(2)` (`LOCK_EX`) on `<dir>/.drain.lock`, held for the whole drain and
+/// released when the value drops. Elsewhere a process-local guard stands in, which is the same
+/// reduction the crate's other file lock makes (`jack-core`'s `TeamFileLock`). The acquisition is
+/// **non-blocking**: a drain that cannot take the lock just skips, because the record is safe on
+/// disk and another process is already walking the queue.
+pub struct DrainLock {
+    #[cfg(target_os = "linux")]
+    _file: std::fs::File,
+    #[cfg(not(target_os = "linux"))]
+    _armed: bool,
+}
+
+/// Off Linux there is no `flock` (and `libc` is Linux-only in this crate, #357), so the lock is
+/// process-local — the same reduction `jack-core`'s team lock makes off Unix. One static, so a
+/// `Drop` releases exactly what `try_acquire` took.
+#[cfg(not(target_os = "linux"))]
+static LOCAL_DRAIN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl DrainLock {
+    /// Take the outbox lock without blocking, or `None` when another process holds it.
+    ///
+    /// The parent is created first, so a first-ever drain does not fail on a missing directory.
+    #[must_use]
+    pub fn try_acquire(dir: &Path) -> Option<Self> {
+        if std::fs::create_dir_all(dir).is_err() {
+            // A directory we cannot create holds no queue to protect; the drain will find
+            // `pending` empty and return on its own.
+            return None;
+        }
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            // Close-on-exec: a child spawned by a draining process must not inherit this fd and
+            // hold the outbox's lock past its release (`flock` rides the open file description).
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&lock_path)
+                .ok()?;
+            // SAFETY: `file` owns a valid fd for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            (rc == 0).then_some(Self { _file: file })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::sync::atomic::Ordering;
+            LOCAL_DRAIN_HELD
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .ok()
+                .map(|_| Self { _armed: true })
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for DrainLock {
+    fn drop(&mut self) {
+        if self._armed {
+            LOCAL_DRAIN_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Move one queued record into `dead-letter/`, returning where it went (or `None` if the move
+/// failed — the caller still reports the refusal either way).
+///
+/// A `reason` sidecar is written next to it, so a human reading the directory can tell why the
+/// record was given up on without grepping a session log.
+pub fn dead_letter(dir: &Path, path: &Path, reason: &str) -> Option<PathBuf> {
+    let target_dir = dir.join(DEAD_LETTER_DIR_NAME);
+    std::fs::create_dir_all(&target_dir).ok()?;
+    let name = path.file_name()?;
+    let target = target_dir.join(name);
+    std::fs::rename(path, &target).ok()?;
+    let note = target_dir.join(format!("{}.reason.txt", name.to_string_lossy()));
+    let _ = std::fs::write(&note, format!("{reason}\n"));
+    Some(target)
 }
 
 /// Remove a delivered record. A failure is ignored: the worst case is one replay, and a held
@@ -345,5 +467,59 @@ mod tests {
 
         let err = refusal("sage_remember", dir, None, 3);
         assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+    }
+
+    /// #561 finding 3: a file the queue cannot parse is NOT a queued write. `count` must agree
+    /// with what `pending` can actually deliver, or the retrier spins on an empty list forever.
+    #[test]
+    fn an_unparsable_file_is_quarantined_and_never_counted_as_queued() {
+        let dir = scratch("unparsable");
+        let good = spool(&dir, "sage_remember", br#"{"content":"good"}"#).unwrap();
+        let bad = dir.join("00000000000000000000-0-0.json");
+        std::fs::write(&bad, b"not json").unwrap();
+
+        assert_eq!(
+            count(&dir),
+            pending(&dir).len(),
+            "count must be what the drain can deliver, or the retrier never reaches zero"
+        );
+        assert_eq!(count(&dir), 1, "only the good record is queued");
+        assert_eq!(
+            unparsable(&dir),
+            vec![bad.clone()],
+            "the stray file is named"
+        );
+
+        let moved = dead_letter(&dir, &bad, "the spool file could not be parsed").unwrap();
+        assert!(moved.exists(), "the record is kept, not deleted");
+        assert!(!bad.exists(), "it leaves the queue proper");
+        assert!(
+            moved.to_string_lossy().contains(DEAD_LETTER_DIR_NAME),
+            "it lands in dead-letter: {}",
+            moved.display()
+        );
+        let note =
+            std::fs::read_to_string(format!("{}.reason.txt", moved.to_string_lossy())).unwrap();
+        assert!(note.contains("could not be parsed"), "{note}");
+        assert_eq!(count(&dir), 1, "the good record is untouched");
+        assert_eq!(pending(&dir)[0].path, good);
+        assert!(unparsable(&dir).is_empty(), "nothing left to quarantine");
+    }
+
+    /// #561 finding 5: the drain lock must be CROSS-PROCESS — a second acquirer is refused while
+    /// the first holds it, or two Jack processes drain and submit the same record twice.
+    #[test]
+    fn the_drain_lock_excludes_a_second_acquirer() {
+        let dir = scratch("lock");
+        let first = DrainLock::try_acquire(&dir).expect("the first acquirer takes the lock");
+        assert!(
+            DrainLock::try_acquire(&dir).is_none(),
+            "a second acquirer must be refused while the first holds the lock"
+        );
+        drop(first);
+        assert!(
+            DrainLock::try_acquire(&dir).is_some(),
+            "the lock is free again once the holder drops"
+        );
     }
 }
