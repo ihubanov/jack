@@ -167,6 +167,53 @@ const JACK_GUTTER: &str = "\u{2502} ";
 /// because the same figure is the *content* width a folded answer row may keep (#584): the pane's
 /// width minus this is what [`fold_answer_spans`] may consume before it must break.
 const JACK_GUTTER_WIDTH: usize = 2;
+/// #549: the environment variable an operator sets to lift the answer READING cap. `ROW_WRAP` is a
+/// measure rather than a law — a 200-column prose row is hard to track back to its left edge, so a
+/// wide pane's paragraphs break at 96 cells. An operator who wants every cell of a wide terminal
+/// had no way to say so. Set this to `full` (or `0`) and [`TuiUi::answer_fold_budget`] stops
+/// clamping at the constant and folds prose at the pane's own content width. Unset, or any other
+/// value, keeps the cap the committed tui-parity captures are recorded at. Tables never consult
+/// the cap either way (#549): they are sized to the pane, not to a reading measure.
+const READING_WIDTH_ENV: &str = "JACK_TUI_READING_WIDTH";
+
+/// #549: has the operator lifted the answer reading cap? `JACK_TUI_READING_WIDTH=full` (or `0`)
+/// means "use the whole pane for prose too"; anything else keeps the `ROW_WRAP` cap.
+fn reading_width_uncapped() -> bool {
+    std::env::var(READING_WIDTH_ENV).is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("full") || v == "0"
+    })
+}
+
+/// #549: is this transcript row part of a markdown TABLE grid? Such a row is exempt from the
+/// reading-cap fold: `render_table` already sized it to the pane, and folding it at the cap would
+/// re-squeeze the columns the fix widened and split its bars from their neighbours'.
+///
+/// Exact for every row `render_table` emits, because a grid row is CLOSED: a rule row runs from a
+/// left corner (`\u{250c}` / `\u{251c}` / `\u{2514}`) to a right one (`\u{2510}` / `\u{2524}` /
+/// `\u{2518}`), and a header or body row from the cell bar (`\u{2502}`) to the closing cell bar.
+/// BOTH ends are required, and that is what makes the test exact:
+///
+/// - a BLOCKQUOTE opens with the same `\u{2502}` lead-in (#189) but has no closing bar, so it is
+///   prose and keeps folding at the reading cap — matching on the leading glyph alone would exempt
+///   every quote in a reply;
+/// - a fenced code block of box-drawing art is drawn behind `CODE_INDENT`, so it can carry these
+///   glyphs but never lead with one.
+fn is_table_row(line: &Line<'static>) -> bool {
+    let mut glyphs = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .filter(|c| !c.is_whitespace());
+    let Some(first) = glyphs.next() else {
+        return false;
+    };
+    let Some(last) = glyphs.next_back() else {
+        return false;
+    };
+    matches!(first, '\u{2502}' | '\u{250c}' | '\u{251c}' | '\u{2514}')
+        && matches!(last, '\u{2502}' | '\u{2510}' | '\u{2524}' | '\u{2518}')
+}
 /// A one-glyph marker for the exchange rule above a user turn; [`decorate_row`] expands it to the
 /// pane width at draw time, so the transcript stores a single-row line rather than a
 /// width-dependent run of glyphs.
@@ -775,11 +822,11 @@ struct AgentTranscript {
 
 impl AgentTranscript {
     /// Commit the streaming assistant message (if any) and point the next one at the tail.
-    fn finish_assistant(&mut self, theme: &Theme, fold_budget: usize) {
+    fn finish_assistant(&mut self, theme: &Theme, fold_budget: usize, layout_width: usize) {
         if self.assistant_buf.is_empty() {
             return;
         }
-        self.render_assistant(theme, false, fold_budget);
+        self.render_assistant(theme, false, fold_budget, layout_width);
         self.assistant_buf.clear();
         self.assistant_start = self.lines.len();
     }
@@ -800,7 +847,13 @@ impl AgentTranscript {
     /// `fold_budget` is the same pane-derived column budget main folds at (#584), handed in by the
     /// caller rather than stored here: this view's rows are never copied through [`join_rows`], so
     /// it needs the row SHAPE and not the break kinds.
-    fn render_assistant(&mut self, theme: &Theme, clipped: bool, fold_budget: usize) {
+    fn render_assistant(
+        &mut self,
+        theme: &Theme,
+        clipped: bool,
+        fold_budget: usize,
+        layout_width: usize,
+    ) {
         if self.assistant_buf.is_empty() {
             return;
         }
@@ -815,8 +868,12 @@ impl AgentTranscript {
         // The production renderer (T-29); `render_markdown` is `#[cfg(test)]`-only. The agent
         // view keeps no block cache by design, so hand it a throwaway one. The width is the fold
         // budget the rows are drawn at (#717): a table must fit the same pane its prose folds in.
+        //
+        // #549: the layout width is the PANE's content width, NOT the reading cap — a table is a
+        // grid, and fitting it to a 96-cell prose measure squeezed it into two thirds of a wide
+        // row. Prose still folds at `fold_budget`.
         let body =
-            render_markdown_cached(message, theme, fold_budget, &mut MarkdownCache::default());
+            render_markdown_cached(message, theme, layout_width, &mut MarkdownCache::default());
         if body.is_empty() {
             return;
         }
@@ -832,7 +889,15 @@ impl AgentTranscript {
         // agent transcript carries no fold table (its rows are never copied through `join_rows`), so
         // the break KIND is not recorded here — only the row shape matters.
         for line in body {
-            for (row, _kind) in fold_answer_spans(&line.spans, fold_budget) {
+            // #549: a table row is exempt from the fold here for the same reason it is on main's
+            // path — `render_table` already laid it out to the pane, and folding it at the reading
+            // cap would re-squeeze the grid the fix just widened.
+            let rows = if is_table_row(&line) {
+                vec![(line.spans.clone(), FoldKind::Line)]
+            } else {
+                fold_answer_spans(&line.spans, fold_budget)
+            };
+            for (row, _kind) in rows {
                 let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
                 spans.extend(row);
                 out.push(Line::from(spans));
@@ -869,9 +934,16 @@ impl AgentTranscript {
 
     /// Commit a tool call header row (the same one-line summary the pinned tree uses) and remember
     /// where it is, so the result can be appended directly beneath it.
-    fn push_tool_call(&mut self, call_id: &str, summary: &str, theme: &Theme, fold_budget: usize) {
+    fn push_tool_call(
+        &mut self,
+        call_id: &str,
+        summary: &str,
+        theme: &Theme,
+        fold_budget: usize,
+        layout_width: usize,
+    ) {
         self.finish_thinking(theme);
-        self.finish_assistant(theme, fold_budget);
+        self.finish_assistant(theme, fold_budget, layout_width);
         let style = Style::default().fg(theme.resolve(Token::DimDetail));
         self.lines
             .push(Line::from(Span::styled(format!("  {summary}"), style)));
@@ -5391,7 +5463,11 @@ impl<B: Backend> TuiUi<B> {
         // #717: tables fit the pane, so the renderer needs the same content width the rows fold
         // at. Read before the cache guard — `answer_fold_budget` takes its own lock, and the
         // file's order puts it outside the cache.
-        let available = self.answer_fold_budget();
+        //
+        // #549: the width is the PANE's content width, not the reading cap. `render_table` fits a
+        // grid to whatever it is handed, and handing it the 96-cell prose measure squeezed a wide
+        // pane's tables into two thirds of the row while the rest sat empty.
+        let available = self.answer_layout_width();
         let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, available, &mut cache)
@@ -5469,7 +5545,16 @@ impl<B: Backend> TuiUi<B> {
             // wide for the pane is folded, and every fold is prefixed with the same gutter, so a
             // wrapped reply hangs under its own lead-in instead of restarting at column 0
             // (#295/U8). The fold breaks at a word boundary where there is one (#584).
-            for (row, kind) in fold_answer_spans(&line.spans, budget) {
+            //
+            // #549: a TABLE row is exempt. It was already laid out to the PANE's content width by
+            // `render_table` (not to the reading cap), so folding it here would re-squeeze the grid
+            // and split its `\u{2502}` bars from their neighbours' — the rows must stay whole.
+            let rows = if is_table_row(&line) {
+                vec![(line.spans.clone(), FoldKind::Line)]
+            } else {
+                fold_answer_spans(&line.spans, budget)
+            };
+            for (row, kind) in rows {
                 // #738/#790: the `irc` reply's FIRST row carries `[hh:mm] <jack> ` itself and every
                 // later row (a fold, or a new paragraph line) hangs under `cont`; the default theme
                 // keeps its accent gutter on every row.
@@ -7509,9 +7594,31 @@ impl<B: Backend> TuiUi<B> {
         }
         // A degenerate pane (width <= the gutter) would otherwise underflow; one cell is the
         // smallest budget that still makes progress.
-        width
-            .saturating_sub(JACK_GUTTER_WIDTH)
-            .clamp(1, tool_render::ROW_WRAP)
+        let content = width.saturating_sub(JACK_GUTTER_WIDTH).max(1);
+        // #549: the cap is a reading preference the operator can lift (`JACK_TUI_READING_WIDTH`).
+        // Unlifted, a wide pane keeps breaking at `ROW_WRAP` exactly as the tui-parity captures
+        // record it.
+        if reading_width_uncapped() {
+            content
+        } else {
+            content.min(tool_render::ROW_WRAP)
+        }
+    }
+
+    /// #549: the width a markdown TABLE is laid out at — the pane's content width, NOT clamped to
+    /// the reading cap. A table is a grid, not prose: breaking a 120-cell grid into a 96-cell
+    /// measure squeezes its columns into short wrapped fragments while the right third of the
+    /// terminal sits empty, and there is nothing to "read comfortably" about a table cut in two.
+    /// The operator asked for tables to use the full row, deliberately irrespective of the cap.
+    ///
+    /// Falls back to `ROW_WRAP` before the first frame, for the same reason
+    /// [`Self::answer_fold_budget`] does: headless and pre-draw renders have no pane to fit.
+    fn answer_layout_width(&self) -> usize {
+        let width = *self.answer_width.lock().unwrap() as usize;
+        if width == 0 {
+            return tool_render::ROW_WRAP;
+        }
+        width.saturating_sub(JACK_GUTTER_WIDTH).max(1)
     }
 
     /// Record the transcript pane's inner width as last drawn (#584), so the NEXT answer is folded
@@ -12383,11 +12490,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let theme = self.theme.lock().unwrap().clone();
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 let fold_budget = self.answer_fold_budget();
+                let layout_width = self.answer_layout_width();
                 transcripts.entry(agent_id).or_default().push_tool_call(
                     &call_id,
                     &summary,
                     &theme,
                     fold_budget,
+                    layout_width,
                 );
             }
             UiEvent::AgentToolFinished { .. } => {}
@@ -12401,14 +12510,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 }
                 transcript.assistant_buf.push_str(&text);
                 let fold_budget = self.answer_fold_budget();
-                transcript.render_assistant(&theme, true, fold_budget);
+                let layout_width = self.answer_layout_width();
+                transcript.render_assistant(&theme, true, fold_budget, layout_width);
             }
             UiEvent::AgentThinkingDelta { agent_id, text } => {
                 let theme = self.theme.lock().unwrap().clone();
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 let transcript = transcripts.entry(agent_id).or_default();
                 if transcript.thinking_buf.is_empty() {
-                    transcript.finish_assistant(&theme, self.answer_fold_budget());
+                    let fold_budget = self.answer_fold_budget();
+                    let layout_width = self.answer_layout_width();
+                    transcript.finish_assistant(&theme, fold_budget, layout_width);
                     transcript.thinking_start = transcript.lines.len();
                 }
                 transcript.thinking_buf.push_str(&text);
@@ -12432,7 +12544,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let mut transcripts = self.agent_transcripts.lock().unwrap();
                 if let Some(transcript) = transcripts.get_mut(&agent_id) {
                     transcript.finish_thinking(&theme);
-                    transcript.finish_assistant(&theme, self.answer_fold_budget());
+                    transcript.finish_assistant(
+                        &theme,
+                        self.answer_fold_budget(),
+                        self.answer_layout_width(),
+                    );
                 }
             }
             UiEvent::AgentFinished {
@@ -15723,6 +15839,76 @@ mod tests {
             .filter(|(_, c)| *c == bar)
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// #549: a table whose cells FIT the pane is laid out at the pane's width — the reading cap
+    /// that folds PROSE at `ROW_WRAP` must not squeeze it into two thirds of a wide row. Measured
+    /// through the real render path at a 200-column pane, because the defect is not in `render_table`
+    /// (which already fits whatever budget it is given) but in the budget the answer renderer hands
+    /// it: `answer_fold_budget` clamped to the `ROW_WRAP` constant, so every table fitted 96 cells
+    /// whatever the terminal was, and every table ROW was then folded again at that same cap.
+    ///
+    /// The fixture's natural width is ~121 cells: wider than the cap, comfortably inside the pane.
+    /// Under the cap its middle column is squeezed to a dozen cells and its cells wrap over several
+    /// screen rows while the right third of the terminal sits empty.
+    #[tokio::test]
+    async fn a_fitting_table_uses_the_full_pane_width_not_the_reading_cap() {
+        let ui = TuiUi::new(TestBackend::new(200, 40));
+        // The pane width is recorded by the DRAW path (`note_answer_width`), and the assistant
+        // block is folded when its delta arrives — so one frame must draw at the 200-column pane
+        // before the reply streams, or the block is folded at the pre-draw `ROW_WRAP` fallback and
+        // the measurement would be about the fallback rather than about this pane.
+        let _ = frame(&ui);
+        let doc = "| Artifact | What it's for | Honest status |\n\
+                   |---|---|---|\n\
+                   | the transcript fold table | deciding where a long answer row breaks, one row at a time | unverified against a live pane |";
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: doc.to_string(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        let rows: Vec<&str> = text.lines().collect();
+        let top = rows
+            .iter()
+            .position(|r| r.contains('\u{250c}'))
+            .unwrap_or_else(|| panic!("no table was drawn on the 200-column pane:\n{text}"));
+        let bottom = rows
+            .iter()
+            .position(|r| r.contains('\u{2514}'))
+            .unwrap_or_else(|| panic!("the table has no bottom rule:\n{text}"));
+        // The table's own width, read off its top rule: the gutter that prefixes an answer row
+        // sits BEFORE the corner, so what is measured here is the table alone.
+        let rule = rows[top];
+        let start = rule
+            .find('\u{250c}')
+            .expect("the rule carries a top-left corner");
+        let end = rule
+            .find('\u{2510}')
+            .expect("the rule carries a top-right corner");
+        // `end` is the BYTE index the 3-byte corner starts at, so the slice must stop at its end
+        // (`..=end` would cut through the glyph and panic on the non-char boundary).
+        let width = rule[start..end + '\u{2510}'.len_utf8()].chars().count();
+        assert!(
+            width > tool_render::ROW_WRAP,
+            "a table whose cells fit a 200-column pane was laid out at {width} cells — the \
+             {}-cell reading cap — leaving the right third of the row empty:\n{text}",
+            tool_render::ROW_WRAP
+        );
+        assert!(
+            width <= 200,
+            "the table is {width} cells on a 200-cell pane:\n{text}"
+        );
+        // Because it fit, each of its rows is ONE screen row: top rule, header, separator, the one
+        // body row, bottom rule. A cap-squeezed table wraps its cells and draws more lines; a grid
+        // re-folded by the prose fold would draw more still.
+        assert_eq!(
+            bottom - top + 1,
+            5,
+            "a fitting table must draw each of its rows on one line:\n{text}"
+        );
     }
 
     /// The reported failure, verbatim in shape (#717): a three-column table of the kind an answer
