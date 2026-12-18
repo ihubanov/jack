@@ -2397,12 +2397,15 @@ async fn run(mut cli: Cli) -> ExitCode {
         return dump::dump_session(cli.json);
     }
     if cli.dump_tools {
+        // M3 (#382 post-merge review): read the SAME `roots` `mcp list` spawns from — the project
+        // store, the user store and enabled pins included — not only `--plugin-dir`. The surface
+        // that spawns the widest root set must be the one the trust gate sees whole.
         return dump::dump_tools(
             cli.json,
             &cli.disallowed_tools,
             cli.mcp_config.as_deref(),
             cli.strict_mcp_config,
-            &cli.plugin_dir,
+            &roots,
         )
         .await;
     }
@@ -2410,6 +2413,8 @@ async fn run(mut cli: Cli) -> ExitCode {
         return selfmap::dump_self_map();
     }
     if cli.dump_system_prompt {
+        // M3 (#382): same `roots` as `mcp list` and `--dump-tools`, so the skip notice covers the
+        // project-store pins too rather than only `--plugin-dir`.
         return dump::dump_system_prompt(
             cli.json,
             cli.mcp_config.as_deref(),
@@ -2418,7 +2423,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             &cli.add_dir,
             system_override(&cli).as_deref(),
             system_append(&cli).as_deref(),
-            &cli.plugin_dir,
+            &roots,
         )
         .await;
     }
@@ -3017,10 +3022,9 @@ pub(crate) fn config_home() -> PathBuf {
 /// untrusted workspace, and the ruling on #382 is that an inspection must NOT refuse — it reports
 /// what it found and names the trust step instead of spawning a project-controlled server.
 #[cfg(feature = "live-transport")]
-pub(crate) fn cwd_is_trusted() -> bool {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+pub(crate) fn cwd_is_trusted(cwd: &std::path::Path) -> bool {
     trust::TrustStore::open(&config_home())
-        .map(|store| store.trust_for(&cwd) == WorkspaceTrust::Trusted)
+        .map(|store| store.trust_for(cwd) == WorkspaceTrust::Trusted)
         .unwrap_or(false)
 }
 
