@@ -40874,23 +40874,27 @@ mod tests {
         // The catalogue is ordered `web_search` FIRST, `read_file` second, while the turn starts
         // with only `read_file` loaded — so a catalogue-ordered rebuild puts `web_search` ahead
         // of `read_file`, and step 2's FIRST element differs from step 1's.
-        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
-            Event::ToolCallDelta {
-                id: "c1".into(),
-                name: Some("web_search".into()),
-                arguments_json: r#"{"q":"rust"}"#.into(),
-            },
-            Event::MessageStop {
-                stop_reason: StopReason::ToolUse,
-            },
-        ]).with_script(vec![
-            Event::TextDelta {
-                text: "done".into(),
-            },
-            Event::MessageStop {
-                stop_reason: StopReason::EndTurn,
-            },
-        ]));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"rust"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
         let calls = Arc::new(Mutex::new(Vec::new()));
         let selector = ScriptedSelector::new(&["read_file"], "");
         let agent = Agent::new(
@@ -40920,7 +40924,11 @@ mod tests {
             .await;
 
         let requests = provider.requests();
-        assert_eq!(requests.len(), 2, "expected the loading call, then the end turn");
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected the loading call, then the end turn"
+        );
         let names = |i: usize| -> Vec<String> {
             requests
                 .get(i)
