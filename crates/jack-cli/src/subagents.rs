@@ -373,7 +373,9 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 .report(outcome);
             }
         };
-        let spawned = self.0.spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
+        let spawned = self
+            .0
+            .spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
         slot.store(spawned);
         if let Some(tasks) = &tasks {
             let stop_id = id.clone();
