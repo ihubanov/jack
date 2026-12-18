@@ -698,6 +698,15 @@ struct Cli {
     #[arg(long = "add-dir", value_name = "directories", num_args = 1..)]
     add_dir: Vec<PathBuf>,
 
+    // #381: the WRITE sibling of `--add-dir`. A write (Write/Edit/NotebookEdit) whose target is
+    // outside the workspace is ASKED of the operator, not silently allowed and not refused; naming
+    // the directory here is the explicit pre-approval, so an operator task that edits a sibling
+    // checkout stops prompting. Deliberately a SEPARATE list: an `--add-dir` root grants reading
+    // only and stays read-only for writes. Repeatable, space-separated like `--add-dir`.
+    /// Additional directories tools may write. Repeatable.
+    #[arg(long = "add-write-dir", value_name = "directories", num_args = 1..)]
+    add_write_dir: Vec<PathBuf>,
+
     // Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
     /// Output the version number.
     #[arg(short = 'V', long, visible_short_alias = 'v', action = ArgAction::SetTrue)]
