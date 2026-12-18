@@ -340,7 +340,10 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         // #470 review (1): the token `Bash` polls. Signalled BEFORE the abort, so a blocking tool
         // can kill its own process group instead of being dropped mid-wait.
         let token = tasks.as_ref().and_then(|tasks| tasks.cancellation(&id));
-        let spawned = self.0.spawn({
+        // #470: the probe wraps the WHOLE spawned task, not the inner `job.run` — parked outside
+        // the async block it observes the one thing the log could not show: a task the runtime
+        // dropped, or never polled at all.
+        let adopt_task = {
             let slot = Arc::clone(&slot);
             async move {
                 // #462: the dispatcher now owns this entry's exit. The foreground path disarmed
@@ -369,7 +372,8 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 }
                 .report(outcome);
             }
-        });
+        };
+        let spawned = self.0.spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
         slot.store(spawned);
         if let Some(tasks) = &tasks {
             let stop_id = id.clone();
