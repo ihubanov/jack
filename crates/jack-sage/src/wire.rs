@@ -1846,11 +1846,18 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// #561 B3: whether a submit refusal is a DEFINITE refusal of this body — one a retry cannot
 /// change — rather than a momentary node state (a restarting or throttling node).
 ///
-/// Security's prescription: dead-letter only the classes that cannot succeed on a retry —
-/// a non-fence 4xx excluding 408 (timeout) and 429 (too many requests) — plus `GrantMissing`
-/// (this identity may not write the domain). Everything else stays spooled for the backoff:
-/// 5xx (502/503/504), 429, 408, and the fence itself.
+/// The **class** is checked before the status, because two retryable classes arrive as a 4xx:
+/// `Held` (the signing-key fence, 503 *or* 409 when a transport in front of the node relays it)
+/// and `AppV23Required` (409 `app-v23-required`). Neither is a refusal of the body — the fence is
+/// checked before anything is signed or sent, and the app-v23 answer is about the node's version —
+/// so neither may be dead-lettered, whatever the status says. Security's prescription for the rest:
+/// dead-letter only the classes that cannot succeed on a retry — a non-fence 4xx excluding 408
+/// (timeout) and 429 (too many requests) — plus `GrantMissing` (this identity may not write the
+/// domain). Everything else stays spooled for the backoff: 5xx (502/503/504), 429, 408.
 fn is_definite_refusal(status: u16, class: SubmitClass) -> bool {
+    if matches!(class, SubmitClass::Held | SubmitClass::AppV23Required) {
+        return false;
+    }
     if class == SubmitClass::GrantMissing {
         return true;
     }
@@ -9617,6 +9624,21 @@ mod outbox_b2_b3_tests {
             is_definite_refusal(403, SubmitClass::GrantMissing),
             "a missing_write_grant refuses the identical body forever and must dead-letter"
         );
+        // #561 B3 regression (security's re-review at `ae4cde825`): the predicate keyed on the raw
+        // status, so a fence arriving as 409 was dead-lettered — though a Held fence is safe to
+        // resend and the drain's own comment says it stays spooled. Class first, status second.
+        for status in [409, 503] {
+            assert!(
+                !is_definite_refusal(status, SubmitClass::Held),
+                "a Held fence at {status} is retryable, never a definite refusal: the fence is \
+                 checked before anything is signed or sent, so the record must stay spooled"
+            );
+            assert!(
+                !is_definite_refusal(status, SubmitClass::AppV23Required),
+                "app-v23-required at {status} is about the node's version, not this body, so it \
+                 must not be dead-lettered"
+            );
+        }
     }
 
     /// B2: a content match only proves the write landed when the record was created around the

@@ -516,3 +516,44 @@ fn a_definite_4xx_refusal_is_dead_lettered() {
         );
     }
 }
+
+/// #561 finding B3 (security's re-review at `ae4cde825`) — THE RED. The signing-key fence is
+/// `SubmitClass::Held`, which is safe to resend identically (the fence is checked before anything
+/// is signed or sent). It is answered 503 by the node, but the same fenced body has been observed
+/// arriving as a **409** through a transport in front of it (`submit_class.rs` records this).
+///
+/// The predicate keyed on the raw status, so `is_definite_refusal(409, Held)` fell through to the
+/// 4xx arm and the record was dead-lettered with a "permanently refused" notice — though the
+/// drain's own comment says a Held fence stays spooled. The class must be checked first.
+#[test]
+fn a_held_fence_at_409_must_keep_the_record_spooled() {
+    for (label, status_line) in [
+        ("a fence at 409", "409 Conflict"),
+        ("a fence at 503", "503 Service Unavailable"),
+    ] {
+        let node = spawn_node(NodeSpec {
+            stored_created_at: None,
+            submit_answer: (
+                status_line,
+                r#"{"title":"Signing key temporarily held","detail":"the fence is up"}"#,
+            ),
+        });
+        let dir = scratch("fence409");
+        spool_the_lost_write(&dir);
+
+        let transport = HttpSageTransport::new(config(&node.endpoint, &dir)).unwrap();
+        transport.drain_outbox_now();
+
+        let pending = jack_sage::outbox::count(&dir);
+        assert_eq!(
+            pending, 1,
+            "#561 B3: {label} is a Held fence, not a refusal of this body — the record must stay \
+             spooled for the next drain, not be dead-lettered. Records left on disk: {pending}"
+        );
+        let dead_count = dead_lettered(&dir);
+        assert_eq!(
+            dead_count, 0,
+            "#561 B3: {label} must NOT dead-letter the record (dead-letter dir holds {dead_count})"
+        );
+    }
+}

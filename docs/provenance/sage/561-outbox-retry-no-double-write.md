@@ -127,3 +127,19 @@ Tests (RED at the unmodified head, GREEN after the fix, both proven on the Jetso
 `the_rfc3339_parser_reads_offsets_and_fractional_seconds` in
 `crates/jack-sage/src/wire.rs::outbox_b2_b3_tests`. Negative control: reverting the B3 predicate or
 the B2 time bound in the copied Jetson tree turns the matching test red on its exact assertion.
+
+**B3 regression (security's re-review at `ae4cde825`), fixed in the follow-up head.** The first B3
+predicate keyed on the raw status: `(400..500).contains(&status) && status != 408 && status != 429`.
+That dead-lettered a **`Held` fence arriving as a 409** — `classify_submit` returns `Held` for 503
+*or* 409 when the body names the fence (`submit_class.rs` records the fenced body observed through
+a 409-producing transport) — although the drain's own comment says a `Held` fence stays spooled and
+is safe to resend (the fence is checked before anything is signed or sent). `AppV23Required` has the
+same shape: it is a 409 about the node's version, not a refusal of the body, and it now must not
+ride the 4xx arm either. Fix: `is_definite_refusal` checks the **class** before the status —
+`matches!(class, SubmitClass::Held | SubmitClass::AppV23Required) => false`. `GrantMissing` stays a
+definite refusal; a non-fence `Fail` 4xx other than 408/429 stays one; 5xx/429/408 stay spooled.
+Graded by `outbox_b2_b3_tests::only_a_definite_refusal_dead_letters` (409 and 503 under both
+`Held` and `AppV23Required` → false) and
+`a_held_fence_at_409_must_keep_the_record_spooled` in
+`crates/jack-sage/tests/outbox_retry_no_double_write.rs` (a mock node answering 409 and 503 with a
+fence body leaves the record spooled and dead-letters nothing).
