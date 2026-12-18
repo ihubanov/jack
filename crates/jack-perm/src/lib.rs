@@ -70,7 +70,7 @@ pub use remote_shim::{
 };
 pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;
-pub use write_scope::{WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX};
+pub use write_scope::{write_roots_of, WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX};
 
 pub use rules::RulesEngine;
 

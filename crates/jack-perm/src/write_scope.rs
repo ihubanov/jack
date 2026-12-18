@@ -45,6 +45,32 @@ pub const WRITE_SCOPE_ASK_PREFIX: &str = "write-scope";
 /// (`jack_tools::ToolContext::permits_read`), not this gate's.
 const WRITE_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 
+/// The roots this session may **write** to: the workspace root plus every `--add-write-dir` root.
+///
+/// One function, not two, so the write-scope gate (#381) and the `Bash` confinement's
+/// `allow_write` (#428, `jack_tools::bash::sandbox_spec`) can never drift apart about where a
+/// write may land. An `--add-dir` root is **read-only** and is deliberately not an argument here:
+/// the read widening and the write widening are two lists, not one.
+///
+/// Every root is resolved the way `resolve_for_scope` resolves it — `~` expanded, a relative root
+/// spelled against the workspace, the longest existing ancestor canonicalised — so a symlink
+/// cannot spell an outside path as if it were inside, and both callers compare the same resolved
+/// form. Duplicates are dropped and the order is preserved, so a caller can compare two lists
+/// element by element.
+#[must_use]
+pub fn write_roots_of(workspace_root: &Path, extra_write_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let requested = std::iter::once(workspace_root)
+        .chain(extra_write_roots.iter().map(PathBuf::as_path));
+    for root in requested {
+        let resolved = resolve_for_scope(root, workspace_root);
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    roots
+}
+
 /// A [`PermissionEngine`] decorator that escalates a **write outside the workspace** to the human
 /// (`Decision::Ask`) unless the path is under a `--add-write-dir` root (issue #381).
 ///
@@ -134,12 +160,10 @@ impl WriteScopeEngine {
             return None;
         }
         let target = resolve_for_scope(Path::new(raw), &ctx.workspace_root);
-        let mut roots = vec![resolve_for_scope(&ctx.workspace_root, &ctx.workspace_root)];
-        roots.extend(
-            self.extra_roots
-                .iter()
-                .map(|root| resolve_for_scope(root, &ctx.workspace_root)),
-        );
+        // #381: the SAME helper the shell confinement's `allow_write` is built from
+        // (`jack_tools::bash::sandbox_spec`), so the gate that asks and the kernel plane that
+        // enforces can never disagree about which directories a write may land in.
+        let roots = write_roots_of(&ctx.workspace_root, &self.extra_roots);
         if roots.iter().any(|root| target.starts_with(root)) {
             return None;
         }
