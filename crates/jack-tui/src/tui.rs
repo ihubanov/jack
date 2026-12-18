@@ -35,7 +35,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1262,6 +1262,76 @@ struct SelectionView {
 /// was taken at. Named so the field's type stays legible (and under `clippy::type_complexity`).
 type Snapshot = (u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>);
 
+/// #555: everything the transcript pane's painted cells depend on.
+///
+/// The live-row tick repaints the whole frame at 60 Hz for the spinner's fade on the status row,
+/// and while it does the transcript holds still. A pane painted from these inputs is byte-identical
+/// to the last one, so it is copied from [`PaneCache`] instead of re-derived. `area` is in the key
+/// because the pane is bottom-anchored (#472) and moves as the conversation grows; `focus` because
+/// the keyboard focus marker swaps one row's glyph in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneKey {
+    /// The rectangle the cells were painted into.
+    area: Rect,
+    /// The pane's inner width: the window is wrapped at this width.
+    width: u16,
+    /// First transcript line in the visible window.
+    start: usize,
+    /// One past the last transcript line in the visible window.
+    end: usize,
+    /// Rows of the first windowed line scrolled above the pane.
+    scroll: u16,
+    /// The transcript version the rows were read at (main's own, or an agent view's).
+    version: u64,
+    /// The row carrying the keyboard focus marker, which swaps its glyph.
+    focus: Option<usize>,
+    /// Which view's rows the window was cut from, so a main view and an agent view that happen
+    /// to share a version number never reuse each other's cells.
+    view: View,
+}
+
+/// #555: the transcript pane as last painted, and the inputs it was painted from.
+///
+/// On the measured profile the main thread burned ~5% of a core across a 15 s model wait, and the
+/// hot symbols were all ratatui's text render path: `Paragraph::render` re-wrapping the visible
+/// window and `Buffer::set_stringn` re-segmenting every grapheme, paid once per 16.7 ms tick for a
+/// status row that was the only thing that changed. Caching the pane's cells keeps the tick's cost
+/// bounded by the status row instead of the transcript. The selection read-back below still reads
+/// the frame buffer, so it sees exactly what a fresh paint would have put there.
+struct PaneCache {
+    key: PaneKey,
+    /// The theme the colours were resolved against: a theme switch changes every cell.
+    theme: Theme,
+    /// The pane's cells, row-major over `key.area`.
+    cells: Vec<Cell>,
+}
+
+impl PaneCache {
+    /// Read the pane's cells out of a frame buffer that was just painted.
+    fn capture(buf: &Buffer, area: Rect) -> Vec<Cell> {
+        let mut cells = Vec::with_capacity((area.width as usize) * (area.height as usize));
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                cells.push(buf[(x, y)].clone());
+            }
+        }
+        cells
+    }
+
+    /// Copy the cached cells back into the frame buffer at the pane's rectangle.
+    fn blit(&self, buf: &mut Buffer) {
+        let area = self.key.area;
+        let width = area.width.max(1) as usize;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let x = area.x + (i % width) as u16;
+            let y = area.y + (i / width) as u16;
+            if let Some(dst) = buf.cell_mut((x, y)) {
+                *dst = cell.clone();
+            }
+        }
+    }
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -1289,6 +1359,10 @@ pub struct TuiUi<B: Backend> {
     /// reports on a long-lived lane. Every mutation bumps [`TuiUi::transcript_version`], so an
     /// unchanged frame reuses this snapshot by bumping a refcount instead of copying.
     snapshot: Mutex<Option<Snapshot>>,
+    /// #555: the transcript pane's cells as last painted, with the inputs they were painted from.
+    /// A live-row tick repaints the whole frame at 60 Hz while the transcript holds still; this
+    /// lets the tick copy the pane instead of re-wrapping and re-segmenting it.
+    pane_cache: Mutex<Option<PaneCache>>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
@@ -1407,6 +1481,16 @@ pub struct TuiUi<B: Backend> {
     /// lines that actually changed.
     #[cfg(test)]
     heights_measured: AtomicU64,
+    /// #555: transcript-pane paints performed since construction. A tick that changes nothing in
+    /// the pane must reuse [`PaneCache`] instead of repainting, and this counter is what makes
+    /// that claim testable — the profile's hot symbols are all inside this paint.
+    #[cfg(test)]
+    pane_paints: AtomicU64,
+    /// #555: frames the renderer produced (a `draw` that ran past the frame-live gate), so the
+    /// tick-cost guard can show the 60 Hz tick still paints a frame every pass while the
+    /// transcript pane itself is reused.
+    #[cfg(test)]
+    draws: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -1967,6 +2051,7 @@ impl<B: Backend> TuiUi<B> {
             transcript: Mutex::new(Vec::new()),
             fold_rows: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
+            pane_cache: Mutex::new(None),
             answer_width: Mutex::new(0),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
@@ -1989,6 +2074,10 @@ impl<B: Backend> TuiUi<B> {
             renders: AtomicU64::new(0),
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
+            #[cfg(test)]
+            pane_paints: AtomicU64::new(0),
+            #[cfg(test)]
+            draws: AtomicU64::new(0),
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
@@ -2696,6 +2785,19 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn heights_measured(&self) -> u64 {
         self.heights_measured.load(Ordering::Relaxed)
+    }
+
+    /// #555: transcript-pane paints performed, for the tick-cost guard test.
+    #[cfg(test)]
+    fn pane_paints(&self) -> u64 {
+        self.pane_paints.load(Ordering::Relaxed)
+    }
+
+    /// #555: frames `draw` produced, for the tick-cost guard test. `tick` calls `draw` directly,
+    /// so `frames_painted` (raised by `paint` on an event) does not count them.
+    #[cfg(test)]
+    fn draws(&self) -> u64 {
+        self.draws.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -7731,6 +7833,8 @@ impl<B: Backend> TuiUi<B> {
         if !self.frame_live.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        #[cfg(test)]
+        self.draws.fetch_add(1, Ordering::Relaxed);
         // #771: advance the one-time tip cursor for THIS frame before anything can return early.
         // Doing it here (not in the shortcut-view draws) means the tips still cycle when a pager
         // or the full transcript is up, so a hold always expires and a tip can never stick.
@@ -8491,8 +8595,8 @@ impl<B: Backend> TuiUi<B> {
                 self.heights(inner.width)
             };
             let total: usize = heights.iter().map(|h| *h as usize).sum();
-            let view = inner.height as usize;
-            let tail = total.saturating_sub(view);
+            let view_rows = inner.height as usize;
+            let tail = total.saturating_sub(view_rows);
             let pinned_offset = {
                 let mut off = self.scroll_offset.lock().unwrap();
                 let selecting = self.selection.lock().unwrap().is_some();
@@ -8541,18 +8645,6 @@ impl<B: Backend> TuiUi<B> {
                     .unwrap()
                     .and_then(|focused| self.block_start(focused))
             };
-            let window: Vec<Line<'static>> = transcript[start..end]
-                .iter()
-                .enumerate()
-                .map(|(offset, line)| {
-                    let row = decorate_row(line.clone(), inner.width, &theme);
-                    if focus_start == Some(start + offset) {
-                        mark_focus_row(row)
-                    } else {
-                        row
-                    }
-                })
-                .collect();
             // #472: bottom-anchor the transcript against the pinned activity pane.
             //
             // The pane is `Min(1)`, so a conversation shorter than the space it is given is drawn
@@ -8583,7 +8675,53 @@ impl<B: Backend> TuiUi<B> {
                 height: chunks[2].height.saturating_sub(pad_below),
                 ..chunks[2]
             };
-            paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+            // #555: the live-row tick repaints the whole frame at 60 Hz while the transcript holds
+            // still. The pane's cells are a pure function of the key below (and the theme), so a
+            // hit copies the last paint instead of re-wrapping and re-segmenting it; a miss paints
+            // once and captures the cells for the ticks that follow.
+            let pane_key = PaneKey {
+                area: pane_area,
+                width: inner.width,
+                start,
+                end,
+                scroll: inner_scroll,
+                version: agent_version.unwrap_or_else(|| *self.transcript_version.lock().unwrap()),
+                focus: focus_start,
+                view: view.clone(),
+            };
+            let mut painted = false;
+            {
+                let cache = self.pane_cache.lock().unwrap();
+                if let Some(cached) = cache.as_ref() {
+                    if cached.key == pane_key && cached.theme == theme {
+                        cached.blit(f.buffer_mut());
+                        painted = true;
+                    }
+                }
+            }
+            if !painted {
+                let window: Vec<Line<'static>> = transcript[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| {
+                        let row = decorate_row(line.clone(), inner.width, &theme);
+                        if focus_start == Some(start + offset) {
+                            mark_focus_row(row)
+                        } else {
+                            row
+                        }
+                    })
+                    .collect();
+                paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+                #[cfg(test)]
+                self.pane_paints.fetch_add(1, Ordering::Relaxed);
+                let cells = PaneCache::capture(f.buffer_mut(), pane_area);
+                *self.pane_cache.lock().unwrap() = Some(PaneCache {
+                    key: pane_key,
+                    theme: theme.clone(),
+                    cells,
+                });
+            }
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
             // before the pill/chrome overlays, so those never leak into a copy.
@@ -20577,6 +20715,50 @@ mod tests {
             shown.contains("HELD_LINE_TEXT"),
             "the tick did not paint the held delta, so the streamed text lags its arrival: \
              {shown:?}"
+        );
+    }
+
+    // --- #555: a tick that changed nothing in the transcript must not repaint it ----------------
+
+    /// #555: 60 idle ticks across a model wait must paint the transcript pane at most ONCE.
+    ///
+    /// The measured profile of a 15 s model wait put ~35% of the main thread's cycles in ratatui's
+    /// text layout (`unicode_width::str_width` rfold, grapheme segmentation, `LineTruncator`,
+    /// `WordWrapper`) and ~11% in `Buffer::diff` — every 16.7 ms tick re-wrapped and re-segmented
+    /// the visible transcript for a status row that was the only thing moving. `TuiUi::tick` is
+    /// unconditional by design (#783), so the fix reuses the pane's cells when its inputs hold.
+    ///
+    /// The guard: ticks with an unchanged transcript, geometry and theme must still produce frames
+    /// but add at most one pane paint. Remove the cache hit and `pane_paints` tracks `draws`
+    /// one-for-one — the failing shape.
+    #[tokio::test]
+    async fn idle_ticks_reuse_the_transcript_pane_instead_of_repainting_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for i in 0..6 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: format!("transcript row {i} with enough words to wrap at eighty columns\n"),
+            })
+            .await;
+        }
+        // Settle: one tick warms the pane cache.
+        ui.tick();
+        let draws_before = ui.draws();
+        let paints_before = ui.pane_paints();
+        for _ in 0..60 {
+            ui.tick();
+        }
+        let draws = ui.draws() - draws_before;
+        let paints = ui.pane_paints() - paints_before;
+        assert!(
+            draws >= 60,
+            "the tick must still drive a frame every pass (#783): only {draws} of 60 drew"
+        );
+        assert!(
+            paints <= 1,
+            "60 unchanged ticks repainted the transcript pane {paints} times; the pane cache is \
+             not being hit (expected at most 1)"
         );
     }
 
