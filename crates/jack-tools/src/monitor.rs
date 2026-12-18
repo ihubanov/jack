@@ -543,6 +543,8 @@ impl Tool for MonitorTool {
         crate::bash::apply_scratch_tmpdir(&mut command_builder, ctx.scratch_tmpdir.as_deref());
         // #827: the exec-time build floor, same helper and same reason as `Bash`.
         crate::bash::apply_shim_path(&mut command_builder, ctx.shim_path.as_deref());
+        // #385: a monitor script is a tool child too, so no secret-bearing variable is inherited.
+        crate::child_env::apply_child_env_scrub(&mut command_builder);
         if let Some(spec) = spec.as_ref() {
             if let Err(err) = crate::bash::apply_confinement(&mut command_builder, spec) {
                 return Outcome::error(err);
