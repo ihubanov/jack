@@ -1,0 +1,34 @@
+# Provenance — dynmem / a resumed session's JSONL store open (#428)
+
+**Observed on the operator's own store and debug logs, not ported.** The breakdown in #428
+(comment 7825282425) was read from **27 resume debug logs** at `~/.jack/debug/jack-*.txt`: startup
+steps are bracketed by `crate::startup_overlap::log_step` (step call sites in
+`crates/jack-cli/src/interactive.rs`, `ui.first_frame()` at `:4252`). The store itself was measured
+on the laptop at `~/.jack/dynmem` — `chunks.jsonl` 496 MB, 41,680 lines, 18,707 distinct ids,
+**22,971 duplicate lines**, mean text 1,411 B, max 304,513 B; `index.sqlite` 351 MB;
+`migration.json` = `state=complete verified=true` (`migrated_by 0.2.3866`). **No reference source was
+read. Compiled in CI only — this host never compiles.**
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-18 | **`vector-store-open` is the largest piece of the resumed-session black screen, and it is bimodal by STORE BACKEND, not noise.** Per-step medians over 27 resumes: `vitals` 24.5 s (POST-first-frame, `interactive.rs:4527` — not the black screen), `sage-surface` 10.3 s, `vector-store-open` 9.6 s median / **71.9 s max**, `hunch-smoke` 3.1 s, `resume-transcript-load` 0.5 s, `reasoning-window` 0.1 s. Steps BEFORE `ui.first_frame()` (`interactive.rs:4252`) total median 27.3 s, min 13.1 s, **max 99.5 s**. Every open ≥61 s ran the **jsonl** backend (e.g. `jack-647774`: 162 `[dynmem] recalled … backend=jsonl` lines, 71.9 s) and logged `[store] superseded_rows=22236`; every open ≤10 s ran the **sqlite** backend (`jack-2703434`: 141 `backend=sqlite`, 9.6 s) with no superseded rows. Slowest resumes have wall 122–135 s of which `vector-store-open` is 50–57 % (67–72 s) | 27 resume debug logs (`~/.jack/debug/jack-*.txt`) + the store measured at `~/.jack/dynmem`; `crates/jack-dynmem/src/sqlite.rs:65` `Backend::from_config` defaults to Sqlite, jsonl needs `JACK_DYNMEM_STORE=jsonl\|flat` or a fallback | — (issue report) | — (the report is the observation) |
+| 2026-12-18 | **The per-superseded-row cost was `replace_doc` re-tokenizing both copies of a byte-identical text, and a per-row `File::open`.** On the real 496 MB store: 22,972 superseded lines, of which **22,972 had byte-identical text to the surviving row (0 differing)**; 12,124 superseded rows hold `ChunkText::OnDisk`, so each paid `chunk_text_of` → `VectorStore::text` → `read_range` → a fresh `std::fs::File::open`. Measured terms: `open+seek+read` of a 1,400-byte slice = 53 µs/op → ×22,236 ≈ 1.2 s (so the per-row open is NOT the 60 s); a full Python json parse of the file = 22.7 s over 35.3 M floats (Rust faster, same order — the irreducible JSONL floor); `replace_doc`'s double `tokenize()` over 22k identical supersedes was the dominant avoidable term. Hypothesis H4 (`by_rowid.retain` O(n) scan) does NOT apply: `load_from` is SQLite-only and ran with 0 superseded rows on the slow jsonl sessions | Python measurements on `~/.jack/dynmem/chunks.jsonl` (`open+seek+read` ×2,000 → 1.2 s extrapolated; full parse 22.7 s); the counts read from the file | — | — (issue capture) |
+| 2026-12-18 | **`CorpusStats::replace_doc` returns early when `old_text == new_text`, removing both tokenizations and the `df` churn.** Since tokenize is deterministic and `len[index]`/`total_len` already hold the surviving text's numbers, an identical-text supersede moves nothing; the early return skips both tokenizations plus the `df` decrement/increment between them | `crates/jack-dynmem/src/hybrid.rs` `replace_doc`; test `superseding_a_row_with_its_own_text_tokenizes_nothing` resets a thread-local `tokenize` call counter, calls `replace_doc(0, text, text)`, asserts `count == 0`, then a genuine text change asserts `count == 2` (non-vacuous) | — | `crates/jack-dynmem/src/hybrid.rs` |
+| 2026-12-18 | **The JSONL load opens the store file once and seeks+reads it per superseded on-disk row instead of a fresh `File::open` per row.** `load_from_jsonl_file` keeps one `text_handle: Option<File>` for the whole pass and passes it into `chunk_text_of`, which uses the existing `read_at` (seek+read) for `ChunkText::OnDisk`; falls back to `store.text` if the handle is absent or the read fails, so no behavior change. Same shared-handle shape `search_scoped` already uses. Invariants preserved: #574 (locators, text not copied), #706 (last-wins, position kept), #861 (sqlite default / fail-open), #227 (row classification untouched — `unnamespaced_rows` only inspects namespaces) | `crates/jack-dynmem/src/vector.rs` `load_from_jsonl_file`, `chunk_text_of`; test `a_jsonl_load_does_not_reopen_the_file_per_superseded_row` seeds 3 ids with plain on-disk text then a superseding line per id, opens via the flat backend, asserts `read_probe::count() == 0` for the whole load (before the fix each superseded row went through `read_range`, so count > 0), and that the surviving text still reads back correctly | — | `crates/jack-dynmem/src/vector.rs` |
+| 2026-12-18 | **What was NOT established: the cause of the jsonl fallback itself.** `JACK_DYNMEM_STORE` is set to `sqlite` in the environment and the slow jsonl sessions show no `dynmem index … unusable` / `would not load` notice in the debug file (the diag survives to stderr/sink and not to the debug file when a sink accepts it). The bimodal split is real (every ≥61 s open is jsonl, every ≤10 s is sqlite) but *why* those sessions fell back was not tied to a code defect, and `Backend::from_env` already defaults to Sqlite, so no code change was made there | The 27 debug files (the absence of the `would not load` notice), `sqlite.rs` `Backend::from_env` | — | — (still unverified) |
+
+**Observed vs unobserved (#428).** *Observed*: the 27-resume per-step medians and maxima, the
+first-frame ordering (`ui.first_frame()` at `interactive.rs:4252`), the bimodal backend split, the
+store's line/id/duplicate/on-disk counts, the 53 µs/op per-open and 22.7 s parse measurements, and
+the 22,972-identical-text fact behind the `replace_doc` early return. *Unobserved*: the **runtime
+effect** of the fix — the change is not compiled or tested on this host (local builds are banned); it
+is pinned by the two deterministic counter tests and is verified only by remote CI. Also unobserved:
+the root cause of the jsonl fallback on the slow sessions, and any wall-clock improvement number
+until CI builds and a real resume is re-timed.
+
+**Corrections this record makes.** The #428 breakdown's own wording called the per-row `File::open`
+cost "unverified"; measuring it showed the per-open term is only ~1.2 s, so the dominant avoidable
+term is the `replace_doc` double `tokenize` (killed as a 60 s claim, confirmed as a real per-row
+term). The O(n) `by_rowid.retain` was listed as a candidate cost site and is NOT on the slow path
+(SQLite-only `load_from`). The fix changes no behavior on stores whose supersedes carry a differing
+text.
