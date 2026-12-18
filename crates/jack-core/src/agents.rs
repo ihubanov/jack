@@ -2881,7 +2881,21 @@ pub const SUBAGENT_INTERRUPTED_DETAIL: &str = "interrupted before it reported";
 pub struct SubagentExitGuard {
     observer: Arc<dyn TurnObserver>,
     id: String,
-    armed: bool,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// #501: a handle to disarm a [`SubagentExitGuard`] from another owner of the same row.
+///
+/// The #470 stopper closes an aborted adopted helper's row itself; it holds one of these so the
+/// guard does not close the same row a second time.
+#[derive(Clone)]
+pub struct SubagentExitDisarm(Arc<std::sync::atomic::AtomicBool>);
+
+impl SubagentExitDisarm {
+    /// Mark the paired guard as already handled, so its `Drop` does nothing.
+    pub fn disarm(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SubagentExitGuard {
@@ -2891,19 +2905,26 @@ impl SubagentExitGuard {
         Self {
             observer,
             id: id.into(),
-            armed: true,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
     /// The join closed the row itself, so this witness must not close it a second time.
     pub fn disarm(&mut self) {
-        self.armed = false;
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// #501: a handle another owner of the same row (the #470 stopper) can use to disarm this
+    /// guard.
+    #[must_use]
+    pub fn disarm_handle(&self) -> SubagentExitDisarm {
+        SubagentExitDisarm(Arc::clone(&self.armed))
     }
 }
 
 impl Drop for SubagentExitGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         self.observer
