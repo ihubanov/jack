@@ -386,12 +386,16 @@ impl Server {
     pub fn bind(path: &Path, agent: &str, session: &str) -> std::io::Result<Self> {
         let listener = bind_owner_only(path)?;
         let producer = Producer::new(agent.to_string(), session.to_string(), 1024);
+        // #383: the ONE peer allowed to drive this session is the herdr that launched it, and that
+        // identity is recorded HERE, at the herdr launch path, before a single connection can be
+        // accepted: pid plus starttime, so a recycled pid cannot impersonate it later.
+        let driver = launch_driver();
         let accept_producer = producer.clone();
         let _accept = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let p = accept_producer.clone();
                 thread::spawn(move || {
-                    let _ = serve_connection(p, stream);
+                    let _ = serve_connection(p, stream, driver);
                 });
             }
         });
@@ -437,6 +441,28 @@ impl Drop for Server {
 struct PeerIdentity {
     uid: u32,
     pid: u32,
+}
+
+/// The **positive** identity of the one peer allowed to DRIVE this session: the herdr process that
+/// launched it, by pid **and** start time (#383 rework, security).
+///
+/// The first cut of this gate was a NEGATIVE test — "refuse a peer that descends from this
+/// process" — and a negative test is beaten by falsifying its premise. A Bash or MCP tool child
+/// that detaches (fork + `setsid`, then the intermediate exits, so the survivor is reparented to
+/// init or a subreaper; or plain `nohup … &` under a reaper) is **no longer a descendant**, so the
+/// walk found nothing to refuse and the child could still answer its own permission prompt.
+///
+/// So the rule is inverted: nothing drives the session unless it IS herdr. [`launch_driver`]
+/// records the launching herdr process at bind time, and a connecting peer is accepted only when
+/// its kernel-reported pid matches **and** that pid's `starttime` still equals the recorded one —
+/// the second field is what defeats pid reuse by a later, unrelated process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverIdentity {
+    /// The herdr process's pid, as recorded when this session launched.
+    pub pid: u32,
+    /// Its `starttime` (`/proc/<pid>/stat` field 22 on Linux, `pbi_start_tvsec`/`tvusec` on
+    /// macOS). A pid recycled onto a new process does not match it.
+    pub starttime: u64,
 }
 
 /// This process's effective uid.
@@ -540,6 +566,12 @@ fn ppid_of(pid: u32) -> Option<u32> {
 /// macOS arm of [`ppid_of`]: `proc_pidinfo(PROC_PIDTBSDINFO)` → `pbi_ppid`.
 #[cfg(target_os = "macos")]
 fn ppid_of(pid: u32) -> Option<u32> {
+    Some(bsd_info(pid)?.pbi_ppid)
+}
+
+/// Mach's per-process info block, or `None` when the kernel will not give one.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let pid = libc::c_int::try_from(pid).ok()?;
     // SAFETY: `proc_bsdinfo` is a plain C struct of integers, so a zeroed value is a valid
     // out-parameter; `proc_pidinfo` writes at most `size_of` bytes and returns how many it wrote.
@@ -558,7 +590,7 @@ fn ppid_of(pid: u32) -> Option<u32> {
     if rc != size {
         return None;
     }
-    Some(info.pbi_ppid)
+    Some(info)
 }
 
 /// No process-table query on this target — the walk cannot establish anything.
@@ -567,56 +599,131 @@ fn ppid_of(_pid: u32) -> Option<u32> {
     None
 }
 
-/// Whether `pid` descends from `ancestor`, by walking the ppid chain up.
+/// The field-22 `starttime` of `/proc/<pid>/stat` — the recycled-pid discriminator (#383).
 ///
-/// A Bash or MCP child is always reached through this chain (the tool spawns a shell, the shell
-/// runs the command), so this is what tells the attacker from the operator.
+/// Same parse as [`ppid_of`]: split at the LAST `)`, because `comm` may hold spaces and
+/// parentheses; after it, field 3 is token 0, so field 22 is token index 19.
+#[cfg(target_os = "linux")]
+fn proc_starttime(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// Mach's arm of [`proc_starttime`]: the start time folded into one microsecond value, so a pid
+/// recycled within the same second cannot read as the original.
+#[cfg(target_os = "macos")]
+fn proc_starttime(pid: u32) -> Option<u64> {
+    let info = bsd_info(pid)?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// No start time on this target, so nothing recorded could ever match — the caller fails closed.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn proc_starttime(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The `comm` (executable name) of `pid`, or `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+fn process_comm(pid: u32) -> Option<String> {
+    Some(
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()?
+            .trim_end()
+            .to_string(),
+    )
+}
+
+/// Mach's arm of [`process_comm`]: the BSD info block's own `pbi_comm`.
+#[cfg(target_os = "macos")]
+fn process_comm(pid: u32) -> Option<String> {
+    let info = bsd_info(pid)?;
+    let raw: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8(raw).ok()
+}
+
+/// No `comm` on this target.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_comm(_pid: u32) -> Option<String> {
+    None
+}
+
+/// The herdr process that launched this session, recorded at bind time (#383).
+///
+/// Walks this process's own ancestors and takes the FIRST one whose `comm` is `herdr` — the herdr
+/// server that owns the pane — recording its pid and its start time. `None` when no herdr is on
+/// the chain (a plain launch, or a harness whose stub herdr is not an ancestor): the caller then
+/// admits only its own process, which is the fail-closed direction.
 #[cfg(unix)]
-fn descends_from(pid: u32, ancestor: u32) -> bool {
-    let mut cur = pid;
-    // A real chain here is 2–3 hops; the cap is only a guard against a racing or corrupt process
-    // table turning the walk into a loop.
+#[must_use]
+pub fn launch_driver() -> Option<DriverIdentity> {
+    let mut cur = std::process::id();
+    // A real chain is `jack → shell → herdr`; the cap only guards a racing or corrupt table.
     for _ in 0..64 {
-        let Some(parent) = ppid_of(cur) else {
-            return false;
-        };
-        if parent == ancestor {
-            return true;
-        }
-        // `0` means "no parent" and `1` (init) cannot be this process: the chain has ended.
+        let parent = ppid_of(cur)?;
+        // `0` is "no parent" and `1` (init) is not herdr: the chain has ended with no herdr on it.
         if parent <= 1 || parent == cur {
-            return false;
+            return None;
+        }
+        if process_comm(parent).as_deref() == Some("herdr") {
+            return Some(DriverIdentity {
+                pid: parent,
+                starttime: proc_starttime(parent)?,
+            });
         }
         cur = parent;
     }
-    false
+    None
 }
 
-/// Whether this connection may **drive** the session: `say`, `interrupt`, and the HITL replies
-/// that decide a pending tool call (#383).
+/// No process table to walk on this target, so no driver can be recorded.
+#[cfg(not(unix))]
+#[must_use]
+pub fn launch_driver() -> Option<DriverIdentity> {
+    None
+}
+
+/// Whether `peer` may **drive** this session: `say`, `interrupt`, and the HITL replies that decide
+/// a pending tool call (#383).
 ///
 /// The producer socket is `0600` and owner-only, but every process the session spawns runs as the
-/// same uid and can reach it, so a Bash or MCP tool child could otherwise read the pending
-/// `permission_request` and answer it `allow` — approving its own action. The kernel reports the
-/// peer pid, and the discriminator is ancestry: a **descendant** of this process is refused, while
-/// the operator's client (herdr-web) is a sibling or a parent and is still allowed.
-///
-/// Fail-closed: no identity, another uid, or an unreadable process table all mean "no authority".
-/// Same pid is allowed — a connection from this very process is our own code (and the in-crate
-/// tests), never a tool child.
+/// same uid and can reach it, so ancestry cannot decide this — a detached child is not a
+/// descendant — and the uid cannot either. What decides it is IDENTITY: the peer is this very
+/// process (our own code, and the in-crate tests, which is never a tool child) or it IS the herdr
+/// process [`launch_driver`] recorded, matched on both pid and start time.
 #[cfg(unix)]
-fn may_drive_session(stream: &UnixStream) -> bool {
-    let Ok(peer) = peer_identity(stream) else {
-        return false;
-    };
-    if peer.uid != current_uid() {
+fn may_drive(peer: PeerIdentity, driver: Option<DriverIdentity>, me: u32) -> bool {
+    if peer.uid != current_uid() || peer.pid == 0 {
         return false;
     }
-    let me = std::process::id();
     if peer.pid == me {
         return true;
     }
-    peer.pid != 0 && !descends_from(peer.pid, me) && ppid_of(peer.pid).is_some()
+    let Some(driver) = driver else {
+        return false;
+    };
+    // Both halves: the pid, and that this pid is STILL the process recorded at launch. A pid
+    // recycled onto a child after the original herdr exited fails the second half.
+    peer.pid == driver.pid && proc_starttime(driver.pid) == Some(driver.starttime)
+}
+
+/// [`may_drive`] for a live connection, reading the peer's kernel credential.
+#[cfg(unix)]
+fn may_drive_session(stream: &UnixStream, driver: Option<DriverIdentity>) -> bool {
+    let Ok(peer) = peer_identity(stream) else {
+        return false;
+    };
+    may_drive(peer, driver, std::process::id())
 }
 
 /// Serve one connection: read `hello`, send `ready` + replay, then stream live frames (§4–§6).
@@ -627,11 +734,14 @@ fn may_drive_session(stream: &UnixStream) -> bool {
 /// no two threads can interleave halves of a line on the same socket — `try_clone` hands out a
 /// second fd, which is *not* write atomicity.
 #[cfg(unix)]
-fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<()> {
-    // #383: resolved ONCE, at accept, from the kernel's credential for this connection. A viewer
-    // connection still renders the session (that was always open to any same-uid process); what is
-    // gated is the right to DRIVE it — see `may_drive_session`.
-    let may_drive = may_drive_session(&stream);
+fn serve_connection(
+    producer: Producer,
+    stream: UnixStream,
+    driver: Option<DriverIdentity>,
+) -> std::io::Result<()> {
+    // #383: the peer's kernel credential is read here and the driver verdict is RE-DERIVED per
+    // driving frame inside `serve_inbound` (see below) — a connection may render the session as a
+    // viewer, but only the herdr recorded at launch may drive it.
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
@@ -695,7 +805,7 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
     // into the connection made that first turn unroutable forever: the turn ran, and the client got
     // no frames for it at all.
     let inbound_producer = producer.clone();
-    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer, may_drive));
+    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer, driver));
 
     // Live: stream frames until the client disconnects. A catch-up connection subscribed
     // before the snapshot, so frames at or below the high-water mark can also arrive on the
@@ -825,7 +935,7 @@ fn serve_inbound(
     writer: &Arc<Mutex<UnixStream>>,
     reader: &mut BufReader<UnixStream>,
     producer: Producer,
-    may_drive: bool,
+    driver: Option<DriverIdentity>,
 ) {
     loop {
         // #855 review: capped, so one giant line cannot grow the buffer without limit. An overrun is
@@ -936,19 +1046,20 @@ fn serve_inbound(
             | ClientFrame::PermissionReply { .. }
             | ClientFrame::QuestionReply { .. } => {
                 // #383: these four DRIVE the session — a `say` is a user turn, and a
-                // `permission_reply`/`question_reply` decides a pending tool call. A connection
-                // whose peer is a descendant of this process is refused here, BY NAME, before
-                // anything reaches the session: a tool child that could approve its own prompt
-                // would have no need of the operator at all. `author` is advisory and is never
-                // what decides this.
-                if !may_drive {
+                // `permission_reply`/`question_reply` decides a pending tool call. The peer is
+                // RE-CHECKED here, per frame: it must BE the herdr recorded at launch (pid plus
+                // its still-matching starttime) or this very process. A same-uid process that is
+                // merely alive cannot drive, and neither can a detached tool child — that is why
+                // the gate is positive identity, not "not a descendant". `author` is advisory and
+                // is never what decides this.
+                if !may_drive_session(reader.get_ref(), driver) {
                     write_shared(
                         writer,
                         &error_frame(
                             "permission_denied",
                             id,
-                            "this connection may not drive the session: the peer is a descendant \
-                             of this process (a tool child cannot answer its own prompt)"
+                            "this connection may not drive the session: the peer is not the herdr \
+                             that launched it (only herdr, or this process, may answer a prompt)"
                                 .into(),
                         ),
                     );
@@ -1927,12 +2038,112 @@ mod tests {
         }
     }
 
-    /// #383: the attacker's half. Re-entered by the test below through `current_exe` so the client
-    /// is a real CHILD process of the session that bound the socket — which is exactly what a Bash
-    /// or MCP tool child is. It says hello, answers the pending prompt `allow`, and writes what the
-    /// server answered to the file the parent named.
+    /// #383 (the RED test, security's rework): a same-uid client that is **detached** from this
+    /// session — what a Bash or MCP tool child becomes after a `setsid` — reads the pending prompt
+    /// and answers it `allow`.
+    ///
+    /// This is the shape the FIRST cut missed: it only refused a DESCENDANT, and a detached child
+    /// is reparented (to init or a subreaper) so the ancestry walk found nothing to refuse and
+    /// admitted it. The gate is now POSITIVE identity — the peer must BE the herdr recorded at
+    /// launch — so a detached child is refused for the same reason any other stranger is.
+    ///
+    /// The reply MUST NOT reach the session, so the prompt stays pending and a tool cannot approve
+    /// itself, and it must be refused by name rather than silently dropped.
     #[test]
-    fn a_descendant_cannot_approve_its_own_pending_prompt_helper() {
+    fn a_detached_child_cannot_approve_its_own_pending_prompt() {
+        use std::io::Write;
+
+        let path = tmp_sock("detachperm");
+        let server = Server::bind(&path, "jack", "s28").expect("bind");
+        let producer = server.producer();
+        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
+        producer.route_inbound(tx);
+
+        // The operator's own client: same process as the server (the in-crate test stands in for
+        // it), so it IS the recorded identity for this launch, and it is still allowed.
+        let operator = connect(&path);
+        let mut ow = operator.try_clone().unwrap();
+        ow.write_all(
+            encode(&ClientFrame::Hello {
+                proto: PROTO,
+                client: "herdr-web".into(),
+                from_seq: None,
+                id: None,
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut or = BufReader::new(operator.try_clone().unwrap());
+        match read_frame(&mut or) {
+            AgentFrame::Ready { .. } => {}
+            other => panic!("expected ready for the operator, got {other:?}"),
+        }
+
+        // The attacker: a child that ORPHANS itself — the intermediate spawns the real client and
+        // exits, so the survivor is reparented to init (or a subreaper) and is no longer a
+        // descendant of this session at all. That is the exact shape that beat the first cut: an
+        // ancestry walk from the survivor reached `init`, found no session to refuse, and admitted
+        // it. Under the positive-identity gate it is refused like any other stranger.
+        let out = std::env::temp_dir().join(format!(
+            "jack-herdr-{}-detachperm-out.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let exe = std::env::current_exe().expect("the test binary path");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "server::tests::a_detached_child_cannot_approve_its_own_pending_prompt_helper",
+                "--nocapture",
+            ])
+            .env("HERDR383_SOCK", &path)
+            .env("HERDR383_REQUEST", "p1")
+            .env("HERDR383_OUT", &out)
+            .env("HERDR383_ORPHAN", "1")
+            .output()
+            .expect("spawn the detaching intermediate");
+        assert!(
+            status.status.success(),
+            "the detaching intermediate did not run: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        // The survivor is in another session and not this process's child, so wait for its report
+        // rather than reaping it. Bounded: an attacker that never connects fails the test, not the
+        // job.
+        let mut answer = String::new();
+        for _ in 0..100 {
+            if let Ok(a) = std::fs::read_to_string(&out) {
+                answer = a;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&out);
+
+        // 1. Nothing reached the session: the prompt is still pending, the tool still blocked.
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!(
+                "a detached child's permission_reply allow must NOT reach the session: {other:?}"
+            ),
+        }
+        // 2. And it was refused by name, so the child learns it was refused (not wedged).
+        assert!(
+            answer.contains("permission_denied"),
+            "the detached child must be refused as permission_denied, got: {answer:?}"
+        );
+    }
+
+    /// #383: the attacker's half. Re-entered by the test above through `current_exe`.
+    ///
+    /// With `HERDR383_ORPHAN` set this is the INTERMEDIATE: it spawns the real attacker and exits
+    /// at once, which reparents the attacker away from the session. Without it, this is the
+    /// SURVIVOR: it leaves the session with `setsid`, says hello, answers the pending prompt
+    /// `allow`, and writes what the server answered to the file the parent named.
+    #[test]
+    fn a_detached_child_cannot_approve_its_own_pending_prompt_helper() {
         use std::io::{BufRead, Write};
         let (Ok(sock), Ok(request_id), Ok(out)) = (
             std::env::var("HERDR383_SOCK"),
@@ -1941,6 +2152,45 @@ mod tests {
         ) else {
             return;
         };
+        if std::env::var("HERDR383_ORPHAN").is_ok() {
+            let exe = std::env::current_exe().expect("the test binary path");
+            let _ = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "server::tests::a_detached_child_cannot_approve_its_own_pending_prompt_helper",
+                    "--nocapture",
+                ])
+                .env("HERDR383_SOCK", &sock)
+                .env("HERDR383_REQUEST", &request_id)
+                .env("HERDR383_OUT", &out)
+                // Cleared so the survivor runs as the SURVIVOR, not as another intermediate.
+                .env_remove("HERDR383_ORPHAN")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the survivor");
+            // Exiting reparents the survivor to init (or a subreaper): it is now outside this
+            // session's process tree entirely.
+            return;
+        }
+        // The survivor is its own session leader, so nothing walking the tree reaches the server.
+        // SAFETY: `setsid` takes no argument and cannot fail here — a freshly spawned child is not a
+        // process-group leader (its pgid is inherited from its parent).
+        unsafe {
+            libc::setsid();
+        }
+        // Wait for the intermediate to exit, so the walk THIS test exists to defeat really does
+        // reach `init` rather than the intermediate. Bounded: a parent that never exits is the
+        // harness's business, and connecting anyway still exercises the gate.
+        let my_pid = std::process::id();
+        let parent = ppid_of(my_pid);
+        for _ in 0..100 {
+            if ppid_of(my_pid) != parent {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let client = connect(Path::new(&sock));
         let mut w = client.try_clone().unwrap();
         w.write_all(
@@ -1976,84 +2226,5 @@ mod tests {
             answer.clear();
         }
         std::fs::write(out, answer).ok();
-    }
-
-    /// #383 (the RED test): a second same-uid client that is a **descendant** of this session —
-    /// what a Bash or MCP tool child always is — reads the pending prompt and answers it `allow`.
-    /// The reply MUST NOT reach the session, so the prompt stays pending and a tool cannot approve
-    /// itself, and it must be refused by name rather than silently dropped.
-    ///
-    /// The attacker has to be a real child process: a same-process client (the operator, or the
-    /// server's own in-crate tests) is not a descendant, and is still allowed — see the operator
-    /// half of the pair below.
-    #[test]
-    fn a_descendant_cannot_approve_its_own_pending_prompt() {
-        use std::io::Write;
-
-        let path = tmp_sock("descperm");
-        let server = Server::bind(&path, "jack", "s27").expect("bind");
-        let producer = server.producer();
-        let (tx, rx) = std::sync::mpsc::channel::<InboundFrame>();
-        producer.route_inbound(tx);
-
-        // The operator's own viewer: same process as the server, so not a descendant.
-        let operator = connect(&path);
-        let mut ow = operator.try_clone().unwrap();
-        ow.write_all(
-            encode(&ClientFrame::Hello {
-                proto: PROTO,
-                client: "herdr-web".into(),
-                from_seq: None,
-                id: None,
-            })
-            .unwrap()
-            .as_bytes(),
-        )
-        .unwrap();
-        let mut or = BufReader::new(operator.try_clone().unwrap());
-        match read_frame(&mut or) {
-            AgentFrame::Ready { .. } => {}
-            other => panic!("expected ready for the operator, got {other:?}"),
-        }
-
-        // The attacker: a child process, spawned from this test binary.
-        let out = std::env::temp_dir().join(format!(
-            "jack-herdr-{}-descperm-out.txt",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&out);
-        let exe = std::env::current_exe().expect("the test binary path");
-        let status = std::process::Command::new(&exe)
-            .args([
-                "--exact",
-                "server::tests::a_descendant_cannot_approve_its_own_pending_prompt_helper",
-                "--nocapture",
-            ])
-            .env("HERDR383_SOCK", &path)
-            .env("HERDR383_REQUEST", "p1")
-            .env("HERDR383_OUT", &out)
-            .output()
-            .expect("spawn the descendant client");
-        assert!(
-            status.status.success(),
-            "the descendant helper did not run: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-
-        let answer = std::fs::read_to_string(&out).unwrap_or_default();
-        let _ = std::fs::remove_file(&out);
-
-        // 1. Nothing reached the session: the prompt is still pending, the tool still blocked.
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            other => panic!(
-                "a descendant's permission_reply allow must NOT reach the session: {other:?}"
-            ),
-        }
-        // 2. And it was refused by name, so the child learns it was refused (not wedged).
-        assert!(
-            answer.contains("permission_denied"),
-            "the descendant must be refused as permission_denied, got: {answer:?}"
-        );
     }
 }
