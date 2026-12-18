@@ -1104,10 +1104,7 @@ fn prepare_rebuild(dir: &Path, jsonl: &Path) -> Result<(), String> {
 /// # Errors
 /// Propagates the rebuild's database failure, or the refusal reason when the gate's rescue or
 /// backup step failed — the store is then left exactly as it was found.
-pub fn reindex_safely(
-    dir: &Path,
-    jsonl: &Path,
-) -> std::io::Result<crate::sqlite::ReindexReport> {
+pub fn reindex_safely(dir: &Path, jsonl: &Path) -> std::io::Result<crate::sqlite::ReindexReport> {
     prepare_rebuild(dir, jsonl).map_err(std::io::Error::other)?;
     crate::sqlite::reindex_from_jsonl(dir, jsonl)
 }
@@ -4735,7 +4732,10 @@ mod tests {
         release_and_wait(&raw);
         assert!(crate::migration::is_verified(&raw), "the seed migrated");
         let mut verified_raw = open_vector_store_with(&raw, crate::sqlite::Backend::Sqlite);
-        assert!(verified_raw.reads_from_index, "the verified index is the read store");
+        assert!(
+            verified_raw.reads_from_index,
+            "the verified index is the read store"
+        );
         add_chunk(
             &mut verified_raw,
             mk("c", "text of c only in the index", vec![1.0, 0.0]),
@@ -4761,7 +4761,10 @@ mod tests {
         release_and_wait(&d);
         assert!(crate::migration::is_verified(&d), "the seed migrated");
         let mut verified = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
-        assert!(verified.reads_from_index, "the verified index is the read store");
+        assert!(
+            verified.reads_from_index,
+            "the verified index is the read store"
+        );
         add_chunk(
             &mut verified,
             mk("c", "text of c only in the index", vec![1.0, 0.0]),
