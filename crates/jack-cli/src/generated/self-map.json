@@ -332,6 +332,10 @@
         },
         {
           "name": "JACK_CHILD_ENV_ALLOW",
+          "path": "crates/jack-hooks/src/child_env.rs"
+        },
+        {
+          "name": "JACK_CHILD_ENV_ALLOW",
           "path": "crates/jack-mcp/src/stdio.rs"
         },
         {
@@ -1177,6 +1181,10 @@
         {
           "name": "JACK_UPDATE_PUBLIC_KEY",
           "path": "crates/jack-cli/src/update.rs"
+        },
+        {
+          "name": "JACK_UPDATE_SIGNING_KEY",
+          "path": "crates/jack-hooks/src/child_env.rs"
         },
         {
           "name": "JACK_UPDATE_SIGNING_KEY",

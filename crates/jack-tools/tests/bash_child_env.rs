@@ -63,12 +63,21 @@ fn text(out: &Outcome) -> String {
 }
 
 /// The secrets this session is holding — set in the parent, asserted absent from every child.
-const SECRETS: [(&str, &str); 5] = [
+///
+/// `AWS_ACCESS_KEY_ID` and `GOOGLE_APPLICATION_CREDENTIALS` are the two shapes the security review
+/// of #541 found unmatched (see `child_env::is_secret_bearing`'s `_KEY_ID` / `_CREDENTIALS` rule):
+/// their names carry no `_KEY` suffix and no `_`-delimited `CREDENTIAL` segment.
+const SECRETS: [(&str, &str); 7] = [
     ("JACK_API_KEY", "jack-secret-value"),
     ("JACK_EMBED_API_KEY", "embed-secret-value"),
     ("JACK_UPDATE_SIGNING_KEY", "signing-secret-value"),
     ("SAGE_AGENT_KEY", "sage-secret-value"),
     ("DEEPSEEK_API_KEY", "deepseek-secret-value"),
+    ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLEKEYID"),
+    (
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "/tmp/gcp-credentials-secret-value.json",
+    ),
 ];
 
 /// Run `env` through the real `Bash` tool and return the child's environment as text.

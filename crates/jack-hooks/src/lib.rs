@@ -50,6 +50,9 @@
 /// The **`agent`** kind (#572 §5): a tool-using sub-run, gated on a `StructuredOutput` call. See
 /// [`agent`].
 pub mod agent;
+/// The **child-environment scrub** (#385): the matcher that keeps secret-bearing variables out of
+/// a hook child. See [`child_env`].
+pub mod child_env;
 pub mod http;
 /// The **`prompt`** kind (#572 §5): one model request, gated on `ok`. See [`prompt`].
 pub mod prompt;
@@ -1095,6 +1098,13 @@ fn run_one_with_timeout(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // #385: a hook child inherits the session's environment, and its stdout is fed back to the
+    // model as `additionalContext` — so a hook running `env` printed `JACK_API_KEY` straight into
+    // context. Strip the secret-bearing names by NAME and inherit the rest (`PATH` and friends
+    // survive). Same rule as every tool/MCP child: `crate::child_env` mirrors
+    // `jack_tools::child_env` because this crate is a dep-light leaf and cannot depend on
+    // `jack-tools` (that edge exists in `[dev-dependencies]` only).
+    child_env::apply_child_env_scrub(&mut builder);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1770,6 +1780,109 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(60),
             "a timed-out hook must not wait for the child: {elapsed:?}"
+        );
+    }
+
+    /// #385 [high]: a hook child must not inherit the session's secret-bearing variables.
+    ///
+    /// The defect: `run_one_with_timeout` spawned `/bin/sh -c <command>` with the session's whole
+    /// environment, and `HookOutcome::Ok { stdout }` is fed back to the model as
+    /// `additionalContext` — so a hook running `env` printed `JACK_API_KEY` / `SAGE_AGENT_KEY`
+    /// straight into context. This drives the REAL runner (`run_one_with_timeout`) with an `env`
+    /// hook and asserts what the child actually received: no secret name and no secret value,
+    /// while `PATH` survives (the strip is not an `env_clear()`).
+    ///
+    /// Serialised on [`ENV_LOCK`]: `std::env::set_var` is process-wide and cargo runs the rows of
+    /// one binary in parallel, so a row that left `JACK_CHILD_ENV_ALLOW` set would be read by
+    /// another hook spawn in this same module.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_hook_child_never_inherits_a_secret_bearing_variable() {
+        // Poisoning would only come from another env-mutating row panicking mid-way; the state we
+        // read is re-set below, so recover the guard rather than cascade a spurious failure.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::remove_var("JACK_CHILD_ENV_ALLOW");
+        std::env::set_var("JACK_TEST_API_KEY", "hook-test-secret-value");
+
+        let dir = tmp();
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some("env".into()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(5),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_secs(5));
+
+        std::env::remove_var("JACK_TEST_API_KEY");
+
+        let stdout = match outcome {
+            HookOutcome::Ok { stdout } => stdout,
+            other => panic!("an `env` hook must exit 0 and be Ok, got {other:?}"),
+        };
+        assert!(
+            !stdout.contains("JACK_TEST_API_KEY"),
+            "the hook child printed a secret-bearing NAME in its environment:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("hook-test-secret-value"),
+            "the hook child printed a secret VALUE (under any name):\n{stdout}"
+        );
+        assert!(
+            stdout.contains("PATH="),
+            "the hook child must keep a usable environment (PATH):\n{stdout}"
+        );
+    }
+
+    /// #385: `JACK_CHILD_ENV_ALLOW=NAME` lets exactly the named variable through a hook child, and
+    /// no other secret — the exception is an exact name, never a widening of the matcher.
+    #[test]
+    fn the_allow_list_lets_a_named_secret_into_a_hook_child_only() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("JACK_TEST_API_KEY", "hook-test-secret-value");
+        std::env::set_var("SAGE_TEST_AGENT_KEY", "hook-test-sage-value");
+        std::env::set_var("JACK_CHILD_ENV_ALLOW", "JACK_TEST_API_KEY");
+
+        let dir = tmp();
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some("env".into()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(5),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_secs(5));
+
+        std::env::remove_var("JACK_CHILD_ENV_ALLOW");
+        std::env::remove_var("JACK_TEST_API_KEY");
+        std::env::remove_var("SAGE_TEST_AGENT_KEY");
+
+        let stdout = match outcome {
+            HookOutcome::Ok { stdout } => stdout,
+            other => panic!("an `env` hook must exit 0 and be Ok, got {other:?}"),
+        };
+        assert!(
+            stdout.contains("JACK_TEST_API_KEY=hook-test-secret-value"),
+            "the allow-listed variable must reach the hook child:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("SAGE_TEST_AGENT_KEY"),
+            "the allow-list must not widen: the other secret is still stripped:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("hook-test-sage-value"),
+            "the value of the unlisted secret leaked under another name:\n{stdout}"
         );
     }
 

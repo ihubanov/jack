@@ -20,10 +20,13 @@
 //!
 //! ## Shared vocabulary
 //!
-//! The markers below are the ones `crates/jack-core/src/redact.rs` uses to recognise a
-//! secret-bearing environment variable in tool output (`ENV_SECRET_MARKERS`), so the variable
-//! scrubbed here is the same one the redactor would otherwise have to mask there. `jack-tools`
-//! does not depend on `jack-core` (the seam is acyclic), so the list is mirrored, not imported.
+//! The segment markers below overlap with the ones `crates/jack-core/src/redact.rs` uses to
+//! recognise a secret-bearing environment variable in tool output (`ENV_SECRET_MARKERS`), so a
+//! variable scrubbed here is generally one the redactor would otherwise have to mask there. The
+//! two vocabularies are NOT identical: `ENV_SECRET_MARKERS` matches `KEY` with `name.contains`,
+//! while this matcher reaches key-shaped names through its prefix, suffix and `_KEY_ID` rules
+//! instead (see [`SEGMENT_MARKERS`]). `jack-tools` does not depend on `jack-core` (the seam is
+//! acyclic), so the list is mirrored, not imported.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -34,12 +37,14 @@ use std::process::Command;
 /// exceptions — every secret-bearing name is stripped.
 pub const CHILD_ENV_ALLOW: &str = "JACK_CHILD_ENV_ALLOW";
 
-/// The markers that make an ALL-CAPS identifier a secret-bearing variable.
+/// The `_`-segment markers that make an ALL-CAPS identifier a secret-bearing variable.
 ///
-/// The same list as `jack_core::redact::ENV_SECRET_MARKERS` (`SECRET`, `TOKEN`, `PASSWORD`,
-/// `PASSWD`, `KEY`, `CREDENTIAL`). `KEY` is handled separately below rather than as a bare
-/// segment, because a segment match on `KEY` alone would also catch a name like
-/// `FOO_KEYBOARD`; the suffix and prefix rules cover the `*_KEY` / `JACK_*KEY*` shapes exactly.
+/// These are the shared markers with `jack_core::redact::ENV_SECRET_MARKERS` (`SECRET`, `TOKEN`,
+/// `PASSWORD`, `PASSWD`, `CREDENTIAL`, `APIKEY`). The two lists intentionally differ:
+/// `ENV_SECRET_MARKERS` also carries `KEY` and matches with `name.contains(m)` (`redact.rs`), so
+/// it catches `FOO_KEYBOARD`; here `KEY` is handled separately — by the `JACK_*KEY*` / `SAGE_*KEY*`
+/// prefix rule, the `*_KEY` / `*_API_KEY` suffix rule, and the `_KEY_ID` rule below — rather than
+/// as a bare segment, which would also catch `FOO_KEYBOARD`.
 const SEGMENT_MARKERS: &[&str] = &[
     "SECRET",
     "TOKEN",
@@ -57,14 +62,19 @@ const SEGMENT_MARKERS: &[&str] = &[
 ///   `JACK_UPDATE_SIGNING_KEY`, `SAGE_AGENT_KEY`, `SAGE_HMAC_KEY`;
 /// - any name ending in `_API_KEY` or `_KEY` — `DEEPSEEK_API_KEY`, `AWS_SECRET_ACCESS_KEY`,
 ///   `HUNCH_BACKEND_KEY`;
+/// - any name ending in `_KEY_ID` or `_CREDENTIALS` — `AWS_ACCESS_KEY_ID`,
+///   `GOOGLE_APPLICATION_CREDENTIALS`. A bare `KEY` segment is NOT matched (`FOO_KEYBOARD` stays),
+///   so these two shapes need their own suffixes: the access-key id ends in `_ID`, and the Google
+///   credentials name is plural so it is not a `_`-delimited `CREDENTIAL` segment;
 /// - any name with a secret MARKER as an `_`-delimited segment — `GH_TOKEN`, `GITLAB_TOKEN`,
 ///   `AWS_SECRET_ACCESS_KEY`, `JACK_TOKEN_LEDGER`;
 /// - the concatenated `PASSWORD`/`PASSWD` suffixes — `PGPASSWORD`, `DB_PASSWORD`;
 /// - any `HERDR_*` name that names an auth secret (`HERDR_AUTH_TOKEN`, `HERDR_SECRET`, …).
 ///
 /// Deliberately NOT matched: `PATH`, `HOME`, `TMPDIR`, `TMP`, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`,
-/// `JACK_MAX_OUTPUT_TOKENS` (the segment is `TOKENS`, not `TOKEN`) — a child needs these and none
-/// of them is a credential.
+/// `JACK_MAX_OUTPUT_TOKENS` (the segment is `TOKENS`, not `TOKEN`), `FOO_KEYBOARD` — a child needs
+/// the first group and none of them is a credential, and `FOO_KEYBOARD` is the false positive a
+/// bare `KEY` segment match would create.
 #[must_use]
 pub fn is_secret_bearing(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -84,6 +94,13 @@ pub fn is_secret_bearing(name: &str) -> bool {
     if upper.ends_with("_API_KEY") || upper.ends_with("_KEY") {
         return true;
     }
+    // `*_KEY_ID` / `*_CREDENTIALS` — the shapes whose segment is not `KEY` or `CREDENTIAL`:
+    // `AWS_ACCESS_KEY_ID` ends in `_ID`, and `GOOGLE_APPLICATION_CREDENTIALS` is plural so it is
+    // not an `_`-delimited segment. Neither is reachable from a bare `KEY` segment rule, which
+    // would also catch `FOO_KEYBOARD`.
+    if upper.ends_with("_KEY_ID") || upper.ends_with("_CREDENTIALS") {
+        return true;
+    }
     // A marker as its own `_`-delimited segment: `GH_TOKEN`, `MY_SECRET`, `DB_PASSWORD`.
     if upper
         .split('_')
@@ -96,8 +113,9 @@ pub fn is_secret_bearing(name: &str) -> bool {
         return true;
     }
     // herdr's auth secret, whatever it is named: the prefix carries the vendor, the name carries
-    // the credential word. `HERDR_PANE_ID` / `HERDR_BIN_PATH` are matched here as well and are
-    // harmlessly stripped — a tool child of this session is not a herdr pane.
+    // the credential word. A herdr name without one of those words — `HERDR_PANE_ID`,
+    // `HERDR_BIN_PATH` — is NOT matched here and is KEPT in the child, which is what the tool
+    // children want: they need the pane and binary paths and neither is a credential.
     if upper.starts_with("HERDR_")
         && (upper.contains("AUTH")
             || upper.contains("TOKEN")
@@ -188,6 +206,8 @@ mod tests {
             "SAGE_HMAC_KEY",
             "DEEPSEEK_API_KEY",
             "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "GITLAB_TOKEN",
             "GH_TOKEN",
             "PGPASSWORD",
@@ -213,6 +233,12 @@ mod tests {
             // `TOKENS`, not `TOKEN`: a segment match on the plural would strip a budget setting.
             "JACK_MAX_OUTPUT_TOKENS",
             "JACK_CHILD_ENV_ALLOW",
+            // `KEY` is not a bare segment marker: a `_KEYBOARD` suffix must survive, which is why
+            // the matcher uses the `*_KEY` / `*_KEY_ID` suffixes instead of a `KEY` segment.
+            "FOO_KEYBOARD",
+            // herdr names that carry no credential word are kept, not stripped.
+            "HERDR_PANE_ID",
+            "HERDR_BIN_PATH",
         ] {
             assert!(
                 !is_secret_bearing(keep),
