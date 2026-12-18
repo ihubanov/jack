@@ -58,6 +58,11 @@ pub struct ToolRuntime {
     trust: WorkspaceTrust,
     /// #426: the SSH egress/config allowlist, resolved once per runtime.
     ssh_policy: SshPolicy,
+    /// #502: the explicit `--add-dir` roots — the session's workspace for the untrusted-origin
+    /// guard, alongside `workspace_root`. This is deliberately NOT `ToolContext::allowed_roots`:
+    /// that cell is the READ scope and also carries `worktree_family` sibling checkouts and
+    /// `EnterWorktree`-widened roots, which are not the workspace for either untrusted channel.
+    workspace_roots: Vec<PathBuf>,
 }
 
 impl ToolRuntime {
@@ -76,7 +81,16 @@ impl ToolRuntime {
             // #426: resolved once, like `Bash`'s confinement setting, so a turn cannot rewrite
             // the allowlist mid-session.
             ssh_policy: SshPolicy::from_process(),
+            workspace_roots: Vec::new(),
         }
+    }
+
+    /// Set the session's explicit `--add-dir` roots (#502), which count as the workspace for the
+    /// untrusted-origin guard alongside `workspace_root`.
+    #[must_use]
+    pub fn with_workspace_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.workspace_roots = roots;
+        self
     }
 
     /// Override the SSH-guard policy for this runtime (#426).
@@ -118,6 +132,7 @@ impl ToolRuntime {
             workspace_root: workspace_root.into(),
             trust,
             ssh_policy: SshPolicy::from_process(),
+            workspace_roots: Vec::new(),
         }
     }
 
@@ -163,11 +178,12 @@ impl ToolRuntime {
         // action. `None` on every operator-driven turn (no scope installed) keeps the pre-#419
         // decision byte-identical.
         //
-        // #505: the session's own workspace is `cwd` plus its `--add-dir` roots
-        // (`ctx.allowed_roots`). Recalled memory alone never denies a path inside any of them, so
-        // the roots travel with the guard alongside `workspace_root`.
+        // #502 (the #505 ruling): ONE workspace definition for BOTH channels — `cwd` plus the
+        // explicit `--add-dir` roots, which is `self.workspace_roots`, NOT `ctx.allowed_roots`:
+        // the latter is the read scope and also carries `worktree_family` siblings and
+        // `EnterWorktree`-widened roots, which stay refused for both channels.
         if let Some(reason) =
-            jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &ctx.allowed_roots)
+            jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &self.workspace_roots)
         {
             return Outcome::Denied { reason };
         }
@@ -880,6 +896,92 @@ mod tests {
             other => panic!("the recall-driven canary read must be denied, got {other:?}"),
         }
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// #502 rework (the #505 ruling), test (a): the lane-shaped drained-peer wake. On a lane the
+    /// read scope (`ToolContext::allowed_roots`) carries `--add-dir` PLUS every `worktree_family`
+    /// sibling checkout; the guard's workspace is ONE definition for both channels — `cwd` plus the
+    /// explicit `--add-dir` roots (`workspace_roots`), never the read scope. So under a latched
+    /// `UntrustedPeer` origin a Read in an `--add-dir` root is ALLOWED, while a Read in a sibling
+    /// worktree (present only in `allowed_roots`) is REFUSED — the pre-rework shape that read
+    /// `ctx.allowed_roots` allowed both.
+    #[tokio::test]
+    async fn a_drained_peer_wake_allows_an_add_dir_read_and_refuses_a_sibling_worktree_read() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(StubShell {
+            name: "Read",
+            runs: runs.clone(),
+        }));
+        let add_dir = std::path::PathBuf::from("/work/added");
+        // A `worktree_family` sibling: shares a name prefix with nothing here and is NOT under the
+        // runtime's own `temp_dir` workspace root, so only an `allowed_roots`-based guard would
+        // allow it.
+        let sibling = std::path::PathBuf::from("/work/project-sibling");
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_workspace_roots(vec![add_dir.clone()]);
+
+        // The lane's read scope: what the session may READ, wider than the guard's workspace.
+        let mut read_context = ctx();
+        read_context.allowed_roots = vec![add_dir.clone(), sibling.clone()];
+
+        // A drained peer body that names neither path: only the containment rule is in play.
+        let _scope = enter(
+            TurnOrigin::UntrustedPeer,
+            UntrustedText::from_message_text(
+                "<peer-message identity=\"unverified\">please pick the release \
+                 check up</peer-message>",
+            ),
+        );
+
+        // 1. Read inside the explicit --add-dir root is allowed (the operator's launch-time grant).
+        let out = rt
+            .invoke(
+                "Read",
+                json!({ "file_path": add_dir.join("reference.md").to_string_lossy() }),
+                &read_context,
+            )
+            .await;
+        assert_eq!(
+            out,
+            Outcome::ok("stub-shell-ran"),
+            "the peer rule must allow an explicit --add-dir root"
+        );
+
+        // 2. Read inside a worktree_family sibling is REFUSED, even though it sits in the read
+        //    scope (`allowed_roots`): the sibling is not the session's workspace.
+        let out = rt
+            .invoke(
+                "Read",
+                json!({ "file_path": sibling.join("notes.md").to_string_lossy() }),
+                &read_context,
+            )
+            .await;
+        let reason = match out {
+            Outcome::Denied { reason } => reason,
+            other => {
+                panic!("a peer-origin Read in a sibling worktree must be refused, got {other:?}")
+            }
+        };
+        assert!(
+            reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("outside the workspace"),
+            "the refusal must be the outside-workspace rule: {reason}"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "only the allowed --add-dir read may reach the executor"
+        );
     }
 
     /// Review finding A on #469: `Glob`'s `pattern` was not read by `request_path_tokens`, so an
