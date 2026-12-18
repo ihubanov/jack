@@ -1935,31 +1935,29 @@ mod tests {
             "type": "image",
             "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
         });
+        // #401: the two results ride ONE user turn — two adjacent `role: "user"` entries are
+        // folded by `coalesce_adjacent_roles` and are the shape the adapters reject.
         let request = Request {
             model: "m".into(),
             system: None,
-            messages: vec![
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::ToolResult {
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
                         tool_use_id: "t1".into(),
                         content: json!("plain text"),
                         tool_use_result: None,
                         is_error: false,
-                    }],
-                    is_meta: false,
-                },
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::ToolResult {
+                    },
+                    ContentBlock::ToolResult {
                         tool_use_id: "t2".into(),
                         content: json!([image.clone()]),
                         tool_use_result: None,
                         is_error: false,
-                    }],
-                    is_meta: false,
-                },
-            ],
+                    },
+                ],
+                is_meta: false,
+            }],
             tools: vec![],
             max_tokens: 16,
             stream: true,
@@ -1976,7 +1974,7 @@ mod tests {
             "a string tool_result must stay a string"
         );
         assert_eq!(
-            body["messages"][1]["content"][0]["content"],
+            body["messages"][0]["content"][1]["content"],
             json!([image]),
             "an image tool_result must serialize as a content-block array"
         );
