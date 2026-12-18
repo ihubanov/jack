@@ -268,11 +268,9 @@ pub fn capped_effort(
 /// what the model is being asked to act on.
 ///
 /// The one such frame today is the #615 `<response-language>` directive, which
-/// `Agent::append_response_language` pushes as its own trailing message on every request (#431 —
-/// it used to be spliced onto the last user-role message, which rewrote a message an earlier
-/// request had already sent). It is a silent instruction about HOW to answer and carries nothing
-/// the round has to weigh, so it must not change WHICH round this is. Both seats are handled: a
-/// standalone trailing frame message, and a frame riding beside a tool result.
+/// `Agent::append_response_language` appends to the tail of the last user-role message on every
+/// request. It is a silent instruction about HOW to answer and carries nothing the round has to
+/// weigh, so it must not change WHICH round this is.
 ///
 /// This is a narrow, named predicate rather than a general "ignore extra text blocks" rule, and
 /// that narrowness is the point. A `[deliver]` steer and the user's own words ride that same
@@ -280,7 +278,7 @@ pub fn capped_effort(
 /// [`text_beside_a_successful_result_keeps_reasoning_on`] pins that they keep reasoning ON — so
 /// widening this filter would silently hand back the spend the policy exists to save.
 #[must_use]
-pub(crate) fn is_harness_meta(block: &ContentBlock) -> bool {
+fn is_harness_meta(block: &ContentBlock) -> bool {
     let ContentBlock::Text { text } = block else {
         return false;
     };
@@ -300,25 +298,6 @@ pub(crate) fn is_harness_meta(block: &ContentBlock) -> bool {
 /// the module docs for the table and for why every ambiguity resolves to `true`.
 #[must_use]
 pub fn wants_thinking(messages: &[Message]) -> bool {
-    // #431: the #615 directive is pushed as its OWN trailing message, so the message this
-    // classifier looks at is the harness frame alone and the round it describes is one message
-    // further back. A trailing message that carries nothing but harness frames is therefore
-    // TRANSPARENT — peeled off here, the same round the spliced seat used to present. Without
-    // this the directive-only tail answers `true` on every continuation and
-    // `JACK_THINK_POLICY=adaptive` is inert again (#680).
-    let mut end = messages.len();
-    while end > 0 {
-        let candidate = &messages[end - 1];
-        if candidate.role == Role::User
-            && !candidate.content.is_empty()
-            && candidate.content.iter().all(is_harness_meta)
-        {
-            end -= 1;
-            continue;
-        }
-        break;
-    }
-    let messages = &messages[..end];
     // The model's reply is always answered by a trailing user-role message (tool results, the
     // user's own words, a meta report, or a `[deliver]` line). No trailing user message means the
     // first round of a run, or a shape this function does not recognise.
@@ -328,13 +307,13 @@ pub fn wants_thinking(messages: &[Message]) -> bool {
     if last.role != Role::User {
         return true;
     }
-    // #615 may still splice its `<response-language>` directive beside a tool result (the shape
-    // the pre-#431 assembly produced), so the block filter stays as well. The directive is a
-    // silent instruction about HOW to answer, so it is transparent here. Without this the
-    // continuation carries two blocks, falls straight through the shape test below, and answers
-    // `true` — which leaves `JACK_THINK_POLICY=adaptive` inert in every session that states a
-    // response language. That is the ordinary case, not an edge one, so the policy was doing
-    // nothing at all (#680).
+    // #615 appends its `<response-language>` directive to the TAIL OF THIS SAME MESSAGE
+    // (`Agent::append_response_language` walks back to the last user-role message), and after a
+    // tool round that message *is* the tool-result message. The directive is a silent instruction
+    // about HOW to answer, so it is TRANSPARENT here. Without this the continuation carries two
+    // blocks, falls straight through the shape test below, and answers `true` — which leaves
+    // `JACK_THINK_POLICY=adaptive` inert in every session that states a response language. That is
+    // the ordinary case, not an edge one, so the policy was doing nothing at all (#680).
     //
     // Only harness frames are dropped: never the tool result, and never a `[deliver]` steer or the
     // user's own words, which are things to weigh.
@@ -797,51 +776,6 @@ mod tests {
             "the #615 directive is the harness's own frame and must not make this round look like \
              a new one; leaving it opaque makes JACK_THINK_POLICY=adaptive inert in every session \
              that states a response language"
-        );
-    }
-
-    /// #431: the directive as its OWN trailing message — the seat the assembly now pushes.
-    ///
-    /// The spliced-seat test above covers a frame riding beside a tool result. This is the shape
-    /// the assembly actually produces: a directive-only trailing message, with the round it
-    /// describes one message further back. Without the peel the classifier sees a "trailing user
-    /// message" that is not a tool result at all, answers ON, and `adaptive` is inert again.
-    #[test]
-    fn a_standalone_trailing_directive_message_still_does_not_reason() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            results(vec![ok_result()]),
-            Message {
-                role: Role::User,
-                content: vec![language_directive()],
-                is_meta: true,
-            },
-        ];
-        assert!(
-            !wants_thinking(&messages),
-            "the #615 directive's own trailing message is the harness's frame and must be \
-             transparent: peeking past it is what keeps JACK_THINK_POLICY=adaptive working in a \
-             session that states a response language"
-        );
-    }
-
-    /// The peel goes past the frame only: a failure underneath it still reasons.
-    #[test]
-    fn a_standalone_trailing_directive_does_not_mask_a_failure() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            results(vec![error_result()]),
-            Message {
-                role: Role::User,
-                content: vec![language_directive()],
-                is_meta: true,
-            },
-        ];
-        assert!(
-            wants_thinking(&messages),
-            "peeling the directive's own message must not hide the failed call beneath it"
         );
     }
 
