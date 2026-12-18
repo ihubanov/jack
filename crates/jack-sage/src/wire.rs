@@ -3705,12 +3705,13 @@ impl HttpSageTransport {
             let _ = crate::outbox::dead_letter(dir, &bad, reason);
         }
         for record in crate::outbox::pending(dir).into_iter().take(max) {
-            // #561 finding 1: a non-task submit carries NO idempotency key (there is no key for
-            // non-task memory — see `submit_class` and `a_fact_submit_carries_no_idempotency_key`),
-            // so a record queued after a submit that TIMED OUT may already be committed on the
-            // node. Resubmitting the identical body there creates a SECOND COPY. The retry
-            // therefore looks the record up BY CONTENT first and retires the spooled copy when it
-            // is already in the store.
+            // #561 finding 1: a record queued by the #556 slow-node path is one the node was
+            // HANDED a submit for and whose answer was lost to a deadline. A non-task submit
+            // carries NO idempotency key (there is no key for non-task memory — see
+            // `submit_class` and `a_fact_submit_carries_no_idempotency_key`), so it may already be
+            // committed on the node. Resubmitting the identical body there creates a SECOND COPY.
+            // The retry therefore looks the record up BY CONTENT first and retires the spooled
+            // copy when it is already in the store.
             //
             // The three outcomes are distinct and none is a guess:
             //   * present (committed / held / superseded) -> retire the spooled copy;
@@ -3718,21 +3719,28 @@ impl HttpSageTransport {
             //     because the record really was lost;
             //   * not measured -> keep it spooled; "we could not tell" is not a licence to risk a
             //     duplicate, and "accepted, unverified" is not proof the node holds it yet.
-            match spooled_content(&record.body).map(|content| {
-                let probe = RememberRequest::new(content);
-                self.write_readback(&probe, None).confirmation()
-            }) {
-                Some(crate::write_audit::Confirmation::Committed)
-                | Some(crate::write_audit::Confirmation::Held)
-                | Some(crate::write_audit::Confirmation::Superseded) => {
-                    eprintln!("{}", outbox_present_log(&record.path));
-                    crate::outbox::delivered(&record.path);
-                    continue;
+            //
+            // #125: a HELD record never reached the node at all — the fence is checked before
+            // anything is signed or sent — so a resubmit there is provably safe and the read-back
+            // is skipped. It is the only check the #125 spool can need, and it costs an embed plus
+            // a query per record.
+            if record.intent == crate::outbox::SpoolIntent::Unconfirmed {
+                match spooled_content(&record.body).map(|content| {
+                    let probe = RememberRequest::new(content);
+                    self.write_readback(&probe, None).confirmation()
+                }) {
+                    Some(crate::write_audit::Confirmation::Committed)
+                    | Some(crate::write_audit::Confirmation::Held)
+                    | Some(crate::write_audit::Confirmation::Superseded) => {
+                        eprintln!("{}", outbox_present_log(&record.path));
+                        crate::outbox::delivered(&record.path);
+                        continue;
+                    }
+                    Some(crate::write_audit::Confirmation::Missing) => {}
+                    // Unconfirmed / AcceptedUnverified, or a body with no usable content to look
+                    // up: the record stays spooled for the next drain.
+                    _ => continue,
                 }
-                Some(crate::write_audit::Confirmation::Missing) => {}
-                // Unconfirmed / AcceptedUnverified, or a body with no usable content to look up:
-                // the record stays spooled for the next drain.
-                _ => continue,
             }
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
@@ -3842,7 +3850,7 @@ impl HttpSageTransport {
         let Ok(body) = self.submit_body(&armed) else {
             return false;
         };
-        let path = crate::outbox::spool(dir, "sage_remember", &body);
+        let path = crate::outbox::spool_unconfirmed(dir, "sage_remember", &body);
         eprintln!("{}", outbox_queue_log(&path));
         if path.is_none() {
             return false;
@@ -8474,6 +8482,13 @@ mod egress_tests {
         );
         let pending = crate::outbox::pending(&dir);
         assert_eq!(pending.len(), 1, "exactly one record is spooled");
+        // #561 finding 1: a record the slow-node path queued is one the node may already have
+        // committed — the drain must read it back by content before resubmitting.
+        assert_eq!(
+            pending[0].intent,
+            crate::outbox::SpoolIntent::Unconfirmed,
+            "a queued slow write carries the unconfirmed intent"
+        );
         let body: Value = serde_json::from_slice(&pending[0].body).unwrap();
         assert_eq!(
             body["evidence_id"],

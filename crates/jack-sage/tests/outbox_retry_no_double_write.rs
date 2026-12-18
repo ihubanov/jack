@@ -197,6 +197,9 @@ fn config(endpoint: &str, outbox: &Path) -> HttpSageConfig {
 }
 
 /// Spool the submit body a slow commit left behind (the exact body the wire carried).
+///
+/// `spool_unconfirmed` is the #556 slow-node path's helper: the node was handed this submit and
+/// its answer was lost, so the drain knows it may already hold the record.
 fn spool_the_lost_write(dir: &Path) {
     let body = serde_json::json!({
         "content": FACT,
@@ -207,7 +210,7 @@ fn spool_the_lost_write(dir: &Path) {
     });
     let bytes = serde_json::to_vec(&body).unwrap();
     assert!(
-        jack_sage::outbox::spool(dir, "sage_remember", &bytes).is_some(),
+        jack_sage::outbox::spool_unconfirmed(dir, "sage_remember", &bytes).is_some(),
         "the record must spool"
     );
 }

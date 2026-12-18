@@ -73,3 +73,25 @@ queued without the evidence link.
 
 No reference source tree was consulted; the only inputs are `docs/spec/`, `conformance/fixtures/`
 and this crate's own tests.
+
+**CI RED at `40acf8535` — three EXISTING `wire::egress_tests` (proven on a Jetson run).**
+`cargo test -p jack-sage --lib -- wire::egress_tests` failed
+`a_write_the_fence_never_releases_is_spooled_and_drained_by_the_next_write`,
+`the_startup_drain_delivers_what_an_earlier_session_left`, and
+`the_exit_drain_delivers_synchronously` (`count == 0` assertion, left: 1). The cause: the
+finding-1 content read-back ran for EVERY spooled record, including the #125 fence-held spool,
+where a resubmit is provably safe (the fence is checked before anything is signed or sent). The
+read-back's embed+query round trips consumed the scripted responses the egress tests drive, so
+the record was never resubmitted. **The code was wrong, not the tests.**
+
+The fix marks the spool **intent**: `outbox::spool` (the pre-existing #125 entry point) writes
+`"intent":"held"`; `outbox::spool_unconfirmed` (the #556 slow-node queue) writes
+`"intent":"unconfirmed"`; `drain_outbox` reads the record back by content only when the intent is
+`Unconfirmed`. A record with **no marker** (written by #556 before the marker existed) or an
+unrecognised one reads back as `Unconfirmed` — the only default that cannot create a duplicate.
+`queue_slow_write` now spools with `spool_unconfirmed`. Tests: `outbox::tests::
+the_spool_intent_round_trips_and_an_unmarked_record_is_unconfirmed`, plus the existing three
+egress tests passing UNCHANGED on the Jetson:
+`test result: ok. 107 passed; 0 failed` (egress suite), `352 passed; 0 failed` (`jack-sage --lib`),
+`2 passed; 0 failed` (`outbox_retry_no_double_write`), `99 passed; 0 failed` (`jack-cli sage::tests`),
+`1970 passed; 0 failed` (`jack-core --lib`).

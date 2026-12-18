@@ -17,12 +17,30 @@
 //! One file per spooled write, `<dir>/<unix-nanos>-<pid>-<counter>.json`:
 //!
 //! ```json
-//! {"tool":"sage_remember","body":"{…the exact submit body…}"}
+//! {"tool":"sage_remember","body":"{…the exact submit body…}","intent":"held"}
+//! {"tool":"sage_remember","body":"{…the exact submit body…}","intent":"unconfirmed"}
 //! ```
 //!
 //! The **body** is stored verbatim, not the request: it is what the wire carries, so a replay
 //! sends byte-identical JSON and any future body change needs no outbox migration. `tool` rides
 //! along so the drain resubmits through the same named path and a refusal still names it.
+//!
+//! # What the record INTENT says (#561 finding 1)
+//!
+//! Two different fails put a record here, and only one of them may be resubmitted blind:
+//!
+//! * [`SpoolIntent::Held`] — the #125 signing-fence give-up. The fence is checked *before*
+//!   anything is signed or sent, so nothing reached the node: a resubmit cannot double-write and
+//!   the drain posts it straight away.
+//! * [`SpoolIntent::Unconfirmed`] — the #556 slow-node queue. The node was handed a submit and
+//!   its answer was lost to a deadline, so it may already have committed the write — and a
+//!   non-task submit carries no idempotency key. The drain must read the record back by content
+//!   before resubmitting it (`HttpSageTransport::drain_outbox`).
+//!
+//! The marker names the intent explicitly, and **an absent or unrecognised marker reads as
+//! [`SpoolIntent::Unconfirmed`]**. #556 shipped the slow-node queue before this marker existed,
+//! so a record on disk without one may be a write the node already committed; the only default
+//! that cannot cause a duplicate is the one that reads the record back first.
 //!
 //! # Bounded, and never on the turn's critical path
 //!
@@ -77,20 +95,72 @@ pub fn outbox() -> Option<PathBuf> {
     outbox_from(jack_config::env_first_set, home.as_deref())
 }
 
+/// Why a write was spooled — what a drain may assume about whether the node already has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolIntent {
+    /// #125: the signing-key fence never released, so **nothing reached the node** (the fence is
+    /// checked before anything is signed or sent). Resubmitting is safe without a read-back.
+    Held,
+    /// #556: the node was handed a submit and its answer was lost to a deadline. It may already
+    /// have committed the record, and a non-task submit carries no idempotency key — the drain
+    /// must read the record back by content before resubmitting.
+    Unconfirmed,
+}
+
+impl SpoolIntent {
+    /// The marker written into the spool record.
+    fn marker(self) -> &'static str {
+        match self {
+            SpoolIntent::Held => "held",
+            SpoolIntent::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    /// Read the marker back. An absent or unrecognised marker is [`SpoolIntent::Unconfirmed`] —
+    /// #556 shipped the slow-node queue before the marker existed, so an unmarked record may be a
+    /// write the node already committed. Only an explicit `"held"` skips the read-back.
+    fn from_record(record: &Value) -> Self {
+        match record.get("intent").and_then(Value::as_str) {
+            Some("held") => SpoolIntent::Held,
+            _ => SpoolIntent::Unconfirmed,
+        }
+    }
+}
+
 /// Spool one write. Returns the file it wrote, or `None` when the spool failed — which must never
 /// be louder than the fence error the caller is already reporting.
 ///
 /// The name is `<unix-nanos>-<pid>-<n>`: the nanos order the queue, the pid separates processes
 /// spooling in the same instant, and `n` separates writes within one of them.
+///
+/// This is the **fence-held** spool ([`SpoolIntent::Held`]): the pre-#561 entry point, so the
+/// record shape and every existing caller are unchanged. A write that may already be committed on
+/// the node goes through [`spool_unconfirmed`].
+///
+/// A record with NO marker — one #556 wrote before the marker existed — reads back as
+/// [`SpoolIntent::Unconfirmed`], not as this one: see [`SpoolIntent::from_record`].
 #[must_use]
 pub fn spool(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf> {
+    spool_with(dir, tool, body, SpoolIntent::Held)
+}
+
+/// Spool a write whose submit may already have committed on the node (#556 slow-node queue).
+///
+/// The drain reads such a record back **by content** before resubmitting it (#561 finding 1).
+#[must_use]
+pub fn spool_unconfirmed(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf> {
+    spool_with(dir, tool, body, SpoolIntent::Unconfirmed)
+}
+
+/// The one writer, so [`spool`] and [`spool_unconfirmed`] can never disagree about the format.
+fn spool_with(dir: &Path, tool: &str, body: &[u8], intent: SpoolIntent) -> Option<PathBuf> {
     if std::fs::create_dir_all(dir).is_err() {
         return None;
     }
     // The body is already a valid JSON document; embed it as raw JSON so a replay is byte-equal
     // rather than re-serialised.
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let record = json!({ "tool": tool, "body": parsed });
+    let record = json!({ "tool": tool, "body": parsed, "intent": intent.marker() });
     let text = serde_json::to_vec(&record).ok()?;
 
     let nanos = std::time::SystemTime::now()
@@ -125,6 +195,8 @@ pub struct Spooled {
     pub tool: String,
     /// The exact submit body.
     pub body: Vec<u8>,
+    /// What the record may assume about whether the node already has it (#561 finding 1).
+    pub intent: SpoolIntent,
 }
 
 /// Read one spool file back, or `None` when it is unreadable or unparsable. The one place the
@@ -138,6 +210,7 @@ fn parse_spooled(path: &Path) -> Option<Spooled> {
         path: path.to_path_buf(),
         tool,
         body,
+        intent: SpoolIntent::from_record(&record),
     })
 }
 
@@ -377,6 +450,63 @@ mod tests {
         assert_eq!(
             outbox_from(get, Some(home)).unwrap(),
             PathBuf::from("/scratch/cfg").join(OUTBOX_DIR_NAME)
+        );
+    }
+
+    /// #561 finding 1: the intent decides whether the drain must read the record back before
+    /// resubmitting. A record spooled by the #556 slow-node path carries `unconfirmed`; a #125
+    /// fence-held record carries `held` and skips the read-back. A record with NO marker — one
+    /// #556 wrote before the marker existed — reads back as `unconfirmed`, the only default that
+    /// cannot create a duplicate.
+    #[test]
+    fn the_spool_intent_round_trips_and_an_unmarked_record_is_unconfirmed() {
+        let dir = scratch("intent");
+        let held = spool(&dir, "sage_remember", br#"{"content":"held"}"#).unwrap();
+        let unconfirmed =
+            spool_unconfirmed(&dir, "sage_remember", br#"{"content":"slow"}"#).unwrap();
+        // A record written before the marker existed — the exact pre-#561 shape.
+        let legacy = dir.join("00000000000000000000-1-9.json");
+        std::fs::write(
+            &legacy,
+            br#"{"tool":"sage_remember","body":{"content":"old"}}"#,
+        )
+        .unwrap();
+        // An intent this build does not know is NOT a licence to skip the duplicate check.
+        let unknown = dir.join("99999999999999999999-1-9.json");
+        std::fs::write(
+            &unknown,
+            br#"{"tool":"sage_remember","body":{"content":"future"},"intent":"future"}"#,
+        )
+        .unwrap();
+
+        let pending = pending(&dir);
+        assert_eq!(pending.len(), 4, "all four records are queued");
+        let intent_of = |path: &Path| {
+            pending
+                .iter()
+                .find(|record| record.path == path)
+                .unwrap_or_else(|| panic!("{} is queued", path.display()))
+                .intent
+        };
+        assert_eq!(
+            intent_of(&held),
+            SpoolIntent::Held,
+            "the fence-held spool says so explicitly"
+        );
+        assert_eq!(
+            intent_of(&unconfirmed),
+            SpoolIntent::Unconfirmed,
+            "the slow-node spool carries the marker"
+        );
+        assert_eq!(
+            intent_of(&legacy),
+            SpoolIntent::Unconfirmed,
+            "an unmarked pre-#561 record may be a slow-node write, so it must read back"
+        );
+        assert_eq!(
+            intent_of(&unknown),
+            SpoolIntent::Unconfirmed,
+            "an unrecognised marker falls to the conservative intent"
         );
     }
 
