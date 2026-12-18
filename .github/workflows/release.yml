@@ -492,8 +492,8 @@ jobs:
   #
   # `gh release` is used rather than a third-party action: it is preinstalled on the runner, it is
   # driven by the default `GITHUB_TOKEN`, and its `upload --clobber` is what makes a repeated push
-  # an update instead of an "already exists" failure. `GH_REPO` is set explicitly because this job
-  # has no checkout — without it `gh` has no git remote to infer the repository from.
+  # an update instead of an "already exists" failure. `GH_REPO` is still set explicitly for the
+  # steps that use `gh release view`, because the checkout below is not what they infer from.
   # ---------------------------------------------------------------------------------------------
 
   release:
@@ -503,7 +503,19 @@ jobs:
     needs: [gate, build, build-arm64, build-macos]
     permissions:
       contents: write
+    env:
+      # #540: a release is capped at 1000 assets (HTTP 422 `file_count limited to 1000 assets per
+      # release`). Every push to `main` appends ~9 assets to the rolling `main` release and nothing
+      # ever removed them — 149 builds piled up. The prune step after the upload keeps the newest
+      # N builds, so the cap is never reached again. N lives here (not in the script) so the
+      # workflow file is the one place to change it.
+      RELEASE_ASSET_KEEP_BUILDS: 30
     steps:
+      # The prune step calls `scripts/release-prune-assets.sh`, so this job needs a checkout. It
+      # runs BEFORE the artifacts are downloaded: `actions/checkout` cleans the work tree
+      # (`git clean -ffdx`) and would delete a `dist/` that was already fetched.
+      - uses: actions/checkout@v4
+
       - name: download every dist artifact set (both platforms into one directory)
         uses: actions/download-artifact@v4
         with:
@@ -700,3 +712,36 @@ jobs:
           fi
           gh release view "$tag" --json tagName,isPrerelease,assets --jq \
             '"release: \(.tagName) prerelease=\(.isPrerelease) assets=\(.assets | length)"'
+
+      # ---------------------------------------------------------------------------------------
+      # #540 — keep the newest RELEASE_ASSET_KEEP_BUILDS builds on the release.
+      #
+      # WHY AFTER THE UPLOAD. A release is capped at 1000 assets and every push to `main` appends
+      # ~9 to the rolling `main` release, so the upload eventually failed with
+      # `HTTP 422 ... file_count limited to 1000 assets per release` (149 builds had piled up).
+      # Deleting AFTER the upload has succeeded means a failed upload never leaves the release
+      # pruned-but-empty, and the prune never touches the assets this run just attached: the
+      # script identifies them positively from `dist/` (the names it just uploaded), not as "the
+      # newest so far".
+      #
+      # FAILURE BEHAVIOUR: a prune that cannot prove it is safe does NOTHING and exits 1, and the
+      # step is not `continue-on-error`. The publish is already complete and verified by the step
+      # above, so a red job here cannot un-publish anything — but a SILENT no-op would let the
+      # asset count creep back to the cap and fail a future upload again. Loud is the safe
+      # direction; the script's own refusal (an empty listing, a current build not on the release,
+      # a deletion set touching the manifest or this run's assets) exits before deleting anything.
+      #
+      # On a TAG arm the release holds exactly one build, so this is a no-op there.
+      # ---------------------------------------------------------------------------------------
+      - name: prune old builds from the release (keep the newest RELEASE_ASSET_KEEP_BUILDS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "$REF_TYPE" = "tag" ]; then tag="$REF_NAME"; else tag="main"; fi
+          bash scripts/release-prune-assets.sh \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$tag" \
+            --dist dist
