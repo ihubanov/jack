@@ -4513,44 +4513,36 @@ pub async fn run_interactive(
     // The layer-2 vital is first: it is the line most likely to be a fault, so it must not wait
     // behind a node that may be slow to answer.
     //
-    // #428: the startup vitals pass runs OFF the input path. It reads the whole transcript store
-    // (496 MB / 17k chunks in the reported lane) and measured 12.7 s inline, which is long enough
-    // that the session could not answer a submitted prompt until it finished. The pass now runs on
-    // its own thread and its row is sent when it lands; setup does not wait for it. Its step line
-    // brackets the pass at this site, so the overlap log still shows the cost.
+    // #428: the startup vitals pass is taken HERE, after the first frame is up (a fresh session
+    // painted at the top, a resumed session on reading its history), not before the screen is
+    // taken. Over a 17k-chunk transcript the pass spent 12.7 s before anything was painted
+    // (`vitals: transcript-vectors 17472 of 17479` in the #428 log), so the operator stared at a
+    // black pane for the whole pass. The value is still the same single line and still joins the
+    // startup notices as a transcript row, delivered first — it is computed just before the row
+    // is sent, so nothing may capture it earlier. Its step line brackets the pass at this site.
     //
-    // #870 item 2: the value is TAKEN rather than printed, and joins the startup notices below as a
-    // transcript row. A raw `eprintln!` here is exactly the wall the issue reports: it lands above
-    // the TUI on the primary screen and is discarded with it.
+    // #870 item 2: the value is TAKEN here rather than printed, and joins the startup notices
+    // below as a transcript row. A raw `eprintln!` at this point is exactly the wall the issue
+    // reports: it lands above the TUI on the primary screen and is discarded with it.
     let vitals_step = std::time::Instant::now();
     crate::startup_overlap::log_step("vitals", "start", None);
-    let vitals_tx = tree_tx.clone();
-    // Whether the pass produced a row, read by the settle hook below so it knows whether to close
-    // the startup narrative with the ready row.
-    let vitals_row_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let vitals_row_flag = std::sync::Arc::clone(&vitals_row_sent);
-    let vitals_handle = std::thread::Builder::new()
-        .name("jack-startup-vitals".to_string())
-        .spawn(move || {
-            let startup_vital = crate::vitals::startup_line_once();
-            crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
-            if let Some(vital) = startup_vital {
-                vitals_row_flag.store(true, std::sync::atomic::Ordering::Release);
-                let _ = vitals_tx.send(UiEvent::Notice {
-                    level: if startup_notice_is_fault(&vital) {
-                        jack_tui::NoticeLevel::Warn
-                    } else {
-                        jack_tui::NoticeLevel::Info
-                    },
-                    message: vital,
-                });
-            }
-        })
-        .ok();
-    // A `Mutex<Option<_>>` rather than a bare handle: the settle hook below is an `Fn`, and
-    // `JoinHandle::join` consumes the handle, so the hook takes it out through the lock.
-    let vitals_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
-        std::sync::Mutex::new(vitals_handle);
+    let startup_vital = crate::vitals::startup_line_once();
+    crate::startup_overlap::log_step("vitals", "end", Some(vitals_step.elapsed()));
+
+    // Whether a startup narrative exists at all. Taken BEFORE the `if let` below, which moves the
+    // `String` out of `startup_vital`: the ready row terminates that narrative, so a launch with no
+    // narrative (an inline, notice-free setup) emits none rather than claiming a boundary.
+    let startup_row = startup_vital.is_some();
+    if let Some(vital) = startup_vital {
+        let _ = tree_tx.send(UiEvent::Notice {
+            level: if startup_notice_is_fault(&vital) {
+                jack_tui::NoticeLevel::Warn
+            } else {
+                jack_tui::NoticeLevel::Info
+            },
+            message: vital,
+        });
+    }
     // #299 part C: the once-a-day update check, on its own thread so nothing about it delays the
     // session. It only ever READS the signed manifest and compares versions — the install is
     // deferred to the next launch — so its answer is a standing footer reminder, not an action.
@@ -4611,21 +4603,10 @@ pub async fn run_interactive(
         // a gate must look for `jack ready`, not for either prefix.
         deferred_notices.deliver_then(deliver, move || {
             ui.set_memory_health(crate::vitals::memory_health_line());
-            // #428: the vitals thread is joined HERE, inside the settle hook, so the `jack ready`
-            // boundary still lands after the vitals row — the ordering pty gates depend on. With
-            // the setup overlap on (the default) this hook runs on the notice-sink thread, not the
-            // input path, so a slow store read no longer holds the composer.
-            if let Some(handle) = vitals_handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                let _ = handle.join();
-            }
             // Emitted from the SETTLE hook, not per line: `deliver` runs once per startup
             // notice, so a row placed in it repeated for every one of them (a launch with two
             // notices printed `jack ready` twice). The settle hook runs after all of them.
-            if vitals_row_sent.load(std::sync::atomic::Ordering::Acquire) {
+            if startup_row {
                 let _ = ready_tx.send(UiEvent::Notice {
                     level: jack_tui::NoticeLevel::Info,
                     message: READY_ROW.to_string(),
