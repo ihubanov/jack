@@ -255,6 +255,39 @@ pub fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Create `dir` (and any missing ancestor) **owner-only**, whatever the umask (#386).
+///
+/// The second choke point, for a writer that creates a SUBDIRECTORY rather than the config home
+/// itself (`<config-home>/dynmem`, `/debug`, `/sessions`, `/ledger`). A plain `create_dir_all(dir)`
+/// creates every missing ancestor — including the config home — at the umask's 0755, so the whole
+/// tree is world-readable even though no file inside it is. This narrows every directory it
+/// created, the config home among them, to [`CONFIG_HOME_MODE`].
+///
+/// Best-effort by contract, like [`ensure_private_config_home`]: a permission fix, never a gate.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the directory or setting a created directory's mode.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    // Walk up to the first ancestor that already exists: those are the directories this call will
+    // create, and so the only ones it may narrow (an existing parent above the config home — `$HOME`
+    // — is NOT Jack's to chmod).
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() || path.exists() {
+            break;
+        }
+        created.push(path.to_path_buf());
+        cursor = path.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    for path in created {
+        set_mode(&path, CONFIG_HOME_MODE)?;
+    }
+    Ok(())
+}
+
 /// Jack's managed *content* directory (skills/agents/commands), under `/etc/jack`.
 #[must_use]
 pub fn managed_content_dir() -> PathBuf {
@@ -2618,5 +2651,138 @@ mod tests {
         std::fs::write(&file, r#"{"other":1}"#).unwrap();
         assert!(read_mcp_servers(&file).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #386: a fresh config home is born owner-only (0700) whatever the umask, an existing private
+    /// one is left alone, and a group/world-readable one is tightened AND reported — the one choke
+    /// point every writer goes through.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_config_home_is_born_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("cfg");
+
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::Created
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, CONFIG_HOME_MODE,
+            "a fresh config home must be owner-only"
+        );
+
+        // Second call: already private, nothing to report.
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::AlreadyPrivate
+        );
+
+        // An EXISTING group/world-readable home is tightened, and the result SAYS so.
+        set_mode(&home, 0o755).unwrap();
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::Tightened
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, CONFIG_HOME_MODE);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: the startup call tightens an existing home but must NOT create one — a read-only verb
+    /// (`--dump-*`, `takeover session list`) must leave no directory behind.
+    #[test]
+    fn tightening_never_creates_a_missing_config_home() {
+        let root = std::env::temp_dir().join(format!("jack-cfg386b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("cfg");
+        assert_eq!(
+            tighten_existing_config_home(&home).unwrap(),
+            ConfigHomePrivacy::AlreadyPrivate
+        );
+        assert!(!home.exists(), "tighten must not create the config home");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: a Jack-created state file is owner-only at creation, and an existing world-readable
+    /// one is narrowed on the next append.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_born_0600_and_older_ones_are_narrowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let fresh = root.join("fresh.jsonl");
+        let created = open_private_append(&fresh).unwrap();
+        drop(created);
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_FILE_MODE, "a fresh file must be 0600");
+
+        // A file written before #386 keeps its old 0644 bits until the next write narrows it.
+        let old = root.join("old.jsonl");
+        std::fs::write(&old, "x").unwrap();
+        set_mode(&old, 0o644).unwrap();
+        let appended = open_private_append(&old).unwrap();
+        drop(appended);
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, PRIVATE_FILE_MODE,
+            "an existing transcript must be narrowed to 0600"
+        );
+
+        // The atomic-write temp file: created exclusively, owner-only.
+        let tmp = root.join(".tmp");
+        let new = open_private_new(&tmp).unwrap();
+        drop(new);
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_FILE_MODE);
+        assert!(
+            open_private_new(&tmp).is_err(),
+            "create_new must refuse an existing file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: a SUBDIRECTORY writer creates the config home too, so `create_private_dir_all` narrows
+    /// every directory it created — the home among them — while leaving an existing ancestor alone.
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_all_narrows_every_directory_it_creates() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The ancestor the caller already had is NOT Jack's to chmod.
+        set_mode(&root, 0o755).unwrap();
+
+        let home = root.join(".jack");
+        let dynmem = home.join("dynmem");
+        create_private_dir_all(&dynmem).unwrap();
+
+        for dir in [home.as_path(), dynmem.as_path()] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                CONFIG_HOME_MODE,
+                "a directory this call created must be owner-only: {}",
+                dir.display()
+            );
+        }
+        let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            root_mode, 0o755,
+            "an existing ancestor above the config home must be left alone"
+        );
+
+        // A second call on an existing tree is a no-op, not an error.
+        create_private_dir_all(&dynmem).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

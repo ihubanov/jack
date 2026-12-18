@@ -196,10 +196,13 @@ pub fn read_entry(path: impl AsRef<Path>) -> io::Result<RegistryEntry> {
 pub fn write_entry(config_home: impl AsRef<Path>, entry: &RegistryEntry) -> io::Result<PathBuf> {
     let home = config_home.as_ref();
     let dir = sessions_dir(home);
-    std::fs::create_dir_all(&dir)?;
+    // #386: the registry names this session's cwd, socket path and embed URL under the config home,
+    // so its directory is created through the ONE choke point and the file is narrowed owner-only.
+    jack_config::create_private_dir_all(&dir)?;
     let path = entry_path(home, entry.pid);
     let body = serde_json::to_string(entry).map_err(io::Error::other)?;
     std::fs::write(&path, body)?;
+    jack_config::set_mode(&path, jack_config::PRIVATE_FILE_MODE)?;
     Ok(path)
 }
 

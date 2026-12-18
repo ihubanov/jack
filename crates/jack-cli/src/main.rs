@@ -2307,7 +2307,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             // `debug::line` write failing with a bare "No such file or directory" and no statement of
             // WHY the directory could not be made (a permission, a full disk, a file in the way). The
             // run continues — a debug sink is diagnostics, not the work — but it says so.
-            if let Err(err) = std::fs::create_dir_all(parent) {
+            if let Err(err) = jack_config::create_private_dir_all(parent) {
                 eprintln!(
                     "warning: could not create the debug-log directory {}: {err}",
                     parent.display()
