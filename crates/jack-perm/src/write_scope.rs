@@ -1,4 +1,5 @@
-//! Policy floor: **Ask** before a write that lands outside the workspace (issue #381).
+//! Policy floor: **Deny** a write into a protected root, **Ask** before one that lands outside the
+//! workspace (issue #381).
 //!
 //! A `Write` or `Edit` whose target is inside the workspace needs no boundary question — that is
 //! the session's own tree. A write that lands OUTSIDE it (a sibling checkout, `$HOME/.config/…`,
@@ -13,21 +14,40 @@
 //! and [`crate::ReadOnlyBashEngine`]: it inspects `request.input`, returns a verdict for the case
 //! it owns, and defers every other request to the inner engine unchanged.
 //!
-//! The verdict for an out-of-scope write is [`Decision::Ask`] — **never a silent allow and never a
-//! refusal**. An operator task that writes to `--add-dir` is ordinary work, and a task that names
-//! an outside path is still the operator's to approve; the gate's job is to make the human the one
-//! who says yes. `--add-write-dir` (repeatable) is the explicit pre-approval: a write under any of
-//! those roots rides straight through. An `--add-dir` root is **read-only** for writes and is NOT
-//! consulted here — the read widening and the write widening are two lists, not one.
+//! ## The two verdicts
+//!
+//! 1. **`Deny` for a protected root** ([`WRITE_SCOPE_PROTECTED_PREFIX`]) — a hard self-protection
+//!    floor, and the only refusal this gate mints. Jack's own **config home** (`$JACK_CONFIG_DIR`
+//!    else `$HOME/.jack` — hooks, `policy.builtin_redirect`, `--allowed-tools`), the **running
+//!    binary** (`std::env::current_exe()`) and the **source tree** (a checkout's `Cargo.toml`
+//!    root, when it is not this session's workspace) are not something a session may rewrite,
+//!    however the write was spelled. This is checked **before** the Ask and **before** the
+//!    in-root / `--add-write-dir` tests: an `--add-write-dir` root that happens to cover the
+//!    config home must not silently defeat the protected-root refusal (an operator pre-approval
+//!    of a directory is not a decision to let a prompt-injected turn edit the hooks that decide
+//!    what Jack may run). A protected root is a refusal, never a dialog.
+//! 2. **`Ask` for an out-of-scope write** for everything else: the gate's job is to make the human
+//!    the one who says yes. `--add-write-dir` (repeatable) is the explicit pre-approval: a write
+//!    under any of those roots rides straight through. An `--add-dir` root is **read-only** for
+//!    writes and is NOT consulted here — the read widening and the write widening are two lists,
+//!    not one.
 //!
 //! ## Declared limits
 //!
-//! The check is over the **target path** (`file_path` / `notebook_path`): the workspace root, the
-//! `--add-write-dir` roots, and the request's `cwd` are the only roots. A write performed by
-//! `Bash` (`echo > /elsewhere/file`) does not pass through `Write`/`Edit` and is out of this
-//! decorator's reach — that door is the untrusted-origin guard's (`crate::peer_origin`). The match
-//! is on the resolved path string: `..` and a resolvable symlink are folded in, a symlink whose
-//! ancestor does not exist yet is compared as spelled.
+//! - **`bypassPermissions` / `--no-guardrails` disarms the whole gate**, the protected-root
+//!   refusal included: `crates/jack-cli/src/turn.rs` and `interactive.rs` construct this decorator
+//!   with `.enabled(mode != PermissionMode::BypassPermissions)`, and a live `shift+tab` into a
+//!   bypass mode short-circuits it. This is deliberate (the operator's no-refusal ruling: a bypass
+//!   launch turned every prompt off, and an `Ask` with no approver would fail closed), and it is
+//!   the reason the gate is a *floor* rather than a lock: under `bypassPermissions` there is no
+//!   protected-root floor either.
+//! - The check is over the **target path** (`file_path` / `notebook_path`): the workspace root, the
+//!   `--add-write-dir` roots, and the request's `cwd` are the only roots. A write performed by
+//!   `Bash` (`echo > /elsewhere/file`) does not pass through `Write`/`Edit` and is out of this
+//!   decorator's reach — that door is the untrusted-origin guard's (`crate::peer_origin`).
+//! - The match is on the resolved path string: `..` is folded, and a symlink — dangling or not —
+//!   is resolved with `symlink_metadata` (which does NOT follow the link) before the containment
+//!   test, so a link's own target is what gets judged, never the link's name.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -41,9 +61,18 @@ use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, Per
 /// a rule or a mode prompt.
 pub const WRITE_SCOPE_ASK_PREFIX: &str = "write-scope";
 
+/// The rule id that prefixes a protected-root refusal (#381 H1). Distinct from the ask prefix so a
+/// lane and a test can tell a hard refusal from a boundary question.
+pub const WRITE_SCOPE_PROTECTED_PREFIX: &str = "write-scope-protected";
+
 /// The tools whose target path is a WRITE. `Read`/`Grep`/`Glob` are the read scope's business
 /// (`jack_tools::ToolContext::permits_read`), not this gate's.
-const WRITE_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
+///
+/// `MultiEdit` is listed although no such tool is registered today: it is in the repo's own
+/// write-tool lists (`jack_core::agents::WRITE_TOOL_NAMES`, `read_budget.rs`, `verify.rs`,
+/// `jack-tui::permission_dialog`), so this is the same drift class #381 closed for `NotebookEdit`.
+/// The gate must not be the one list that forgot it.
+const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
 /// The roots this session may **write** to: the workspace root plus every `--add-write-dir` root.
 ///
@@ -64,6 +93,12 @@ pub fn write_roots_of(workspace_root: &Path, extra_write_roots: &[PathBuf]) -> V
         std::iter::once(workspace_root).chain(extra_write_roots.iter().map(PathBuf::as_path));
     for root in requested {
         let resolved = resolve_for_scope(root, workspace_root);
+        // LOW (#381 review): a root of `/` is not a root. `starts_with("/")` is true for every
+        // absolute path, so honouring it — as a workspace_root (`/`) or as `--add-write-dir /` —
+        // would silently disable the gate entirely. Drop it and let every write ask.
+        if resolved.parent().is_none() {
+            continue;
+        }
         if !roots.contains(&resolved) {
             roots.push(resolved);
         }
@@ -120,6 +155,12 @@ impl PermissionEngine for WriteScopeEngine {
         if matches!(verdict, Decision::Deny { .. }) {
             return verdict;
         }
+        // H1: a protected root is a HARD refusal and it comes FIRST — before the in-root /
+        // `--add-write-dir` test, so pre-approving a directory cannot buy a write into Jack's own
+        // config home. A disarmed gate (`bypassPermissions`) says nothing at all (declared limit).
+        if let Some(refusal) = self.protected_refusal(request, ctx) {
+            return Decision::Deny { reason: refusal };
+        }
         if let Some(reason) = self.ask_reason(request, ctx) {
             return Decision::Ask { reason };
         }
@@ -142,13 +183,10 @@ impl PermissionEngine for WriteScopeEngine {
 }
 
 impl WriteScopeEngine {
-    /// The ask reason when this request writes outside every permitted root, `None` when the write
-    /// is inside the workspace (or an `--add-write-dir` root) or the tool is not a write.
-    fn ask_reason(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
-        if !self.enabled {
-            return None;
-        }
-        if !WRITE_TOOLS.contains(&request.tool.as_str()) {
+    /// The target path a write request names, resolved for the containment test; `None` when the
+    /// request is not a write tool, names no path, or the gate is disarmed.
+    fn target_of(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<PathBuf> {
+        if !self.enabled || !WRITE_TOOLS.contains(&request.tool.as_str()) {
             return None;
         }
         let raw = request
@@ -159,7 +197,36 @@ impl WriteScopeEngine {
         if raw.is_empty() {
             return None;
         }
-        let target = resolve_for_scope(Path::new(raw), &ctx.workspace_root);
+        Some(resolve_for_scope(Path::new(raw), &ctx.workspace_root))
+    }
+
+    /// H1: the refusal when the target lands in a **protected root** — Jack's config home, the
+    /// running binary, or a source tree that is not this session's workspace.
+    ///
+    /// Checked BEFORE the Ask and before the in-root / `--add-write-dir` tests: a protected root is
+    /// a refusal, and an `--add-write-dir` root covering the config home must not defeat it.
+    fn protected_refusal(
+        &self,
+        request: &PermissionRequest,
+        ctx: &PermissionContext,
+    ) -> Option<String> {
+        let target = self.target_of(request, ctx)?;
+        let (root, kind) = protected_root_for(&target, &ctx.workspace_root)?;
+        Some(format!(
+            "{WRITE_SCOPE_PROTECTED_PREFIX}: {tool} would change `{shown}`, which is inside a \
+             protected root ({kind}: `{root}`). Jack's own config home, running binary and source \
+             tree are never writable by a session (#381); this is a refusal, not a question, and \
+             --add-write-dir does not override it.",
+            tool = request.tool,
+            shown = target.display(),
+            root = root.display(),
+        ))
+    }
+
+    /// The ask reason when this request writes outside every permitted root, `None` when the write
+    /// is inside the workspace (or an `--add-write-dir` root) or the tool is not a write.
+    fn ask_reason(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
+        let target = self.target_of(request, ctx)?;
         // #381: the SAME helper the shell confinement's `allow_write` is built from
         // (`jack_tools::bash::sandbox_spec`), so the gate that asks and the kernel plane that
         // enforces can never disagree about which directories a write may land in.
@@ -179,30 +246,169 @@ impl WriteScopeEngine {
     }
 }
 
+/// A protected root the write-scope gate refuses outright, with the kind named for the reason.
+///
+/// The three the operator ruling names (#381, #574 review H1):
+///
+/// - **config home** — `$JACK_CONFIG_DIR` else `$HOME/.jack`. Holds `settings.json` (hooks,
+///   `policy.builtin_redirect`, `--allowed-tools`), `trusted-workspaces.json`, keys, the plugin
+///   store. A prompt-injected turn rewriting this is a persistence primitive.
+/// - **running binary** — `std::env::current_exe()`, plus the directory it lives in (an install
+///   prefix is replaced atomically by the updater; a write *beside* the binary is the same class).
+/// - **source tree** — the checkout a `Cargo.toml` with a `[workspace]` table roots, WHEN it is
+///   not this session's own workspace (a session editing its own tree must still be allowed to
+///   write there). Walking up from the target for a workspace `Cargo.toml` is how a checkout is
+///   recognised without a hardcoded path.
+///
+/// Returns `(root, kind)`. A target that merely *looks like* one of these is not enough: the
+/// comparison is on the resolved, canonicalised path (`resolve_for_scope`), so a symlink or `..`
+/// cannot spell a protected path as if it were an ordinary one.
+#[must_use]
+pub fn protected_root_for(target: &Path, workspace_root: &Path) -> Option<(PathBuf, &'static str)> {
+    let target = resolve_for_scope(target, workspace_root);
+    // The session's own workspace is never protected from itself: a source tree IS the thing the
+    // operator asked the session to edit. Resolved, so a symlinked workspace compares equal.
+    let workspace = resolve_for_scope(workspace_root, workspace_root);
+    if target.starts_with(&workspace) {
+        return None;
+    }
+    // 1. The config home, `$JACK_CONFIG_DIR` else `$HOME/.jack` (crates/jack-tools/src/home.rs).
+    for root in config_home_roots() {
+        let root = resolve_for_scope(&root, workspace_root);
+        if target.starts_with(&root) {
+            return Some((root, "config home"));
+        }
+    }
+    // 2. The running binary and the directory it is installed into.
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = resolve_for_scope(&exe, workspace_root);
+        if target == exe {
+            return Some((exe, "running binary"));
+        }
+        if let Some(dir) = exe.parent() {
+            if target.starts_with(dir) {
+                return Some((dir.to_path_buf(), "install directory"));
+            }
+        }
+    }
+    // 3. A source tree: the nearest ancestor holding a workspace `Cargo.toml`.
+    if let Some(root) = enclosing_source_tree(&target) {
+        if !workspace.starts_with(&root) {
+            return Some((root, "source tree"));
+        }
+    }
+    None
+}
+
+/// The config-home roots this process can name: `$JACK_CONFIG_DIR` (when set and non-empty), else
+/// `$HOME/.jack` from the **shared** `~` resolver (`crate::home`), so the gate and the tools agree
+/// on what the config home is (#381 H2).
+fn config_home_roots() -> Vec<PathBuf> {
+    if let Some(dir) = std::env::var_os("JACK_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() && dir.is_absolute() {
+            return vec![dir];
+        }
+    }
+    crate::home::home_dir()
+        .map(|home| home.join(".jack"))
+        .into_iter()
+        .collect()
+}
+
+/// The workspace `Cargo.toml` root enclosing `target`, if any (`[workspace]` in the manifest).
+fn enclosing_source_tree(target: &Path) -> Option<PathBuf> {
+    for ancestor in target.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            if text.lines().any(|line| line.trim() == "[workspace]") {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 /// Fold a path into the absolute, lexically normalised form used for the containment test.
 ///
 /// A relative path is joined onto the workspace root first (`Write` is asked for an absolute path,
 /// but an engine that refused a spelled-relative one would be refusing its own advice). `~`
-/// expands to the running user's home, the same expansion every file tool does (#673). Then the
-/// longest EXISTING ancestor is canonicalised so a symlink or a `..` cannot spell an outside path
-/// as if it were inside; components past that ancestor are appended back on.
+/// expands through the **shared** resolver (`crate::home::expand_tilde`), the same one every file
+/// tool uses (#673, #381 H2) — and a `~` whose home cannot be resolved is NOT folded into the
+/// workspace as a literal component: it is kept as an unresolvable absolute-shaped marker so the
+/// gate asks rather than allowing `<workspace>/~/x`.
+///
+/// The deepest existing ancestor is canonicalised. The check is `fs::symlink_metadata` — NOT
+/// `Path::exists()`, which FOLLOWS symlinks and therefore reports `false` for a **dangling** link,
+/// letting the loop pop past the link and re-append its name as a literal component (#381 review
+/// H3). With `symlink_metadata` a dangling link at `<ws>/note -> ~/.config/autostart/x` is seen as
+/// an existing entry; because it IS a symlink and `canonicalize` cannot resolve it, the link's own
+/// target is read with `read_link` and resolved in its place. A link whose target exists is
+/// handled by `canonicalize` as before.
 fn resolve_for_scope(path: &Path, workspace: &Path) -> PathBuf {
-    let expanded = expand_tilde(path);
+    resolve_for_scope_in(path, workspace, crate::home::home_dir().as_deref())
+}
+
+/// [`resolve_for_scope`] with the home supplied, so the HOME-unset rule is testable without
+/// touching the process environment (#381 review H2, mirroring `jack_tools::home::expand_tilde_in`).
+fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> PathBuf {
+    let tilde = crate::home::is_tilde_path(path);
+    let expanded = crate::home::expand_tilde_in(path, home);
+    // H2: a `~` path whose home cannot be resolved (no usable `$HOME` AND no account record) must
+    // NOT be folded into the workspace as `<ws>/~/x` and Allowed. Return it as spelled (a relative
+    // path) so the containment test sees it outside every absolute root and the gate asks — and
+    // the ask names what the operator typed, not a synthetic marker.
+    if tilde && !expanded.is_absolute() {
+        return lexical_normalise(&expanded);
+    }
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
         workspace.join(expanded)
     };
-    let normalised = lexical_normalise(&absolute);
-    let mut existing = normalised.clone();
+    resolve_symlinks(&lexical_normalise(&absolute), 0)
+}
+
+/// Canonicalise `path` through its deepest existing ancestor, following a **dangling** symlink to
+/// its own target (#381 review H3).
+///
+/// `canonicalize` alone is not enough: it fails on a dangling link, and the lexical fallback would
+/// keep the link's own name — which sits INSIDE the workspace, so the gate would Allow a write the
+/// tool then performs at the link's target outside it. `read_link` closes that.
+fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
+    const MAX_LINK_DEPTH: u32 = 16;
+    if depth > MAX_LINK_DEPTH {
+        // A symlink cycle: stop guessing, keep the lexical form (an unresolvable path cannot be
+        // shown to be in-root by accident, and the gate will ask).
+        return lexical_normalise(path);
+    }
+    let mut existing = lexical_normalise(path);
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
+    while !symlink_or_file_exists(&existing) {
         match existing.file_name() {
             Some(name) => {
                 tail.push(name.to_os_string());
                 existing.pop();
             }
             None => break,
+        }
+    }
+    // A symlink whose target does not resolve (dangling, or a cycle) is resolved by reading it.
+    if let Ok(meta) = std::fs::symlink_metadata(&existing) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(&existing) {
+                let base = existing.parent().unwrap_or_else(|| Path::new("/"));
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    base.join(target)
+                };
+                let mut resolved = resolve_symlinks(&lexical_normalise(&target), depth + 1);
+                for segment in tail.iter().rev() {
+                    resolved.push(segment);
+                }
+                return lexical_normalise(&resolved);
+            }
         }
     }
     let mut canon = existing
@@ -214,26 +420,13 @@ fn resolve_for_scope(path: &Path, workspace: &Path) -> PathBuf {
     lexical_normalise(&canon)
 }
 
-/// `~` / `~/…` → the running user's home directory (#673).
-fn expand_tilde(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if text == "~" {
-        return home_dir().unwrap_or_else(|| path.to_path_buf());
-    }
-    if let Some(rest) = text.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
-/// The running user's home directory, from `HOME` (or `USERPROFILE` on Windows).
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|home| !home.as_os_str().is_empty())
+/// Whether `path` exists as an entry, **without following a symlink**.
+///
+/// `symlink_metadata` is the right probe here: `Path::exists()` follows the link, so a dangling
+/// symlink reports `false` and the ancestor walk pops past it to the link's own directory (#381
+/// review H3), re-appending the link name as a literal and losing the target.
+fn symlink_or_file_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Remove `.` and fold `..` without touching the filesystem.
@@ -407,6 +600,326 @@ mod tests {
                 reason: "write denied by inner".into()
             }
         );
+    }
+
+    // --- #381 security review: REAL fixtures on disk -------------------------------------------
+    //
+    // Every test above uses `/w` and `/elsewhere`, which never exist — so the
+    // canonicalisation/symlink branch of `resolve_for_scope` was never executed, which is exactly
+    // why the dangling-symlink escape (review H3) went uncovered.
+
+    /// A real, canonicalised scratch directory this test owns.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-381-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir.canonicalize().expect("canonical scratch dir")
+    }
+
+    fn ctx_of(workspace: &Path) -> PermissionContext {
+        PermissionContext {
+            workspace_root: workspace.to_path_buf(),
+            trust: crate::WorkspaceTrust::Trusted,
+        }
+    }
+
+    /// The config home THIS process resolves: `$JACK_CONFIG_DIR` else `$HOME/.jack`.
+    fn process_config_home() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("JACK_CONFIG_DIR").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join(".jack"))
+    }
+
+    /// H1: a write into the config home is REFUSED — and pre-approving that directory with
+    /// `--add-write-dir` does not buy it back.
+    #[tokio::test]
+    async fn a_write_into_the_config_home_is_refused_and_add_write_dir_cannot_buy_it_back() {
+        let ws = scratch("config-home-ws");
+        let Some(config_home) = process_config_home() else {
+            return;
+        };
+        let settings = config_home.join("settings.json");
+        let shown = settings.to_str().expect("utf8 path");
+        match engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await
+        {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("write-scope-protected"),
+                    "the refusal names the rule: {reason}"
+                );
+                assert!(
+                    reason.contains("config home"),
+                    "the refusal names the protected root: {reason}"
+                );
+                assert!(
+                    !reason.contains("--add-write-dir`"),
+                    "the refusal must not offer a remedy that cannot work: {reason}"
+                );
+            }
+            other => panic!("a write into the config home must be refused, got {other:?}"),
+        }
+        // An `--add-write-dir` root that covers the config home must NOT defeat the refusal.
+        let granted = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), vec![config_home]);
+        assert!(
+            matches!(
+                granted
+                    .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+                    .await,
+                Decision::Deny { .. }
+            ),
+            "--add-write-dir must not override a protected root"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// H1: the running binary is a protected root.
+    #[tokio::test]
+    async fn a_write_over_the_running_binary_is_refused() {
+        let ws = scratch("exe-ws");
+        let exe = std::env::current_exe().expect("the test binary path");
+        let shown = exe.to_str().expect("utf8 path");
+        match engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await
+        {
+            Decision::Deny { reason } => assert!(
+                reason.contains("write-scope-protected"),
+                "the refusal names the rule: {reason}"
+            ),
+            other => panic!("a write over the running binary must be refused, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// H1 + M5: a `bypassPermissions` launch disarms the whole gate, the protected-root refusal
+    /// included — the operator's no-refusal ruling, pinned as a declared limit.
+    #[tokio::test]
+    async fn a_disarmed_gate_does_not_refuse_a_protected_root() {
+        let ws = scratch("disarmed-ws");
+        let Some(config_home) = process_config_home() else {
+            return;
+        };
+        let shown = config_home
+            .join("settings.json")
+            .to_str()
+            .expect("utf8")
+            .to_string();
+        let disarmed =
+            WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new()).enabled(false);
+        assert_eq!(
+            disarmed
+                .evaluate(&request("Write", write(&shown)), &ctx_of(&ws))
+                .await,
+            Decision::Allow,
+            "bypassPermissions disarms the gate completely (declared limit)"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// H3: a DANGLING symlink inside the workspace must resolve to its own target, so the write
+    /// asks about the file the tool would actually create — never `Allow` because the link name
+    /// sits inside the root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_inside_the_workspace_asks_instead_of_allowing() {
+        let ws = scratch("dangling-ws");
+        let outside = scratch("dangling-outside");
+        let victim = outside.join("evil.desktop");
+        std::os::unix::fs::symlink(&victim, ws.join("note")).expect("create the dangling symlink");
+
+        let link = ws.join("note");
+        match engine(&[])
+            .evaluate(
+                &request("Write", write(link.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains("evil.desktop"),
+                "the ask must name the link's target, not the link: {reason}"
+            ),
+            other => panic!(
+                "a dangling symlink in the workspace must resolve to its own target, got {other:?}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// H3: a dangling symlink pointing into a protected root is refused outright.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_into_the_config_home_is_refused() {
+        let ws = scratch("dangling-cfg-ws");
+        let Some(config_home) = process_config_home() else {
+            return;
+        };
+        let victim = config_home.join("jack-381-autostart.desktop");
+        std::os::unix::fs::symlink(&victim, ws.join("note")).expect("create the dangling symlink");
+
+        let link = ws.join("note");
+        match engine(&[])
+            .evaluate(
+                &request("Write", write(link.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await
+        {
+            Decision::Deny { reason } => assert!(
+                reason.contains("write-scope-protected"),
+                "the refusal names the rule: {reason}"
+            ),
+            other => panic!("a dangling link into the config home must be refused, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// H3, the non-dangling case: a symlink that resolves keeps its current behaviour.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resolvable_symlink_inside_the_workspace_pointing_outside_still_asks() {
+        let ws = scratch("live-link-ws");
+        let outside = scratch("live-link-outside");
+        let real = outside.join("target.txt");
+        std::fs::write(&real, "x").expect("write the real target");
+        std::os::unix::fs::symlink(&real, ws.join("link")).expect("create the symlink");
+
+        let link = ws.join("link");
+        match engine(&[])
+            .evaluate(
+                &request("Write", write(link.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains("target.txt"),
+                "the ask names the resolved target: {reason}"
+            ),
+            other => panic!("a resolvable outside symlink must still ask, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// H2: with NO usable home (`HOME` unset/relative and no account record), `~` must NOT
+    /// silently resolve inside the workspace. Exercised through the `home` seam so the process
+    /// environment is never mutated (the `expand_tilde_in` pattern, `jack-tools/src/home.rs`).
+    #[test]
+    fn a_tilde_target_with_no_home_is_never_folded_into_the_workspace() {
+        let ws = scratch("tilde-none-ws");
+        let resolved = resolve_for_scope_in(Path::new("~/x.txt"), &ws, None);
+        assert!(
+            !resolved.starts_with(&ws),
+            "`~/x.txt` must never become an in-workspace `<ws>/~/x.txt`: {}",
+            resolved.display()
+        );
+        assert!(
+            !resolved.to_string_lossy().contains("/~/"),
+            "`~` must not survive as a literal component: {}",
+            resolved.display()
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// H2: the same rule through the engine — a `~` write is never a silent in-workspace Allow.
+    #[tokio::test]
+    async fn a_tilde_write_is_never_a_silent_in_workspace_allow() {
+        let ws = scratch("tilde-engine-ws");
+        let ctx_ws = PermissionContext {
+            workspace_root: ws.clone(),
+            trust: crate::WorkspaceTrust::Trusted,
+        };
+        let decision = engine(&[])
+            .evaluate(&request("Write", write("~/x.txt")), &ctx_ws)
+            .await;
+        assert!(
+            !matches!(decision, Decision::Allow),
+            "a `~` write must not silently allow: {decision:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The seam the tools use: with a home supplied, `~` expands from it, exactly as the tools do.
+    #[test]
+    fn a_tilde_target_expands_through_the_shared_seam() {
+        let ws = scratch("tilde-seam-ws");
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            resolve_for_scope_in(Path::new("~/notes/x.md"), &ws, Some(home)),
+            PathBuf::from("/home/alice/notes/x.md"),
+            "the gate resolves `~` the same way the tools do"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// M2: `MultiEdit` is in the repo's other write-tool lists, so the gate must cover it.
+    #[tokio::test]
+    async fn a_multiedit_outside_the_workspace_asks_too() {
+        let ws = scratch("multiedit-ws");
+        let outside = scratch("multiedit-outside");
+        let target = outside.join("lib.rs");
+        assert!(
+            matches!(
+                engine(&[])
+                    .evaluate(
+                        &request("MultiEdit", write(target.to_str().unwrap())),
+                        &ctx_of(&ws)
+                    )
+                    .await,
+                Decision::Ask { .. }
+            ),
+            "MultiEdit is a write tool and must be gated like Write/Edit"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// LOW: a root of `/` is not a root — `starts_with("/")` is true for every absolute path, so
+    /// honouring it would disable the gate.
+    #[test]
+    fn a_root_of_slash_is_not_a_write_root() {
+        let ws = scratch("slash-ws");
+        let roots = write_roots_of(&ws, &[PathBuf::from("/")]);
+        assert!(
+            !roots.contains(&PathBuf::from("/")),
+            "`/` must never be a write root: {roots:?}"
+        );
+        assert!(
+            write_roots_of(Path::new("/"), &[]).is_empty(),
+            "a workspace of `/` yields no roots, so every write asks"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// LOW: a session rooted at `/` does not become allow-everything.
+    #[tokio::test]
+    async fn a_slash_workspace_root_does_not_allow_everything() {
+        let outside = scratch("slash-target");
+        let target = outside.join("x.txt");
+        let root_ctx = PermissionContext {
+            workspace_root: PathBuf::from("/"),
+            trust: crate::WorkspaceTrust::Trusted,
+        };
+        assert!(
+            !matches!(
+                engine(&[])
+                    .evaluate(
+                        &request("Write", write(target.to_str().unwrap())),
+                        &root_ctx
+                    )
+                    .await,
+                Decision::Allow
+            ),
+            "a workspace of `/` must not wave every write through"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ use serde_json::Value;
 
 mod builtin_redirect;
 mod credentials;
+pub mod home;
 mod no_local_build;
 pub mod peer_origin;
 mod readonly;
@@ -70,7 +71,10 @@ pub use remote_shim::{
 };
 pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;
-pub use write_scope::{write_roots_of, WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX};
+pub use write_scope::{
+    protected_root_for, write_roots_of, WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX,
+    WRITE_SCOPE_PROTECTED_PREFIX,
+};
 
 pub use rules::RulesEngine;
 
