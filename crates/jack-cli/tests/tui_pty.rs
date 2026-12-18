@@ -11285,7 +11285,7 @@ fn a_prompt_queued_at_cancel_time_is_delivered_at_the_next_turn() {
     // THE GATE: the queued line must still reach a request after the cancel — with no further
     // keystrokes, because the cancel is what the operator did instead of typing again.
     await_or_block!(
-        sess.wait_until(|s| captured.lock().unwrap().iter().any(|b| b.contains(KEPT))),
+        sess.wait_until(|_s| captured.lock().unwrap().iter().any(|b| b.contains(KEPT))),
         "the prompt queued when the turn was cancelled never reached a later request (#306a):\n{}",
         sess.grid_text()
     );
@@ -18186,9 +18186,42 @@ TABLE_END_717";
         compared >= 3,
         "only {compared} bordered row(s) — the header or body rows were not drawn:\n{region}"
     );
-    for cell in ["Artifact", "Honest status", "block cache"] {
+    // A phrase inside a cell can straddle two SCREEN rows of that cell — the table wraps each cell
+    // inside its own column — so the region's raw text can never match a multi-word cell as
+    // written. Reassemble each COLUMN's text (the pieces of that column down the table's screen
+    // rows, joined in order) and match the phrases there: the assertion is about the fitting not
+    // having DROPPED a cell, not about where the wrap happened to fall. #549 widened the table to
+    // the pane, which moved a wrap point from "block cache" onto its own screen row.
+    let mut columns: Vec<String> = Vec::new();
+    for row in block {
+        let trimmed = row.trim_end();
+        let body = trimmed.strip_prefix("\u{2502} ").unwrap_or(trimmed);
+        if !body.contains('\u{2502}') {
+            continue; // a rule row carries no cell bars to split on
+        }
+        let pieces: Vec<&str> = body.split('\u{2502}').collect();
+        // A bordered row opens and closes with a bar, so the CELLS are the interior pieces.
+        for (c, piece) in pieces[1..pieces.len().saturating_sub(1)].iter().enumerate() {
+            if columns.len() <= c {
+                columns.resize(c + 1, String::new());
+            }
+            columns[c].push_str(piece);
+            columns[c].push(' ');
+        }
+    }
+    let flat = columns
+        .iter()
+        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for cell in [
+        "Artifact",
+        "Honest status",
+        "block cache",
+        "the os clipboard bridge",
+    ] {
         assert!(
-            region.contains(cell),
+            flat.contains(cell),
             "cell {cell:?} is missing — the fitting dropped text:\n{region}"
         );
     }
