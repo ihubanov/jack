@@ -1500,19 +1500,31 @@ mod tests {
     fn a_refused_connection_fails_open_and_is_counted_not_hidden() {
         // #322: the tier must degrade, and the failure must be visible as a number.
         let (tier, _transport) = tier(Canned::broken());
+        // The blocking path counts its failure synchronously...
         assert!(tier.embed_now("cue a").is_none());
+        // ...and the look MISSES, which starts ONE background refresh that counts a second failure
+        // when it dies. Both arms are counted, so the honest total is 2 — not 1.
         assert!(
             tier.embed_cue("cue a").is_none(),
             "a broken endpoint never yields a vector"
         );
+        // #552: wait for the *refresh's* bump, not merely for `failures` to be non-zero. The old
+        // loop waited for `failures == 0`, which the synchronous bump above had already cleared, so
+        // it returned before the worker finished and the snapshot raced it (1 or 2, flaky). The
+        // counter is per-instance (`Arc<DenseStats>` in `TranscriptDense::new`), so no parallel
+        // test can reach it; the only race was this one, inside the test itself.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while tier.stats().failures == 0 && std::time::Instant::now() < deadline {
+        while tier.stats().failures < 2 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         let snapshot = tier.stats();
         assert_eq!(
-            snapshot.failures, 1,
-            "the failed refresh is counted: {snapshot:?}"
+            snapshot.failures, 2,
+            "both failed embeddings are counted: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.refreshes, 1,
+            "exactly one background refresh was started: {snapshot:?}"
         );
         assert_eq!(snapshot.backfills, 0);
     }

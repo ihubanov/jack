@@ -230,8 +230,11 @@ impl PrivateDisplay {
         let taken = existing_display_numbers();
         let number = choose_display_number(&taken);
         let cmd = XvfbCommand::new(number);
-        let child = std::process::Command::new(&found)
-            .args(&cmd.args)
+        let mut display_cmd = std::process::Command::new(&found);
+        display_cmd.args(&cmd.args);
+        // #385: the private display is a tool child of WebSearch, so it inherits no session secret.
+        crate::child_env::apply_child_env_scrub(&mut display_cmd);
+        let child = display_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

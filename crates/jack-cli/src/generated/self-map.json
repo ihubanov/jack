@@ -223,6 +223,10 @@
           "path": "crates/jack-dynmem/src/judge_child.rs"
         },
         {
+          "name": "JACK_API_KEY",
+          "path": "crates/jack-mcp/src/stdio.rs"
+        },
+        {
           "name": "JACK_AUTODISPATCH",
           "path": "crates/jack-core/src/dispatch.rs"
         },
@@ -325,6 +329,18 @@
         {
           "name": "JACK_CAP_ESCAPE",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_CHILD_ENV_ALLOW",
+          "path": "crates/jack-hooks/src/child_env.rs"
+        },
+        {
+          "name": "JACK_CHILD_ENV_ALLOW",
+          "path": "crates/jack-mcp/src/stdio.rs"
+        },
+        {
+          "name": "JACK_CHILD_ENV_ALLOW",
+          "path": "crates/jack-tools/src/child_env.rs"
         },
         {
           "name": "JACK_CHILD_MAX_MODEL_REQUESTS",
@@ -1169,6 +1185,14 @@
         {
           "name": "JACK_UPDATE_PUBLIC_KEY",
           "path": "crates/jack-cli/src/update.rs"
+        },
+        {
+          "name": "JACK_UPDATE_SIGNING_KEY",
+          "path": "crates/jack-hooks/src/child_env.rs"
+        },
+        {
+          "name": "JACK_UPDATE_SIGNING_KEY",
+          "path": "crates/jack-tools/src/child_env.rs"
         },
         {
           "name": "JACK_UPDATE_URL",
