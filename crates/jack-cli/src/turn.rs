@@ -4288,7 +4288,19 @@ async fn prepare(
     // asks; with no viewer the chain is byte-identical to before.
     let policy: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
-            Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+            // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
+            // credential floor. It asks (never allows silently, never refuses) about a Write/Edit
+            // whose target is outside the workspace and outside any `--add-write-dir` root; a
+            // `Deny` from anything under it still wins (the gate checks its inner verdict first).
+            // Disarmed only under `bypassPermissions`, where the operator turned every prompt off
+            // and an `Ask` would fail closed instead of bypassing.
+            Arc::new(
+                jack_perm::WriteScopeEngine::new(
+                    Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+                    add_write_dir.to_vec(),
+                )
+                .enabled(mode != PermissionMode::BypassPermissions),
+            ),
             local_build_forbidden,
         )
         .allow(local_build_allow.clone()),

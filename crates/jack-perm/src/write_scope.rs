@@ -50,10 +50,15 @@ const WRITE_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 ///
 /// Wrap the session's policy engine with this on every entry path — interactive, `-p`, and a
 /// subagent — so no write path can reach a file the operator did not approve.
+#[derive(Clone)]
 pub struct WriteScopeEngine {
     inner: Arc<dyn PermissionEngine>,
     /// The explicit `--add-write-dir` roots: under one of these a write needs no prompt.
     extra_roots: Vec<PathBuf>,
+    /// `false` for a launch whose permission mode is `bypassPermissions`/`--no-guardrails`: the
+    /// operator turned every prompt off, so asking about a path would convert "bypass" into a
+    /// refusal (Ask with no approver fails closed). Defaults to `true`.
+    enabled: bool,
 }
 
 impl WriteScopeEngine {
@@ -63,7 +68,19 @@ impl WriteScopeEngine {
     /// readable only and stays read-only for writes.
     #[must_use]
     pub fn new(inner: Arc<dyn PermissionEngine>, extra_roots: Vec<PathBuf>) -> Self {
-        Self { inner, extra_roots }
+        Self {
+            inner,
+            extra_roots,
+            enabled: true,
+        }
+    }
+
+    /// Arm or disarm the gate. Disarmed only where the launch's mode already answers every prompt
+    /// (`bypassPermissions`), so the gate can never turn a bypassed write into a refusal.
+    #[must_use]
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 }
 
