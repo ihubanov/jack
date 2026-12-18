@@ -261,6 +261,12 @@ pub(crate) fn discover_server_configs(
         .collect())
 }
 
+/// The paired result of [`discover_connectable_configs`]: the entries a surface may connect, and
+/// the cwd-scoped names the workspace trust gate kept from spawning. Named so the signature is
+/// not a nested tuple (`clippy::type_complexity`).
+#[cfg(feature = "live-transport")]
+pub(crate) type ConnectableConfigs = (Vec<(String, Value)>, Vec<String>);
+
 /// The connectable entries for an **inspection** surface (#382): [`discover_server_configs`]
 /// plus, per entry, whether it is cwd-scoped, and a `skipped` list naming the cwd-scoped servers
 /// the trust gate does NOT allow spawning.
@@ -278,7 +284,7 @@ pub(crate) fn discover_connectable_configs(
     strict: bool,
     plugin_dirs: &[PathBuf],
     trusted: bool,
-) -> Result<(Vec<(String, Value)>, Vec<String>), ExitCode> {
+) -> Result<ConnectableConfigs, ExitCode> {
     let mut connectable = Vec::new();
     let mut skipped = Vec::new();
     for (name, _source, config, cwd_scoped) in
