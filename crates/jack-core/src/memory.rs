@@ -227,14 +227,16 @@ impl TurnCommit {
         }
         if self.unverified > 0 {
             // #485: the node ACCEPTED these writes; only the proof is missing (the embedding
-            // service failed and there was no id — or the id lookup failed too). This is not a
-            // failed write and the model must not write them again: the wording deliberately says
-            // neither "not stored" nor "re-send".
+            // service failed and there was no id — the id lookup failed too — or the submit was
+            // `Indeterminate` and the tx had not landed at read-back). This is not a failed write
+            // and the model must not write them again: the wording deliberately says neither "not
+            // stored" nor "re-send".
             return Some(format!(
-                "memory: {} fact(s) were accepted by the node but NOT verified — the embedding \
-                 service was unavailable and there was no memory id to look up (or that lookup \
-                 failed too). They are accepted by the node, not verified: a later recall will \
-                 find them if they landed, and no further write is needed.",
+                "memory: {} fact(s) were accepted by the node but NOT verified — the node took the \
+                 write and the turn-end read-back could not confirm it yet (the store was \
+                 unreachable, or the transaction was still in flight). They are accepted by the \
+                 node, not verified: a later recall will find them if they landed, and no further \
+                 write is needed.",
                 self.unverified
             ));
         }

@@ -520,7 +520,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// #497: a prompt preview that is safe to write to the `--debug` sink.
 ///
 /// Bounded to [`INPUT_PREVIEW_CAP`] characters and masked wherever the text looks like something
-/// the log must not carry: a credential shape (through `jack_core::redact::redact_secrets`), or a
+/// the log must not carry: a credential shape (through `jack_core::redact::redact_for_log`), or a
 /// token that looks like an address, a URL or a dotted hostname. Over-masking is deliberate — the
 /// log is a file the operator, and any log shipper, can read, and a preview that loses a word of
 /// legibility costs far less than a LAN address or a token in a report.
@@ -530,7 +530,7 @@ const INPUT_PREVIEW_CAP: usize = 60;
 /// caller logs the character count regardless, so the line is still complete when the preview is
 /// useless.
 fn input_preview(text: &str) -> String {
-    let scrubbed = jack_core::redact::redact_secrets(text);
+    let scrubbed = jack_core::redact::redact_for_log(text);
     let masked: Vec<String> = scrubbed
         .split_whitespace()
         .map(|token| {
@@ -4799,24 +4799,16 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
-        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
-        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
-        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/relay-91.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
-                reports_inbox.count(),
-                relayed_by_turn,
-                relayed_upto,
-                ui.composer_text().trim().is_empty(),
-            );
-        }
+        // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
+        // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
+        // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
+        jack_provider::debug::log(&format!(
+            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+            reports_inbox.count(),
+            relayed_by_turn,
+            relayed_upto,
+            ui.composer_text().trim().is_empty(),
+        ));
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
@@ -5130,22 +5122,13 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
-                // #91: temporary instrumentation — the relay branch fires but the lead count stays
-                // at 2, so name what the turn STARTS with. Remove once green.
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/relay-91.log")
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        f,
-                        "turn-start: autonomous={} fold_empty={} text_empty={}",
-                        autonomous,
-                        relay_reports.is_empty(),
-                        text.trim().is_empty(),
-                    );
-                }
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
+                jack_provider::debug::log(&format!(
+                    "relay-91 turn-start: autonomous={} fold_empty={} text_empty={}",
+                    autonomous,
+                    relay_reports.is_empty(),
+                    text.trim().is_empty(),
+                ));
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -6942,42 +6925,25 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
-                // #91: temporary instrumentation — an autonomous relay that ends with no request
-                // needs its outcome named. Remove once green.
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
                 if autonomous {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/relay-91.log")
-                    {
-                        use std::io::Write as _;
-                        let (what, turns, msgs) = match outcome.as_ref() {
-                            None => ("cancelled".to_string(), 0, 0),
-                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
-                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
-                        };
-                        let _ = writeln!(
-                            f,
-                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
-                        );
-                    }
+                    let (what, turns, msgs) = match outcome.as_ref() {
+                        None => ("cancelled".to_string(), 0, 0),
+                        Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                        Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
+                    };
+                    jack_provider::debug::log(&format!(
+                        "relay-91 turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
+                    ));
                 }
                 match outcome {
                     None => {
                         // #91: temporary instrumentation — an autonomous relay that ends with no
                         // outcome never asked the lead. Remove once green.
                         if autonomous {
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/relay-91.log")
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    f,
-                                    "turn-end: autonomous YES, outcome = None (cancelled)"
-                                );
-                            }
+                            jack_provider::debug::log(
+                                "relay-91 turn-end: autonomous YES, outcome = None (cancelled)",
+                            );
                         }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
@@ -11495,6 +11461,24 @@ mod tests {
                 "a token assignment",
                 "access_token=tok-abcdef123 end",
                 "tok-abcdef123",
+            ),
+            // #526: the three credential shapes this preview leaked to the --debug file because
+            // `input_preview` screened through `redact_secrets` (the model-surface redactor)
+            // instead of `redact_for_log`. All three values must be absent from the preview.
+            (
+                "a mixed-case prefixed password assignment",
+                "DbPassword=hunter2",
+                "hunter2",
+            ),
+            (
+                "a lowercase prefixed api key assignment",
+                "use my_api_key=abc123 here",
+                "abc123",
+            ),
+            (
+                "a prefixed password in mapping form",
+                "DB_PASSWORD: hunter2",
+                "hunter2",
             ),
         ];
         for (what, prompt, secret) in secrets {

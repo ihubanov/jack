@@ -603,7 +603,13 @@ fn a_resumed_lane_with_recalled_paths_keeps_its_own_workspace_usable() {
     let (base_url, captured) = serve_gateway(script);
 
     let session_args = vec!["--resume".to_string(), SESSION_ID.to_string()];
-    let mut held = Held::spawn(&lane, &base_url, &session_args, &[added.clone()], None);
+    let mut held = Held::spawn(
+        &lane,
+        &base_url,
+        &session_args,
+        std::slice::from_ref(&added),
+        None,
+    );
     held.send_frame(BRIEF);
     let log = held.wait_output(180);
 
