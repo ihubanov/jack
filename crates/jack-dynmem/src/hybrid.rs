@@ -14,10 +14,39 @@ pub const BM25_B: f64 = 0.75;
 /// The standard RRF constant (`k0 = 60`); it needs a candidate pool of a dozen+ to help.
 pub const RRF_K0: usize = 60;
 
+/// #428: a per-thread count of `tokenize` calls, so a test can pin that superseding a row with its
+/// **own** text does not re-tokenize either copy. Thread-local so parallel tests never see each
+/// other's count (cargo runs each test on its own thread).
+#[cfg(test)]
+mod tokenize_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TOKENIZE_CALLS: Cell<usize> = Cell::new(0);
+    }
+
+    /// Reset the per-thread counter to zero.
+    pub fn reset() {
+        TOKENIZE_CALLS.with(|c| c.set(0));
+    }
+
+    /// How many times `tokenize` has been called on this thread since [`reset`].
+    pub fn count() -> usize {
+        TOKENIZE_CALLS.with(Cell::get)
+    }
+
+    /// Record one `tokenize` call.
+    pub fn bump() {
+        TOKENIZE_CALLS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 /// Tokenize: lowercase, then keep runs of `[a-z0-9_]` (the ported `TOKEN` regex). Unicode that
 /// lowercases to non-ASCII-alphanumeric is dropped, matching the JS `.match(/[a-z0-9_]+/g)`.
 #[must_use]
 pub fn tokenize(s: &str) -> Vec<String> {
+    #[cfg(test)]
+    tokenize_probe::bump();
     let low = s.to_lowercase();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -194,6 +223,15 @@ impl CorpusStats {
     /// is ignored for the `len` slot but still has its `df`/`total_len` contribution corrected, which
     /// is the shape a caller gets if it passes a stale index.
     pub fn replace_doc(&mut self, index: usize, old_text: &str, new_text: &str) {
+        // #428: a supersede whose text is byte-identical moves nothing — every term the old
+        // tokenization would remove is one the new tokenization adds straight back, and both
+        // `len[index]` and `total_len` are already the right numbers. Returning here skips BOTH
+        // tokenizations plus the `df` decrement/increment churn between them, which on a store
+        // whose vector backfill re-appends the row's own text is every superseding row (measured
+        // on the operator's store: 22,236 supersedes, 0 with a different text).
+        if old_text == new_text {
+            return;
+        }
         let old_toks = tokenize(old_text);
         let new_toks = tokenize(new_text);
         let mut old_terms: HashSet<&str> = HashSet::new();
@@ -528,5 +566,35 @@ mod tests {
             before,
             "an unchanged text must not move the statistics"
         );
+    }
+
+    /// #428: superseding a row with its **own** text must not tokenize at all. The vector backfill
+    /// re-appends a row unchanged (measured: 22,236 supersedes on the operator's store, 0 with a
+    /// different text), so `replace_doc`'s two `tokenize` calls were pure cost on every superseded
+    /// row — the dominant term of the JSONL store's 60-72 s open. The assertion counts `tokenize`
+    /// calls rather than wall time, so it is deterministic and fails if the early return is dropped.
+    #[test]
+    fn superseding_a_row_with_its_own_text_tokenizes_nothing() {
+        let text = "the deploy port is 8080 and the convention is tabs";
+        let mut stats = CorpusStats::from_docs(&[text.into()]);
+
+        tokenize_probe::reset();
+        stats.replace_doc(0, text, text);
+        assert_eq!(
+            tokenize_probe::count(),
+            0,
+            "an unchanged text must not be re-tokenized"
+        );
+        // And the statistics are untouched — the early return is not a behaviour change.
+        assert_eq!(stats.len, vec![10]);
+        assert_eq!(stats.df.get("tabs"), Some(&1));
+        assert_eq!(stats.n, 1);
+
+        // A genuine text change still tokenizes both copies, so the probe is not vacuous.
+        tokenize_probe::reset();
+        stats.replace_doc(0, text, "the convention is spaces");
+        assert_eq!(tokenize_probe::count(), 2);
+        assert_eq!(stats.df.get("tabs"), None);
+        assert_eq!(stats.df.get("spaces"), Some(&1));
     }
 }
