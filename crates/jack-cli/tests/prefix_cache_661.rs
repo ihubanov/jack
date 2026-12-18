@@ -35,18 +35,19 @@
 //!     before the moved live ask on every non-opening request (`RESEAT_ALREADY_DELIVERED_FRAME` in
 //!     `crates/jack-core/src/agent.rs`). Its length is not trusted: the test measures the block in
 //!     the request it actually observed and refuses if the literal has drifted.
-//!   * [`LANGUAGE_DIRECTIVE_BYTES`] — the #615 `<response-language>` block appended to the tail of
-//!     the last user message on every request (`response_language_directive`, same file). Measured
-//!     the same way, and refused if it has drifted.
+//!   * [`LANGUAGE_DIRECTIVE_BYTES`] — the #615 `<response-language>` block, pushed as its own
+//!     trailing message on every request (`response_language_directive`, same file). Measured the
+//!     same way, and refused if it has drifted.
 //!   * the injected memory block and the per-turn ledgers equally document themselves as rebuilt per
 //!     request, but they carry no fixed size, so they are not sized here.
 //!
-//! The allowance is therefore derived STRUCTURALLY rather than by summing those blocks: both named
-//! blocks live in the last two messages of the assembled request (the re-seat frame, and the ask the
-//! directive is appended to), so [`rebuilt_allowance`] takes the bytes from the start of the
-//! second-to-last message to the end of the body. A difference EARLIER than that is not something
-//! the code documents as rebuilt, and is what the pin catches. This deliberately does not fit the
-//! bound to today's numbers — a bound chosen to pass is not a bound.
+//! The allowance is therefore derived STRUCTURALLY rather than by summing those blocks: the
+//! rebuilt region is the last two messages of the assembled request — the re-seated live ask
+//! (`reshown_ask_with_frame`, which carries the #470 frame in the same message) and, since #431,
+//! the #615 directive as its OWN trailing message — so [`rebuilt_allowance`] takes the bytes from
+//! the start of the second-to-last message to the end of the body. A difference EARLIER than that
+//! is not something the code documents as rebuilt, and is what the pin catches. This deliberately
+//! does not fit the bound to today's numbers — a bound chosen to pass is not a bound.
 //!
 //! IF THIS IS RED, DO NOT RE-FIT IT HERE. The numbers are the finding: they belong on #661. The
 //! smallest change that would make the tail append-only is one where nothing already sent is
@@ -88,11 +89,19 @@ const RESEAT_FRAME_BYTES: usize = 416;
 /// request body and the test refuses if it is not this size.
 const LANGUAGE_DIRECTIVE_BYTES: usize = 302;
 
-/// How many messages the code RELOCATES rather than appends on each request: exactly one, the live
-/// ask, which `reseat_live_ask` (`crates/jack-core/src/agent.rs`) removes and re-pushes after the
-/// #470 re-seat frame. It is not a fitted number: every other message in the transcript keeps its
-/// bytes, so a pair that loses more than this one is rewriting history, not re-seating the ask.
-const RELOCATED_TAIL: usize = 1;
+/// How many trailing messages the harness REBUILDS on each request instead of letting the
+/// transcript append: exactly two, both documented and both pushed at the request's tail by
+/// `request_messages` (`crates/jack-core/src/agent.rs`) —
+///
+///   1. the #470 re-seated live ask (`reshown_ask_with_frame` — the frame and the ask in one
+///      message), and
+///   2. the #615 `<response-language>` directive, which since #431 is its OWN trailing message
+///      rather than a block spliced onto the ask (splicing rewrote a message the previous request
+///      of the turn had already sent, which is the prefix-cache defect #431 fixes).
+///
+/// It is not a fitted number: every other message in the transcript keeps its bytes, so a pair
+/// that loses more than these two is rewriting history, not rebuilding the tail.
+const REBUILT_TAIL_MESSAGES: usize = 2;
 
 /// Read one whole HTTP request (head + `Content-Length` body) off the socket.
 ///
@@ -419,9 +428,10 @@ fn classify(offset: usize, l: &Layout) -> String {
             if let Some(into) = within(Some(*span), offset) {
                 let from_end = total - 1 - index;
                 let where_ = if from_end <= 1 {
-                    // The last two messages are the documented-rebuilt region (re-seat frame +
-                    // the ask the #615 directive is appended to), so a difference here is the
-                    // tail being rebuilt, not the transcript moving.
+                    // The last two messages are the documented-rebuilt region: the re-seated live
+                    // ask (the #470 frame rides in that same message via `reshown_ask_with_frame`)
+                    // and the #615 directive's own trailing message (#431), so a difference here is
+                    // the tail being rebuilt, not the transcript moving.
                     "rebuilt tail".to_string()
                 } else {
                     "early message".to_string()
@@ -436,10 +446,11 @@ fn classify(offset: usize, l: &Layout) -> String {
 
 /// The bytes the code documents as REBUILT on every request, as an allowance for one pair.
 ///
-/// Derived structurally from the same source the doc comment cites: [`RESEAT_REPROBE`] is pushed as
-/// its own message immediately before the live ask, and the #615 directive is appended to the tail
-/// of that ask. Both therefore live in the final two messages of the assembled request, so the
-/// documented-rebuilt region is the last two messages and its byte size is this pair's allowance.
+/// Derived structurally from the same source the doc comment cites: the re-seated live ask
+/// (`reshown_ask_with_frame`, the #470 frame in the same message) and the #615 directive, which
+/// since #431 is pushed as its OWN trailing message. Both therefore live in the final two messages
+/// of the assembled request, so the documented-rebuilt region is the last two messages and its byte
+/// size is this pair's allowance.
 ///
 /// A difference anywhere EARLIER than that region is not a documented rebuild — it is the tail
 /// rebuild defeating the cache one block too far upstream, which is exactly what the pin catches.
@@ -624,18 +635,19 @@ struct Counts {
 impl Counts {
     /// Pairs whose surviving leading messages fall below the documented floor, as readable reasons.
     ///
-    /// The floor is "all but the last [`RELOCATED_TAIL`] message": every other message keeps its
-    /// bytes, so a pair that loses more of them is rewriting history in place rather than
-    /// re-seating the ask.
+    /// The floor is "all but the last [`REBUILT_TAIL_MESSAGES`] messages": every other message
+    /// keeps its bytes, so a pair that loses more of them is rewriting history in place rather
+    /// than rebuilding the tail (the re-seated ask and the #615 directive).
     fn message_floor_violations(&self) -> Vec<String> {
         let mut violations = Vec::new();
         for step in 0..self.total_pairs {
             let shared = self.shared_messages[step];
-            let floor = self.earlier_messages[step].saturating_sub(RELOCATED_TAIL);
+            let floor = self.earlier_messages[step].saturating_sub(REBUILT_TAIL_MESSAGES);
             if shared < floor {
                 violations.push(format!(
                     "pair {}: only {shared} of the {} earlier messages survived unchanged, below \
-                     the floor {floor} (all but the last {RELOCATED_TAIL}, the relocated live ask)",
+                     the floor {floor} (all but the last {REBUILT_TAIL_MESSAGES}, the rebuilt \
+                     tail: the re-seated ask and the language directive)",
                     step + 1,
                     self.earlier_messages[step]
                 ));
@@ -878,15 +890,17 @@ fn consecutive_requests_report_their_reusable_prefix() {
          so a change here loses the cache right after the system text. Target invariant: \
          byte-stable unless the loaded set genuinely changed."
     );
-    // Messages: every request so far is a prefix of the next, EXCEPT that the live ask is removed
-    // and re-pushed each turn (`reseat_live_ask` in `crates/jack-core/src/agent.rs`), so the final
-    // message relocates rather than appending. One message may therefore differ; a second one
-    // differing is not documented and would mean the transcript itself is being rewritten.
+    // Messages: every request so far is a prefix of the next, EXCEPT for the harness-rebuilt tail —
+    // the re-seated live ask (`reshown_ask_with_frame`, the #470 frame in the same message) and the
+    // #615 directive, which since #431 is its own trailing message rather than a block spliced onto
+    // the ask. Two trailing messages may therefore differ; a THIRD one differing is not documented
+    // and would mean the transcript itself is being rewritten.
     let rewritten = counts.message_floor_violations();
     assert!(
         rewritten.is_empty(),
-        "the transcript is being rewritten in place — more than the documented relocated live ask \
-         is lost between consecutive requests, which costs the cache every message after it:\n  {}",
+        "the transcript is being rewritten in place — more than the documented rebuilt tail (the \
+         re-seated ask and the language directive) is lost between consecutive requests, which \
+         costs the cache every message after it:\n  {}",
         rewritten.join("\n  ")
     );
     assert!(
@@ -966,9 +980,10 @@ fn the_comparison_reports_a_regression_it_is_given() {
 
     // 3. Two earlier messages rewritten in place -> below the documented floor.
     //
-    // Four messages, so the floor is 4 - 1 = 3 unchanged leading messages. Only the first survives,
-    // because `m1` and `m2` were rewritten rather than appended: that is two messages lost, one more
-    // than the single relocated live ask the code documents.
+    // Four messages, so the floor is 4 - 2 = 2 unchanged leading messages (the rebuilt tail is the
+    // last two: the re-seated ask and the language directive). Only the first survives, because
+    // `m1` and `m2` were rewritten rather than appended: one message fewer than the floor, i.e.
+    // more than the two trailing messages the code documents as rebuilt.
     let before = seen(&["m0", "m1", "m2", "m3"]);
     let after = seen(&["m0", "M1-rewritten", "M2-rewritten", "m3"]);
     let counts = count_pairs(&[(before, after)]);
