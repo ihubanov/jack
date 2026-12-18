@@ -85,6 +85,21 @@ pub struct UntrustedText {
     named: Vec<NamedPath>,
 }
 
+/// The workspace context [`UntrustedText::refuses`] judges the #543 recall exemption on.
+///
+/// Bundled into one struct so `refuses` stays inside clippy's argument limit: every field is the
+/// value `untrusted_denies_in` already computed for the candidate path.
+struct RefusalContext<'a> {
+    /// Whether the candidate's own resolved location is inside the workspace.
+    in_workspace: bool,
+    /// The session workspace (`cwd`), symlink-resolved.
+    workspace: &'a Path,
+    /// The session's explicit `--add-dir` roots.
+    extra_roots: &'a [PathBuf],
+    /// Whether the token is relative and a `cd`/`pushd` in the line leaves the workspace (fix B).
+    escaped_relative: bool,
+}
+
 impl UntrustedText {
     /// Collect every path-like token from one unverified peer message body.
     ///
@@ -183,18 +198,15 @@ impl UntrustedText {
         origin: TurnOrigin,
         token: &str,
         candidate: &Path,
-        in_workspace: bool,
-        workspace: &Path,
-        extra_roots: &[PathBuf],
-        escaped_relative: bool,
+        ctx: &RefusalContext<'_>,
     ) -> bool {
         let recall = origin == TurnOrigin::UntrustedRecall;
         self.named.iter().any(|named| {
             self.named_matches(named, token, candidate)
                 && !(recall
-                    && !escaped_relative
-                    && (named_in_workspace(named, workspace, extra_roots)
-                        || (in_workspace && path_shaped(token))))
+                    && !ctx.escaped_relative
+                    && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
+                        || (ctx.in_workspace && path_shaped(token))))
         })
     }
 
@@ -593,17 +605,13 @@ pub fn untrusted_denies_in(
         let escaped_relative = chdir_escapes && expanded.is_none();
         // The recall exemption is decided per NAMED path, on where the recalled path itself sits,
         // never on the token the tool wrote: see `UntrustedText::refuses`.
-        if named.as_ref().is_some_and(|text| {
-            text.refuses(
-                origin,
-                operand,
-                &candidate,
-                in_workspace,
-                workspace,
-                extra_roots,
-                escaped_relative,
-            )
-        }) {
+        let ctx = RefusalContext {
+            in_workspace,
+            workspace,
+            extra_roots,
+            escaped_relative,
+        };
+        if named.as_ref().is_some_and(|text| text.refuses(origin, operand, &candidate, &ctx)) {
             return Some(denial(
                 &trimmed,
                 origin,
