@@ -469,8 +469,37 @@ impl VectorStore {
 /// `Mutex` across threads and a long-lived cursor would need its own lock or `&mut`. A query that
 /// reads many candidates shares one handle instead (see [`search_scoped`]).
 fn read_range(file: &Path, off: u64, len: u32) -> Option<String> {
+    #[cfg(test)]
+    read_probe::bump();
     let mut f = std::fs::File::open(file).ok()?;
     read_at(&mut f, off, len)
+}
+
+/// #428: a per-thread count of [`read_range`] calls (the per-open form), so a test can pin that a
+/// JSONL load superseding an on-disk row does not pay a fresh `File::open` per superseded row.
+/// Thread-local so parallel tests never see each other's count.
+#[cfg(test)]
+mod read_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READ_RANGE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Reset the per-thread counter to zero.
+    pub fn reset() {
+        READ_RANGE_CALLS.with(|c| c.set(0));
+    }
+
+    /// How many times `read_range` has been called on this thread since [`reset`].
+    pub fn count() -> usize {
+        READ_RANGE_CALLS.with(Cell::get)
+    }
+
+    /// Record one `read_range` call.
+    pub fn bump() {
+        READ_RANGE_CALLS.with(|c| c.set(c.get() + 1));
+    }
 }
 
 /// The same read against an already-open handle — the form a multi-candidate query uses so it pays
@@ -1425,6 +1454,10 @@ impl VectorStore {
     fn load_from_jsonl_file(&mut self, file: &Path) {
         if let Ok(f) = std::fs::File::open(file) {
             let mut reader = std::io::BufReader::new(f);
+            // #428: one read handle for the whole pass, so superseding a row with on-disk text is a
+            // seek+read on an already-open file rather than a fresh `File::open` per row (the
+            // `read_range` form a single-chunk accessor uses). Same shape as a multi-candidate query.
+            let mut text_handle = std::fs::File::open(file).ok();
             let mut line = String::new();
             // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
             // one tree instead of parsing ~770 B of it each.
@@ -1455,7 +1488,8 @@ impl VectorStore {
                             // has to be rebuilt; only the statistics move to the surviving text.
                             Some(held) => {
                                 superseded += 1;
-                                let old_text = chunk_text_of(self, held).unwrap_or_default();
+                                let old_text =
+                                    chunk_text_of(self, held, &mut text_handle).unwrap_or_default();
                                 self.stats.replace_doc(held, &old_text, &text);
                                 self.chunks[held] = chunk;
                             }
@@ -1555,8 +1589,24 @@ fn parse_row<'a>(
 /// The text the statistics currently hold for the chunk at `index` — used to move a superseded row's
 /// contribution across to the surviving text (#706). `None` when the chunk's bytes cannot be read
 /// back, in which case the supersede still lands and only the statistics under-count.
-fn chunk_text_of(store: &VectorStore, index: usize) -> Option<String> {
+///
+/// #428: `handle` is a caller-owned read handle for the store file. A load that supersedes many rows
+/// shares one handle for the whole pass (see [`load_from_jsonl_file`](VectorStore::load_from_jsonl_file))
+/// the same way a multi-candidate query does ([`read_at`]) — the fresh `File::open` in [`read_range`]
+/// is the per-row cost, not the read, and a 22k-supersede store paid it 12k times.
+fn chunk_text_of(
+    store: &VectorStore,
+    index: usize,
+    handle: &mut Option<std::fs::File>,
+) -> Option<String> {
     let chunk = store.chunks.get(index)?;
+    if let ChunkText::OnDisk { off, len } = &chunk.text {
+        if let Some(file) = handle.as_mut() {
+            if let Some(text) = read_at(file, *off, *len) {
+                return Some(text);
+            }
+        }
+    }
     store.text(chunk).map(Cow::into_owned)
 }
 
@@ -2999,6 +3049,48 @@ mod tests {
             "a superseded line's terms must not survive: {:?}",
             s.stats().df
         );
+    }
+
+    /// #428: superseding an **on-disk** row must share one read handle for the whole load, not open
+    /// the store file again per superseded row. The assertion counts `read_range` calls (the
+    /// per-open form) rather than wall time, so it is deterministic: before the fix each superseded
+    /// row's `chunk_text_of` went through `VectorStore::text` -> `read_range`, one `File::open`
+    /// apiece; after it the load's own handle does every read.
+    ///
+    /// The text here is plain ASCII, so it is stored as a locator (`ChunkText::OnDisk`), which is
+    /// the branch the cost lives on.
+    #[test]
+    fn a_jsonl_load_does_not_reopen_the_file_per_superseded_row() {
+        let d = tmpdir("supersede-shared-handle");
+        std::fs::create_dir_all(&d).unwrap();
+        // Three ids, each with an on-disk (plain) text, then a second line per id that supersedes it.
+        let plain = "the deploy port is 8080 and the convention is tabs";
+        let mut lines = String::new();
+        for id in ["a", "b", "c"] {
+            lines.push_str(&row_json(id, plain, &[]));
+            lines.push('\n');
+        }
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            lines.push_str(&row_json(id, plain, &[i as f32 + 1.0, 0.0]));
+            lines.push('\n');
+        }
+        std::fs::write(d.join("chunks.jsonl"), lines).unwrap();
+
+        read_probe::reset();
+        let s = open_flat(&d);
+        assert_eq!(
+            size(&s),
+            3,
+            "three ids collapse to three rows: {:?}",
+            s.chunks
+        );
+        assert_eq!(
+            read_probe::count(),
+            0,
+            "a supersede must not pay a fresh File::open per row"
+        );
+        // The supersede still landed: the surviving text is the locator's, read through the handle.
+        assert_eq!(s.text(&s.chunks[0]).as_deref(), Some(plain));
     }
 
     /// #706: a backfill runs off the turn path against a store that may have moved on, so a row that
