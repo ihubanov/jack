@@ -3537,7 +3537,8 @@ pub async fn run_interactive(
         engine.clone(),
         cwd.clone(),
         trust,
-    );
+    )
+    .with_workspace_roots(add_dir.to_vec());
 
     let mut agent_config = AgentConfig {
         // Cloned, not moved: the `prompt` hook transport below names this same resolved model
@@ -3635,10 +3636,10 @@ pub async fn run_interactive(
     // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
     // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
     agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
-    // #615: the configured language, restated at the ABSOLUTE tail of the last user message — see
-    // `session_facts::response_language`. The anchor above is the last *system* byte, read before the
-    // conversation begins; the final user message follows it and carries the recall and cue blocks
-    // on its own tail, which is the seat recency actually rewards.
+    // #615: the configured language, restated at the request's ABSOLUTE tail as its own trailing
+    // message (#431) — see `session_facts::response_language`. The anchor above is the last *system*
+    // byte, read before the conversation begins; the conversation follows it and carries the recall
+    // and cue blocks on the live ask's own tail, which is the seat recency actually rewards.
     agent_config.response_language = crate::session_facts::response_language(system, &facts);
     // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
     // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.

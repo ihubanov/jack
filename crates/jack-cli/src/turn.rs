@@ -4283,7 +4283,8 @@ async fn prepare(
         Some(inbound) => Arc::new(inbound.hitl(policy.clone())),
         None => policy.clone(),
     };
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust)
+        .with_workspace_roots(add_dir.to_vec());
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
     let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =
@@ -4454,10 +4455,11 @@ async fn prepare(
     // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
     // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
     agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
-    // #615: the configured language, restated at the ABSOLUTE tail of the last user message. The
-    // anchor above is the last *system* byte, which the model reads before the conversation begins;
-    // the final user message — with the recall and cue blocks on its tail — comes after it, so
-    // recency wins there and a 1,369-message session drifted with the anchor present and correct.
+    // #615: the configured language, restated at the request's ABSOLUTE tail as its own trailing
+    // message (#431). The anchor above is the last *system* byte, which the model reads before the
+    // conversation begins; the conversation — with the recall and cue blocks on the live ask's
+    // tail — comes after it, so recency wins there and a 1,369-message session drifted with the
+    // anchor present and correct.
     agent_config.response_language = crate::session_facts::response_language(system, &facts);
 
     // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
