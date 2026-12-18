@@ -575,6 +575,9 @@ pub mod active_waits;
 pub mod advisory_lock;
 mod ask_user_question;
 mod bash;
+// #385: the child-environment secret scrub. One module, one matcher, shared by every spawn site
+// that starts a tool or MCP child, so no site can keep a different idea of what a credential is.
+pub mod child_env;
 // #577: a worker's result as a typed value. Registered on the CHILD path only (see
 // `jack_cli::subagents::ChildFactory`), never in `default_set` — the advertised name set is pinned
 // against a capture that has no `Brief`.

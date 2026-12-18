@@ -385,6 +385,14 @@ fn spawn_child(
     // parameter and is not `Display`, so `format!("spawn `{program}`: {e}")` is what names it.
     let program = command;
     let mut command = Command::new(program);
+    // #385: an MCP server is a child like any other, so the secret-bearing variables the session
+    // holds are NOT inherited. Applied before the config's own `env` below, so a credential the
+    // operator declared for this server is still set: that value is config, not an inherited
+    // leak. One matcher for tool children and MCP children alike (`jack_tools::child_env`), so
+    // the two cannot disagree about what a secret is.
+    for name in jack_tools::child_env::child_env_scrub_names() {
+        command.env_remove(name);
+    }
     command
         .args(args)
         .envs(env)
@@ -882,6 +890,89 @@ mod tests {
             !said.trim_end().ends_with(':'),
             "a silent child must not leave a dangling separator, got: {said}"
         );
+    }
+
+    /// #385: an MCP server is a child like any other — the session's secret-bearing variables are
+    /// NOT inherited, while a value the server's OWN config `env` sets is still present.
+    ///
+    /// The same name is used on both sides on purpose: the inherited `JACK_API_KEY` must lose to
+    /// nothing (absent or replaced), and the config-declared one must be the value the child sees.
+    /// That distinguishes "scrubbed the inherited environment" from "scrubbed the config env too".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_inherits_no_secret_but_keeps_its_own_config_env() {
+        let dir = std::env::temp_dir().join(format!("jack-385-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("env.txt");
+        std::env::set_var("JACK_API_KEY", "inherited-secret-value");
+        std::env::set_var("SAGE_AGENT_KEY", "sage-secret-value");
+        std::env::remove_var("JACK_CHILD_ENV_ALLOW");
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "MCP_CONFIG_API_KEY".to_string(),
+            "config-api-key-value".to_string(),
+        );
+        env.insert("JACK_API_KEY".to_string(), "config-jack-key".to_string());
+
+        let script = format!("env > '{}'; exit 0", out.display());
+        let transport = StdioTransport::spawn_with_env("sh", &["-c".to_string(), script], &env)
+            .expect("spawn sh");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            transport.request("initialize", json!({})),
+        )
+        .await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let content = loop {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                if !text.is_empty() {
+                    break text;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never wrote its environment to {}",
+                out.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        assert!(
+            !content.contains("SAGE_AGENT_KEY"),
+            "an inherited secret reached the MCP server:\n{content}"
+        );
+        assert!(
+            !content.contains("inherited-secret-value"),
+            "the inherited value reached the MCP server:\n{content}"
+        );
+        assert!(
+            content.contains("JACK_API_KEY=config-jack-key"),
+            "the server's own config env must survive the scrub:\n{content}"
+        );
+        assert!(
+            content.contains("MCP_CONFIG_API_KEY=config-api-key-value"),
+            "the server's own config env must survive the scrub:\n{content}"
+        );
+
+        std::env::remove_var("JACK_API_KEY");
+        std::env::remove_var("SAGE_AGENT_KEY");
+    }
+
+    /// #385: the shared matcher, exercised through the MCP path: a `HERDR_*` auth secret is
+    /// stripped too, not just the `JACK_*`/`*_API_KEY` shapes.
+    #[test]
+    fn the_child_env_scrub_names_the_inherited_secrets_and_not_a_config_value() {
+        std::env::set_var("HERDR_AUTH_TOKEN", "herdr-secret");
+        let names = jack_tools::child_env::child_env_scrub_names();
+        std::env::remove_var("HERDR_AUTH_TOKEN");
+        assert!(
+            names.iter().any(|n| n == "HERDR_AUTH_TOKEN"),
+            "the herdr auth secret must be in the scrub list: {names:?}"
+        );
+        assert!(jack_tools::child_env::is_secret_bearing("JACK_API_KEY"));
     }
 
     /// Pids of this process's own children that are `<defunct>` (state `Z`), read from `/proc`.
