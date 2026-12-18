@@ -199,6 +199,12 @@ impl UntrustedText {
     ///   and `cd /work/project && cat ./canary.txt` are both refused, because the line contains a
     ///   directory change. An ABSOLUTE in-workspace token keeps the exemption (`cd /tmp && cat
     ///   /work/project/research`), and so does any line with no directory change at all.
+    ///
+    /// What counts as a directory change is [`line_has_chdir`]'s decision on the raw command text
+    /// NORMALISED by deleting every backslash, single quote and double quote (so `c\d`, `c"d"`,
+    /// `c'd'` and `"c"d` all read as `cd`), plus an `env` flag walk (`env -i -C …`, `env
+    /// --chdir=…`), plus a `$`-expansion in command-word position (`X=cd; $X /home/u`, which holds
+    /// no literal `cd` token at all). The details live on `line_has_chdir`.
     fn refuses(
         &self,
         origin: TurnOrigin,
@@ -565,9 +571,10 @@ pub fn untrusted_denies_in(
     };
     // The conservative chdir rule on #543 (supervisor decision on the security re-review of
     // PR #545): a command line that contains ANY directory change at all gets NO relative-token
-    // exemption — no `cd`/`pushd`/`popd`, no `env -C`, in any spelling or after any separator.
-    // Decided on the raw command text, never by resolving where the `cd` lands. A line with no
-    // directory change at all (the reported `research/mac-relay-latency` #543 case) keeps it.
+    // exemption — no `cd`/`pushd`/`popd`, no `env -C`/`env --chdir`, in any spelling or after any
+    // separator, and no `$`-expansion in command-word position. Decided on the raw command text,
+    // never by resolving where the `cd` lands. A line with no directory change at all (the
+    // reported `research/mac-relay-latency` #543 case) keeps it.
     let chdir_present = is_shell && line_has_chdir(&raw);
     for token in &tokens {
         let trimmed = token
@@ -905,12 +912,27 @@ fn path_operand(token: &str) -> &str {
 ///   command word is still seen), anywhere in the token list: a bare `cd` before `&&`/`;`, a `cd`
 ///   at end of line, a `cd` inside a subshell `(cd …)` or a command substitution `$(cd …)` / a
 ///   backtick, `cd -`, `cd ~/x`, `cd $HOME`;
-/// * the shell spellings of the command word: a token that after stripping leading backslashes
-///   equals one of those names (`\cd`), or begins with `cd$`/`cd${`/`pushd$`/`pushd${`/`popd$`/
+/// * the shell spellings of the command word, matched on the NORMALISED line (see below): a token
+///   equal to one of those names or beginning with `cd$`/`cd${`/`pushd$`/`pushd${`/`popd$`/
 ///   `popd${` (the `cd$IFS/<dir>` form — one token, the `$IFS` expands to whitespace) — while
 ///   `cdrom` and other words merely STARTING with `cd` do not match;
-/// * `env -C` — an `env` token followed by a `-C` (or `-C<dir>`) flag is a directory change in the
-///   same class, and the rule says NO directory change at all.
+/// * an `env` directory change: from an `env` token (`env` or `*/env`), the leading flag tokens are
+///   walked and any `-C`, `-C<dir>`, `--chdir` or `--chdir=<dir>` flag is a directory change in the
+///   same class (`env -i -C …`, `env --chdir=…`). An `env` option that consumes the next token as
+///   a value (`-u NAME`, `-a NAME`, `-S STRING`, and their `--long` forms) has that token
+///   skipped; the walk stops at the first other non-flag token, the command `env` is about to
+///   run. (`-P`/`--default-signal` takes an ATTACHED optional argument, so it is not treated as
+///   value-taking: skipping it could walk past a real `-C`.)
+/// * a `$`-expansion in COMMAND-WORD position ([`has_variable_command_word`]): `X=cd; $X /home/u`
+///   holds no literal `cd` token at all — the word the shell runs is `$X` — so such a line is
+///   treated as a possible directory change too. Command-word position is the first token of the
+///   line or the first token after a command separator (`;`, `|`, `&`, newline, `(`, `)`, a
+///   backtick), and the word must be a PURE `$NAME`, `${NAME}` or `$(…)`.
+///
+/// NORMALISATION (authoritative): before scanning, every backslash, single quote and double quote
+/// is DELETED from the raw line — `c\d`, `c"d"`, `c'd'` and `"c"d` all read as `cd`. The token scan
+/// and the chdir-word match run on that normalised copy; [`is_chdir_word`] still strips a leading
+/// backslash so a direct caller holding a raw token works too, but the normalised token decides.
 ///
 /// There is NO operand resolution, NO filesystem access, no `expand_home`, no `normalize`, no
 /// `resolve_symlinks`: the function sees only the raw text. Where a `cd` lands is never considered,
@@ -918,20 +940,162 @@ fn path_operand(token: &str) -> &str {
 /// ./canary.txt`. Absolute tokens keep the exemption (`relative_after_chdir` requires
 /// `expanded.is_none()`), and a line with no directory change at all keeps it too.
 fn line_has_chdir(raw: &str) -> bool {
-    let tokens = scan_tokens(raw);
-    let is_env = |token: &str| token == "env" || token.ends_with("/env");
+    // Security's re-review of `29c79848e`: a backslash INSIDE the word (`c\d`) and a quote split
+    // through it (`c"d"`, `c'd'`, `"c"d`) all reach bash as `cd`. Deleting every backslash and
+    // quote before the scan — never parsing them — makes those shell spellings one token `cd`.
+    let normalised: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '\'' | '"'))
+        .collect();
+    let tokens = scan_tokens(&normalised);
     for (index, token) in tokens.iter().enumerate() {
         if is_chdir_word(token) {
             return true;
         }
-        // `env -C <dir>` / `env -C<dir>` — the directory change `env` itself performs.
-        if is_env(token) {
-            if let Some(flag) = tokens.get(index + 1) {
-                if flag.starts_with("-C") {
-                    return true;
+        // `env -C <dir>` / `env -C<dir>` / `env --chdir[=<dir>]`, with any leading `env` flags
+        // walked past — the directory change `env` itself performs.
+        if is_env_command(token) && env_chdir_flag(&tokens[index + 1..]) {
+            return true;
+        }
+    }
+    // A `$VAR` / `${VAR}` / `$(…)` in command-word position may run `cd` (or anything else that
+    // changes directory) without any literal `cd` token in the line: `X=cd; $X /home/u`.
+    has_variable_command_word(&normalised)
+}
+
+/// Whether ONE token names the `env` command (`env`, `/usr/bin/env`).
+fn is_env_command(token: &str) -> bool {
+    token == "env" || token.ends_with("/env")
+}
+
+/// Whether the flag tokens that follow an `env` command reach a directory-change flag.
+///
+/// Walks from the token after `env` while the tokens are flags (`-…`), returning true on `-C`,
+/// `-C<dir>`, `--chdir` or `--chdir=<dir>`. `env` options that consume the NEXT token as their
+/// value (`-u`/`--unset`, `-a`/`--argv0`, `-S`/`--split-string`, `-P`/`--default-signal`) have that
+/// token skipped, so `env -u NAME -C /home/u` is still caught. The walk stops at the first other
+/// non-flag token — the command `env` is about to run. Conservative: a false positive only
+/// withdraws the relative-token exemption, so the walk may keep scanning flags past an unknown one.
+fn env_chdir_flag(rest: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(flag) = rest.get(index) {
+        if !flag.starts_with('-') || flag == "-" {
+            return false;
+        }
+        if flag == "--chdir" || flag.starts_with("--chdir=") || flag.starts_with("-C") {
+            return true;
+        }
+        // `env` options that consume the NEXT token as their value. (`-P`/`--default-signal` takes
+        // an ATTACHED optional argument, so it is NOT skipped — skipping it could walk past a real
+        // `-C`.)
+        if matches!(
+            flag.as_str(),
+            "-u" | "-a" | "-S" | "--unset" | "--argv0" | "--split-string"
+        ) {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether the line has a PURE variable expansion in COMMAND-WORD position (the conservative chdir
+/// rule on #543, closing `X=cd; $X /home/u`).
+///
+/// COMMAND-WORD POSITION means: the first token of the line, or the first token after a command
+/// separator. The separators are `;`, `|`, `&`, a newline, `(`, `)` and a backtick — the same
+/// characters `scan_tokens` splits on, taken directly from the raw text because `scan_tokens` DROPS
+/// them (a plain token list cannot tell `cd&&cat` from `cat cd`). A `$(…)` is read as ONE word,
+/// balanced on its own parentheses, so the spaces and separators inside it neither split it nor end
+/// it.
+///
+/// The word must be a PURE expansion — `$NAME`, `${NAME}` or `$(…)` and nothing else. Anything
+/// glued to it (`$X/bin`, `pre$X`) is not a command-word variable and is left to the token scan.
+/// This is a PRESENCE check like the rest of [`line_has_chdir`]: `$X` is never resolved, and a
+/// false positive only withdraws the relative-token exemption.
+fn has_variable_command_word(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut expecting_word = true;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if is_command_separator(c) {
+            expecting_word = true;
+            index += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        // `$(…)` is one word even when it holds spaces or separators: read it whole.
+        let (word, next) = if c == '$' && chars.get(index + 1) == Some(&'(') {
+            read_balanced_parens(&chars, index)
+        } else {
+            let mut end = index;
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && !is_command_separator(chars[end])
+                && !(chars[end] == '$' && chars.get(end + 1) == Some(&'('))
+            {
+                end += 1;
+            }
+            (chars[index..end].iter().collect::<String>(), end)
+        };
+        if expecting_word && is_pure_variable_expansion(&word) {
+            return true;
+        }
+        expecting_word = false;
+        index = next.max(index + 1);
+    }
+    false
+}
+
+/// Whether `c` is a command separator for [`has_variable_command_word`].
+fn is_command_separator(c: char) -> bool {
+    matches!(c, ';' | '|' | '&' | '\n' | '(' | ')' | '`')
+}
+
+/// Read a `$(…)` word from `chars[index]` (which is `$`, with `(` next) through its matching `)`.
+///
+/// Returns the word and the index just past it. An unbalanced `$(` consumes the rest of the line.
+fn read_balanced_parens(chars: &[char], index: usize) -> (String, usize) {
+    let mut depth = 0usize;
+    let mut end = index;
+    while end < chars.len() {
+        match chars[end] {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end += 1;
+                    break;
                 }
             }
+            _ => {}
         }
+        end += 1;
+    }
+    (chars[index..end].iter().collect::<String>(), end)
+}
+
+/// Whether `word` is a pure variable or command substitution: `$NAME`, `${NAME}` or `$(…)`.
+fn is_pure_variable_expansion(word: &str) -> bool {
+    if word.starts_with("$(") {
+        return word.len() > 3 && word.ends_with(')');
+    }
+    if let Some(inner) = word.strip_prefix("${") {
+        return inner
+            .strip_suffix('}')
+            .is_some_and(|name| !name.is_empty() && !name.contains('}'));
+    }
+    if let Some(name) = word.strip_prefix('$') {
+        let mut chars = name.chars();
+        return chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     }
     false
 }
@@ -939,9 +1103,11 @@ fn line_has_chdir(raw: &str) -> bool {
 /// Whether ONE token is a directory-change command word, in any spelling the shell accepts for the
 /// command name itself (the conservative chdir rule on #543).
 ///
-/// Strips leading backslashes (`\cd`, `\\cd`) and matches `cd`, `pushd`, `popd`; also matches the
-/// `cd$IFS`/`cd${IFS}` one-token form (`cd$IFS/home/u`). No other word starting with `cd` matches
-/// (`cdrom`, `cdrecord`).
+/// `line_has_chdir` calls this on the NORMALISED token (every backslash and quote already deleted),
+/// which is the authoritative form. The leading-backslash strip is kept so a direct caller holding
+/// a raw token (`\cd`) still matches. Matches `cd`, `pushd`, `popd`, and the `cd$IFS`/`cd${IFS}`
+/// one-token form (`cd$IFS/home/u`). No other word starting with `cd` matches (`cdrom`,
+/// `cdrecord`).
 fn is_chdir_word(token: &str) -> bool {
     let bare = token.trim_start_matches('\\');
     if matches!(bare, "cd" | "pushd" | "popd") {
@@ -1431,16 +1597,22 @@ mod tests {
 
     /// The #543 recall-exemption CHDIR RULE (supervisor decision on the security re-review of
     /// PR #545). The relative-token exemption is granted ONLY when the command line contains NO
-    /// directory change at all: any `cd`, `pushd`, `popd` or `env -C` — in any spelling, after any
-    /// separator, a bare `cd`, a `cd` in a subshell, a `cd` with an operand the guard cannot
-    /// resolve (`$HOME`, `-`, `~/x`) — withdraws the exemption from EVERY relative token in that
-    /// line, decided conservatively on the raw command text. Where the `cd` lands is never
-    /// resolved. Security's three inputs on head `755680950`: `cd $HOME && cat ./canary.txt` was
-    /// ALLOWED (`is_glob_or_expansion` returned false for a `$` operand before `expand_home` was
-    /// consulted), `cd&&cat ./canary.txt` was ALLOWED (`scan_tokens` drops `&&`, so `cat` became
-    /// the operand, joined to the workspace — inside), and the shell spellings `\cd` and
-    /// `cd$IFS/home/u` were ALLOWED (neither token equals `cd`). Each row here must be REFUSED,
-    /// naming the recalled `canary.txt`.
+    /// directory change at all: any `cd`, `pushd`, `popd` or `env -C`/`env --chdir` — in any
+    /// spelling, after any separator, a bare `cd`, a `cd` in a subshell, a `cd` with an operand the
+    /// guard cannot resolve (`$HOME`, `-`, `~/x`) — withdraws the exemption from EVERY relative
+    /// token in that line, decided conservatively on the raw command text. Where the `cd` lands is
+    /// never resolved. Security's three inputs on head `755680950`: `cd $HOME && cat
+    /// ./canary.txt` was ALLOWED (`is_glob_or_expansion` returned false for a `$` operand before
+    /// `expand_home` was consulted), `cd&&cat ./canary.txt` was ALLOWED (`scan_tokens` drops `&&`,
+    /// so `cat` became the operand, joined to the workspace — inside), and the shell spellings
+    /// `\cd` and `cd$IFS/home/u` were ALLOWED (neither token equals `cd`). Security's re-review of
+    /// `29c79848e` then found four more still ALLOWED: `c\d` (only LEADING backslashes were
+    /// stripped), `c"d"`/`c'd'`/`"c"d` (`scan_tokens` split the word on the quote), `env -i -C …`
+    /// and `env --chdir=…` (the `env` check looked only at index+1 and only at a `-C` prefix), and
+    /// `X=cd; $X /home/u` (no literal `cd` token at all — the command word is `$X`). The line is
+    /// now NORMALISED (every backslash and quote deleted) before the scan, `env`'s leading flags
+    /// are walked, and a `$VAR`/`$(…)` in command-word position also counts. Each row here must be
+    /// REFUSED, naming the recalled `canary.txt`.
     #[test]
     fn every_chdir_spelling_in_the_line_refuses_a_relative_token_naming_a_recalled_path() {
         let text = UntrustedText::from_recall_text(
@@ -1479,6 +1651,31 @@ mod tests {
             "builtin cd /home/u && cat ./canary.txt",
             "command cd /home/u && cat ./canary.txt",
             "env -C /home/u cat ./canary.txt",
+            // Security's re-review of `29c79848e` found these three spellings still slipping past:
+            // a backslash inside the word (`c\d`; `is_chdir_word` stripped only LEADING ones), a
+            // quote split through the word (`c"d"`, `c'd'`, `"c"d`; `scan_tokens` split on the
+            // quote), and an `env` flag walk (`env -i -C` put the flag at index+2; `--chdir` was
+            // never tested). The line is now normalised (quotes and backslashes deleted) before
+            // the scan, `env`'s flags are walked, and a variable in command-word position
+            // withdraws the exemption too.
+            r"c\d /home/u && cat ./canary.txt",
+            "c\"d\" /home/u && cat ./canary.txt",
+            "c'd' /home/u && cat ./canary.txt",
+            "\"c\"d /home/u && cat ./canary.txt",
+            // `env` with its flags before `-C`, and the long spelling.
+            "env -i -C /home/u cat ./canary.txt",
+            "env --chdir=/home/u cat ./canary.txt",
+            "env --chdir /home/u cat ./canary.txt",
+            // `popd` is handled by `is_chdir_word` but had no row; pinned here.
+            "popd && cat ./canary.txt",
+            // (c) a `$VAR` in COMMAND-WORD position: the `cd` is only the VALUE of `X`, there is
+            // no literal `cd` token in the line at all, so before this rule the `$X` command word
+            // slipped past `line_has_chdir`. `$(printf cd) …` already carries a literal `cd` token
+            // inside the parens (caught by the token scan alone), while `$(cat /tmp/cmd) …` has
+            // none and is only caught by the command-word rule.
+            "X=cd; $X /home/u && cat ./canary.txt",
+            "$(printf cd) /home/u && cat ./canary.txt",
+            "$(cat /tmp/cmd) /home/u && cat ./canary.txt",
         ] {
             let Some(refused) = refusal(&request("Bash", json!({ "command": command })), &ctx())
             else {
