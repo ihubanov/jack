@@ -4799,24 +4799,16 @@ pub async fn run_interactive(
         // #891: the `seq`s of prompts taken off the queue, whose pending rows this turn will
         // promote rather than draw afresh. Empty for every other kind of turn.
         let mut promote_seqs: Vec<u64> = Vec::new();
-        // #91: temporary instrumentation — name every term the relay decision reads, on EVERY idle
-        // pass, so a gate run says which term is wrong instead of another guess. Written straight to
-        // a file because `debug::log` is a no-op with no sink installed under the pty harness.
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/relay-91.log")
-        {
-            use std::io::Write as _;
-            let _ = writeln!(
-                f,
-                "guard: inbox={} by_turn={} forwarded={} composer_empty={}",
-                reports_inbox.count(),
-                relayed_by_turn,
-                relayed_upto,
-                ui.composer_text().trim().is_empty(),
-            );
-        }
+        // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
+        // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
+        // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
+        jack_provider::debug::log(&format!(
+            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+            reports_inbox.count(),
+            relayed_by_turn,
+            relayed_upto,
+            ui.composer_text().trim().is_empty(),
+        ));
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             (
@@ -5130,22 +5122,13 @@ pub async fn run_interactive(
                 display,
                 images,
             } => {
-                // #91: temporary instrumentation — the relay branch fires but the lead count stays
-                // at 2, so name what the turn STARTS with. Remove once green.
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/relay-91.log")
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        f,
-                        "turn-start: autonomous={} fold_empty={} text_empty={}",
-                        autonomous,
-                        relay_reports.is_empty(),
-                        text.trim().is_empty(),
-                    );
-                }
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
+                jack_provider::debug::log(&format!(
+                    "relay-91 turn-start: autonomous={} fold_empty={} text_empty={}",
+                    autonomous,
+                    relay_reports.is_empty(),
+                    text.trim().is_empty(),
+                ));
                 // An autonomous relay carries no user text: the folded report IS its input, and
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
@@ -6005,6 +5988,7 @@ pub async fn run_interactive(
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
                             // token to `<id>`, which would defeat the whole point of asking.
+                            // #546: and WHICH BUILD is running — the compile-time stamp.
                             "status" => {
                                 let sid = session
                                     .as_ref()
@@ -6016,9 +6000,7 @@ pub async fn run_interactive(
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
                                 ui.emit(UiEvent::Report {
-                                    text: format!(
-                                        "session: {shown}\nid: {sid}\ntranscript: {path}"
-                                    ),
+                                    text: status_report(&shown, &sid, &path),
                                 })
                                 .await;
                                 None
@@ -6942,42 +6924,25 @@ pub async fn run_interactive(
                     })
                     .await;
                 }
-                // #91: temporary instrumentation — an autonomous relay that ends with no request
-                // needs its outcome named. Remove once green.
+                // #538: #91 relay probe — debug sink, not a fixed /tmp append.
                 if autonomous {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/relay-91.log")
-                    {
-                        use std::io::Write as _;
-                        let (what, turns, msgs) = match outcome.as_ref() {
-                            None => ("cancelled".to_string(), 0, 0),
-                            Some(Err(e)) => (format!("err: {e}"), 0, 0),
-                            Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
-                        };
-                        let _ = writeln!(
-                            f,
-                            "turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
-                        );
-                    }
+                    let (what, turns, msgs) = match outcome.as_ref() {
+                        None => ("cancelled".to_string(), 0, 0),
+                        Some(Err(e)) => (format!("err: {e}"), 0, 0),
+                        Some(Ok(r)) => (format!("{:?}", r.outcome), r.turns, r.messages.len()),
+                    };
+                    jack_provider::debug::log(&format!(
+                        "relay-91 turn-end: autonomous=YES outcome={what} turns={turns} msgs={msgs}"
+                    ));
                 }
                 match outcome {
                     None => {
                         // #91: temporary instrumentation — an autonomous relay that ends with no
                         // outcome never asked the lead. Remove once green.
                         if autonomous {
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open("/tmp/relay-91.log")
-                            {
-                                use std::io::Write as _;
-                                let _ = writeln!(
-                                    f,
-                                    "turn-end: autonomous YES, outcome = None (cancelled)"
-                                );
-                            }
+                            jack_provider::debug::log(
+                                "relay-91 turn-end: autonomous YES, outcome = None (cancelled)",
+                            );
                         }
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
                         // dropped. The user's prompt stays in the transcript — it was rendered above
@@ -8662,6 +8627,23 @@ async fn resume_into<U: Ui>(
 /// that a collision in one folder is not a practical concern, short enough to fit beside a name.
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// The `/status` report body (#737, #546).
+///
+/// A plain text block emitted as a `Report`, never a `Notice`: `notice::shorten` would rewrite the
+/// full uuid to `<id>`, which is the one fact the command exists to print.
+///
+/// #546 adds the RUNNING build stamp — the binary this process IS, not whatever is on disk or on
+/// `PATH`. `build_stamp()` is compile-time (`option_env!`), so it names the build rather than the
+/// checkout, and it is the same string the start banner and `--version` carry: nothing is
+/// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
+/// check, a separate piece) appends without touching the ones above.
+fn status_report(shown: &str, sid: &str, path: &str) -> String {
+    format!(
+        "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
+        jack_tui::build_stamp::build_stamp()
+    )
 }
 
 /// #737: the display name of the session this terminal is in.
@@ -10577,6 +10559,25 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #546: the `/status` report names the RUNNING build — the stamp this binary was compiled
+    /// with, so an operator can see inside Jack which version they are on. The issue's RED test:
+    /// before the change the report carried only session/id/transcript and this assertion failed.
+    #[test]
+    fn status_report_carries_the_running_build_stamp() {
+        let report = status_report("demo", "abc", "/tmp/t.jsonl");
+        assert!(
+            report.contains(jack_tui::build_stamp::version()),
+            "the report must name the running version: {report:?}"
+        );
+        assert!(
+            report.contains(&jack_tui::build_stamp::build_stamp()),
+            "the report must carry the whole stamp (commit, date, dirty): {report:?}"
+        );
+        assert!(report.contains("session: demo"), "{report:?}");
+        assert!(report.contains("id: abc"), "{report:?}");
+        assert!(report.contains("transcript: /tmp/t.jsonl"), "{report:?}");
+    }
 
     /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the
     /// review turn off — an unset variable and any other value keep it.
