@@ -1194,7 +1194,9 @@ impl Session {
         // old session openable elsewhere (#763), and a handle that was never opened leaves nothing
         // to release (gate141).
         let file = Arc::new(Mutex::new(if path.is_file() {
-            Some(OpenOptions::new().append(true).open(&path)?)
+            // #386: defence in depth on the resumed transcript — `open_private_append` narrows an
+            // existing 0644 file as well as creating a fresh one 0600.
+            Some(jack_config::open_private_append(&path)?)
         } else {
             None
         }));
@@ -1620,10 +1622,10 @@ impl Session {
             .lock()
             .map_err(|_| io::Error::other("the session handle was poisoned"))?;
         if slot.is_none() {
-            let opened = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
+            // #386: defence in depth — the config home is already 0700, so the directory is what
+            // keeps this transcript private; restating 0600 on the FILE covers a transcript written
+            // before #386, which keeps its old bits until the next write.
+            let opened = jack_config::open_private_append(&self.path)?;
             *slot = Some(opened);
         }
         let Some(file) = slot.as_mut() else {

@@ -155,7 +155,8 @@ impl TrustStore {
             self.trusted.dedup();
         }
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+            // #386: the record's parent is the config home; create it through the ONE choke point.
+            jack_config::ensure_private_config_home(parent)?;
         }
         let body = serde_json::to_string_pretty(&self.trusted)?;
         write_atomically(&self.path, body.as_bytes())?;
@@ -222,11 +223,9 @@ fn create_temp_sibling(parent: &Path, target: &Path) -> std::io::Result<(PathBuf
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        // #386: the record's temp file is Jack's own, so it is born 0600 whatever the umask — and
+        // `rename` carries that mode onto the record itself.
+        match jack_config::open_private_new(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),

@@ -101,6 +101,160 @@ pub fn resolve_config_home(config_dir: Option<&str>, home: &Path) -> PathBuf {
     }
 }
 
+/// The mode a Jack-created config home carries: **owner-only** (#386).
+///
+/// The config home is the parent of every transcript, trust record and ledger Jack writes, so its
+/// mode is what keeps them private. Restating `0600` at each of the writers is the shape that
+/// decays; one owner-only directory inherits privacy down the whole tree.
+pub const CONFIG_HOME_MODE: u32 = 0o700;
+
+/// What [`ensure_private_config_home`] found and did to the config home (#386).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigHomePrivacy {
+    /// The home did not exist and was created [`CONFIG_HOME_MODE`].
+    Created,
+    /// The home existed and was already owner-only.
+    AlreadyPrivate,
+    /// The home existed group- or world-accessible and was tightened to [`CONFIG_HOME_MODE`].
+    Tightened,
+}
+
+/// Ensure the config home exists and is **owner-only** — the ONE choke point (#386).
+///
+/// A fresh config home is created [`CONFIG_HOME_MODE`] whatever the umask, so nothing created
+/// below it is ever born group- or world-readable. An EXISTING home that is group- or
+/// world-accessible is tightened to the same mode, and [`ConfigHomePrivacy::Tightened`] is what a
+/// caller reports to the operator so a silent mode change is not silent.
+///
+/// Best-effort by contract: the I/O error is returned for a caller that wants to log it, but no
+/// caller may REFUSE a run because of it — this is a permission fix, never a gate.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the directory, reading its metadata, or setting its mode.
+pub fn ensure_private_config_home(config_home: &Path) -> std::io::Result<ConfigHomePrivacy> {
+    let existed = config_home.exists();
+    if !existed {
+        // `create_dir_all` would apply the umask (0755 under the default 022) and leave a window
+        // in which the home is group-readable. `DirBuilderExt::mode` still passes through the
+        // umask, so the mode is set EXPLICITLY after creation, as at every other site here.
+        std::fs::create_dir_all(config_home)?;
+    }
+    let mode = file_mode(config_home)?;
+    if mode & 0o077 != 0 {
+        set_mode(config_home, CONFIG_HOME_MODE)?;
+        return Ok(if existed {
+            ConfigHomePrivacy::Tightened
+        } else {
+            ConfigHomePrivacy::Created
+        });
+    }
+    Ok(if existed {
+        ConfigHomePrivacy::AlreadyPrivate
+    } else {
+        ConfigHomePrivacy::Created
+    })
+}
+
+/// Tighten an EXISTING config home that is group- or world-accessible; never create one (#386).
+///
+/// This is the startup call site: it runs on every path that can write state, but a read-only verb
+/// (`takeover session list`, `--dump-*`) must not leave a directory behind that was not there
+/// before — several acceptance rows assert exactly that. A missing home means no state was ever
+/// written, so creation is left to [`ensure_private_config_home`] at the site that first writes.
+///
+/// # Errors
+///
+/// The underlying I/O error from reading the mode or setting it.
+pub fn tighten_existing_config_home(config_home: &Path) -> std::io::Result<ConfigHomePrivacy> {
+    if !config_home.exists() {
+        return Ok(ConfigHomePrivacy::AlreadyPrivate);
+    }
+    if file_mode(config_home)? & 0o077 != 0 {
+        set_mode(config_home, CONFIG_HOME_MODE)?;
+        return Ok(ConfigHomePrivacy::Tightened);
+    }
+    Ok(ConfigHomePrivacy::AlreadyPrivate)
+}
+
+/// The permission bits of `path`'s mode, or `0` where the platform has none.
+fn file_mode(path: &Path) -> std::io::Result<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::metadata(path)?;
+        Ok(0)
+    }
+}
+
+/// The mode a Jack-created private FILE carries: owner read/write only (#386).
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Set `path`'s mode where the platform has mode bits, and do nothing where it does not.
+///
+/// Windows carries the user's own DACL under `%APPDATA%`; mapping `0600` onto an ACL would be a
+/// different, unmeasured mechanism, so the call is a no-op there rather than a wrong claim.
+///
+/// # Errors
+///
+/// The underlying I/O error from setting the permissions.
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Open `path` for appending, creating it owner-only and narrowing one that already exists.
+///
+/// Defence in depth for the session transcript (#386): the config home is already `0700`, so the
+/// directory is what carries the guarantee; this restates it on the FILE in case a transcript
+/// written before #386 is still `0644`.
+///
+/// # Errors
+///
+/// The underlying I/O error from opening the file.
+pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    let file = options.open(path)?;
+    // `mode` applies at CREATION only, so an existing transcript keeps its old bits until now.
+    let _ = set_mode(path, PRIVATE_FILE_MODE);
+    Ok(file)
+}
+
+/// Create `path` exclusively (`create_new`) owner-only — the atomic-write temp file (#386).
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the file, including
+/// [`std::io::ErrorKind::AlreadyExists`] when `path` is already taken.
+pub fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    options.open(path)
+}
+
 /// Jack's managed *content* directory (skills/agents/commands), under `/etc/jack`.
 #[must_use]
 pub fn managed_content_dir() -> PathBuf {
