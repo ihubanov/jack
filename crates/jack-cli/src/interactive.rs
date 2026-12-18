@@ -5988,7 +5988,6 @@ pub async fn run_interactive(
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
                             // token to `<id>`, which would defeat the whole point of asking.
-                            // #546: and WHICH BUILD is running — the compile-time stamp.
                             "status" => {
                                 let sid = session
                                     .as_ref()
@@ -6000,7 +5999,9 @@ pub async fn run_interactive(
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
                                 ui.emit(UiEvent::Report {
-                                    text: status_report(&shown, &sid, &path),
+                                    text: format!(
+                                        "session: {shown}\nid: {sid}\ntranscript: {path}"
+                                    ),
                                 })
                                 .await;
                                 None
@@ -8629,23 +8630,6 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-/// The `/status` report body (#737, #546).
-///
-/// A plain text block emitted as a `Report`, never a `Notice`: `notice::shorten` would rewrite the
-/// full uuid to `<id>`, which is the one fact the command exists to print.
-///
-/// #546 adds the RUNNING build stamp — the binary this process IS, not whatever is on disk or on
-/// `PATH`. `build_stamp()` is compile-time (`option_env!`), so it names the build rather than the
-/// checkout, and it is the same string the start banner and `--version` carry: nothing is
-/// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
-/// check, a separate piece) appends without touching the ones above.
-fn status_report(shown: &str, sid: &str, path: &str) -> String {
-    format!(
-        "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
-        jack_tui::build_stamp::build_stamp()
-    )
-}
-
 /// #737: the display name of the session this terminal is in.
 ///
 /// Precedence, highest first, exactly as the issue states it:
@@ -10559,25 +10543,6 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
-
-    /// #546: the `/status` report names the RUNNING build — the stamp this binary was compiled
-    /// with, so an operator can see inside Jack which version they are on. The issue's RED test:
-    /// before the change the report carried only session/id/transcript and this assertion failed.
-    #[test]
-    fn status_report_carries_the_running_build_stamp() {
-        let report = status_report("demo", "abc", "/tmp/t.jsonl");
-        assert!(
-            report.contains(jack_tui::build_stamp::version()),
-            "the report must name the running version: {report:?}"
-        );
-        assert!(
-            report.contains(&jack_tui::build_stamp::build_stamp()),
-            "the report must carry the whole stamp (commit, date, dirty): {report:?}"
-        );
-        assert!(report.contains("session: demo"), "{report:?}");
-        assert!(report.contains("id: abc"), "{report:?}");
-        assert!(report.contains("transcript: /tmp/t.jsonl"), "{report:?}");
-    }
 
     /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the
     /// review turn off — an unset variable and any other value keep it.
