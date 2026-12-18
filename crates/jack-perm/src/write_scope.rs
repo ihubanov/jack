@@ -375,11 +375,34 @@ mod tests {
                 reason: "write denied by inner".into()
             }
         );
-        // Outside the workspace the gate asks FIRST: that answer is this decorator's, not a rule's.
-        assert!(matches!(
+        // Outside the workspace a `Deny` from the inner policy STILL wins: the gate asks the human
+        // only when nothing under it refused, so it can never upgrade a refusal into a prompt
+        // (#381).
+        assert_eq!(
             e.evaluate(&request("Write", write("/elsewhere/x")), &ctx("/w"))
                 .await,
-            Decision::Ask { .. }
-        ));
+            Decision::Deny {
+                reason: "write denied by inner".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disarmed_gate_defers_to_the_inner_engine() {
+        // A `bypassPermissions` launch (`--no-guardrails`) turns every prompt off: an armed gate
+        // would ask, and an `Ask` with no approver fails closed — the opposite of bypass.
+        let e = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new()).enabled(false);
+        assert_eq!(
+            e.evaluate(&request("Write", write("/elsewhere/x")), &ctx("/w"))
+                .await,
+            Decision::Allow
+        );
+        // The read side is untouched either way — `--add-dir` is not a write grant.
+        assert_eq!(
+            WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new())
+                .evaluate(&request("Write", write("/w/src/lib.rs")), &ctx("/w"))
+                .await,
+            Decision::Allow
+        );
     }
 }
