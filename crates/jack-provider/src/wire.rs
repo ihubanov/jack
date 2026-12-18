@@ -374,10 +374,7 @@ fn coalesce_adjacent_roles(messages: Vec<Value>) -> Vec<Value> {
             .is_some_and(|prev| prev["role"] == message["role"]);
         if same_role {
             let prev = out.last_mut().expect("checked by `same_role`");
-            let mut merged = prev["content"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let mut merged = prev["content"].as_array().cloned().unwrap_or_default();
             merged.extend(message["content"].as_array().cloned().unwrap_or_default());
             prev["content"] = Value::Array(merged);
         } else {
