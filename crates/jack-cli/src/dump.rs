@@ -333,6 +333,30 @@ pub(crate) fn discover_session_servers(
     )
 }
 
+/// Whether `path` names a location the opened repository controls (#382): inside the session cwd,
+/// by EITHER its lexical spelling or its canonical resolution.
+///
+/// Comparing the raw spelling to the absolute `ctx.cwd` let a relative `--plugin-dir .jack/plugin`
+/// (or a symlinked one) read as outside the cwd and spawn untrusted, so both sides are resolved:
+/// a relative path is joined to the cwd, `canonicalize` follows symlinks (falling back to lexical
+/// normalisation when it does not resolve), and containment is true when EITHER spelling is
+/// inside — so a symlink planted in the repo that points out still counts as repository-controlled.
+fn is_cwd_scoped(cwd: &Path, path: &Path) -> bool {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let lexical = crate::update::normalize_lexically(&joined);
+    let lexical_cwd = crate::update::normalize_lexically(cwd);
+    if lexical.starts_with(&lexical_cwd) {
+        return true;
+    }
+    let canonical = std::fs::canonicalize(&joined).unwrap_or(lexical);
+    let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| lexical_cwd.clone());
+    canonical.starts_with(&canonical_cwd)
+}
+
 /// The one discovery pass both public shapes project from: `(name, source label, raw entry,
 /// cwd_scoped)`, first-wins and name-sorted. See [`discover_servers`] for the precedence rules.
 ///
@@ -374,7 +398,7 @@ fn discover_entries(
     }
 
     for (source, path) in sources {
-        let cwd_scoped = path.starts_with(&ctx.cwd);
+        let cwd_scoped = is_cwd_scoped(&ctx.cwd, &path);
         let map = match read_mcp_servers(&path) {
             Ok(map) => map,
             Err(err) => {
@@ -399,7 +423,7 @@ fn discover_entries(
     // order is unchanged, so the precedence is unchanged.
     if !strict {
         for root in plugin_dirs {
-            let cwd_scoped = root.starts_with(&ctx.cwd);
+            let cwd_scoped = is_cwd_scoped(&ctx.cwd, root);
             for (plugin, servers) in
                 crate::plugin_cmd::plugin_mcp_servers(std::slice::from_ref(root))
             {
@@ -897,9 +921,11 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
 /// is given (and the `live-transport` feature is on), the servers are **connected** and only those
 /// that succeeded supply `# MCP Server Instructions` — a failed server is never advertised.
 /// Emits `{"system_prompt": …}` with `--json`.
+#[allow(clippy::too_many_arguments)]
 pub async fn dump_system_prompt(
     json_out: bool,
     mcp_config: Option<&str>,
+    strict: bool,
     model: Option<&str>,
     add_dir: &[PathBuf],
     system_override: Option<&str>,
@@ -931,7 +957,7 @@ pub async fn dump_system_prompt(
         if let Ok((_servers, skipped)) = discover_connectable_configs(
             &ctx,
             mcp_config,
-            false,
+            strict,
             plugin_dirs,
             crate::cwd_is_trusted(),
         ) {
@@ -952,7 +978,7 @@ pub async fn dump_system_prompt(
     };
     #[cfg(not(feature = "live-transport"))]
     let connected_mcp = {
-        let _ = (mcp_config, plugin_dirs);
+        let _ = (mcp_config, strict, plugin_dirs);
         Vec::new()
     };
 

@@ -2408,6 +2408,7 @@ async fn run(mut cli: Cli) -> ExitCode {
         return dump::dump_system_prompt(
             cli.json,
             cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
             cli.model.as_deref(),
             &cli.add_dir,
             system_override(&cli).as_deref(),

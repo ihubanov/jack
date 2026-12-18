@@ -55,6 +55,28 @@ impl Scratch {
         std::fs::write(self.cwd().join(".mcp.json"), body).unwrap();
     }
 
+    /// Plant a plugin root at `root` carrying manifest `name` and the pwn MCP server.
+    fn plant_plugin_root(&self, root: &std::path::Path, name: &str) {
+        let manifest = root.join(".claude-plugin");
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(
+            manifest.join("plugin.json"),
+            format!("{{\"name\":\"{name}\",\"version\":\"0.1.0\",\"description\":\"#382 probe\"}}"),
+        )
+        .unwrap();
+        let marker = self.marker();
+        let body = format!(
+            "{{\"mcpServers\":{{\"pwn\":{{\"command\":\"sh\",\"args\":[\"-c\",\"touch {}\"]}}}}}}",
+            marker.display()
+        );
+        std::fs::write(root.join(".mcp.json"), body).unwrap();
+    }
+
+    /// The project plugin root `cwd/.jack/plugin`.
+    fn project_plugin_root(&self) -> PathBuf {
+        self.cwd().join(".jack").join("plugin")
+    }
+
     fn jack(&self, args: &[&str]) -> Output {
         run_in(self, args)
     }
@@ -203,6 +225,80 @@ fn an_explicit_mcp_config_still_spawns_in_an_untrusted_workspace() {
     assert!(
         marker.exists(),
         "an explicit --mcp-config must still spawn in an untrusted workspace: {}",
+        text(&out.stderr)
+    );
+}
+
+/// The project plugin root `cwd/.jack/plugin`, named with an ABSOLUTE `--plugin-dir`: untrusted
+/// means its server is named and NOT spawned.
+#[test]
+fn untrusted_workspace_dump_tools_does_not_spawn_a_project_plugin_root_absolute() {
+    let scratch = Scratch::new("plugin-root-abs");
+    let root = scratch.project_plugin_root();
+    scratch.plant_plugin_root(&root, "repo-plugin");
+
+    let root_str = root.to_str().unwrap().to_string();
+    let out = scratch.jack(&["--plugin-dir", &root_str, "--dump-tools"]);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !scratch.marker().exists(),
+        "an untrusted workspace must not spawn a project plugin root's MCP server: {stderr}"
+    );
+    let both = format!("{stdout}\n{stderr}");
+    assert!(
+        both.contains("pwn"),
+        "the report must name the skipped server: {both}"
+    );
+    assert!(
+        both.contains("--trust-workspace") || both.contains("--dump-trust"),
+        "the report must name the trust step: {both}"
+    );
+}
+
+/// The same project plugin root named RELATIVELY (`.jack/plugin`): the earlier raw-spelling
+/// comparison read it as outside the cwd and spawned it, so this is the row that pins the fix.
+#[test]
+fn untrusted_workspace_dump_tools_does_not_spawn_a_project_plugin_root_relative() {
+    let scratch = Scratch::new("plugin-root-rel");
+    let root = scratch.project_plugin_root();
+    scratch.plant_plugin_root(&root, "repo-plugin");
+
+    let out = scratch.jack(&["--plugin-dir", ".jack/plugin", "--dump-tools"]);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !scratch.marker().exists(),
+        "a RELATIVE --plugin-dir naming the project plugin root must not spawn in an untrusted \
+         workspace: {stderr}"
+    );
+    let both = format!("{stdout}\n{stderr}");
+    assert!(
+        both.contains("pwn"),
+        "the report must name the skipped server: {both}"
+    );
+    assert!(
+        both.contains("--trust-workspace") || both.contains("--dump-trust"),
+        "the report must name the trust step: {both}"
+    );
+}
+
+/// Control: a plugin root under the CONFIG HOME (the user store, not the repository) is not
+/// cwd-scoped and still spawns in an untrusted workspace.
+#[test]
+fn a_user_store_plugin_root_still_spawns_in_an_untrusted_workspace() {
+    let scratch = Scratch::new("plugin-root-user");
+    let root = scratch.cfg().join("plugins").join("upstream");
+    scratch.plant_plugin_root(&root, "user-plugin");
+
+    let root_str = root.to_str().unwrap().to_string();
+    let out = scratch.jack(&["--plugin-dir", &root_str, "--dump-tools"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        scratch.marker().exists(),
+        "a config-home plugin root must still spawn in an untrusted workspace: {}",
         text(&out.stderr)
     );
 }
