@@ -476,6 +476,43 @@ jobs:
             # The sufficiency gate's judge call must return inside its own budget against a judge
             # that ACCEPTS the connection and then never answers.
             cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
+            # #502: the resumed-lane release smoke. This is the guard that a 0.2.4164-style
+            # recall-latch regression cannot ship again: a RESUMED lane whose recalled memory names
+            # its own files must keep Read/Edit/Bash usable in the cwd and in an `--add-dir` root,
+            # while a peer wake must still refuse an outside path.
+            #
+            # NAMED `--test` rather than left to the whole-package `cargo test -p jack-cli` above:
+            # a failure is then attributable by name, and the non-vacuity floor below is possible
+            # at all. The floor is the #566 guard — the file is `#![cfg(feature = "live-transport")]`
+            # gated, so on a tree that compiled it WITHOUT the feature it would produce zero tests
+            # and the check would read as a pass. The floor counts the two test NAMES, and the
+            # zero-count negative control is proved here rather than asserted, so the guard cannot
+            # silently rot into a no-op.
+            #
+            # The pattern stops after `test <name> ... ` (not `... ok$`): with `--test-threads=1`
+            # the spawned binary's own stderr line lands on the same line as the test name, so an
+            # anchored `ok` matched NOTHING and would fail this gate on a green run (measured:
+            # the real log carries `test <name> ... jack: trusted …`, with the `ok` on the next
+            # line). A FAILED test still fails the step via the `rc` check above.
+            FLOOR=2
+            log=$(mktemp)
+            cargo test -p jack-cli --features live-transport \
+              --test resumed_lane_release_smoke_502 -- --test-threads=1 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+            [ "$rc" -eq 0 ] || { echo "smoke502: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
+            ran=$(grep -cE '^test (a_resumed_lane_with_recalled_paths_keeps_its_own_workspace_usable|a_peer_wake_in_the_lane_allows_the_cwd_read_and_refuses_an_outside_one) \.\.\. ' "$log" || true)
+            require_min_smoke502() {
+              if [ "$1" -lt "$2" ]; then
+                echo "smoke502: only $1 smoke test(s) ran, floor is $2 — the resumed-lane release smoke did not run (#502)"
+                return 1
+              fi
+            }
+            if require_min_smoke502 0 "$FLOOR"; then
+              echo "SELFTEST FAILED: the #502 non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
+            fi
+            require_min_smoke502 "$ran" "$FLOOR" || { rm -f "$log"; exit 1; }
+            echo "smoke502: $ran test(s) ran (floor $FLOOR)"
+            rm -f "$log"
           else
             echo "live-transport feature not declared yet — skipping"
           fi
