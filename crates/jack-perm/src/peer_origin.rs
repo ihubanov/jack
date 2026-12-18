@@ -945,8 +945,7 @@ fn line_allows_relative_exemption(raw: &str) -> bool {
     }) {
         return false;
     }
-    !raw
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    !raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|word| RELATIVE_EXEMPTION_DENIED_WORDS.contains(&word))
 }
 
