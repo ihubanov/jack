@@ -13033,11 +13033,11 @@ mod tests {
     /// `crate::notice::shorten` drops absolute paths down to their last component. Applying it in
     /// `set_suggestion` meant the accepted text was the shortened form, so the operator's composer
     /// got `tests.sh` where the review had said
-    /// `/home/alice/projects/jack/crates/jack-cli/tests.sh`. The row must still read short (it is
+    /// `/home/u/projects/jack/crates/jack-cli/tests.sh`. The row must still read short (it is
     /// one line in a narrow pane), and the accept must hand back the original in full.
     #[test]
     fn the_suggestion_is_shortened_for_display_but_accepted_in_full() {
-        const FULL: &str = "run /home/alice/projects/jack/crates/jack-cli/tests.sh";
+        const FULL: &str = "run /home/u/projects/jack/crates/jack-cli/tests.sh";
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.set_suggestion(Some(FULL.into()));
 
@@ -13047,7 +13047,7 @@ mod tests {
             "the row still draws the review's advice:\n{drawn}"
         );
         assert!(
-            !drawn.contains("/home/alice/projects/jack/crates/jack-cli/tests.sh"),
+            !drawn.contains("/home/u/projects/jack/crates/jack-cli/tests.sh"),
             "the DRAWN row is the shortened rendering (#547 F3):\n{drawn}"
         );
 
