@@ -5988,8 +5988,7 @@ pub async fn run_interactive(
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
                             // token to `<id>`, which would defeat the whole point of asking.
-                            // #546: and WHICH BUILD is running — the compile-time stamp plus a row
-                            // when the `jack` on PATH would start a different one.
+                            // #546: and WHICH BUILD is running — the compile-time stamp.
                             "status" => {
                                 let sid = session
                                     .as_ref()
@@ -6000,9 +5999,8 @@ pub async fn run_interactive(
                                     None => store.transcript_path(&plan.id).display().to_string(),
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
-                                let installed = installed_version_on_path();
                                 ui.emit(UiEvent::Report {
-                                    text: status_report(&shown, &sid, &path, installed.as_deref()),
+                                    text: status_report(&shown, &sid, &path),
                                 })
                                 .await;
                                 None
@@ -8640,77 +8638,12 @@ fn short_id(id: &str) -> &str {
 /// `PATH`. `build_stamp()` is compile-time (`option_env!`), so it names the build rather than the
 /// checkout, and it is the same string the start banner and `--version` carry: nothing is
 /// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
-/// check) appends without touching the ones above.
-fn status_report(shown: &str, sid: &str, path: &str, installed: Option<&str>) -> String {
-    let mut text = format!(
+/// check, a separate piece) appends without touching the ones above.
+fn status_report(shown: &str, sid: &str, path: &str) -> String {
+    format!(
         "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
         jack_tui::build_stamp::build_stamp()
-    );
-    if let Some(line) = installed_diff_line(installed, jack_tui::build_stamp::version()) {
-        text.push('\n');
-        text.push_str(&line);
-    }
-    text
-}
-
-/// The `installed …, restart to pick it up` line, or `None` when the `jack` on PATH would run the
-/// SAME build this process is (#546).
-///
-/// Pure and total: the caller passes what it managed to read, so the decision has one tested home
-/// and the spawn sits beside it. An unreadable, missing or unparseable installed build passes
-/// `None` and prints NOTHING — the rule is never confidently wrong, and "restart to pick it up" on
-/// a check that did not actually run would be a claim the report cannot back.
-fn installed_diff_line(installed: Option<&str>, running: &str) -> Option<String> {
-    let installed = installed?.trim();
-    (installed != running).then(|| format!("installed {installed}, restart to pick it up"))
-}
-
-/// The version in one line of `jack --version` output, `jack <version> (<sha> <date>)`.
-///
-/// `None` unless the first token is a DERIVED version (`0.2.123`), the same guard `build_stamp`
-/// applies — a stray `--version` from some other `jack` on PATH must not be printed as one.
-fn installed_version_in(stamp_line: &str) -> Option<&str> {
-    let rest = stamp_line.trim().strip_prefix("jack ")?;
-    let version = rest.split_whitespace().next()?;
-    jack_tui::version_from_tag::is_derived(version).then_some(version)
-}
-
-/// The version the `jack` on PATH would run if the operator started a NEW session (#546).
-///
-/// This process keeps its own inode across an upgrade (`/proc/<pid>/exe` still points at the
-/// replaced file), so the build on disk and the build running are not the same question. Read by
-/// spawning the `jack` the shell would find and asking it `--version`; `None` when there is none,
-/// it cannot be run, or it does not answer in time — the caller then prints nothing rather than
-/// guessing.
-fn installed_version_on_path() -> Option<String> {
-    let exe = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("jack"))
-        .find(|candidate| candidate.is_file())?;
-    let mut child = std::process::Command::new(&exe)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut line = String::new();
-    std::io::Read::read_to_string(&mut stdout, &mut line).ok()?;
-    installed_version_in(&line).map(str::to_string)
+    )
 }
 
 /// #737: the display name of the session this terminal is in.
@@ -10632,7 +10565,7 @@ mod tests {
     /// before the change the report carried only session/id/transcript and this assertion failed.
     #[test]
     fn status_report_carries_the_running_build_stamp() {
-        let report = status_report("demo", "abc", "/tmp/t.jsonl", None);
+        let report = status_report("demo", "abc", "/tmp/t.jsonl");
         assert!(
             report.contains(jack_tui::build_stamp::version()),
             "the report must name the running version: {report:?}"
@@ -10644,52 +10577,6 @@ mod tests {
         assert!(report.contains("session: demo"), "{report:?}");
         assert!(report.contains("id: abc"), "{report:?}");
         assert!(report.contains("transcript: /tmp/t.jsonl"), "{report:?}");
-    }
-
-    /// #546: a differing installed build earns its own line; the SAME one earns nothing, and an
-    /// unreadable check (`None`) prints nothing rather than claiming a restart would help.
-    #[test]
-    fn a_differing_installed_build_adds_one_line_and_nothing_else_does() {
-        assert_eq!(installed_diff_line(None, "0.2.5"), None);
-        assert_eq!(installed_diff_line(Some("0.2.5"), "0.2.5"), None);
-        assert_eq!(
-            installed_diff_line(Some("0.2.6"), "0.2.5").as_deref(),
-            Some("installed 0.2.6, restart to pick it up")
-        );
-        let differing = status_report("demo", "abc", "/tmp/t.jsonl", Some("0.2.6"));
-        assert!(differing.contains("installed 0.2.6, restart to pick it up"));
-        // The same build as the one running must print NO line — compared against the real
-        // running version, so the assertion cannot pass by accident on a literal that never
-        // matches.
-        let same = status_report(
-            "demo",
-            "abc",
-            "/tmp/t.jsonl",
-            Some(jack_tui::build_stamp::version()),
-        );
-        assert!(!same.contains("installed "), "{same:?}");
-    }
-
-    /// #546: only a DERIVED `0.2.123` is read out of `--version`; anything else — a different
-    /// program's output, a prefixed or suffixed token, an empty line — is not a version Jack can
-    /// compare against and is refused rather than printed as one.
-    #[test]
-    fn installed_version_is_read_only_from_a_derived_stamp_line() {
-        assert_eq!(
-            installed_version_in("jack 0.2.4164 (c0fbd7f4d621 2026-11-24)\n"),
-            Some("0.2.4164")
-        );
-        assert_eq!(installed_version_in("jack 0.2.4164"), Some("0.2.4164"));
-        for junk in [
-            "",
-            "0.2.4164",
-            "jack unknown (abc)",
-            "other 0.2.4164 (abc)",
-            "jack 0.2.4164-beta (abc 2026-11-24)",
-            "jack (abc 2026-11-24)",
-        ] {
-            assert_eq!(installed_version_in(junk), None, "{junk:?}");
-        }
     }
 
     /// #354: `JACK_BANG_REVIEW` is ON by default and only an explicit falsy value turns the

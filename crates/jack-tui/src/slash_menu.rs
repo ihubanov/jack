@@ -594,6 +594,10 @@ mod tests {
                 // matcher to offer. Seven characters like `/rename`, `/resume` and `/rewind`, so
                 // it sorts into that group, after all three.
                 "/server",
+                // #546 added `/version` (v-`e`-r-s-i-o-n), which the same #512 rule obliges the
+                // matcher to offer. Eight characters, so it sorts after the seven-character group
+                // above and before `/takeover` (9).
+                "/version",
                 "/takeover",
                 // #819 added `/schedules` (s-ch-`e`-d-u-l-e-s), which the same #512 rule
                 // obliges the matcher to offer. Ten characters, so it sorts after
