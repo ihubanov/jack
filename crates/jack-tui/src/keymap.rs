@@ -1535,13 +1535,25 @@ mod tests {
     #[test]
     fn ctrl_shift_c_copies_the_last_answer_source() {
         let map = Keymap::defaults();
-        assert_eq!(map.composer(Key::CTRL_SHIFT_C), Some(ComposerKey::CopySource));
+        assert_eq!(
+            map.composer(Key::CTRL_SHIFT_C),
+            Some(ComposerKey::CopySource)
+        );
         assert_eq!(map.composer(Key::CTRL_C), Some(ComposerKey::InterruptExit));
         // The action is reachable as a settings override name, like every other action.
-        assert_eq!(ComposerKey::parse("copy-source"), Some(ComposerKey::CopySource));
-        assert_eq!(ComposerKey::parse("copy_source"), Some(ComposerKey::CopySource));
+        assert_eq!(
+            ComposerKey::parse("copy-source"),
+            Some(ComposerKey::CopySource)
+        );
+        assert_eq!(
+            ComposerKey::parse("copy_source"),
+            Some(ComposerKey::CopySource)
+        );
         // And the primary binding is discoverable from the action, so a hint derives from it.
-        assert_eq!(map.composer_binding(ComposerKey::CopySource), Some(Key::CTRL_SHIFT_C));
+        assert_eq!(
+            map.composer_binding(ComposerKey::CopySource),
+            Some(Key::CTRL_SHIFT_C)
+        );
     }
 
     /// T-49: a composer override moves the key AND retires both the key's old action and the
