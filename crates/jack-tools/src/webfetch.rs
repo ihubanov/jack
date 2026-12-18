@@ -127,8 +127,10 @@ const METADATA_HOSTNAMES: &[&str] = &[
 /// Whether `ip` is a **global** (public-internet) destination — the #391 SSRF classifier.
 ///
 /// Refused: loopback, link-local (including the cloud metadata address `169.254.169.254`),
-/// RFC1918 private, unique-local, unspecified, multicast, broadcast, `0.0.0.0/8`, CGNAT,
-/// benchmarking, reserved, and any IPv6 address that embeds a refused IPv4.
+/// RFC1918 private, unique-local, site-local, unspecified, multicast, broadcast, `0.0.0.0/8`,
+/// CGNAT, benchmarking, reserved, documentation, any IPv6 address that embeds a refused IPv4,
+/// and the IPv6 prefixes that transit an embedded IPv4 through relay infrastructure (6to4,
+/// Teredo, NAT64), which are refused wholesale.
 ///
 /// `IpAddr::is_global` is unstable, so the ranges are spelled out. Kept unconditional (no
 /// feature gate) so the classifier is testable in the default build.
@@ -180,6 +182,27 @@ fn is_global_v6(v6: std::net::Ipv6Addr) -> bool {
     }
     // Unique-local fc00::/7 (covers the fd00::/8 locally-assigned half) and link-local fe80::/10.
     if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // Deprecated site-local fec0::/10 — same mask shape as the link-local line above.
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // The prefixes that carry an embedded IPv4 through relay infrastructure, refused wholesale:
+    // an address that embeds even a global IPv4 still reaches it via a relay, so the relay is
+    // the destination and an SSRF guard must not send traffic through one. Refusing the whole
+    // range is simpler and safer than unwrapping and re-classifying the embedded address.
+    // 6to4 `2002::/16` — IPv4 in the second and third hextets (`2002:7f00:1::` → 127.0.0.1).
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // Teredo `2001::/32` — IPv4 in the last 32 bits.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return false;
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` — IPv4 in the last 32 bits. Require the middle
+    // four hextets to be zero so the narrower prefix is the one refused.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0) {
         return false;
     }
     // Documentation 2001:db8::/32.
@@ -824,9 +847,25 @@ mod tests {
             ("::ffff:169.254.169.254".parse().unwrap(), false),
             ("100.64.0.1".parse().unwrap(), false),
             ("198.18.0.1".parse().unwrap(), false),
+            // #391: IPv6 prefixes that transit an embedded IPv4 through relay infrastructure.
+            // 6to4 `2002::/16`.
+            ("2002:7f00:1::".parse().unwrap(), false),
+            // Teredo `2001::/32`.
+            ("2001::1".parse().unwrap(), false),
+            // NAT64 well-known prefix `64:ff9b::/96`.
+            ("64:ff9b::7f00:1".parse().unwrap(), false),
+            // Deprecated site-local `fec0::/10`.
+            ("fec0::1".parse().unwrap(), false),
+            // The relay ranges are refused wholesale: even a *global* embedded IPv4 does not
+            // make the address acceptable.
+            ("2002:808:808::".parse().unwrap(), false),
+            ("64:ff9b::808:808".parse().unwrap(), false),
             ("93.184.216.34".parse().unwrap(), true),
             ("8.8.8.8".parse().unwrap(), true),
+            // The new masks must not be over-broad: an ordinary global IPv6 still passes.
             ("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(), true),
+            // Documentation 2001:db8::/32 stays refused alongside the new prefixes.
+            ("2001:db8::1".parse().unwrap(), false),
         ] {
             assert_eq!(
                 is_global_destination(parsed),

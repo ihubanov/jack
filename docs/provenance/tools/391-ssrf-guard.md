@@ -24,6 +24,18 @@ endpoint and a redirect could hop there too; nothing checked the resolved addres
   first version of `redirect_to_metadata_is_refused` PASSED for that reason. Both metadata tests
   now require `contains("SSRF guard, #391") && contains("cloud-metadata")` — a connect error
   cannot produce either string, so the test is RED when the guard is gone.
+- **IPv6 prefixes that relay an embedded IPv4 are refused wholesale** (security review of #537,
+  gap 2). `is_global_v6` now also refuses 6to4 `2002::/16` (IPv4 in the second and third
+  hextets — `2002:7f00:1::` routes toward 127.0.0.1), Teredo `2001::/32` (IPv4 in the last 32
+  bits), the NAT64 well-known prefix `64:ff9b::/96` (IPv4 in the last 32 bits), and the
+  deprecated site-local `fec0::/10` (`(segs[0] & 0xffc0) == 0xfec0`, the same mask shape as the
+  existing `fe80::/10` line). The three relay prefixes are refused unconditionally, without
+  unwrapping the embedded address: an address embedding even a *global* IPv4 still reaches it
+  through a relay, so the relay is the destination and the guard should not send traffic through
+  one. Covered in `classifier_refuses_every_non_global_range` with `2002:7f00:1::`, `2001::1`,
+  `64:ff9b::7f00:1`, `fec0::1`, plus global-embedded `2002:808:808::` / `64:ff9b::808:808`
+  (refused), `2001:db8::1` (documentation stays refused), and
+  `2606:2800:220:1:248:1893:25c8:1946` (still global, so the new masks are not over-broad).
 - **RED evidence (Jetson, guard neutered in `precheck_destination` and in the per-hop address
   loop, tests kept, `--features webfetch`):** first run was 2 failed / 1 passed —
   `redirect_to_metadata_is_refused` was a false RED. `loopback_target_is_refused` failed with
