@@ -20861,7 +20861,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(v, _, _)| *v == version);
             assert!(taken, "the draw thread never took its snapshot");
-            // An in-place rewrite of the SAME length: same row count, same wrapped heights, same
+            // An in-place edit of the SAME length: same row count, same wrapped heights, same
             // viewport window. Only the version moves — which is what makes this the stale key.
             ui.splice_block(0, 1, &[Line::from("SECOND_ROW")]);
             drop(status);
@@ -20895,7 +20895,7 @@ mod tests {
         let (_, rewritten) = ui.tail_lines(&tail);
         assert_ne!(
             before, rewritten,
-            "a same-length rewrite of the tail must move its version, or the pane freezes"
+            "a same-length edit of the tail must move its version, or the pane freezes"
         );
 
         // Past the cap every read is exactly TAIL_BYTES, so only the content can move it.
