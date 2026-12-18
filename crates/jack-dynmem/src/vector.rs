@@ -483,7 +483,7 @@ mod read_probe {
     use std::cell::Cell;
 
     thread_local! {
-        static READ_RANGE_CALLS: Cell<usize> = Cell::new(0);
+        static READ_RANGE_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Reset the per-thread counter to zero.
