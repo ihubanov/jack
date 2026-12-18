@@ -635,6 +635,10 @@ pub(crate) mod tests {
     ///
     /// Exposed for the other `jack-cli` test modules that assert a new debug line: the sink is
     /// process-wide and first-wins, so they read this one rather than installing their own.
+    ///
+    /// Gated with `live-transport` because `adopt_probe`, its only caller, is: a default-feature
+    /// build compiles neither, so the helper would read as dead code under `-D warnings`.
+    #[cfg(feature = "live-transport")]
     pub(crate) fn captured_lines() -> Vec<String> {
         debug_sink()
             .lines
