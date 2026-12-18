@@ -3478,6 +3478,10 @@ jobs:
           echo "install-smoke: no glibc NSS/ld-linux reference (musl-static)"
           bash scripts/install-smoke-bootstrap.sh --self-test
           bash scripts/install-smoke-bootstrap.sh "$ART"
+          # #387: the network path must REFUSE an artifact it cannot verify — no digest, and a
+          # signature made by a non-release key — on both shell installers.
+          bash scripts/install-verify-refusal-test.sh install.sh
+          bash scripts/install-verify-refusal-test.sh bootstrap.sh
 
   bundle-smoke:
     # GitLab stage `build`. Needs on the host: rustup toolchain + cargo, python3, go, docker, curl, sha256sum, tar.

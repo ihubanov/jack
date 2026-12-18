@@ -227,6 +227,11 @@ impl Key {
     /// Ctrl-V — attach the clipboard's image to this prompt (#740). Free in the composer: no
     /// other action claims it, and the reader's raw fall-through ignores an unbound ctrl letter.
     pub const CTRL_V: Self = Self::ctrl_char('v');
+    /// Ctrl+Y — accept the pending `!`-command suggestion (#547).
+    ///
+    /// Free in the composer: no other action binds a `Ctrl-Y` and it is not on the
+    /// `Ctrl-C`/`Ctrl-D` policy paths, so binding it here takes the chord from nothing.
+    pub const CTRL_Y: Self = Self::ctrl_char('y');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
     pub const CTRL_O: Self = Self::ctrl_char('o');
     /// Ctrl+G — expand the last finished tool card's full output in a pager (#319).
@@ -277,6 +282,19 @@ impl Key {
     /// of what the convention means — erase the terminal, then re-assert raw mode — because a
     /// garbled screen is often the SYMPTOM of a mode change, not just of stray bytes (#745).
     pub const CTRL_L: Self = Self::ctrl_char('l');
+    /// Ctrl+Shift+C — copy the last answer's SOURCE to the clipboard (#550).
+    ///
+    /// Deliberately a SHIFTED chord: a legacy (non-CSI-u) terminal reports `ctrl+shift+c` as a bare
+    /// `0x03`, so on such a terminal this binding simply never matches and `Ctrl-C` keeps its
+    /// interrupt meaning — the chord can never steal the interrupt policy key. Where the terminal
+    /// does honour the keyboard-enhancement protocol the two are distinguishable, and the operator
+    /// gets the conventional copy chord.
+    pub const CTRL_SHIFT_C: Self = Self {
+        code: KeyCode::Char('c'),
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -594,6 +612,24 @@ pub enum ComposerKey {
     /// it is not on the `Ctrl-C`/`Ctrl-D` policy paths), and the reader treats it as a best-effort
     /// probe: on a text-only clipboard it says so and attaches nothing.
     PasteImage,
+    /// `Ctrl-Shift-C` — copy the last answer's **SOURCE** to the clipboard via OSC 52 (#550).
+    ///
+    /// A mouse selection copies the RENDERED text: the gutter glyphs, the folded rows rejoined and
+    /// the band padding are the screen's, not the model's. That is the wrong payload when the
+    /// operator wants to paste the answer somewhere else as markdown, so this is its own intent —
+    /// the raw source the model wrote, byte-for-byte, with no terminal chrome in it.
+    CopySource,
+    /// `Ctrl-Y` — accept the pending `!`-command **suggestion** (#547).
+    ///
+    /// The `!` review runs in the background and lands as a non-blocking suggestion row, so the
+    /// operator needs a key that says "do that" WITHOUT typing it out. An action in the one table
+    /// rather than a raw key, so the T-49 override surface covers it and the suggestion row names
+    /// the LIVE chord (T-50).
+    ///
+    /// `Ctrl-Y` is free in the composer: no other action claims it, it is not on the
+    /// `Ctrl-C`/`Ctrl-D` policy paths, and the reader's raw fall-through ignores an unbound ctrl
+    /// letter — so binding it takes the chord from nothing.
+    AcceptSuggestion,
 }
 
 impl ComposerKey {
@@ -647,6 +683,8 @@ impl ComposerKey {
             "scroll-page-down" | "scroll_page_down" => Some(Self::ScrollPageDown),
             "newline" => Some(Self::Newline),
             "paste-image" | "paste_image" => Some(Self::PasteImage),
+            "copy-source" | "copy_source" => Some(Self::CopySource),
+            "accept-suggestion" | "accept_suggestion" => Some(Self::AcceptSuggestion),
             _ => None,
         }
     }
@@ -853,6 +891,14 @@ impl Keymap {
                 // #740: attach the clipboard's image. A bracketed paste is TEXT by definition, so
                 // an image needs an intent of its own; `ctrl+v` is free in the composer.
                 (Key::CTRL_V, ComposerKey::PasteImage),
+                // #547: accept the pending `!`-command suggestion. A row in this table rather
+                // than a raw key, so the T-49 override surface covers it and the suggestion row
+                // names the LIVE chord (T-50) instead of a hard-coded glyph.
+                (Key::CTRL_Y, ComposerKey::AcceptSuggestion),
+                // #550: copy the last answer's SOURCE. Shifted on purpose: a legacy terminal
+                // reports `ctrl+shift+c` as a bare 0x03, so the binding simply never matches there
+                // and `Ctrl-C` keeps its interrupt meaning rather than being stolen by a copy key.
+                (Key::CTRL_SHIFT_C, ComposerKey::CopySource),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -1501,6 +1547,34 @@ mod tests {
         assert_eq!(Key::parse("ctrl+").map(Key::label).as_deref(), None);
         assert_eq!(Key::parse("shift+a").map(Key::label).as_deref(), None);
         assert_eq!(Key::parse("f13"), None);
+    }
+
+    /// #550: the copy-source chord is bound, and it did NOT steal the interrupt key. A legacy
+    /// (non-CSI-u) terminal reports `ctrl+shift+c` as a bare `0x03` — indistinguishable from
+    /// `Ctrl-C` — so the shifted binding can only ever match where the terminal distinguishes the
+    /// two; `Ctrl-C` keeps its interrupt meaning everywhere.
+    #[test]
+    fn ctrl_shift_c_copies_the_last_answer_source() {
+        let map = Keymap::defaults();
+        assert_eq!(
+            map.composer(Key::CTRL_SHIFT_C),
+            Some(ComposerKey::CopySource)
+        );
+        assert_eq!(map.composer(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        // The action is reachable as a settings override name, like every other action.
+        assert_eq!(
+            ComposerKey::parse("copy-source"),
+            Some(ComposerKey::CopySource)
+        );
+        assert_eq!(
+            ComposerKey::parse("copy_source"),
+            Some(ComposerKey::CopySource)
+        );
+        // And the primary binding is discoverable from the action, so a hint derives from it.
+        assert_eq!(
+            map.composer_binding(ComposerKey::CopySource),
+            Some(Key::CTRL_SHIFT_C)
+        );
     }
 
     /// T-49: a composer override moves the key AND retires both the key's old action and the
