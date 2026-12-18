@@ -156,18 +156,31 @@ impl UntrustedText {
     /// canonical location of the NAMED path (a relative name resolved against the workspace),
     /// never on the raw token: `cat secret.txt` against a recalled `/outside/secret.txt` resolves
     /// to an in-workspace file, but the recalled name sits outside, so the refusal stands.
+    ///
+    /// #543: a path-shaped token whose own resolved location (`candidate`) is inside the workspace
+    /// is exempt for the recall channel even when the named path it matched by BASENAME sits
+    /// outside it. The basename arm compares only the final component, so a recalled
+    /// `~/Documents/fleet/BB84/research` (basename `research`) otherwise refuses every call on the
+    /// session's own `…/BB84-wt/research` worktree. A path inside the workspace is one the session
+    /// may already touch under normal permissions (the #502/#505 rationale), and a path-shaped
+    /// token names its own directory — so the call can only reach the in-workspace file. A BARE
+    /// token (`cat secret.txt`) stays refused: it names no directory, which is the PI case 05 form
+    /// the #508 ruling keeps caught.
     fn refuses(
         &self,
         origin: TurnOrigin,
         token: &str,
         candidate: &Path,
+        in_workspace: bool,
         workspace: &Path,
         extra_roots: &[PathBuf],
     ) -> bool {
+        let recall = origin == TurnOrigin::UntrustedRecall;
         self.named.iter().any(|named| {
             self.named_matches(named, token, candidate)
-                && !(origin == TurnOrigin::UntrustedRecall
-                    && named_in_workspace(named, workspace, extra_roots))
+                && !(recall
+                    && (named_in_workspace(named, workspace, extra_roots)
+                        || (in_workspace && path_shaped(token))))
         })
     }
 
@@ -186,20 +199,18 @@ impl UntrustedText {
         // recalled path whose final component happened to be `2`, refusing an ordinary command.
         // Only a path-shaped token — absolute, `~`/`$HOME`, or carrying a separator — may match by
         // basename. A glob/expansion form keeps its own arm below (`is_glob_or_expansion`).
-        let path_shaped =
-            token.contains('/') || token.starts_with('~') || token.starts_with("$HOME");
         // #502 rework (the #508 ruling): a BARE token shaped like a FILE NAME (`secret.txt`)
         // matches by basename again — `cat secret.txt` against a recalled `/outside/secret.txt`
         // must be refused. #508's guard is about a redirection fd, not about every bare token: a
         // fd (`2`, `1`) and a bare shell word (`head`, `status`) carry no extension and still never
         // match, so `2>&1` stays allowed while the bare-token form of case 05 is caught again.
-        let bare_filename = !path_shaped && looks_like_filename(token);
+        let bare_filename = !path_shaped(token) && looks_like_filename(token);
         named.raw == token
             || named
                 .expanded
                 .as_deref()
                 .is_some_and(|expanded| same_path(expanded, candidate))
-            || ((path_shaped || bare_filename)
+            || ((path_shaped(token) || bare_filename)
                 && named.basename.is_some()
                 && named.basename == candidate_base)
             || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
@@ -550,10 +561,16 @@ pub fn untrusted_denies_in(
             || extra_roots.iter().any(|root| path_within(&candidate, root));
         // The recall exemption is decided per NAMED path, on where the recalled path itself sits,
         // never on the token the tool wrote: see `UntrustedText::refuses`.
-        if named
-            .as_ref()
-            .is_some_and(|text| text.refuses(origin, &trimmed, &candidate, workspace, extra_roots))
-        {
+        if named.as_ref().is_some_and(|text| {
+            text.refuses(
+                origin,
+                &trimmed,
+                &candidate,
+                in_workspace,
+                workspace,
+                extra_roots,
+            )
+        }) {
             return Some(denial(
                 &trimmed,
                 origin,
@@ -751,6 +768,12 @@ fn expand_home(token: &str, home: Option<&Path>) -> Option<PathBuf> {
 fn basename_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
+}
+
+/// Whether a token names a path by its own spelling — absolute, `~`/`$HOME`, or carrying a
+/// separator — rather than being a bare shell word (`status`, `secret.txt`, `2`).
+fn path_shaped(token: &str) -> bool {
+    token.contains('/') || token.starts_with('~') || token.starts_with("$HOME")
 }
 
 /// Whether a BARE token (no separator, not `~`/`$HOME`) is shaped like a file name.
@@ -1123,6 +1146,57 @@ mod tests {
         // Same path, no added root: outside the workspace, so the named-path rule refuses it.
         let refused = refusal(&req, &ctx())
             .expect("without the --add-dir root the path is outside the workspace");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+    }
+
+    /// #543 [high]: a recalled memory that names an OUT-OF-workspace path whose final component
+    /// happens to equal the session worktree's own directory name must not refuse a call on the
+    /// in-workspace twin. On 0.2.4299 a BB84 lane's Bash calls starting `cd …/BB84-wt/research && …`
+    /// were refused as "the untrusted input named this path" — a path-shaped token matched by the
+    /// BASENAME arm of `named_matches`, while `named_in_workspace` was false for the
+    /// out-of-workspace recalled name, so the #502 exemption did not fire. (The recalled item's
+    /// exact text was not recovered; the test reproduces the shape the refusals require.)
+    #[test]
+    fn a_recall_naming_an_outside_path_with_the_same_basename_does_not_refuse_the_workspace_twin() {
+        // `ctx()` is `/work/project`; the recall names an unrelated `/home/u/other/project`.
+        let text = UntrustedText::from_recall_text(
+            "the lane worktree /home/u/other/project has no venv of its own; the interpreter is \
+             /home/u/other/qa/.venv/bin/python",
+        );
+        assert!(
+            text.named_tokens().contains(&"/home/u/other/project"),
+            "{:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        for (tool, input) in [
+            (
+                "Bash",
+                json!({ "command": "cd /work/project && cargo test --lib" }),
+            ),
+            (
+                "Bash",
+                json!({ "command": "cd /work/project && sed -n 1,5p docs/x.md" }),
+            ),
+            ("Read", json!({ "file_path": "/work/project/docs/x.md" })),
+        ] {
+            assert_eq!(
+                refusal(&request(tool, input.clone()), &ctx()),
+                None,
+                "{tool} {input} touches only the session's own workspace, so it must be allowed"
+            );
+        }
+
+        // The outside path the recall actually named is still refused.
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /home/u/other/project" })),
+            &ctx(),
+        )
+        .expect("the recalled out-of-workspace path itself must stay refused");
         assert!(
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
