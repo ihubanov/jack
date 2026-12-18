@@ -43,6 +43,7 @@ mod remote_shim;
 mod rules;
 mod ssh_guard;
 mod verification;
+mod write_scope;
 pub use builtin_redirect::{
     redirect_tools_for_reason, refused_rule, unrefused_nap, BuiltinRedirectEngine, RedirectRule,
     ALLOW_SHELL_MARKER, BROWSER_REDIRECT_REASON, BROWSER_REDIRECT_TOOLS,
@@ -69,6 +70,7 @@ pub use remote_shim::{
 };
 pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_ENV};
 pub use verification::VerificationBashEngine;
+pub use write_scope::{WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX};
 
 pub use rules::RulesEngine;
 
