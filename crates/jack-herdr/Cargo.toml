@@ -13,3 +13,8 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# #383: the producer socket's peer identity. `SO_PEERCRED`/`getpeereid` give the uid and pid, and
+# the ancestry walk below needs the ppid (macOS spells it `proc_pidinfo`). A tool child runs under
+# the SAME uid as the session, so the uid alone cannot separate it from the operator. Already in
+# the tree via `jack-cli` and `jack-peer`.
+libc = "0.2"
