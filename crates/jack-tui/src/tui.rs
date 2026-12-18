@@ -1700,6 +1700,12 @@ pub struct TuiUi<B: Backend> {
     /// withheld until the message ends. Buffering the whole message and rendering only at
     /// `AssistantTextDone` held back plain text and left a completed turn blank (gate7/gate8).
     assistant_buf: Mutex<String>,
+    /// #550: the **SOURCE** of the last answer the model wrote — the raw markdown, byte-for-byte
+    /// as [`TuiUi::assistant_buf`] accumulated it, recorded on the unclipped render so a streaming
+    /// frame's clipped tail can never become the copy. This is what `Ctrl-Shift-C` puts on the
+    /// clipboard: a mouse selection copies the RENDERED text (gutter glyphs, fold joins, band
+    /// padding), which is the screen's and not the model's. Empty until an answer lands.
+    last_answer_source: Mutex<String>,
     /// The transcript length at which the current assistant message's rendering begins. A re-render
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
@@ -2061,6 +2067,7 @@ impl<B: Backend> TuiUi<B> {
             slash_plugin_commands: Mutex::new(Vec::new()),
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
+            last_answer_source: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             draft_span: Mutex::new(None),
             thinking_buf: Mutex::new(String::new()),
@@ -3339,6 +3346,23 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// #550: copy the last answer's **SOURCE** to the clipboard (OSC 52, plus a clipboard tool when
+    /// one is present) — what `Ctrl-Shift-C` asks for. A mouse selection copies the RENDERED text
+    /// (gutter glyphs, fold joins, band padding); this copies what the model wrote. Returns whether
+    /// anything was copied: there is nothing to copy before the first answer, and the caller says so
+    /// rather than claiming a copy of nothing.
+    pub fn copy_last_answer_source(&self) -> bool {
+        let text = self.last_answer_source.lock().unwrap().clone();
+        if text.trim().is_empty() {
+            return false;
+        }
+        self.copy_to_clipboard(&text);
+        let chars = text.chars().count();
+        *self.copy_hint.lock().unwrap() = Some((format!("copied {chars} chars"), Instant::now()));
+        self.draw();
+        true
+    }
+
     /// Cancel a mouse drag in progress (#363): drop the selection without copying anything, so the
     /// `Esc` that cancels a drag leaves no highlight and writes no clipboard. Returns whether a
     /// drag was actually open — the caller lets an `Esc` with no drag keep its other meanings.
@@ -3473,7 +3497,15 @@ impl<B: Backend> TuiUi<B> {
                 left = heights.get(line).copied().unwrap_or(1).max(1);
             }
         }
+        // #550: a rendered row is padded out to the pane — the user band glues spaces to the right
+        // edge to paint its background — and those pad spaces are the SCREEN's, not the text's.
+        // Drop them per line so a mouse copy pastes the words the operator selected and not a rail
+        // of blank cells behind them.
         join_rows(&rows, &a, &b)
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Copy `text` to the user's clipboard (#343): emit OSC 52 to the terminal, and — when a
@@ -5585,6 +5617,16 @@ impl<B: Backend> TuiUi<B> {
     /// interleaved output and erases it — the tool-call line between two text messages, the defect
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
+        {
+            // #550: the answer has stopped streaming, so `assistant_buf` is the model's markdown
+            // byte-for-byte — before any gutter glyph, fold join or band padding the pane draws.
+            // Record it as the copy source; `Ctrl-Shift-C` must paste the model's text, not the
+            // screen's, and a streaming frame's clipped tail must never become the payload.
+            let source = self.assistant_buf.lock().unwrap().clone();
+            if !source.trim().is_empty() {
+                *self.last_answer_source.lock().unwrap() = source;
+            }
+        }
         // #478: a deferred render still owed for this block must land before the buffer it reads
         // is cleared, or the streamed text would be sealed away unrendered.
         self.flush_stream_render();
@@ -13436,6 +13478,79 @@ mod tests {
             ui.selection_text(after),
             text_before,
             "the copied text changed when the view scrolled under a fixed selection"
+        );
+    }
+
+    /// #550: the copy key puts the last answer's **SOURCE** on the clipboard — the markdown the
+    /// model wrote, not the rendered row. A mouse selection copies the screen's text (gutter glyphs,
+    /// fold joins, band padding); this is what `Ctrl-Shift-C` (or a bare `y` in the transcript view)
+    /// must paste instead.
+    #[tokio::test]
+    async fn copy_last_answer_source_copies_the_raw_markdown_not_the_rendered_row() {
+        const SOURCE: &str = "Ping\n\n- one\n- two";
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        assert!(
+            !ui.copy_last_answer_source(),
+            "before the first answer there is nothing to copy and the call must say so"
+        );
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: SOURCE.into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        assert_eq!(
+            ui.last_answer_source.lock().unwrap().as_str(),
+            SOURCE,
+            "the copy source must be the model's markdown, byte-for-byte: no gutter glyph, no \
+             fold join and no band padding from the rendered row"
+        );
+        assert!(
+            ui.copy_last_answer_source(),
+            "once an answer has landed the copy reports that it copied"
+        );
+    }
+
+    /// #550: the user band glues spaces to the pane's right edge to paint its background. Those
+    /// are the SCREEN's cells, not the operator's text, so a mouse copy across a banded row must
+    /// not paste a rail of blank cells behind the words.
+    #[tokio::test]
+    async fn a_banded_user_row_copies_without_trailing_pad_spaces() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "fix the failing test".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let user = rows
+            .iter()
+            .position(|r| r.starts_with(USER_PROMPT))
+            .unwrap_or_else(|| panic!("the prompt row is missing: \n{screen}"));
+        let area = ui
+            .selection_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the transcript pane must be drawn")
+            .area;
+        ui.on_mouse(MouseHint::Down(area.x, user as u16));
+        ui.on_mouse(MouseHint::Drag(area.x + area.width - 1, user as u16));
+        let sel = ui
+            .selection
+            .lock()
+            .unwrap()
+            .expect("a drag must open a selection");
+        let text = ui.selection_text(sel);
+        assert!(
+            text.contains("fix the failing test"),
+            "the words the operator selected must be in the copy: {text:?}"
+        );
+        assert!(
+            !text.lines().any(|line| line.ends_with(' ')),
+            "the band's pad spaces leaked into the copy: {text:?}"
         );
     }
 
