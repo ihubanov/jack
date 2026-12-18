@@ -65,6 +65,14 @@ param(
 $ErrorActionPreference = "Stop"
 $Prog = "jack"
 
+# The RELEASE minisign public key — the same key crates/jack-cli/src/update.rs compiles in
+# (`PUBLIC_KEY`), so an artifact the updater would accept is the only artifact this installer
+# will unpack (#387). A build carrying a different key rejects every genuine release, so this
+# must never be a stand-in. It is a LITERAL on purpose and no environment variable may move it:
+# an override reachable from the environment would be a bypass of exactly this check, and an
+# installer runs before any binary exists to enforce the updater's own key rule.
+$ReleasePubKey = "RWSjL3wc4ePgfd1nrVEfHpHHBRoNhp/idqhvGahBiTO1WIIkHKHV6lK6"
+
 function Say([string]$msg) { Write-Host "$Prog install: $msg" }
 function Die([string]$msg, [int]$code = 1) { [Console]::Error.WriteLine("${Prog} install: ERROR: $msg"); exit $code }
 
@@ -92,9 +100,12 @@ function Get-Artsha256([string]$Path) {
     return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Verify-Checksum([string]$Zip) {
+function Verify-Checksum([string]$Zip, [switch]$Required) {
     $sumFile = "$Zip.sha256"
     if (-not (Test-Path $sumFile)) {
+        if ($Required) {
+            Die "no .sha256 alongside the artifact - refusing to install without a digest (#387)"
+        }
         Say "no .sha256 alongside the artifact - skipping checksum (not verifiable)"
         return
     }
@@ -107,6 +118,36 @@ function Verify-Checksum([string]$Zip) {
         Die "checksum verification failed for $Zip`n  expected $expected`n  actual   $actual"
     }
     Say "checksum OK ($actual)"
+}
+
+function Verify-Signature([string]$Zip, [switch]$Required) {
+    # #387: prove WHO BUILT the artifact, not that a server agreed with itself. The .minisig the
+    # release publishes is checked against the key compiled into crates/jack-cli/src/update.rs.
+    # PowerShell 5.1 has neither Ed25519 nor BLAKE2b, so there is no python3-style fallback here:
+    # minisign.exe on PATH, or a named refusal on the network path.
+    $sigFile = "$Zip.minisig"
+    if (-not (Test-Path $sigFile)) {
+        if ($Required) {
+            Die "no .minisig alongside the artifact - refusing to unpack an unverifiable artifact (#387)"
+        }
+        Say "no .minisig alongside the artifact - skipping signature check (not verifiable)"
+        return
+    }
+    $m = Get-Command minisign -ErrorAction SilentlyContinue
+    if (-not $m) {
+        if ($Required) {
+            Die "cannot verify $sigFile - minisign is not on PATH, and this installer will not unpack an artifact whose signer it cannot check. Install minisign (or use -Source <local zip>) (#387)"
+        }
+        Say "minisign is not on PATH - skipping signature check (not verifiable)"
+        return
+    }
+    # -H is load-bearing: the release signs pre-hashed (`ED`), the shape the updater's
+    # allow_legacy = false insists on. Without -H a legacy `Ed` signature would verify.
+    $out = & $m.Source -V -H -P $ReleasePubKey -m $Zip -x $sigFile 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Die "minisig verification FAILED for $Zip - the artifact is not signed by the release key (#387)`n$out"
+    }
+    Say "minisig OK"
 }
 
 function Fetch([string]$From, [string]$Dest) {
@@ -353,13 +394,23 @@ try {
     Fetch $Source $zip
     if (-not (Test-Path $zip)) { Die "artifact not found: $Source" 2 }
 
-    if ($Source -match '^https?://') {
-        try { Fetch "$Source.sha256" "$zip.sha256" } catch { }   # optional
-    } elseif (Test-Path -LiteralPath "$Source.sha256") {
-        # A LOCAL artifact carries its digest beside it; copy it so the SAME verifier runs.
-        Copy-Item -LiteralPath "$Source.sha256" -Destination "$zip.sha256" -Force
+    $network = $Source -match '^https?://'
+    if ($network) {
+        try { Fetch "$Source.sha256" "$zip.sha256" } catch { }
+        try { Fetch "$Source.minisig" "$zip.minisig" } catch { }
+    } else {
+        if (Test-Path -LiteralPath "$Source.sha256") {
+            # A LOCAL artifact carries its digest beside it; copy it so the SAME verifier runs.
+            Copy-Item -LiteralPath "$Source.sha256" -Destination "$zip.sha256" -Force
+        }
+        if (Test-Path -LiteralPath "$Source.minisig") {
+            Copy-Item -LiteralPath "$Source.minisig" -Destination "$zip.minisig" -Force
+        }
     }
-    Verify-Checksum $zip
+    # #387: on the NETWORK path a missing digest or a missing/unverifiable signature is a hard
+    # refusal. Both checks run before Expand-Archive so nothing unverified is ever unpacked.
+    Verify-Checksum $zip -Required:$network
+    Verify-Signature $zip -Required:$network
 
     # --- 2. unpack ----------------------------------------------------------------------
     $unpack = Join-Path $TmpDir "unpack"

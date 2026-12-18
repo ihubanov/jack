@@ -34,6 +34,38 @@ die() { say "$1"; exit "${2:-1}"; }
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
+# #387: `bootstrap.sh` now REFUSES an artifact it cannot verify on the network path, so this
+# harness must serve a SIGNED artifact or it would measure a refusal instead of an install.
+# CI holds no release secret — signing uses the committed TEST-ONLY fixture keypair the Rust
+# updater tests already ship, and the copy of `bootstrap.sh` this harness runs has its
+# `RELEASE_PUBKEY` literal swapped to the matching fixture pubkey. The shipped script's literal
+# is never edited here, and there is no environment override for the key (which would be a
+# bypass of exactly the check #387 adds).
+FIXTURE_KEY="$REPO_ROOT/crates/jack-cli/tests/fixtures/update/jack-update-fixture.key"
+FIXTURE_PUB="$REPO_ROOT/crates/jack-cli/tests/fixtures/update/jack-update-fixture.pub"
+SIGNER="$SCRIPT_DIR/minisign-fixture-sign.py"
+
+# sign_artifact <artifact> <out.minisig> — a real pre-hashed minisign signature (ED), stdlib only.
+sign_artifact() {
+    python3 "$SIGNER" "$FIXTURE_KEY" "$1" "$2" \
+        || die "could not sign $1 with the fixture key — nothing verifiable to install"
+}
+
+# bootstrap_under_test <dir> — write a copy of bootstrap.sh whose RELEASE_PUBKEY literal is the
+# fixture pubkey, and print its path. The swap is a LITERAL replacement of the shipped constant;
+# the signed artifact and the key are a matched pair, so a verification that always passes (or
+# always fails) is not possible.
+bootstrap_under_test() {
+    local dir="$1" pub copy
+    pub=$(sed -n '2p' "$FIXTURE_PUB" | tr -d '[:space:]')
+    [ -n "$pub" ] || die "the fixture pubkey file has no key line: $FIXTURE_PUB"
+    copy="$dir/bootstrap-under-test.sh"
+    sed -E "s|^RELEASE_PUBKEY=\"[^\"]*\"|RELEASE_PUBKEY=\"$pub\"|" "$REPO_ROOT/bootstrap.sh" > "$copy"
+    grep -q "RELEASE_PUBKEY=\"$pub\"" "$copy" \
+        || die "could not swap RELEASE_PUBKEY in the bootstrap.sh copy (the literal moved?)"
+    printf '%s' "$copy"
+}
+
 # seed_port — a port unlikely to collide across jobs, still overridable for local runs.
 seed_port() {
     if [ -n "${JACK_SMOKE_PORT:-}" ]; then
@@ -71,6 +103,11 @@ serve_and_install() {
     mkdir -p "$root/jack/$tag"
     cp "$art" "$root/jack/$tag/"
     if [ -f "$art.sha256" ]; then cp "$art.sha256" "$root/jack/$tag/"; fi
+    # #387: the network path now requires a `.minisig`. Sign the staged copy with the fixture key
+    # so the served layout is exactly what a real release publishes (tarball + .sha256 + .minisig).
+    sign_artifact "$root/jack/$tag/$(basename -- "$art")" \
+        "$root/jack/$tag/$(basename -- "$art").minisig"
+    boot=$(bootstrap_under_test "$root")
     served="jack/$tag/$(basename -- "$art")"
 
     # Output CAPTURED, never discarded — a bind error or traceback must survive to be printed.
@@ -103,7 +140,7 @@ serve_and_install() {
 
     say "local registry up on 127.0.0.1:$port serving jack/$tag"
 
-    if ! env -i PATH=/usr/bin:/bin HOME="$BOOT_TMP" sh ./bootstrap.sh \
+    if ! env -i PATH=/usr/bin:/bin HOME="$BOOT_TMP" sh "$boot" \
             --base-url "http://127.0.0.1:$port/jack" --version "$tag" --prefix "$prefix"; then
         say "bootstrap.sh failed against the (live) local registry; server output follows:"
         sed 's/^/  | /' "$log" >&2 2>/dev/null || true

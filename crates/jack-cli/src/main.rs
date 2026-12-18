@@ -135,6 +135,11 @@ mod brain;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
+// #547: the `!`-command review runs in the BACKGROUND over a CHEAP context and lands as a
+// one-line suggestion row, never a foreground turn. The pure part — the prompt and the row
+// folding — lives here so it is testable without a terminal.
+#[cfg(feature = "tui")]
+mod bang_suggest;
 // User keybinding overrides merged over the pinned key table (T-49).
 #[cfg(feature = "tui")]
 mod keybindings;
@@ -2392,12 +2397,15 @@ async fn run(mut cli: Cli) -> ExitCode {
         return dump::dump_session(cli.json);
     }
     if cli.dump_tools {
+        // M3 (#382 post-merge review): read the SAME `roots` `mcp list` spawns from — the project
+        // store, the user store and enabled pins included — not only `--plugin-dir`. The surface
+        // that spawns the widest root set must be the one the trust gate sees whole.
         return dump::dump_tools(
             cli.json,
             &cli.disallowed_tools,
             cli.mcp_config.as_deref(),
             cli.strict_mcp_config,
-            &cli.plugin_dir,
+            &roots,
         )
         .await;
     }
@@ -2405,14 +2413,17 @@ async fn run(mut cli: Cli) -> ExitCode {
         return selfmap::dump_self_map();
     }
     if cli.dump_system_prompt {
+        // M3 (#382): same `roots` as `mcp list` and `--dump-tools`, so the skip notice covers the
+        // project-store pins too rather than only `--plugin-dir`.
         return dump::dump_system_prompt(
             cli.json,
             cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
             cli.model.as_deref(),
             &cli.add_dir,
             system_override(&cli).as_deref(),
             system_append(&cli).as_deref(),
-            &cli.plugin_dir,
+            &roots,
         )
         .await;
     }
@@ -3002,6 +3013,19 @@ pub(crate) fn config_home() -> PathBuf {
             .as_deref(),
         &home,
     )
+}
+
+/// Non-refusing trust query for the inspection surfaces (#382): true only when the cwd is
+/// recorded trusted; a corrupt/missing record or an untrusted cwd is `false`.
+///
+/// [`workspace_trust`] cannot be reused here: it returns `Err(ExitCode)` for a non-interactive
+/// untrusted workspace, and the ruling on #382 is that an inspection must NOT refuse — it reports
+/// what it found and names the trust step instead of spawning a project-controlled server.
+#[cfg(feature = "live-transport")]
+pub(crate) fn cwd_is_trusted(cwd: &std::path::Path) -> bool {
+    trust::TrustStore::open(&config_home())
+        .map(|store| store.trust_for(cwd) == WorkspaceTrust::Trusted)
+        .unwrap_or(false)
 }
 
 /// Resolve the workspace trust (#188) and, on a first-run untrusted **interactive TTY**, ask —
