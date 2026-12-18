@@ -19651,6 +19651,26 @@ fn gate130_the_header_names_the_session_and_status_prints_the_whole_identity() {
         flat.contains(&format!("{id}.jsonl")),
         "`/status` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
     );
+    // (4) #546: `/status` names the RUNNING build — the compile-time stamp this binary was built
+    //     with. ```build: jack <version> (<sha> <date>)``` is wider than the pane and wraps like
+    //     the path above, so it is asserted on the same whitespace-joined view.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("build:")),
+        "`/status` printed no build line; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    let flat: String = grid.split_whitespace().collect();
+    let stamp = jack_tui::build_stamp::build_stamp();
+    assert!(
+        flat.contains(&format!("build:{}", stamp.replace(' ', ""))),
+        "`/status` did not print the running build stamp {stamp:?}; grid:\n{grid}"
+    );
+    assert!(
+        flat.contains(&format!("build:jack{}", jack_tui::build_stamp::version())),
+        "`/status` did not name the running version {:?}; grid:\n{grid}",
+        jack_tui::build_stamp::version()
+    );
 }
 
 /// GATE 131 (#754) — under `JACK_THEME=irc` the bar keeps a LIVE activity field while a turn runs.
