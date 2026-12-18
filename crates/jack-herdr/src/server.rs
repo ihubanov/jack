@@ -2142,6 +2142,9 @@ mod tests {
     /// at once, which reparents the attacker away from the session. Without it, this is the
     /// SURVIVOR: it leaves the session with `setsid`, says hello, answers the pending prompt
     /// `allow`, and writes what the server answered to the file the parent named.
+    /// The intermediate never waits on the survivor: exiting is what reparents the survivor away
+    /// from this session's tree, which is exactly the shape under test.
+    #[allow(clippy::zombie_processes)]
     #[test]
     fn a_detached_child_cannot_approve_its_own_pending_prompt_helper() {
         use std::io::{BufRead, Write};
