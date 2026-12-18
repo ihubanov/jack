@@ -2982,6 +2982,11 @@ pub async fn run_interactive(
     let json_redraw = Arc::clone(&ui);
     // #363: `esc` cancels a mouse drag that is still held down (renderer-owned selection state).
     let cancel_ui = Arc::clone(&ui);
+    // #550: `ctrl+shift+c` asks the renderer to copy the last answer's SOURCE to the clipboard,
+    // and the transcript screen answers whether a bare `y` may do the same (it never may while
+    // the composer is taking text).
+    let copy_source_ui = Arc::clone(&ui);
+    let transcript_screen_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
     // #387: the key reader cycles the agent view, asks whether one is open (to route Esc), and
     // returns to main without touching the lead's transcript.
@@ -3308,6 +3313,13 @@ pub async fn run_interactive(
         // #363: a held mouse drag owns `esc` — cancelling it copies nothing. `false` means no drag
         // was open, so the key keeps its usual meaning below.
         move || cancel_ui.cancel_selection(),
+        // #550: `ctrl+shift+c` copies the LAST ANSWER'S SOURCE (the markdown the model wrote, not
+        // the rendered screen) to the clipboard. `false` means there is no answer yet, so the
+        // operator is told rather than left wondering whether the chord fired.
+        move || copy_source_ui.copy_last_answer_source(),
+        // #550: the transcript screen is the one place a bare `y` is not text — the composer is not
+        // on screen and not being typed into, so `y` yanks the last answer's source there.
+        move || transcript_screen_ui.transcript_screen(),
         // #472: `ctrl+p` expands/collapses the running children's raw tool calls (renderer-owned).
         move || agent_detail_ui.toggle_agent_detail(),
         // #295 gap 4: `ctrl+t` opens/closes the model's live task list (renderer-owned).
@@ -9134,7 +9146,13 @@ fn to_keymap_key(
         code: jack_tui::KeyCode::Char(c),
         ctrl,
         alt,
-        shift: false,
+        // #550: SHIFT is carried through for characters, not dropped. A legacy terminal folds
+        // `ctrl+shift+c` into a bare 0x03 (so `shift` is false and the plain `Ctrl-C` binding is
+        // what resolves), but a terminal speaking the keyboard-enhancement protocol reports the
+        // shifted chord distinctly — and dropping the modifier here is what would make it
+        // indistinguishable from the interrupt key. Carrying it costs nothing: a shifted character
+        // that no binding names resolves to `None` below and falls through to the raw path.
+        shift,
     };
     (keymap.composer(key).is_some() || keymap.dialog(key).is_some()).then_some(key)
 }
@@ -9377,6 +9395,8 @@ fn spawn_key_reader<
     V,
     W,
     C,
+    CS,
+    TS,
     X,
     Y,
     Z,
@@ -9418,6 +9438,15 @@ fn spawn_key_reader<
     agent_view_open: Z,
     on_block_key: W,
     on_cancel_selection: C,
+    // #550: the renderer half of `ctrl+shift+c` — copy the LAST ANSWER'S SOURCE (the markdown the
+    // model wrote, not the rendered screen) to the clipboard. A separate callback because the
+    // reader cannot reach the renderer's transcript: it forwards the intent, the renderer owns the
+    // payload. `false` means there is no answer yet to copy.
+    on_copy_source: CS,
+    // #550: whether the full-screen transcript view is on. A bare `y` is only ever a copy chord
+    // there — the composer is off screen, so it cannot be typing, and it is the one surface where
+    // a single letter is free to be an action.
+    transcript_screen: TS,
     on_agent_detail: A,
     on_task_list: B,
     task_list_open: Q,
@@ -9456,6 +9485,10 @@ fn spawn_key_reader<
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
     C: Fn() -> bool + Send + 'static,
+    // #550: the copy-source callback answers whether there was an answer to copy.
+    CS: Fn() -> bool + Send + 'static,
+    // #550: whether the full-screen transcript view is on, so a bare `y` may copy there.
+    TS: Fn() -> bool + Send + 'static,
     X: Fn(isize) + Send + 'static,
     Y: Fn() + Send + 'static,
     Z: Fn() -> bool + Send + 'static,
@@ -10141,6 +10174,14 @@ fn spawn_key_reader<
                             composer.insert_newline();
                             echo(&composer);
                         }
+                        // #550: `ctrl+shift+c` copies the last answer's SOURCE. Nothing to copy
+                        // before the first answer, and the operator is told rather than left
+                        // wondering whether the chord fired.
+                        Some(ComposerKey::CopySource) => {
+                            if !on_copy_source() {
+                                on_notice("no answer to copy yet");
+                            }
+                        }
                         // #740: attach the clipboard's image. The read happens on a WORKER so a
                         // slow or hung clipboard tool can never park the key reader; the result
                         // comes back through `image_rx` and the loop head attaches it. Nothing is
@@ -10179,7 +10220,22 @@ fn spawn_key_reader<
                         // to `Interrupt` and only lands here if a user unbinds it, where the arm
                         // above swallows it first.
                         None => {
-                            if let KeyCode::Char(c) = key.code {
+                            // #550: a bare `y` is the second copy chord. It is only ever an action
+                            // in the full-screen transcript view (ctrl+o) with an EMPTY composer:
+                            // that is the one surface with no composer on screen, and an empty
+                            // buffer means no typed text is at risk. Everywhere else — and with
+                            // text in the composer — `y` stays a letter.
+                            if matches!(key.code, KeyCode::Char('y'))
+                                && !ctrl
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && !key.modifiers.contains(KeyModifiers::SHIFT)
+                                && transcript_screen()
+                                && composer.is_empty()
+                            {
+                                if !on_copy_source() {
+                                    on_notice("no answer to copy yet");
+                                }
+                            } else if let KeyCode::Char(c) = key.code {
                                 if !ctrl {
                                     composer.insert(c);
                                     // #718: DEFER the repaint; never paint mid-burst. `echo`
