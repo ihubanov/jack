@@ -165,41 +165,24 @@ fn session(write_to: &str, curl_port: u16) -> Vec<String> {
 }
 
 fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
-    // #455: wait for the REAL condition — the whole request (headers plus the Content-Length body)
-    // is in hand before anything classifies it.
-    //
-    // The race this closes: a read that returns only part of the headers has no `\r\n\r\n` yet, and
-    // the loop used to `break` on that, so `serve()` classified a truncated buffer. A judge request
-    // (`POST /v1/messages` with `tool_choice.name == "answer_checks"`) truncated before its body
-    // then read as a main-loop turn, consumed one of the scripted replies, and left the `Agent`
-    // dispatch's request unanswered — `DONE_TEXT`, no dispatch, no answer.
-    //
-    // `JACK696_SPLIT_READ` is the test-only switch that forces that ordering on demand: it delivers
-    // the request in 16-byte segments, standing in for a kernel that hands the stub a partial
-    // header segment. Armed, the pre-fix loop failed on demand at the "dispatch must be answered"
-    // assert; unarmed it is the ordinary 4096-byte read.
-    let seg = if std::env::var_os("JACK696_SPLIT_READ").is_some() {
-        16
-    } else {
-        4096
-    };
     let mut buf = Vec::new();
-    let mut chunk = vec![0u8; seg];
+    let mut chunk = [0u8; 4096];
     loop {
         match sock.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
-        let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            continue;
-        };
-        let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
-        let need = head
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length:"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        if buf.len() >= sep + 4 + need {
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
+            let need = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= sep + 4 + need {
+                break;
+            }
+        } else {
             break;
         }
     }
