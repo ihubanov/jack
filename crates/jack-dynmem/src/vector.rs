@@ -574,14 +574,28 @@ pub fn open_vector_store_with(
         reads_from_index: false,
     };
     if backend == crate::sqlite::Backend::Sqlite {
+        // #428: the verified marker is a claim about the index its run wrote, not a licence to trust
+        // whatever the flat store has become since. Its `count` and `index_sha` are the identity the
+        // parity gate proved, so `chunks.jsonl` must still answer to that identity — otherwise the
+        // index is stale, serving it would miss the newer memories, and the marker has to be demoted
+        // and the index rebuilt. Computed before the removal below so a drifted source is never the
+        // one requirement 4 deletes.
+        let verified = crate::migration::is_verified(&store.dir);
+        let drift = if verified {
+            crate::migration::read(&store.dir)
+                .and_then(|state| flat_store_drifted(&store.dir, &state))
+        } else {
+            None
+        };
         // #252 requirement 4: only a LATER version removes the flat store, and only once the marker
         // it inherits is verified. Done before the load, so the load sees the file that is actually
         // there.
-        maybe_remove_flat_store(&store.dir);
-        let verified = crate::migration::is_verified(&store.dir);
+        if drift.is_none() {
+            maybe_remove_flat_store(&store.dir);
+        }
         match crate::sqlite::open(&store.dir) {
             crate::sqlite::Open::Ok(db) => {
-                if verified && store.load_from(&db).is_ok() {
+                if verified && drift.is_none() && store.load_from(&db).is_ok() {
                     store.db = Some(db);
                     store.reads_from_index = true;
                     // #289: the vector and its `vec0` entry are two writes, so a process killed
@@ -594,7 +608,28 @@ pub fn open_vector_store_with(
                     spawn_index_catch_up(store.dir.clone(), expected);
                     return store;
                 }
-                if verified {
+                if let Some(reason) = drift {
+                    // #428: a verified marker over an index the flat store has moved past. Reads
+                    // must go back to the JSONL (which the load below does) and the marker is
+                    // demoted so the next start — or the rebuild just spawned, off this turn —
+                    // repairs instead of trusting it. The rebuild is the FULL reindex, not the
+                    // additive migration: an index-only row (one whose jsonl line was never written
+                    // or was lost) has to come out too, or parity can never re-verify.
+                    jack_provider::diag::emit(&format!(
+                        "jack: dynmem index {} has drifted from chunks.jsonl ({reason}); serving \
+                         chunks.jsonl and rebuilding the index off this turn",
+                        crate::sqlite::index_path(&store.dir).display()
+                    ));
+                    crate::migration::write(
+                        &store.dir,
+                        &crate::migration::State::ended("failed", Some(reason), 0, 0),
+                    )
+                    .ok();
+                    // Dual-writes stay armed (the index is open, reads are not switched) so a chunk
+                    // written while the rebuild runs lands in both stores.
+                    store.db = Some(db);
+                    spawn_drift_reindex(store.dir.clone());
+                } else if verified {
                     // The marker said verified and the index will not read. That is exactly the
                     // fail-open case: one notice, JSONL, and the marker is demoted so the next start
                     // migrates again instead of believing it.
@@ -825,6 +860,11 @@ fn spawn_migration(dir: PathBuf) {
 /// Every exit writes a terminal marker, so a reader always learns what happened. A failure that is
 /// not the parity gate's (an unreadable store, a disk that filled mid-import) is the same `failed`
 /// state: stays on JSONL, retried next start.
+///
+/// #428: a marker whose reason carries [`DRIFT_REASON_PREFIX`] is a retry of a drift demotion, and
+/// takes the FULL rebuild ([`run_rebuild`]) rather than the additive import — the additive one can
+/// add rows the flat store gained but can never drop an index-only row, so a drift would never
+/// re-verify.
 fn run_migration(dir: PathBuf) {
     use crate::migration::{jsonl_path, State};
     let Some(_lock) = crate::migration::try_lock(&dir) else {
@@ -837,6 +877,14 @@ fn run_migration(dir: PathBuf) {
     let total = crate::migration::jsonl_ids(&jsonl)
         .map(|ids| ids.len())
         .unwrap_or(0);
+    // Read BEFORE the `running` marker below overwrites it: the reason is the retry's memory of a
+    // drift demotion, and the additive path must not swallow it.
+    let drift_retry = crate::migration::read(&dir).is_some_and(|state| {
+        state
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(DRIFT_REASON_PREFIX))
+    });
     // Requirement 7: two full copies exist for a release cycle, so there must be room for the second
     // one. A skip is not a failure — it is retried next start when there is room.
     if let Err(reason) = crate::migration::has_room(&dir) {
@@ -845,6 +893,10 @@ fn run_migration(dir: PathBuf) {
             &State::ended("skipped_low_disk", Some(reason), 0, total),
         )
         .ok();
+        return;
+    }
+    if drift_retry && jsonl.is_file() {
+        run_rebuild(&dir, &jsonl, total);
         return;
     }
     crate::migration::write(&dir, &State::running(total)).ok();
@@ -936,6 +988,98 @@ fn run_migration(dir: PathBuf) {
             ended.count = db.len().unwrap_or(0);
             crate::migration::write(&dir, &ended).ok();
         }
+    }
+}
+
+/// Rebuild the index from the flat store — the drift repair (#428), the same full reindex
+/// `dynmem reindex` drives.
+///
+/// Not the additive [`crate::sqlite::migrate_from_jsonl`]: a drift can leave the index holding a row
+/// the flat store does not (an index-only row, a line never written or lost), and only
+/// [`crate::sqlite::reindex_from_jsonl`]'s `DELETE FROM chunks` drops it. The flat store is the
+/// source of truth and is untouched.
+///
+/// Called with the migrator lock already held (both callers take it before reaching here). Every exit
+/// writes a terminal marker: a success writes the verified marker a later open trusts, and a failure
+/// keeps the drift reason so the next start retries the FULL rebuild rather than falling back to the
+/// additive import.
+fn run_rebuild(dir: &Path, jsonl: &Path, total: usize) {
+    use crate::migration::State;
+    crate::migration::write(dir, &State::running(total)).ok();
+    let imported = match crate::sqlite::reindex_from_jsonl(dir, jsonl) {
+        Ok(report) => report.imported,
+        Err(err) => {
+            // Kept as a drift failure so the next start retries the rebuild, not the additive
+            // import — the additive one cannot drop the index-only rows a drift leaves behind.
+            crate::migration::write(
+                dir,
+                &State::ended(
+                    "failed",
+                    Some(format!("{DRIFT_REASON_PREFIX}: the rebuild failed: {err}")),
+                    0,
+                    total,
+                ),
+            )
+            .ok();
+            return;
+        }
+    };
+    let db = match crate::sqlite::open(dir) {
+        crate::sqlite::Open::Ok(db) => db,
+        crate::sqlite::Open::FellBack(notice) => {
+            crate::migration::write(dir, &State::ended("failed", Some(notice), 0, total)).ok();
+            return;
+        }
+    };
+    // The same gate the migration closes on: the rebuild is not trusted until it is proven to mirror
+    // the flat store, and only then does the marker say `verified`.
+    match verify_parity(dir, &db, jsonl) {
+        Ok(count) => {
+            let mut done = State::ended("complete", None, imported, total);
+            done.verified = true;
+            done.count = count;
+            done.index_sha = Some(crate::migration::ids_sha(
+                db.rows()
+                    .map(|rows| rows.into_iter().map(|(_, row)| row.id).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ));
+            crate::migration::write(dir, &done).ok();
+            jack_provider::diag::emit(&format!(
+                "jack: dynmem index rebuilt from chunks.jsonl after a drift ({imported} row(s)); \
+                 reads may come from the index again"
+            ));
+        }
+        Err(reason) => {
+            crate::migration::write(
+                dir,
+                &State::ended(
+                    "failed",
+                    Some(format!(
+                        "{DRIFT_REASON_PREFIX}: the rebuild did not verify: {reason}"
+                    )),
+                    imported,
+                    total,
+                ),
+            )
+            .ok();
+        }
+    }
+}
+
+/// Start the drift rebuild ([`run_rebuild`]) on its own thread, the way [`spawn_migration`] does: the
+/// store comes back to the caller with its first turn free, and the turn never waits on a rebuild.
+///
+/// The caller has already demoted the marker to a `failed` reason carrying [`DRIFT_REASON_PREFIX`],
+/// which is what tells [`run_migration`] to take the full rebuild on this thread and on every retry.
+fn spawn_drift_reindex(dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("dynmem-drift-reindex".to_string())
+        .spawn(move || run_migration(dir));
+    if let Err(err) = spawned {
+        crate::debug::emit(
+            crate::debug::sink().as_deref(),
+            &format!("[store] drift_reindex_thread_failed err={err}"),
+        );
     }
 }
 
@@ -1178,6 +1322,52 @@ fn maybe_remove_flat_store(dir: &Path) {
         return;
     }
     report_removal(crate::migration::remove_flat_store(dir));
+}
+
+/// The reason prefix a drift demotion carries, so a LATER start knows to retry with the FULL reindex
+/// rather than the additive migration (#428).
+///
+/// The additive `migrate_from_jsonl` can add the rows the flat store gained, but it can never drop a
+/// row the index holds and the flat store does not — so a drift this prefix records must be repaired
+/// by [`crate::sqlite::reindex_from_jsonl`] every time it is retried, not just on the open that first
+/// noticed it.
+const DRIFT_REASON_PREFIX: &str = "the flat store drifted from the index";
+
+/// Whether the flat store no longer answers to the identity a verified marker recorded (#428).
+///
+/// The marker's `count` and `index_sha` are the identity the parity gate proved for `chunks.jsonl`
+/// when the index was verified — the same two-hop comparison [`maybe_remove_flat_store`] makes
+/// against the index. The flat store is append-only and the source of truth, so any later
+/// divergence means the index the marker describes is stale: serving it would miss the newer rows,
+/// and (because reads come from the index) new writes would stop landing in the jsonl at all.
+///
+/// `None` when the flat store still answers to the marker, or when there is no flat store to compare
+/// (a fresh install, or one whose jsonl an earlier version already retired). An unreadable jsonl is
+/// `None` too: that is a fail-open fall-back to JSONL reads, not a reason to demote a verified
+/// marker.
+fn flat_store_drifted(dir: &Path, state: &crate::migration::State) -> Option<String> {
+    let jsonl = crate::migration::jsonl_path(dir);
+    if !jsonl.is_file() {
+        return None;
+    }
+    let Ok(ids) = crate::migration::jsonl_ids(&jsonl) else {
+        return None;
+    };
+    // The cheap half first: a count that already disagrees needs no hash.
+    if ids.len() != state.count {
+        return Some(format!(
+            "{DRIFT_REASON_PREFIX}: chunks.jsonl holds {} chunk(s) and the marker recorded {}",
+            ids.len(),
+            state.count
+        ));
+    }
+    let sha = crate::migration::ids_sha(ids);
+    if state.index_sha.as_deref() != Some(sha.as_str()) {
+        return Some(format!(
+            "{DRIFT_REASON_PREFIX}: chunks.jsonl's chunk ids are not the ones the marker recorded"
+        ));
+    }
+    None
 }
 
 /// One parity probe: the same text ranked at [`PARITY_K`] from both stores (#314).
@@ -3236,6 +3426,13 @@ mod tests {
         let mut marker = crate::migration::State::running(ids.len());
         marker.state = "complete".to_string();
         marker.verified = true;
+        // #428: a verified marker records the identity of the store it verified, and the open now
+        // checks the flat store still answers to it — so the fixture must record a marker that really
+        // describes its own jsonl, the way the parity gate's marker does.
+        marker.count = ids.len();
+        marker.index_sha = Some(crate::migration::ids_sha(
+            ids.iter().map(|id| (*id).to_string()),
+        ));
         crate::migration::write(&d, &marker).unwrap();
         d
     }
@@ -4053,6 +4250,128 @@ mod tests {
             crate::migration::jsonl_path(&d).is_file(),
             "the marker no longer describes this index, so the source must be kept"
         );
+    }
+
+    /// Wait for a verified marker on `dir`, up to a deadline. The repair runs off the open, so a
+    /// test waits on the outcome rather than on the clock.
+    fn wait_verified(dir: &Path) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if crate::migration::is_verified(dir) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        crate::migration::is_verified(dir)
+    }
+
+    /// #428: the verified marker is a claim about the index its run wrote, not a licence to trust it
+    /// for ever. A `chunks.jsonl` that has grown since the marker was written must NOT leave the
+    /// stale index serving reads: the jsonl-only row would be invisible, and because reads come from
+    /// the index, new writes would stop landing in the jsonl at all.
+    ///
+    /// The happy side is asserted first, so the check is not vacuous: a marker that still describes
+    /// the store keeps the index trusted.
+    #[test]
+    fn a_verified_marker_over_a_drifted_flat_store_does_not_serve_the_index() {
+        let d = seeded("drift-on-open", &["a", "b"]);
+        hold(&d);
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        assert!(crate::migration::is_verified(&d), "the migration verified");
+        assert_eq!(index_rows(&d), 2, "two source ids, two index rows");
+
+        // Happy side, before any drift: the marker describes the store, so the index is trusted.
+        let clean = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            clean.reads_from_index,
+            "a marker that still describes chunks.jsonl must keep the index trusted"
+        );
+        drop(clean);
+
+        // The drift: the flat store grows a row the index does not have.
+        let jsonl = crate::migration::jsonl_path(&d);
+        let mut text = std::fs::read_to_string(&jsonl).unwrap();
+        text.push_str(&row_json("c", "text of c", &[1.0, 0.0]));
+        text.push('\n');
+        std::fs::write(&jsonl, text).unwrap();
+
+        // Hold the repair so the demotion is observable before the rebuild lands.
+        hold(&d);
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            !s.reads_from_index,
+            "#428: a jsonl the index has fallen behind must not be served from the index"
+        );
+        assert!(
+            !crate::migration::is_verified(&d),
+            "the marker is demoted, not left claiming a stale index"
+        );
+        let state = crate::migration::read(&d).unwrap();
+        assert!(
+            state
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(DRIFT_REASON_PREFIX)),
+            "the demotion carries the drift reason: {:?}",
+            state.reason
+        );
+        // Recall answers the row only the jsonl has — the observable failure the bug produced.
+        let hits = search(&s, None, "text of c", 3);
+        assert!(
+            hits.iter().any(|h| h.id() == "c"),
+            "the jsonl-only row must be served: {:?}",
+            hits.iter().map(|h| h.id().to_string()).collect::<Vec<_>>()
+        );
+        // The index is still open, so dual-writes stay armed while reads are on the jsonl.
+        assert!(s.db.is_some(), "the index stays open for dual-writes");
+
+        // Release the rebuild: the full reindex drops the stale index and re-verifies.
+        let _ = std::fs::remove_file(crate::migration::hold_path(&d));
+        assert!(wait_verified(&d), "the rebuild must re-verify the marker");
+        assert_eq!(
+            index_rows(&d),
+            3,
+            "the rebuilt index holds every id the flat store has"
+        );
+        assert_eq!(crate::migration::read(&d).unwrap().count, 3);
+    }
+
+    /// #428's other half: the drift check is not just a count check. The store's `count` can still
+    /// agree while the id set it names has changed — the sha half has to catch it, or a swapped id
+    /// reads as no drift and the index goes on serving.
+    #[test]
+    fn a_drifted_id_set_with_the_same_count_is_caught_by_the_sha() {
+        let d = seeded("drift-same-count", &["a", "b"]);
+        hold(&d);
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        assert!(crate::migration::is_verified(&d));
+
+        // Same count, different ids: `b` is replaced by `z`.
+        let jsonl = crate::migration::jsonl_path(&d);
+        let text = format!(
+            "{}\n{}\n",
+            row_json("a", "text of a", &[1.0, 0.0]),
+            row_json("z", "text of z", &[1.0, 0.0])
+        );
+        std::fs::write(&jsonl, text).unwrap();
+
+        hold(&d);
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            !s.reads_from_index,
+            "the sha half must catch a changed id set at the same count"
+        );
+        assert!(!crate::migration::is_verified(&d), "the marker is demoted");
+        assert!(
+            search(&s, None, "text of z", 3)
+                .iter()
+                .any(|h| h.id() == "z"),
+            "the jsonl's own row is what recall serves"
+        );
+        let _ = std::fs::remove_file(crate::migration::hold_path(&d));
+        assert!(wait_verified(&d), "the rebuild re-verifies");
     }
 
     /// Requirement 4's dual-write, i.e. the downgrade story: while the index is open but not yet
