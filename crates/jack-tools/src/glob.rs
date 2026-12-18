@@ -74,25 +74,40 @@ fn is_anchored_outside(pattern: &str) -> bool {
 ///
 /// Returns the matches and whether the cap was reached (so the caller can say the result is
 /// incomplete rather than presenting a stopped search as a complete one).
-fn collect_matches(base: &Path, pattern: &str) -> (Vec<(PathBuf, SystemTime)>, bool) {
+fn collect_matches(
+    base: &Path,
+    pattern: &str,
+    ctx: &ToolContext,
+) -> (Vec<(PathBuf, SystemTime)>, bool) {
     // A pattern that points outside `base` is not expressible as a relative walk — fall back to
     // the previous behavior for it. The prune cannot apply there, which is a known and accepted
-    // gap: the SCOPE gate above has already confined the base to the workspace.
+    // gap. The SCOPE gate above confined the BASE, not the pattern: an absolute pattern or a
+    // `..` climb reaches a directory that is not a read root, so every match is filtered through
+    // `permits_read` and the scan is bounded like the relative walk (#390).
     if is_anchored_outside(pattern) {
         let full = base.join(pattern);
-        let matched = glob::glob(&full.to_string_lossy())
+        let mut matched = Vec::new();
+        let mut capped = false;
+        for (scanned, path) in glob::glob(&full.to_string_lossy())
             .into_iter()
             .flatten()
             .flatten()
-            .map(|p| {
-                let modified = p
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                (p, modified)
-            })
-            .collect();
-        return (matched, false);
+            .enumerate()
+        {
+            if scanned >= crate::scan::GLOB_MAX_SCANNED {
+                capped = true;
+                break;
+            }
+            if !ctx.permits_read(&path) {
+                continue;
+            }
+            let modified = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            matched.push((path, modified));
+        }
+        return (matched, capped);
     }
 
     // `Pattern::matches_path_with` is used directly rather than `glob::glob`, but the options must
@@ -219,7 +234,7 @@ impl Tool for Glob {
         // This walks `base` itself, pruning the shared build/VCS names and stopping at a hard
         // entry cap. `glob::glob` had no way to skip a directory, which is why it is not used
         // for the common (pattern-relative-to-base) case.
-        let (matched, capped) = collect_matches(&base, pattern);
+        let (matched, capped) = collect_matches(&base, pattern, ctx);
 
         // #625: a **total** order, so the `MAX_RESULTS` cut below selects the same entries on every
         // machine. mtime descending stays the PRIMARY key — it is the newest-first behaviour
@@ -484,6 +499,96 @@ mod tests {
                     content.matches("cache.txt").count(),
                     0,
                     "the cache files must not appear at all: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390: a pattern that climbs out of the workspace with `..` must not return outside paths.
+    ///
+    /// The base passes the scope gate above, but the pattern itself is handed to the
+    /// `is_anchored_outside` fallback, which matches the joined path with no per-match
+    /// `permits_read` check. So `../outside/*` reaches a directory that is not a read root.
+    #[tokio::test]
+    async fn an_escaping_pattern_does_not_return_paths_outside_the_workspace() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-escape");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "i").unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+
+        let out = Glob
+            .call(
+                json!({ "pattern": "../outside/*", "path": ws.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    !content.contains("secret.txt"),
+                    "a `..` pattern must not return paths outside the workspace: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390: an absolute pattern must not return paths outside the workspace either.
+    #[tokio::test]
+    async fn an_absolute_pattern_does_not_return_paths_outside_the_workspace() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-absolute");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "i").unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+
+        let pattern = format!("{}/**/*", outside.to_str().unwrap());
+        let out = Glob
+            .call(
+                json!({ "pattern": pattern, "path": ws.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    !content.contains("secret.txt"),
+                    "an absolute pattern must not return paths outside the workspace: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390: a `..` pattern that resolves back INSIDE the workspace still returns its match.
+    ///
+    /// The result filter is a scope rule, not a pattern ban: `path` is a subdirectory and the
+    /// climb lands on a workspace file, so the match is in scope and must survive.
+    #[tokio::test]
+    async fn a_climb_that_resolves_inside_the_workspace_still_returns_its_match() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-reenter");
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(ws.join("x.txt"), "x").unwrap();
+
+        let out = Glob
+            .call(
+                json!({ "pattern": "../x.txt", "path": sub.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    content.contains("x.txt"),
+                    "a climb that stays inside the workspace must still return its match: {content:?}"
                 );
             }
             other => panic!("expected Ok, got {other:?}"),
