@@ -132,14 +132,15 @@ fn mark_seen(seen: Option<&SeenIds>, id: &str) -> bool {
 ///
 /// The parent must be a real directory that other local users cannot unlink entries from:
 /// either owned by `uid` with no group or other WRITE bits (`mode & 0o022 == 0`), or a STICKY
-/// directory (`S_ISVTX`), whose semantics are exactly that only the owner of a file — or of the
-/// directory itself — may unlink or rename it. That is what stops the attack: another user cannot
-/// pre-create `/tmp/jack-<uid>` owned by themselves (ownership check refuses a non-sticky dir),
-/// and cannot unlink and re-bind the socket this session made (sticky dir refusal / no write bit).
+/// directory (`S_ISVTX`) whose owner is **root or this session's uid**. The sticky bit is what
+/// stops other local users from unlinking or renaming our socket in a shared directory — but a
+/// sticky directory's own owner is exempt from the sticky bit, so a foreign-owned sticky
+/// directory is NOT acceptable: its owner could unlink and re-bind the socket. `/tmp` is the
+/// canonical accepted case (root-owned, `0o1777`).
 ///
-/// The sticky arm is what lets a caller bind directly in a shared temp root such as `/tmp`
-/// (`0o1777`, root-owned, sticky): refusing it would break every caller that hands an explicit
-/// `--messaging-socket-path` under `std::env::temp_dir()`.
+/// The sticky arm is what lets a caller bind directly in a shared temp root such as `/tmp`:
+/// refusing it would break every caller that hands an explicit `--messaging-socket-path` under
+/// `std::env::temp_dir()`.
 ///
 /// A group/world-readable but not -writable parent (e.g. a `0755` scratch dir owned by this uid)
 /// is allowed: readers cannot substitute entries, and refusing it would break every test that
@@ -151,16 +152,17 @@ fn parent_is_acceptable(meta: &std::fs::Metadata, uid: u32, path: &Path) -> Resu
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }
-    // The sticky bit makes a shared directory safe against substitution by other users: they
-    // cannot unlink or rename a node they do not own. `/tmp` is the canonical case.
-    if meta.mode() & 0o1000 != 0 {
+    // The sticky bit never skips the ownership check: it protects a node only from users who are
+    // neither the node owner, the directory owner, nor root, so a foreign-owned sticky directory
+    // still lets its owner unlink and re-bind our socket. Accept sticky only for root or self.
+    let owner = meta.uid();
+    if meta.mode() & 0o1000 != 0 && (owner == uid || owner == 0) {
         return Ok(());
     }
-    if meta.uid() != uid {
+    if owner != uid {
         return Err(format!(
-            "{} is owned by uid {}, not this session's uid {uid}",
-            path.display(),
-            meta.uid()
+            "{} is owned by uid {owner}, not this session's uid {uid}",
+            path.display()
         ));
     }
     if meta.mode() & 0o022 != 0 {
@@ -191,32 +193,41 @@ impl PeerInbox {
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            // Create the parent `0700` when it is missing, then re-apply the mode because
-            // `DirBuilder::mode` is masked by the process umask (022 leaves 0755).
+            // Create the parent `0700` when it is missing, then re-apply the mode: `DirBuilder::mode`
+            // is masked by the process umask, so the mode it asks for is the ceiling, not the result.
             match std::fs::symlink_metadata(parent) {
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    match std::fs::DirBuilder::new().mode(0o700).create(parent) {
-                        Ok(()) => {
-                            std::fs::set_permissions(
-                                parent,
-                                std::fs::Permissions::from_mode(0o700),
-                            )?;
+                    let created = match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+                        Ok(()) => Ok(()),
+                        // A nested missing ancestor (e.g. `/run/user/<uid>/jack-<uid>` with the
+                        // runtime dir absent) is created with `create_dir_all`, then the leaf is
+                        // narrowed to `0700` like the single-level case.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "cannot create peer socket dir {} at mode 0700: {e}",
+                                        parent.display()
+                                    ),
+                                )
+                            })
                         }
                         // Another session may create the same parent between our stat and our
                         // create; that is not an error — the verification below decides whether
                         // the directory that now exists is one we may bind in.
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => {
-                            return Err(io::Error::new(
-                                e.kind(),
-                                format!(
-                                    "cannot create peer socket dir {} at mode 0700: {e}",
-                                    parent.display()
-                                ),
-                            ));
-                        }
-                    }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                        Err(e) => Err(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "cannot create peer socket dir {} at mode 0700: {e}",
+                                parent.display()
+                            ),
+                        )),
+                    };
+                    created?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
                 }
                 Err(err) => return Err(err),
             }
@@ -246,6 +257,24 @@ impl PeerInbox {
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
+        }
+        // A `sun_path` is 104 bytes on macOS and 108 on Linux, INCLUDING the NUL. Refuse a too-long
+        // path by name rather than letting `UnixListener::bind` return a bare OS error: it does fail
+        // cleanly (no truncation), but the caller sees only a truncation message with no hint that
+        // the socket path is the problem.
+        let too_long = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().len()
+        };
+        if too_long >= 104 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "socket path is {too_long} bytes, over the 104-byte `sun_path` limit (103 plus \
+                     the NUL): {}",
+                    path.display()
+                ),
+            ));
         }
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -613,10 +642,9 @@ mod tests {
     }
 
     /// #384/#570: a STICKY shared directory (root-owned `0o1777`, the shape `/tmp` has) is an
-    /// acceptable parent. The sticky bit is exactly the substitute for ownership: another user
-    /// cannot unlink or rename a socket node they do not own, so it is not the attack — and
-    /// refusing it broke every caller passing an explicit `--messaging-socket-path` under
-    /// `std::env::temp_dir()`.
+    /// #384/#570: a STICKY shared directory owned by ROOT (`0o1777`, the shape `/tmp` has) is an
+    /// acceptable parent: its owner is not another local user, so the sticky bit does protect the
+    /// socket from unlink/rename by everyone but us and root.
     #[test]
     fn bind_accepts_a_sticky_shared_parent() {
         let parent = private_dir("sticky");
@@ -625,6 +653,42 @@ mod tests {
             PeerInbox::bind(parent.join("4.sock")).expect("a sticky 1777 parent is not the attack");
         assert_eq!(inbox.path(), parent.join("4.sock").as_path());
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// #384/#570: a sticky directory owned by a FOREIGN uid is NOT acceptable. The sticky bit does
+    /// not protect a node from the directory's own owner (they are exempt from it), so that owner
+    /// could unlink and re-bind our socket. The sticky bit must never skip the ownership check.
+    ///
+    /// Fed through the pure seam (`parent_is_acceptable`) so the foreign-owner refusal is testable
+    /// without root: the directory is owned by this uid and the session uid is another one, which
+    /// is the same relation as an attacker-owned sticky directory and a victim session.
+    #[test]
+    fn bind_refuses_a_foreign_owned_sticky_parent() {
+        let dir = private_dir("foreign-sticky");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        let other = current_uid().wrapping_add(1);
+        let reason = parent_is_acceptable(&meta, other, &dir)
+            .expect_err("a sticky directory owned by a foreign uid must be refused");
+        assert!(
+            reason.contains(&dir.display().to_string()),
+            "the refusal must name the path, got {reason:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #384/#570: the root-owned sticky parent arm — the real `/tmp` shape — is accepted. Checked
+    /// against the host's own `/tmp` when it has that shape (it does on a normal Linux host).
+    #[test]
+    fn root_owned_sticky_parent_is_accepted() {
+        let tmp = Path::new("/tmp");
+        let Ok(meta) = std::fs::symlink_metadata(tmp) else {
+            return;
+        };
+        if meta.is_dir() && meta.mode() & 0o1000 != 0 && meta.uid() == 0 {
+            parent_is_acceptable(&meta, current_uid(), tmp)
+                .expect("root-owned sticky /tmp must be an acceptable parent");
+        }
     }
 
     /// #384: a parent owned by this uid that is group/world-READABLE but not writable is allowed —
@@ -638,6 +702,28 @@ mod tests {
             PeerInbox::bind(parent.join("3.sock")).expect("a 0755 parent is not the attack");
         assert_eq!(inbox.path(), parent.join("3.sock").as_path());
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// #570: a socket path over the `sun_path` limit is refused by name before `bind`, not with a
+    /// bare OS truncation error.
+    #[test]
+    fn bind_refuses_a_too_long_socket_path_by_name() {
+        let root = private_dir("long-path");
+        let deep = root.join("a".repeat(120));
+        std::fs::create_dir(&deep).unwrap();
+        // The parent must pass the parent check first, or the sun_path refusal is never reached.
+        std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = match PeerInbox::bind(deep.join("x.sock")) {
+            Ok(_) => panic!("a path over the sun_path limit must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "got {err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains("sun_path") && message.contains("104"),
+            "the refusal must name the sun_path limit, got {message:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// #384: a missing parent is created at `0700`, not the umask default (`0755`), and the bind
