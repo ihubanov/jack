@@ -1611,10 +1611,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     Ok(entries) if entries.is_empty() => {}
                     Ok(entries) => {
                         let text = jack_core::render_inbox_for_turn(&entries);
-                        // #400: the headless loop enqueues untrusted team-inbox text into the SAME
-                        // queue a turn peeks, so the origin must travel with it.
-                        prep.prompts
-                            .enqueue(jack_core::QueuedPrompt::team_inbox(text));
+                        prep.prompts.enqueue(jack_core::QueuedPrompt::new(text));
                     }
                     Err(err) => eprintln!("error: team inbox: {err}"),
                 }
