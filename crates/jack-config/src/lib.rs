@@ -35,7 +35,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod host;
 pub mod worktree;
+
+pub use host::{host_of_url, is_local_or_private_host, is_private_v4, url_may_receive_bearer_key};
 
 /// Jack's managed (policy) settings file path. Jack reads its OWN managed path
 /// (#153 class 3 — the config-dir/socket collision).
