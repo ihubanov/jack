@@ -17182,10 +17182,11 @@ impl Agent {
                 PromptOrigin::TeamInbox => 1,
                 PromptOrigin::Schedule => 2,
             };
+            let seq = prompt.seq();
             buckets
                 .entry(rank)
                 .or_default()
-                .push((key, prompt.text, prompt.seq()));
+                .push((key, prompt.text, seq));
         }
         if buckets.is_empty() {
             return;
