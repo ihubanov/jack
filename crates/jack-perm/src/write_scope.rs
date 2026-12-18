@@ -60,8 +60,8 @@ const WRITE_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 #[must_use]
 pub fn write_roots_of(workspace_root: &Path, extra_write_roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let requested = std::iter::once(workspace_root)
-        .chain(extra_write_roots.iter().map(PathBuf::as_path));
+    let requested =
+        std::iter::once(workspace_root).chain(extra_write_roots.iter().map(PathBuf::as_path));
     for root in requested {
         let resolved = resolve_for_scope(root, workspace_root);
         if !roots.contains(&resolved) {

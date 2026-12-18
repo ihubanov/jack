@@ -3712,12 +3712,14 @@ mod tests {
             let decision = engine.evaluate(&request(&path), &perm_ctx).await;
             let allowed_by_gate = matches!(decision, jack_perm::Decision::Allow);
             assert_eq!(
-                allowed_by_sandbox, in_scope,
+                allowed_by_sandbox,
+                in_scope,
                 "{label}: sandbox allow_write containment for {}",
                 path.display()
             );
             assert_eq!(
-                allowed_by_gate, allowed_by_sandbox,
+                allowed_by_gate,
+                allowed_by_sandbox,
                 "{label}: gate and sandbox must agree on {} (gate said {decision:?})",
                 path.display()
             );

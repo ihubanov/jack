@@ -64,10 +64,8 @@ impl Drop for Scratch {
 fn scratch(label: &str) -> Scratch {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "jack-381-e2e-{label}-{}-{seq}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("jack-381-e2e-{label}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("scratch dir");
     Scratch { path }
