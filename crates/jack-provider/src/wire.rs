@@ -2409,4 +2409,60 @@ mod tests {
             "an unpinned run must encode exactly the pre-existing env-resolved body"
         );
     }
+
+    /// #401: a mid-turn queued operator prompt is pushed as its OWN `Role::User` message right after
+    /// the trailing tool-result user message (`jack-core`'s `peek_queued_prompts`), so
+    /// `request.messages` carries two adjacent `Role::User` entries. The Messages wire must never
+    /// emit two consecutive `role: "user"` entries — that is the shape the adapters reject.
+    #[test]
+    fn adjacent_user_messages_encode_as_one_user_turn_on_the_messages_wire() {
+        let mut request = probe_request();
+        request.messages = vec![
+            // the tool round: the tool-result user message at the tail
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "c1".into(),
+                    content: json!("line 1"),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+            // the mid-turn queued prompt, pushed as its own user message right after it
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "actually fix the header first".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        let messages = body["messages"]
+            .as_array()
+            .expect("`messages` is always an array");
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().expect("every message carries a role"))
+            .collect();
+        assert!(
+            !roles.windows(2).any(|w| w == ["user", "user"]),
+            "two consecutive `role: user` entries are what the adapters reject, got \
+             {roles:?}: {body}"
+        );
+        // The queued text still reaches the model — merged into the SAME user turn as the tool
+        // results, not dropped.
+        let texts: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        assert!(
+            texts.contains(&"actually fix the header first"),
+            "the queued prompt text must survive the merge: {body}"
+        );
+    }
 }
