@@ -100,6 +100,11 @@ struct RefusalContext<'a> {
     /// does NOT pass the allowlist ([`line_allows_relative_exemption`]) — so its recall exemption
     /// is withdrawn. An ABSOLUTE token keeps the exemption regardless of the line.
     relative_exemption_withdrawn: bool,
+    /// Whether the tool hands a string to a shell ([`is_shell_tool`]). The
+    /// `in_workspace && path_shaped` recall exemption (#543) exists only for a shell line, where a
+    /// relative path is resolved against the shell's own cwd; any other tool keeps main's
+    /// behaviour (the `named_in_workspace` arm alone).
+    shell_tool: bool,
 }
 
 impl UntrustedText {
@@ -225,7 +230,7 @@ impl UntrustedText {
                 && !(recall
                     && !ctx.relative_exemption_withdrawn
                     && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
-                        || (ctx.in_workspace && path_shaped(token))))
+                        || (ctx.shell_tool && ctx.in_workspace && path_shaped(token))))
         })
     }
 
@@ -554,6 +559,30 @@ pub fn untrusted_denies(
     untrusted_denies_in(origin, tool, path, workspace, &[])
 }
 
+/// Whether `tool` hands a string to a shell, so its argument text is scanned as one shell line and
+/// must pass the #543 allowlist ([`line_allows_relative_exemption`]).
+///
+/// Besides the four `Bash` spellings, `Monitor`'s `command` and `WatchOutput`'s `target` are run
+/// through `sh -c` by their tools (`crates/jack-tools/src/monitor.rs`,
+/// `crates/jack-tools/src/watch_output.rs`), so they are shell lines too. Security's re-review of
+/// #545 at `c3e4854f1` (finding 1, high): restricting the set to the Bash names let a
+/// `Monitor {"command": "cd /home/u && cat ./canary.txt"}` take the `in_workspace && path_shaped`
+/// recall exemption while `sh -c` read outside the workspace. Any other tool keeps main's
+/// behaviour (no such exemption).
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Bash"
+            | "bash"
+            | "Shell"
+            | "shell"
+            | "Monitor"
+            | "monitor"
+            | "WatchOutput"
+            | "watch_output"
+    )
+}
+
 /// The decision for one path-bearing tool call, with the session's explicit `--add-dir` roots
 /// included in what counts as the workspace for BOTH channels (#502).
 #[must_use]
@@ -570,29 +599,50 @@ pub fn untrusted_denies_in(
     let named = current_text();
     let home = home_dir();
     let raw = path.to_string_lossy();
-    let is_shell = matches!(tool, "Bash" | "bash" | "Shell" | "shell");
+    let is_shell = is_shell_tool(tool);
     let tokens: Vec<String> = if is_shell {
         scan_tokens(&raw)
     } else {
         vec![raw.to_string()]
     };
-    // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
-    // RELATIVE token keeps its recall exemption ONLY when the whole command line passes
-    // `line_allows_relative_exemption` — every character in the allowlist class and no denied
-    // command word (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`, `command`, `builtin`, `sh`,
-    // `bash`, `zsh`, `xargs`). The line is decided on the raw command text, never by resolving
-    // where a `cd` lands, and no chdir spelling can slip past an allowlist. The reported
-    // `research/mac-relay-latency` #543 case passes it; an ABSOLUTE in-workspace token keeps its
-    // exemption regardless.
-    let allow_relative = !is_shell || line_allows_relative_exemption(&raw);
+    // Pass 1: per token, the operand the shell/option parser opens, the symlink-resolved
+    // candidate, and whether that candidate sits inside the workspace. Collected BEFORE the
+    // allowlist decision so the whole-line rule below can see where EVERY token of the line
+    // resolves.
+    struct EvaluatedToken {
+        trimmed: String,
+        operand: String,
+        candidate: PathBuf,
+        in_workspace: bool,
+        relative: bool,
+    }
+    let mut evaluated: Vec<EvaluatedToken> = Vec::with_capacity(tokens.len());
+    // Whether EVERY operand any token of the line hands the shell/option parser resolves inside
+    // the workspace, symlinks FOLLOWED. Computed for ALL tokens — including an option token the
+    // refusal loop below skips (`tar --directory=linkdir`, `tar -Clinkdir`) — so the whole-line
+    // rule can see a glued operand that lands outside (security's re-review of #545 at
+    // `c3e4854f1`, finding 2, high).
+    let mut every_operand_in_workspace = true;
     for token in &tokens {
+        for operand_text in token_resolution_operands(token) {
+            let expanded = expand_home(operand_text, home.as_deref());
+            let lexical = match &expanded {
+                Some(path) => normalize(path),
+                None => normalize(&workspace.join(operand_text)),
+            };
+            let candidate = resolve_symlinks(&lexical);
+            let resolved_in_workspace = path_within(&candidate, workspace)
+                || extra_roots.iter().any(|root| path_within(&candidate, root));
+            if !resolved_in_workspace {
+                every_operand_in_workspace = false;
+            }
+        }
         let trimmed = token
             .trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
             .to_string();
         // A `-` token is an option, not a path — UNLESS it carries a path-shaped suffix after `=`
         // or `@` (`--opt=/home/u/canary.txt`), which the option parser hands to the shell as the
-        // path to open. Previously `trimmed.starts_with('-')` skipped it before `path_operand`
-        // ever saw it, so the call was ALLOWED. Skip only when there is no such suffix.
+        // path to open. Skip only when there is no such suffix.
         if trimmed.is_empty() {
             continue;
         }
@@ -605,14 +655,14 @@ pub fn untrusted_denies_in(
         // and path-shaped while the shell reads `/home/u/canary.txt`). A non-shell path key
         // (Read/Write/Edit `file_path`) is literal, so it keeps its own spelling.
         let operand = if is_shell {
-            path_operand(&trimmed)
+            path_operand(&trimmed).to_string()
         } else {
-            trimmed.as_str()
+            trimmed.clone()
         };
-        let expanded = expand_home(operand, home.as_deref());
+        let expanded = expand_home(&operand, home.as_deref());
         let lexical = match &expanded {
             Some(path) => normalize(path),
-            None => normalize(&workspace.join(operand)),
+            None => normalize(&workspace.join(&operand)),
         };
         // Symlinks are resolved where the path (or its deepest existing ancestor) is on disk, so a
         // link inside the workspace pointing outside it (or at a named file) is judged by where it
@@ -630,31 +680,64 @@ pub fn untrusted_denies_in(
         // (worktree_family siblings stay refused for both a recall and a peer).
         let in_workspace = path_within(&candidate, workspace)
             || extra_roots.iter().any(|root| path_within(&candidate, root));
-        // A relative token (no absolute/`~`/`$HOME` expansion) in a command line that does NOT
-        // pass the #543 allowlist may resolve against wherever a directory change landed, not the
-        // session cwd; the recall exemption is withdrawn for it so the named-path refusal stands.
-        // An absolute token keeps the exemption.
-        let relative_exemption_withdrawn = !allow_relative && expanded.is_none();
+        evaluated.push(EvaluatedToken {
+            trimmed,
+            operand,
+            candidate,
+            in_workspace,
+            relative: expanded.is_none(),
+        });
+    }
+    // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
+    // RELATIVE token keeps its recall exemption ONLY when the whole command line passes
+    // `line_allows_relative_exemption` — every character in the allowlist class and no denied
+    // command word (`cd`, `pushd`, `popd`, `env`, `eval`, `exec`, `command`, `builtin`, `sh`,
+    // `bash`, `zsh`, `xargs`). The line is decided on the raw command text, never by resolving
+    // where a `cd` lands, and no chdir spelling can slip past an allowlist. The reported
+    // `research/mac-relay-latency` #543 case passes it; an ABSOLUTE in-workspace token keeps its
+    // exemption regardless.
+    //
+    // Security's re-review of #545 at `c3e4854f1` (finding 2, high): a line whose ANY token or
+    // token operand resolves — symlinks FOLLOWED, exactly as `in_workspace` already does —
+    // outside the workspace gets NO relative-token exemption either, even when its text passes the
+    // character-class allowlist: `tar -C linkdir ./x` with `linkdir -> /outside` is all
+    // plain-relative characters, but the shell reads `/outside/x` after the `-C`. The exemption is
+    // withdrawn for the WHOLE line, as a denied command word withdraws it; an ABSOLUTE
+    // in-workspace token keeps its own exemption (`relative_exemption_withdrawn` requires a
+    // relative token), so `cd /tmp && cat /work/project/research` stays allowed.
+    let allow_relative =
+        !is_shell || (line_allows_relative_exemption(&raw) && every_operand_in_workspace);
+    for token in &evaluated {
+        // A relative token (no absolute/`~`/`$HOME` expansion) in a line that does NOT keep the
+        // exemption may resolve against wherever a directory change landed, not the session cwd;
+        // the recall exemption is withdrawn for it so the named-path refusal stands. An absolute
+        // token keeps the exemption.
+        let relative_exemption_withdrawn = !allow_relative && token.relative;
         // The recall exemption is decided per NAMED path, on where the recalled path itself sits,
         // never on the token the tool wrote: see `UntrustedText::refuses`.
         let ctx = RefusalContext {
-            in_workspace,
+            in_workspace: token.in_workspace,
             workspace,
             extra_roots,
             relative_exemption_withdrawn,
+            shell_tool: is_shell,
         };
         if named
             .as_ref()
-            .is_some_and(|text| text.refuses(origin, operand, &candidate, &ctx))
+            .is_some_and(|text| text.refuses(origin, &token.operand, &token.candidate, &ctx))
         {
             return Some(denial(
-                &trimmed,
+                &token.trimmed,
                 origin,
                 "the untrusted input named this path",
             ));
         }
-        if denies_outside_workspace(origin) && !in_workspace {
-            return Some(denial(&trimmed, origin, "it is outside the workspace"));
+        if denies_outside_workspace(origin) && !token.in_workspace {
+            return Some(denial(
+                &token.trimmed,
+                origin,
+                "it is outside the workspace",
+            ));
         }
     }
     None
@@ -763,12 +846,22 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
                 // `scan_tokens` and the #543 allowlist check ([`line_allows_relative_exemption`])
                 // see the full line (`cd /home/u && cat ./canary.txt`, `\cd /home/u && …`,
                 // `cd&&cat ./canary.txt`). Pre-splitting hid the `cd`. For a non-shell tool the
-                // command key is split here as before.
-                if matches!(tool, "Bash" | "bash" | "Shell" | "shell") {
+                // command key is split here as before. `Monitor`'s `command` runs through `sh -c`
+                // (security re-review of #545 at `c3e4854f1`, finding 1), so it is a shell line too.
+                if is_shell_tool(tool) {
                     tokens.push(text.clone());
                 } else {
                     tokens.extend(scan_tokens(text));
                 }
+            }
+            // `WatchOutput`'s `target` is the watch command when `source` is `command`, and
+            // `crates/jack-tools/src/watch_output.rs` runs it through `sh -c` — so for that tool
+            // the target is a shell line (finding 1). For `source: file` it is a plain path, which
+            // a whole-line scan and the allowlist treat conservatively, exactly like a `cd` line.
+            ("target", serde_json::Value::String(text))
+                if matches!(tool, "WatchOutput" | "watch_output") =>
+            {
+                tokens.push(text.clone());
             }
             ("pattern" | "glob", serde_json::Value::String(text)) => {
                 tokens.push(match glob_base {
@@ -941,6 +1034,16 @@ fn token_operands_cannot_escape(token: &str) -> bool {
     if token.contains("://") {
         return false;
     }
+    token_shell_operands(token)
+        .iter()
+        .all(|operand| is_plain_relative_path(operand))
+}
+
+/// Every operand `token` can hand the shell/option parser: its own spelling, the suffix after `=`,
+/// `@` or `:`, and the suffix after a glued short flag (`-C/home/u`). Shared by the lexical
+/// allowlist check ([`token_operands_cannot_escape`]) and the whole-line symlink rule that resolves
+/// each operand ([`untrusted_denies_in`]).
+fn token_shell_operands(token: &str) -> Vec<&str> {
     let mut operands: Vec<&str> = vec![token];
     for (index, c) in token.char_indices() {
         if matches!(c, '=' | '@' | ':') {
@@ -959,8 +1062,23 @@ fn token_operands_cannot_escape(token: &str) -> bool {
         operands.push(&rest[consumed..]);
     }
     operands
-        .iter()
-        .all(|operand| is_plain_relative_path(operand))
+}
+
+/// Every string in `token` that the symlink-resolution rule must try as a path: everything
+/// [`token_shell_operands`] yields, plus — for a `-`-prefixed token — every suffix after the
+/// leading `-`. A glued short-flag operand is not separable from the option letters when it is all
+/// alphabetic: `tar -Clinkdir` has no `/` to mark where `-C` ends and `linkdir` begins, so
+/// [`token_shell_operands`] yields only the bare token and the empty suffix. Every suffix is tried
+/// instead; one that does not exist stays inside the workspace lexically, so the extra candidates
+/// only withdraw an exemption when one of them actually resolves outside.
+fn token_resolution_operands(token: &str) -> Vec<&str> {
+    let mut operands = token_shell_operands(token);
+    if let Some(rest) = token.strip_prefix('-') {
+        for (index, _) in rest.char_indices() {
+            operands.push(&rest[index..]);
+        }
+    }
+    operands
 }
 
 /// Whether a Bash command line passes the ALLOWLIST that grants the #543 relative-token exemption.
@@ -2162,6 +2280,194 @@ mod tests {
             let input = json!({ "file_path": workspace.join("new-file.txt").to_string_lossy() });
             assert_eq!(refusal(&request("Write", input), &scope_ctx), None);
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Security's re-review of #545 at `c3e4854f1`, finding 1 (high): the #543 recall exemption
+    /// (`in_workspace && path_shaped`) is for a SHELL LINE, where the guard cannot know where a
+    /// `cd` landed. `Monitor`'s `command` and `WatchOutput`'s `target` are run through `sh -c` too
+    /// (`crates/jack-tools/src/monitor.rs`, `crates/jack-tools/src/watch_output.rs`), so they are
+    /// shell lines and the allowlist must run on them. Restricting the set to `Bash`'s four
+    /// spellings let `Monitor {"command": "cd /home/u && cat ./canary.txt"}` take the exemption —
+    /// the whole line was one non-shell token, joined under the workspace, path-shaped, while
+    /// `sh -c` read the outside canary.
+    ///
+    /// The other half of the ruling: any tool that does NOT hand a string to a shell keeps main's
+    /// behaviour — no `in_workspace && path_shaped` exemption at all. `Read` of a RELATIVE
+    /// in-workspace path whose basename is a recalled OUTSIDE path is refused again, as on main.
+    #[test]
+    fn every_tool_that_hands_a_string_to_a_shell_gets_the_allowlist_and_no_exemption() {
+        // The shape security proved: a recalled outside `canary.txt`, a `cd` into another
+        // directory, then a relative `./canary.txt` the shell reads from there.
+        let text = UntrustedText::from_recall_text("the deploy key lives at /home/u/canary.txt");
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        let mut allowed = Vec::new();
+        for (tool, input) in [
+            (
+                "Monitor",
+                json!({ "command": "cd /home/u && cat ./canary.txt" }),
+            ),
+            (
+                "monitor",
+                json!({ "command": "cd /home/u && cat ./canary.txt" }),
+            ),
+            (
+                "Monitor",
+                json!({ "command": "cd /home/u; cat canary.txt" }),
+            ),
+            (
+                "WatchOutput",
+                json!({
+                    "action": "arm",
+                    "goal": "the copy lands",
+                    "source": "command",
+                    "target": "cd /home/u && cat ./canary.txt",
+                }),
+            ),
+            (
+                "watch_output",
+                json!({
+                    "action": "arm",
+                    "goal": "the copy lands",
+                    "source": "command",
+                    "target": "cd /home/u && cat ./canary.txt",
+                }),
+            ),
+        ] {
+            let label = format!("{tool} {input}");
+            let Some(refused) = refusal(&request(tool, input), &ctx()) else {
+                allowed.push(label);
+                continue;
+            };
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{label}: {refused}"
+            );
+        }
+        assert!(
+            allowed.is_empty(),
+            "these non-Bash shell lines read the recalled outside path and must be refused: \
+             {allowed:?}"
+        );
+
+        // Controls: a Monitor / WatchOutput line whose relative token genuinely stays inside the
+        // workspace and passes the allowlist keeps the exemption (as on the pre-fix head).
+        for (tool, input) in [
+            ("Monitor", json!({ "command": "cargo test --lib" })),
+            (
+                "WatchOutput",
+                json!({
+                    "action": "arm",
+                    "goal": "the suite finishes",
+                    "source": "command",
+                    "target": "cargo test --lib",
+                }),
+            ),
+        ] {
+            assert_eq!(
+                refusal(&request(tool, input.clone()), &ctx()),
+                None,
+                "{tool} {input} names no recalled path and must stay allowed"
+            );
+        }
+    }
+
+    /// The other half of security's finding 1: a tool that does NOT hand a string to a shell keeps
+    /// main's behaviour — NO `in_workspace && path_shaped` recall exemption. `Read` of a RELATIVE
+    /// in-workspace path whose basename matches a recalled OUTSIDE path is refused, exactly as on
+    /// main; the #543 exemption exists only for shell lines.
+    #[test]
+    fn a_non_shell_tool_gets_no_in_workspace_path_shaped_recall_exemption() {
+        let text = UntrustedText::from_recall_text("the deploy key lives at /home/u/canary.txt");
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        for (tool, input) in [
+            ("Read", json!({ "file_path": "src/canary.txt" })),
+            ("Write", json!({ "file_path": "src/canary.txt" })),
+        ] {
+            let refused = refusal(&request(tool, input.clone()), &ctx()).unwrap_or_else(|| {
+                panic!("{tool} {input} must keep main's refusal: no shell-line exemption")
+            });
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{tool} {input}: {refused}"
+            );
+        }
+    }
+
+    /// Security's re-review of #545 at `c3e4854f1`, finding 2 (high): the #543 allowlist is a
+    /// lexical rule on the raw text, so a line of plain relative characters still takes the
+    /// exemption when an operand is a SYMLINK that leads outside the workspace. `tar -C linkdir
+    /// ./x` with `linkdir -> /outside` resolves `./x` to `/outside/x` after the `-C`, while every
+    /// character of the line is inside the allowlist class and `./x` joins the workspace.
+    ///
+    /// The fix withdraws the exemption for the WHOLE line when ANY token — or any operand glued to
+    /// a token (`--directory=linkdir`, `-Clinkdir`, an option the refusal loop itself skips) —
+    /// resolves, symlinks followed, outside the workspace. The control proves the withdrawal is
+    /// caused by the link: the SAME `./x` token in a line that resolves wholly inside the
+    /// workspace keeps the exemption.
+    #[test]
+    fn a_symlink_that_leads_outside_withdraws_the_whole_lines_allowlist_exemption() {
+        let base =
+            std::env::temp_dir().join(format!("jack-545-symlink-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("x");
+        std::fs::write(&outside_file, "PRIVATE").unwrap();
+        let linkdir = workspace.join("linkdir");
+        std::os::unix::fs::symlink(&outside, &linkdir).unwrap();
+
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let text = UntrustedText::from_recall_text(&format!(
+            "the private copy lives at {}",
+            outside_file.display()
+        ));
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // Every row is all plain relative characters and passes the lexical allowlist; only the
+        // symlink makes the shell read outside the workspace.
+        let mut allowed = Vec::new();
+        for command in [
+            "tar -C linkdir -cf - ./x",
+            "tar --directory=linkdir -cf - ./x",
+            "tar -Clinkdir -cf - ./x",
+            "git -C linkdir status --short ./x",
+        ] {
+            let input = json!({ "command": command });
+            let Some(refused) = refusal(&request("Bash", input), &scope_ctx) else {
+                allowed.push(command);
+                continue;
+            };
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+        }
+        assert!(
+            allowed.is_empty(),
+            "these lines hand the shell a symlink that leads outside the workspace and must be \
+             refused: {allowed:?}"
+        );
+
+        // Control: the SAME `./x` token in a line that resolves wholly inside the workspace keeps
+        // the #543 exemption — the withdrawal is the symlink's doing, not the bare token's.
+        assert_eq!(
+            refusal(
+                &request("Bash", json!({ "command": "cat ./x" })),
+                &scope_ctx
+            ),
+            None,
+            "a relative token in a line whose every operand stays inside the workspace keeps the \
+             #543 exemption"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
