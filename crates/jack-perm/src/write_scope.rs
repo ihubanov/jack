@@ -70,14 +70,31 @@ impl WriteScopeEngine {
 #[async_trait]
 impl PermissionEngine for WriteScopeEngine {
     async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        let verdict = self.inner.evaluate(request, ctx).await;
+        // Deny still beats everything (#381): the credential-store floor, a `JACK_PERM_DENY` rule,
+        // the credential floor's own reason and `dontAsk`'s fail-closed arm are all refusals. An
+        // out-of-scope path must not upgrade one of them into a prompt.
+        if matches!(verdict, Decision::Deny { .. }) {
+            return verdict;
+        }
         if let Some(reason) = self.ask_reason(request, ctx) {
             return Decision::Ask { reason };
         }
-        self.inner.evaluate(request, ctx).await
+        verdict
     }
 
     fn dangerous_patterns(&self) -> &[DangerousPattern] {
         self.inner.dangerous_patterns()
+    }
+
+    /// Forward the plan-approval latch (#T-43 / #431) to the inner engine.
+    ///
+    /// A decorator that swallowed this would leave the mode engine's plan gate unlatched on every
+    /// launch that wraps it: an approved `ExitPlanMode` would never open the read-only gate, and the
+    /// session would stay refused after its own approval. Every other decorator on this chain is
+    /// transparent for the same reason, so this one is too.
+    fn note_permission_answer(&self, request: &PermissionRequest, approved: bool) {
+        self.inner.note_permission_answer(request, approved);
     }
 }
 
