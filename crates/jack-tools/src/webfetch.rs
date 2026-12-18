@@ -286,6 +286,58 @@ fn host_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     bare.parse().ok()
 }
 
+/// #391 (gap 4): whether `host` is a **numeric host form** — a host a URL parser would read as
+/// an IPv4 address instead of a DNS name.
+///
+/// The WHATWG host parser runs IPv4 parsing when the last dot-label is a number, so the
+/// decimal-integer (`2130706433`), octal (`0177.0.0.1`), hex (`0x7f.1`) and dotted-short
+/// (`127.1`) spellings of an address are all **addresses**, not names — while
+/// `IpAddr::from_str` (what `host_ip_literal` uses) accepts only a canonical dotted quad, so
+/// `precheck_destination` sees no literal and used to wave them through.
+///
+/// A trailing dot is stripped first: `127.0.0.1.` is the same number to a URL parser. A hex last
+/// label (`0x7f`) is treated as numeric too, although the spec's ends-in-a-number test counts
+/// only ASCII digits — refusing is the safe side here. The cost is that an odd DNS name whose
+/// last label is all digits (e.g. `example.123`) is refused as well; the guard cannot tell what
+/// address it would resolve to, and no real TLD is numeric.
+fn is_numeric_host_form(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    let Some(last) = trimmed.rsplit('.').next() else {
+        return false;
+    };
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    last.strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// #391 (gap 4): the refusal for a numeric host that is not a plain dotted-quad IPv4 address.
+///
+/// There is no address to classify: the guard would have to duplicate the URL parser's
+/// canonicalisation to know where this host points, and a mismatch between the two is exactly
+/// how an SSRF guard is bypassed. So it refuses and asks for the dotted form. Not lifted by
+/// `allow_private` — the point is that the destination is unknown, not that it is private.
+fn numeric_host_refusal(host: &str) -> String {
+    format!(
+        "WebFetch: refused `{host}` — it is a numeric host that is not a plain dotted-quad IPv4 \
+         address, and a URL parser may read it as one (SSRF guard, #391). Write the address in \
+         dotted-quad form."
+    )
+}
+
+/// #391 (gap 4): a host that a URL parser reads as a number but `IpAddr::from_str` does not —
+/// the decimal-integer, octal, hex and dotted-short spellings of an IPv4 address
+/// (`2130706433`, `0177.0.0.1`, `0x7f.1`, `127.1`). A canonical dotted quad parses as an
+/// `IpAddr`, so it is NOT in this class and is still classified by `is_global_destination`.
+fn numeric_host_that_is_not_a_quad(host: &str) -> bool {
+    host_ip_literal(host).is_none() && is_numeric_host_form(host)
+}
+
 /// #391: the cloud-metadata addresses that stay refused even when the operator opts into private
 /// fetches — an opt-in for "my own network" is not an opt-in for the instance credentials.
 fn is_metadata_ip(ip: std::net::IpAddr) -> bool {
@@ -322,6 +374,12 @@ fn precheck_destination(url: &str, allow_private: bool) -> Result<(), String> {
     // network, never for the instance credentials (#391).
     if is_metadata_host(&host) {
         return Err(private_refusal(&host, &host, "cloud-metadata"));
+    }
+    // #391 (gap 4): a numeric host that is NOT a dotted quad (decimal-integer, octal, hex,
+    // dotted-short) has no `IpAddr` for the classifier below, yet a URL parser reads it as an
+    // address — refuse it outright rather than guess where it points.
+    if numeric_host_that_is_not_a_quad(&host) {
+        return Err(numeric_host_refusal(&host));
     }
     if let Some(ip) = host_ip_literal(&host) {
         if is_metadata_ip(ip) {
@@ -378,6 +436,12 @@ async fn validate_destination(
     // The cloud-metadata destination is refused ALWAYS, whatever the override (#391).
     if is_metadata_host(host) {
         return Err(private_refusal(host, host, "cloud-metadata"));
+    }
+    // #391 (gap 4): the same numeric-host refusal as `precheck_destination`, re-run per hop.
+    // `reqwest::Url` has already canonicalised the host here, so this is defence in depth: a
+    // redirect hop cannot re-introduce a spelling the precheck would have refused.
+    if numeric_host_that_is_not_a_quad(host) {
+        return Err(numeric_host_refusal(host));
     }
     let port = url
         .port_or_known_default()
@@ -455,6 +519,14 @@ async fn fetch_with(url: &str, allow_private: bool, body_cap: usize) -> Outcome 
         Err(e) => return Outcome::error(format!("WebFetch: `{url}` is not a valid URL: {e}")),
     };
     for hop in 0..=MAX_REDIRECTS {
+        // #391 review: the denylist is re-checked on EVERY hop, not only on the URL the caller
+        // typed. A non-denylisted host that answers `302 Location: https://sentry.io` would
+        // otherwise reach a denylisted host. `current` is already the joined hop URL (a relative
+        // `Location` was resolved against the previous hop above), so the check sees the host
+        // that would actually be connected to.
+        if current.host_str().is_some_and(is_blocked) {
+            return Outcome::error(denial_message(current.as_str()));
+        }
         let addrs = match validate_destination(&current, allow_private).await {
             Ok(a) => a,
             Err(msg) => return Outcome::error(msg),
@@ -469,6 +541,13 @@ async fn fetch_with(url: &str, allow_private: bool, body_cap: usize) -> Outcome 
             .to_string();
         let mut builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            // #391 review: no proxy, ever. With HTTP_PROXY/HTTPS_PROXY set, reqwest dials the
+            // proxy while `resolve_to_addrs` pins a host it never resolves — so the IP that gets
+            // connected to would not be the IP `validate_destination` checked. `.no_proxy()`
+            // clears the proxy list AND disables the automatic system-proxy pickup, so the
+            // checked address is the connected address. An operator proxy would need its own
+            // allow path; there is none.
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
         if !host.is_empty() {
             builder = builder.resolve_to_addrs(&host, &addrs);
@@ -875,6 +954,95 @@ mod tests {
         }
     }
 
+    // ---- #391 (gap 4): numeric IPv4 forms that are not a dotted quad -------------------------
+
+    /// #391: the fetch path must refuse a non-dotted-quad numeric host too, and BEFORE it
+    /// connects: the local listener on the port the form names must never see a connection.
+    #[cfg(feature = "webfetch")]
+    async fn numeric_host_fetch_is_refused(form: &str) {
+        let (port, watcher) = watch_for_connection();
+        let out = fetch_with(&format!("http://{form}:{port}/"), false, MAX_BODY_BYTES).await;
+        let connected = watcher.join().unwrap_or(false);
+        assert!(
+            !connected,
+            "`{form}` reached the local listener — the guard must refuse before connecting"
+        );
+        match out {
+            Outcome::Error { message } => assert!(
+                message.contains("SSRF guard, #391"),
+                "`{form}` must be refused BY THE GUARD (a bare connect error echoes the URL and \
+                 must not count): {message:?}"
+            ),
+            other => panic!("`{form}` must be refused, got {other:?}"),
+        }
+    }
+
+    /// #391 (gap 4): `2130706433` is the decimal-integer form of the loopback address. A URL
+    /// parser reads it as an IPv4 address; `IpAddr::from_str` does not, so the precheck must
+    /// refuse a numeric host that is not a plain dotted quad outright.
+    #[tokio::test]
+    async fn decimal_integer_host_is_refused() {
+        let r = precheck_destination("http://2130706433/", false);
+        assert!(r.is_err(), "decimal integer host must be refused: {r:?}");
+        let msg = r.unwrap_err();
+        assert!(
+            msg.contains("SSRF guard, #391"),
+            "the refusal must be the guard's own: {msg:?}"
+        );
+        // The refusal is about the SPELLING, not the address: a global address written as a
+        // decimal integer (93.184.216.34 → 1572395042) is refused too, because the guard cannot
+        // trust that its reading of the number matches the URL parser's.
+        let global_dec = precheck_destination("http://1572395042/", false);
+        assert!(
+            global_dec.is_err(),
+            "a decimal-integer global host must be refused until written dotted-quad: {global_dec:?}"
+        );
+        #[cfg(feature = "webfetch")]
+        numeric_host_fetch_is_refused("2130706433").await;
+    }
+
+    /// #391 (gap 4): `0177.0.0.1` is the octal form of the loopback address.
+    #[tokio::test]
+    async fn octal_host_is_refused() {
+        let r = precheck_destination("http://0177.0.0.1/", false);
+        assert!(r.is_err(), "octal host must be refused: {r:?}");
+        let msg = r.unwrap_err();
+        assert!(
+            msg.contains("SSRF guard, #391"),
+            "the refusal must be the guard's own: {msg:?}"
+        );
+        #[cfg(feature = "webfetch")]
+        numeric_host_fetch_is_refused("0177.0.0.1").await;
+    }
+
+    /// #391 (gap 4): `0x7f.1` is a short hex form of the loopback address.
+    #[tokio::test]
+    async fn hex_short_host_is_refused() {
+        let r = precheck_destination("http://0x7f.1/", false);
+        assert!(r.is_err(), "hex short host must be refused: {r:?}");
+        let msg = r.unwrap_err();
+        assert!(
+            msg.contains("SSRF guard, #391"),
+            "the refusal must be the guard's own: {msg:?}"
+        );
+        #[cfg(feature = "webfetch")]
+        numeric_host_fetch_is_refused("0x7f.1").await;
+    }
+
+    /// #391 (gap 4): `127.1` is the dotted-short form of the loopback address.
+    #[tokio::test]
+    async fn dotted_short_host_is_refused() {
+        let r = precheck_destination("http://127.1/", false);
+        assert!(r.is_err(), "dotted short host must be refused: {r:?}");
+        let msg = r.unwrap_err();
+        assert!(
+            msg.contains("SSRF guard, #391"),
+            "the refusal must be the guard's own: {msg:?}"
+        );
+        #[cfg(feature = "webfetch")]
+        numeric_host_fetch_is_refused("127.1").await;
+    }
+
     /// #391: redirects are re-validated per hop, not followed blindly. The first hop is a local
     /// server (allowed here via the opt-in so it can be reached) that redirects to the cloud
     /// metadata address — the second hop must be refused.
@@ -893,6 +1061,106 @@ mod tests {
             ),
             other => panic!("redirect to metadata must be refused, got {other:?}"),
         }
+    }
+
+    /// #391 review: the denylist is re-checked on EVERY hop, not only on the URL the caller
+    /// typed. A non-denylisted host that answers `302 Location: https://sentry.io/` would
+    /// otherwise reach a denylisted host. The first hop is a local server (reachable here via
+    /// the private-fetch opt-in).
+    ///
+    /// The hop target is written under RFC 2606's `.invalid` TLD so it still matches the
+    /// `sentry` denylist label (`is_blocked` matches a dot-label) but can never resolve: the test
+    /// stays deterministic and, in the RED arm (denylist hop-check removed), reaches a DNS
+    /// failure instead of actually dialling the vendor host.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn redirect_to_denylisted_host_is_refused() {
+        let body =
+            "HTTP/1.1 302 Found\r\nLocation: https://sentry.invalid/\r\nContent-Length: 0\r\n\r\n";
+        let (port, handle) = serve_one(body);
+        let out = fetch_with(&format!("http://127.0.0.1:{port}/"), true, MAX_BODY_BYTES).await;
+        let _ = handle.join();
+        match out {
+            Outcome::Error { message } => {
+                assert!(
+                    message.contains("Blocked outbound call")
+                        && message.contains("denylisted hosts"),
+                    "a redirect hop to a denylisted host must be refused BY THE DENYLIST, not by \
+                     a failed connect (reqwest echoes the URL in its error): {message:?}"
+                );
+                assert!(
+                    message.contains("sentry.invalid"),
+                    "the refusal must name the denylisted hop host: {message:?}"
+                );
+            }
+            other => panic!("redirect to a denylisted host must be refused, got {other:?}"),
+        }
+    }
+
+    /// #391 review: the client must not honour `HTTP_PROXY`/`HTTPS_PROXY`. With a proxy
+    /// configured reqwest dials the proxy while `resolve_to_addrs` pins a host it never resolves,
+    /// so the address connected to would not be the address the guard checked.
+    ///
+    /// Process env is process-wide, and this test binary runs other real-HTTP tests (websearch,
+    /// bundled_squire) on parallel threads, so the env is set in a **child** process rather than
+    /// in this one — the `current_exe` re-exec pattern (`bundled_squire.rs`, `bash.rs`). The
+    /// outer arm spawns the child with only a marker; the child binds a local target and a local
+    /// proxy watcher, points `HTTP_PROXY` at the watcher, fetches the target through `fetch_with`
+    /// and asserts the watcher saw NOTHING and the target answered.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn proxy_env_does_not_redirect_the_fetch() {
+        if std::env::var_os("JACK391_PROXY_INNER").is_some() {
+            // Inner arm (the child process): the environment is ours alone, so a `set_var` here
+            // cannot race another test.
+            let body = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\ntarget-body";
+            let (target_port, _target) = serve_one(body);
+            let (proxy_port, proxy_watcher) = watch_for_connection();
+            let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+            std::env::set_var("HTTP_PROXY", &proxy_url);
+            std::env::set_var("http_proxy", &proxy_url);
+            // A NO_PROXY in the ambient environment would make the test pass for the wrong reason.
+            std::env::remove_var("NO_PROXY");
+            std::env::remove_var("no_proxy");
+
+            let out = fetch_with(
+                &format!("http://127.0.0.1:{target_port}/"),
+                true,
+                MAX_BODY_BYTES,
+            )
+            .await;
+            let proxy_contacted = proxy_watcher.join().unwrap_or(false);
+            assert!(
+                !proxy_contacted,
+                "the client dialled HTTP_PROXY instead of the pinned destination — the checked \
+                 IP would not be the connected IP"
+            );
+            match out {
+                Outcome::Ok { content, .. } => assert!(
+                    content.contains("target-body"),
+                    "the fetch must reach the pinned destination directly: {content:?}"
+                ),
+                other => panic!("a local fetch must succeed with HTTP_PROXY set, got {other:?}"),
+            }
+            return;
+        }
+
+        // Outer arm: spawn one child that runs only this test body, so this process's own
+        // environment (shared with every other test in the binary) is never mutated.
+        let exe = std::env::current_exe().expect("the test binary path");
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "webfetch::tests::proxy_env_does_not_redirect_the_fetch",
+                "--nocapture",
+            ])
+            .env("JACK391_PROXY_INNER", "1")
+            .status()
+            .expect("the inner arm must start");
+        assert!(
+            status.success(),
+            "the proxy arm failed in the child (HTTP_PROXY redirected the fetch): {status:?}"
+        );
     }
 
     /// #391: a body over the cap is truncated and the cut is named in the result.
