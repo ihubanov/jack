@@ -35,7 +35,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -688,6 +688,24 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// unterminated line cannot hand the renderer a 64 KiB row.
 const TAIL_LINES: usize = 400;
 
+/// #555: FNV-1a over a byte slice, for a tail view's content-derived version.
+///
+/// The tail's version drives the pane cache's key and the unseen pill, so it must move whenever
+/// the bytes the pane would draw move. Its byte COUNT does not: above [`TAIL_BYTES`] every read is
+/// exactly the cap, and a same-length rewrite is invisible to it. A hash is cheap (one multiply
+/// and one xor per byte) and one pass over at most 64 KiB, and it changes whenever the content
+/// does.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 /// #460: make one line of untrusted job output safe to put in a span.
 ///
 /// A background shell or monitor writes arbitrary bytes to its output file. `String::from_utf8_lossy`
@@ -1262,6 +1280,76 @@ struct SelectionView {
 /// was taken at. Named so the field's type stays legible (and under `clippy::type_complexity`).
 type Snapshot = (u64, Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>);
 
+/// #555: everything the transcript pane's painted cells depend on.
+///
+/// The live-row tick repaints the whole frame at 60 Hz for the spinner's fade on the status row,
+/// and while it does the transcript holds still. A pane painted from these inputs is byte-identical
+/// to the last one, so it is copied from [`PaneCache`] instead of re-derived. `area` is in the key
+/// because the pane is bottom-anchored (#472) and moves as the conversation grows; `focus` because
+/// the keyboard focus marker swaps one row's glyph in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneKey {
+    /// The rectangle the cells were painted into.
+    area: Rect,
+    /// The pane's inner width: the window is wrapped at this width.
+    width: u16,
+    /// First transcript line in the visible window.
+    start: usize,
+    /// One past the last transcript line in the visible window.
+    end: usize,
+    /// Rows of the first windowed line scrolled above the pane.
+    scroll: u16,
+    /// The transcript version the rows were read at (main's own, or an agent view's).
+    version: u64,
+    /// The row carrying the keyboard focus marker, which swaps its glyph.
+    focus: Option<usize>,
+    /// Which view's rows the window was cut from, so a main view and an agent view that happen
+    /// to share a version number never reuse each other's cells.
+    view: View,
+}
+
+/// #555: the transcript pane as last painted, and the inputs it was painted from.
+///
+/// On the measured profile the main thread burned ~5% of a core across a 15 s model wait, and the
+/// hot symbols were all ratatui's text render path: `Paragraph::render` re-wrapping the visible
+/// window and `Buffer::set_stringn` re-segmenting every grapheme, paid once per 16.7 ms tick for a
+/// status row that was the only thing that changed. Caching the pane's cells keeps the tick's cost
+/// bounded by the status row instead of the transcript. The selection read-back below still reads
+/// the frame buffer, so it sees exactly what a fresh paint would have put there.
+struct PaneCache {
+    key: PaneKey,
+    /// The theme the colours were resolved against: a theme switch changes every cell.
+    theme: Theme,
+    /// The pane's cells, row-major over `key.area`.
+    cells: Vec<Cell>,
+}
+
+impl PaneCache {
+    /// Read the pane's cells out of a frame buffer that was just painted.
+    fn capture(buf: &Buffer, area: Rect) -> Vec<Cell> {
+        let mut cells = Vec::with_capacity((area.width as usize) * (area.height as usize));
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                cells.push(buf[(x, y)].clone());
+            }
+        }
+        cells
+    }
+
+    /// Copy the cached cells back into the frame buffer at the pane's rectangle.
+    fn blit(&self, buf: &mut Buffer) {
+        let area = self.key.area;
+        let width = area.width.max(1) as usize;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let x = area.x + (i % width) as u16;
+            let y = area.y + (i / width) as u16;
+            if let Some(dst) = buf.cell_mut((x, y)) {
+                *dst = cell.clone();
+            }
+        }
+    }
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -1289,6 +1377,10 @@ pub struct TuiUi<B: Backend> {
     /// reports on a long-lived lane. Every mutation bumps [`TuiUi::transcript_version`], so an
     /// unchanged frame reuses this snapshot by bumping a refcount instead of copying.
     snapshot: Mutex<Option<Snapshot>>,
+    /// #555: the transcript pane's cells as last painted, with the inputs they were painted from.
+    /// A live-row tick repaints the whole frame at 60 Hz while the transcript holds still; this
+    /// lets the tick copy the pane instead of re-wrapping and re-segmenting it.
+    pane_cache: Mutex<Option<PaneCache>>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
@@ -1407,6 +1499,16 @@ pub struct TuiUi<B: Backend> {
     /// lines that actually changed.
     #[cfg(test)]
     heights_measured: AtomicU64,
+    /// #555: transcript-pane paints performed since construction. A tick that changes nothing in
+    /// the pane must reuse [`PaneCache`] instead of repainting, and this counter is what makes
+    /// that claim testable — the profile's hot symbols are all inside this paint.
+    #[cfg(test)]
+    pane_paints: AtomicU64,
+    /// #555: frames the renderer produced (a `draw` that ran past the frame-live gate), so the
+    /// tick-cost guard can show the 60 Hz tick still paints a frame every pass while the
+    /// transcript pane itself is reused.
+    #[cfg(test)]
+    draws: AtomicU64,
     /// #471: background monitors still live in this session, pushed by the runner's
     /// `MonitorsChanged`. `0` draws nothing. The count is the session's (the monitor sink's
     /// registry), not a number the renderer could derive from its own rows.
@@ -1428,6 +1530,13 @@ pub struct TuiUi<B: Backend> {
     /// update reminder is not this turn's business: it belongs to the session and stands until the
     /// operator restarts.
     ambient_notice: Mutex<Option<String>>,
+    /// #547: the pending `!`-command **suggestion** — one line the background review produced.
+    ///
+    /// NOT a dialog and NOT a turn: the operator keeps typing, and the row simply sits on the
+    /// identity bar until it is accepted (the live `ctrl+y` chord the row names) or SUPERSEDED.
+    /// The driver owns the supersede rule (a new prompt or a new `!` clears it); this slot only
+    /// holds what the last background review said.
+    suggestion: Mutex<Option<String>>,
     /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
     /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
     /// animation deterministically; the offset is derived from it by [`marquee_window`].
@@ -1967,6 +2076,7 @@ impl<B: Backend> TuiUi<B> {
             transcript: Mutex::new(Vec::new()),
             fold_rows: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
+            pane_cache: Mutex::new(None),
             answer_width: Mutex::new(0),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
@@ -1989,10 +2099,15 @@ impl<B: Backend> TuiUi<B> {
             renders: AtomicU64::new(0),
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
+            #[cfg(test)]
+            pane_paints: AtomicU64::new(0),
+            #[cfg(test)]
+            draws: AtomicU64::new(0),
             monitors: Mutex::new(0),
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
             ambient_notice: Mutex::new(None),
+            suggestion: Mutex::new(None),
             marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
@@ -2696,6 +2811,19 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn heights_measured(&self) -> u64 {
         self.heights_measured.load(Ordering::Relaxed)
+    }
+
+    /// #555: transcript-pane paints performed, for the tick-cost guard test.
+    #[cfg(test)]
+    fn pane_paints(&self) -> u64 {
+        self.pane_paints.load(Ordering::Relaxed)
+    }
+
+    /// #555: frames `draw` produced, for the tick-cost guard test. `tick` calls `draw` directly,
+    /// so `frames_painted` (raised by `paint` on an event) does not count them.
+    #[cfg(test)]
+    fn draws(&self) -> u64 {
+        self.draws.load(Ordering::Relaxed)
     }
 
     /// #478: paint the frame an `emit` owes, holding *streamed* deltas to the frame budget.
@@ -4233,6 +4361,55 @@ impl<B: Backend> TuiUi<B> {
         }
         self.marquee_frame.store(0, Ordering::Relaxed);
         self.draw();
+    }
+
+    /// #547: the pending `!`-command **suggestion** — the one line a background review produced.
+    ///
+    /// Deliberately NOT a [`UiEvent`] and NOT a dialog: the review runs on its own thread beside
+    /// the session, so the value arrives whenever it arrives and the operator's typing is never
+    /// gated on it. A plain setter is the same shape [`Self::set_ambient_notice`] uses, and for
+    /// the same reason — an event emitted from a background thread competes with the turn loop's
+    /// own ordering for no gain.
+    ///
+    /// `None` clears it: that is the SUPERSEDE half of #547, applied by the driver when a new
+    /// prompt or a new `!` makes the old suggestion no longer about anything.
+    ///
+    /// SECURITY (#547 F3): the FULL text is what is STORED. `crate::notice::shorten` is a DISPLAY
+    /// rendering (it drops absolute paths and raw uuids), so applying it here meant `ctrl+y`
+    /// pasted the shortened form into the composer and the operator's command lost its path. The
+    /// shortening now happens at the ONE place that draws the row (`activity_lines`), so the
+    /// drawn row stays one trimmed line while the accepted text is whole.
+    pub fn set_suggestion(&self, message: Option<String>) {
+        {
+            let mut slot = self.suggestion.lock().unwrap();
+            if *slot == message {
+                return;
+            }
+            *slot = message;
+        }
+        self.draw();
+    }
+
+    /// #547: the pending suggestion text, for the `ctrl+y` accept.
+    ///
+    /// `None` when there is nothing to accept, which is the answer the key reader reports as a
+    /// notice rather than eating the chord silently.
+    #[must_use]
+    pub fn suggestion_text(&self) -> Option<String> {
+        self.suggestion.lock().unwrap().clone()
+    }
+
+    /// #547: TAKE the pending suggestion — the `ctrl+y` accept path.
+    ///
+    /// Taking rather than reading is the point: accepting CONSUMES the row, so a second `ctrl+y`
+    /// answers "no suggestion to accept" instead of pasting the same line in twice. `None` when
+    /// nothing is pending.
+    pub fn take_suggestion(&self) -> Option<String> {
+        let taken = self.suggestion.lock().unwrap().take();
+        if taken.is_some() {
+            self.draw();
+        }
+        taken
     }
 
     /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
@@ -6978,9 +7155,15 @@ impl<B: Backend> TuiUi<B> {
     /// [`TAIL_LINES`]. A missing file is not an error: a job is spawned before it prints, so the
     /// view says it is waiting rather than showing nothing at all.
     ///
-    /// The version is the file's byte count, which is what lets the pane's existing unseen-pill
-    /// bookkeeping notice that output arrived while the view is pinned — the same mechanism an
-    /// agent transcript's own version drives.
+    /// The version is a hash of the bytes read (FNV-1a, [`fnv1a`]), which is what lets the pane's
+    /// existing unseen-pill bookkeeping notice that output arrived while the view is pinned — the
+    /// same mechanism an agent transcript's own version drives.
+    ///
+    /// It is a CONTENT hash, not the byte count the first cut used: above [`TAIL_BYTES`] every read
+    /// is exactly 64 KiB, so a length-derived version froze and the pane cache served the same
+    /// cells forever — an opened shell/monitor tail stopped following its job. A same-length
+    /// rewrite below the cap was equally invisible. A hash still changes whenever the content
+    /// does, so the pill still fires.
     fn tail_lines(&self, tail: &TailView) -> (Vec<Line<'static>>, u64) {
         let theme = self.theme.lock().unwrap().clone();
         let body = Style::default().fg(theme.resolve(Token::StatusText));
@@ -7022,7 +7205,7 @@ impl<B: Backend> TuiUi<B> {
                 );
             }
         };
-        let version = bytes.len() as u64;
+        let version = fnv1a(&bytes);
         let text = String::from_utf8_lossy(&bytes);
         let mut lines: Vec<&str> = text.lines().collect();
         if lines.len() > TAIL_LINES {
@@ -7227,7 +7410,21 @@ impl<B: Backend> TuiUi<B> {
     fn activity_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
         let cards = self.tool_cards.lock().unwrap().clone();
         let agents = self.agent_rows.lock().unwrap().clone();
-        if cards.is_empty() && agents.is_empty() {
+        // #547: the pending `!`-review suggestion owns a row here for the same reason a running
+        // tool card does: it is LIVE state about the command just run, pinned above the composer.
+        // It is not a transcript row and not a dialog, so it cannot be scrolled out of sight and
+        // never moves the footer's own rows around.
+        // #547 F3: the slot holds the FULL text (`set_suggestion` no longer shortens), so the
+        // display rendering — no absolute paths, no raw uuids, one row — is applied HERE and only
+        // here. The `ctrl+y` accept reads the slot, not this, so the operator pastes what the
+        // review actually said.
+        let suggestion = self
+            .suggestion
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|text| crate::notice::shorten(&text));
+        if cards.is_empty() && agents.is_empty() && suggestion.is_none() {
             return (Vec::new(), Vec::new());
         }
         // #472: read once, so every row in this frame agrees on whether the raw child calls are
@@ -7454,11 +7651,36 @@ impl<B: Backend> TuiUi<B> {
             )));
         }
         let cap = ACTIVITY_MAX as usize;
+        // #547: the suggestion row is built BEFORE the cap so its cell can be reserved. A
+        // suggestion the pane clipped away would be advice the operator was never shown, so the
+        // agent tree gives up the row instead of the suggestion. The chord comes from the LIVE
+        // keymap (T-50), never a hardcoded string: a rebound accept key renames itself here, and
+        // an unbound action shows a plain label rather than advertising a key that does nothing.
+        let suggestion_row = suggestion.map(|suggestion| {
+            let chord = self
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::AcceptSuggestion)
+                .map(|key| key.label())
+                .unwrap_or_else(|| "accept".to_string());
+            // Two cells of the row go to the `\u{2192} ` lead, so the line is fitted to what is
+            // left; `row` pads out to `w` afterwards, exactly as it does for every agent row. The
+            // final `take` clamps the fitter's own `+12` word-slack, so the drawn row can never
+            // exceed the pane and lose its `\u{2026}` to the pane edge.
+            let room = w.saturating_sub(2);
+            let fitted = fit_line(&format!("{chord} \u{2192} {suggestion}"), room);
+            let text: String = fitted.chars().take(room).collect();
+            row(format!("\u{2192} {text}"), accent)
+        });
         // The pane's total is capped (#319). `out` holds the agent tree at this point and is
         // pinned above the composer, so it keeps its rows unless it would fill the pane alone.
-        out.truncate(cap);
+        out.truncate(cap.saturating_sub(usize::from(suggestion_row.is_some())));
         // A row the cap cut away has no cell to click, so it must not stay in the hit table.
         agent_rows_at.retain(|(index, _)| *index < out.len());
+        if let Some(line) = suggestion_row {
+            out.push(line);
+        }
         if blocks.is_empty() {
             return (out, agent_rows_at);
         }
@@ -7650,11 +7872,17 @@ impl<B: Backend> TuiUi<B> {
     /// the issue measures. Every mutation bumps [`TuiUi::transcript_version`], so the clone is only
     /// paid when the content actually moved; otherwise the previous snapshot is reused by bumping a
     /// refcount. The lock order is the file's usual one — version, then transcript, then folds.
-    fn snapshot(&self) -> (Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>) {
+    ///
+    /// #555: the returned `u64` is the version the RETURNED rows were read at, so a frame can key
+    /// everything it derives from them — the pane cache, the height table — on one version rather
+    /// than re-reading [`TuiUi::transcript_version`] later and possibly seeing a newer one. A write
+    /// landing between the two reads would otherwise label the OLD rows with the NEW version, and
+    /// the pane cache would blit them for every tick that follows.
+    fn snapshot(&self) -> (Arc<Vec<Line<'static>>>, Arc<Vec<FoldKind>>, u64) {
         let version = *self.transcript_version.lock().unwrap();
         if let Some((cached, rows, folds)) = self.snapshot.lock().unwrap().as_ref() {
             if *cached == version {
-                return (Arc::clone(rows), Arc::clone(folds));
+                return (Arc::clone(rows), Arc::clone(folds), *cached);
             }
         }
         let (rows, folds) = {
@@ -7663,7 +7891,7 @@ impl<B: Backend> TuiUi<B> {
             (Arc::new(rows.clone()), Arc::new(folds.clone()))
         };
         *self.snapshot.lock().unwrap() = Some((version, Arc::clone(&rows), Arc::clone(&folds)));
-        (rows, folds)
+        (rows, folds, version)
     }
 
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
@@ -7676,8 +7904,15 @@ impl<B: Backend> TuiUi<B> {
     /// [`TuiUi::bump_transcript_append`] proved untouched and re-wraps only the changed suffix, so
     /// the per-frame cost tracks what changed rather than how long the conversation is.
     fn heights(&self, width: u16) -> Vec<u16> {
-        let width = width.max(1);
         let version = *self.transcript_version.lock().unwrap();
+        self.heights_at(width, version)
+    }
+
+    /// [`TuiUi::heights`] keyed on an explicit transcript version (#555): a frame that already
+    /// read its rows at `version` passes that same value so the height table it builds is the one
+    /// the rows it painted call for, rather than one re-read after a write could have landed.
+    fn heights_at(&self, width: u16, version: u64) -> Vec<u16> {
+        let width = width.max(1);
         if *self.heights_key.lock().unwrap() == (version, width) {
             return self.line_heights.lock().unwrap().clone();
         }
@@ -7731,6 +7966,8 @@ impl<B: Backend> TuiUi<B> {
         if !self.frame_live.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
+        #[cfg(test)]
+        self.draws.fetch_add(1, Ordering::Relaxed);
         // #771: advance the one-time tip cursor for THIS frame before anything can return early.
         // Doing it here (not in the shortcut-view draws) means the tips still cycle when a pager
         // or the full transcript is up, so a hold always expires and a tip can never stick.
@@ -7764,13 +8001,28 @@ impl<B: Backend> TuiUi<B> {
         // reuses the previous tables instead of copying the whole history. An agent view keeps its
         // own captured lines and no folds. #295/U8: the fold table is read in lockstep with
         // whichever rows it belongs to.
-        let (transcript, fold_rows, agent_version) = match agent_lines {
-            Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+        //
+        // #555: `frame_version` is the version these rows were READ AT, carried alongside them so
+        // the pane key and the unseen-pill bookkeeping below use the same number the rows came
+        // from rather than re-reading `transcript_version` after a write could have moved it. A
+        // frame therefore has exactly ONE version, from one end to the other.
+        let (transcript, fold_rows, agent_version, frame_version) = match agent_lines {
+            Some((lines, version)) => (
+                Arc::new(lines),
+                Arc::new(Vec::new()),
+                Some(version),
+                version,
+            ),
             None => match tail_view {
-                Some((lines, version)) => (Arc::new(lines), Arc::new(Vec::new()), Some(version)),
+                Some((lines, version)) => (
+                    Arc::new(lines),
+                    Arc::new(Vec::new()),
+                    Some(version),
+                    version,
+                ),
                 None => {
-                    let (rows, folds) = self.snapshot();
-                    (rows, folds, None)
+                    let (rows, folds, version) = self.snapshot();
+                    (rows, folds, None, version)
                 }
             },
         };
@@ -8312,6 +8564,9 @@ impl<B: Backend> TuiUi<B> {
             // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
             // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
             // conversation by exactly the line it draws — never more.
+            // #547: the pending `!`-review suggestion draws in the ACTIVITY pane (above the
+            // composer, beside the live tool cards and agent tree), so it does NOT ride the bar's
+            // second row and the bar spends no extra row on it.
             let status_h = self.status_lines();
             // #792: the `AskUserQuestion` dialog is no longer painted OVER the transcript — it takes
             // its own region below the status bar, so the assistant text that explains what is
@@ -8488,11 +8743,11 @@ impl<B: Backend> TuiUi<B> {
                     .map(|line| wrapped_height(line, inner.width))
                     .collect()
             } else {
-                self.heights(inner.width)
+                self.heights_at(inner.width, frame_version)
             };
             let total: usize = heights.iter().map(|h| *h as usize).sum();
-            let view = inner.height as usize;
-            let tail = total.saturating_sub(view);
+            let view_rows = inner.height as usize;
+            let tail = total.saturating_sub(view_rows);
             let pinned_offset = {
                 let mut off = self.scroll_offset.lock().unwrap();
                 let selecting = self.selection.lock().unwrap().is_some();
@@ -8511,8 +8766,7 @@ impl<B: Backend> TuiUi<B> {
             // Output that arrived while the view is pinned raises the pill; the frame itself does
             // not move, because the offset above is absolute.
             {
-                let version =
-                    agent_version.unwrap_or_else(|| *self.transcript_version.lock().unwrap());
+                let version = frame_version;
                 let mut seen = self.seen_version.lock().unwrap();
                 if version != *seen {
                     let pinned = self.scroll_offset.lock().unwrap().is_some();
@@ -8541,18 +8795,6 @@ impl<B: Backend> TuiUi<B> {
                     .unwrap()
                     .and_then(|focused| self.block_start(focused))
             };
-            let window: Vec<Line<'static>> = transcript[start..end]
-                .iter()
-                .enumerate()
-                .map(|(offset, line)| {
-                    let row = decorate_row(line.clone(), inner.width, &theme);
-                    if focus_start == Some(start + offset) {
-                        mark_focus_row(row)
-                    } else {
-                        row
-                    }
-                })
-                .collect();
             // #472: bottom-anchor the transcript against the pinned activity pane.
             //
             // The pane is `Min(1)`, so a conversation shorter than the space it is given is drawn
@@ -8583,7 +8825,53 @@ impl<B: Backend> TuiUi<B> {
                 height: chunks[2].height.saturating_sub(pad_below),
                 ..chunks[2]
             };
-            paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+            // #555: the live-row tick repaints the whole frame at 60 Hz while the transcript holds
+            // still. The pane's cells are a pure function of the key below (and the theme), so a
+            // hit copies the last paint instead of re-wrapping and re-segmenting it; a miss paints
+            // once and captures the cells for the ticks that follow.
+            let pane_key = PaneKey {
+                area: pane_area,
+                width: inner.width,
+                start,
+                end,
+                scroll: inner_scroll,
+                version: frame_version,
+                focus: focus_start,
+                view: view.clone(),
+            };
+            let mut painted = false;
+            {
+                let cache = self.pane_cache.lock().unwrap();
+                if let Some(cached) = cache.as_ref() {
+                    if cached.key == pane_key && cached.theme == theme {
+                        cached.blit(f.buffer_mut());
+                        painted = true;
+                    }
+                }
+            }
+            if !painted {
+                let window: Vec<Line<'static>> = transcript[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| {
+                        let row = decorate_row(line.clone(), inner.width, &theme);
+                        if focus_start == Some(start + offset) {
+                            mark_focus_row(row)
+                        } else {
+                            row
+                        }
+                    })
+                    .collect();
+                paint_transcript_pane(f.buffer_mut(), pane_area, window, inner_scroll);
+                #[cfg(test)]
+                self.pane_paints.fetch_add(1, Ordering::Relaxed);
+                let cells = PaneCache::capture(f.buffer_mut(), pane_area);
+                *self.pane_cache.lock().unwrap() = Some(PaneCache {
+                    key: pane_key,
+                    theme: theme.clone(),
+                    cells,
+                });
+            }
             // #343: record exactly what the pane shows (the cells and the soft-wrap boundaries) so a
             // mouse selection can be turned back into the text the user saw, then tint it. Done
             // before the pill/chrome overlays, so those never leak into a copy.
@@ -12132,6 +12420,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
+                // #547: the operator's own turn SUPERSEDES a pending `!`-review suggestion. The
+                // advice answered a command that is now behind them; leaving it in the activity
+                // pane would put a stale line above a conversation that has moved on. Cleared here
+                // rather than only in the driver so ANY `UserTurn` — a delivered queued prompt, an
+                // autonomous turn, a replay — drops it. No `draw()`: `emit` repaints the frame once
+                // at its own end, so a second one here would paint the same frame twice.
+                self.suggestion.lock().unwrap().take();
                 self.push_user_turn(&text);
             }
             // #799: an inbound peer message opened this turn. It is an EXCHANGE (a rule opens it,
@@ -12459,6 +12754,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         ),
                     ]));
                     transcript.assistant_start = transcript.lines.len();
+                    // #555: `version` is the agent view's pane-cache key, so a row pushed straight
+                    // into the transcript must bump it like `render_assistant`/`push_tool_call` do —
+                    // otherwise the opening brief row is never painted while the cache holds.
+                    transcript.version = transcript.version.wrapping_add(1);
                 }
             }
             UiEvent::AgentToolCall {
@@ -12847,6 +13146,111 @@ mod tests {
         buffer_text(term.backend().buffer())
     }
 
+    /// #547 RED: the `!`-review SUGGESTION must be a row that does NOT block. It is published by a
+    /// plain setter (the `set_ambient_notice` shape, so a background review thread can post it
+    /// without an event round-trip), it draws on the frame, and the operator's own next turn
+    /// retires it.
+    ///
+    /// Today there is no such surface: the review is a FOREGROUND turn whose advice arrives as a
+    /// modal `AskUserQuestion` dialog, so the operator must answer it before typing anything. This
+    /// test does not compile until `set_suggestion` exists — that is the RED state.
+    #[tokio::test]
+    async fn suggestion_row_draws_and_is_cleared_by_the_next_operator_turn() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("run the failing test?".to_string()));
+        let drawn = frame(&ui);
+        assert!(
+            drawn.contains("run the failing test?"),
+            "the suggestion row must be drawn on the frame (#547):\n{drawn}"
+        );
+        // The operator moving on supersedes it.
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "next".into(),
+        })
+        .await;
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("run the failing test?"),
+            "the next operator turn must clear the suggestion (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 RED: an explicit `None` retires the suggestion with no turn in between — a review that
+    /// came back with nothing to suggest must not leave a stale row on screen.
+    #[test]
+    fn suggestion_row_is_removed_by_an_explicit_clear() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("try git status".to_string()));
+        assert!(frame(&ui).contains("try git status"));
+        ui.set_suggestion(None);
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("try git status"),
+            "an explicit `None` must remove the suggestion row (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 RED: ACCEPTING the suggestion retires the row as well — `take_suggestion` is the
+    /// `ctrl+y` path, and it CONSUMES the line. A second accept must answer "nothing to accept"
+    /// rather than paste the same advice in twice, and the row must leave the frame it was drawn
+    /// on, so the operator is never shown a suggestion they already took.
+    #[test]
+    fn accepting_the_suggestion_consumes_the_row() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("rerun the suite".into()));
+        assert!(
+            frame(&ui).contains("rerun the suite"),
+            "the pending suggestion must be drawn before it is accepted"
+        );
+        assert_eq!(
+            ui.take_suggestion().as_deref(),
+            Some("rerun the suite"),
+            "the FIRST accept hands the one-line suggestion back"
+        );
+        assert_eq!(
+            ui.take_suggestion(),
+            None,
+            "a second accept must not paste the same line in twice"
+        );
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("rerun the suite"),
+            "an accepted suggestion must leave the frame (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 F3 RED: the suggestion is shortened for DISPLAY ONLY — what `ctrl+y` accepts is the
+    /// WHOLE line.
+    ///
+    /// `crate::notice::shorten` drops absolute paths down to their last component. Applying it in
+    /// `set_suggestion` meant the accepted text was the shortened form, so the operator's composer
+    /// got `tests.sh` where the review had said
+    /// `/home/u/projects/jack/crates/jack-cli/tests.sh`. The row must still read short (it is
+    /// one line in a narrow pane), and the accept must hand back the original in full.
+    #[test]
+    fn the_suggestion_is_shortened_for_display_but_accepted_in_full() {
+        const FULL: &str = "run /home/u/projects/jack/crates/jack-cli/tests.sh";
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some(FULL.into()));
+
+        let drawn = frame(&ui);
+        assert!(
+            drawn.contains("tests.sh"),
+            "the row still draws the review's advice:\n{drawn}"
+        );
+        assert!(
+            !drawn.contains("/home/u/projects/jack/crates/jack-cli/tests.sh"),
+            "the DRAWN row is the shortened rendering (#547 F3):\n{drawn}"
+        );
+
+        assert_eq!(
+            ui.take_suggestion().as_deref(),
+            Some(FULL),
+            "the accept path must hand back the FULL text, never the display shortening"
+        );
+    }
+
     /// The STATUS ROW of a fresh frame (#835). The footer is the last drawn row, so this reads it
     /// there rather than searching the whole frame — a notice's words can also appear in the
     /// transcript, and a whole-frame `contains` would pass on that copy alone.
@@ -12908,6 +13312,53 @@ mod tests {
         let mut err = std::io::stderr();
         let _ = err.write_all(format!("{line}\n").as_bytes());
         let _ = err.flush();
+    }
+
+    /// #547: the `!`-review suggestion is drawn in the ACTIVITY pane above the composer, naming
+    /// the LIVE accept chord, and a `UserTurn` clears it.
+    ///
+    /// Both halves read the DRAWN frame (`frame`), so this witnesses what the operator sees: a
+    /// suggestion that only sat in its slot would fail the first assertion, and a row that
+    /// outlived the operator's next prompt would fail the second.
+    #[tokio::test]
+    async fn a_suggestion_draws_in_the_activity_pane_and_a_user_turn_clears_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("rerun the suite".into()));
+        let screen = frame(&ui);
+        assert!(
+            screen.contains("rerun the suite"),
+            "the pending suggestion must be drawn, not just stored:\n{screen}"
+        );
+        assert!(
+            screen.contains("^Y"),
+            "the row must name the LIVE accept chord (T-50):\n{screen}"
+        );
+        assert_eq!(
+            ui.suggestion_text().as_deref(),
+            Some("rerun the suite"),
+            "the accept path must still see the pending line"
+        );
+
+        // The operator's own turn supersedes it: the advice was about a command now behind them.
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "next question".into(),
+        })
+        .await;
+        let after = frame(&ui);
+        assert!(
+            !after.contains("rerun the suite"),
+            "a `UserTurn` must clear the pending suggestion:\n{after}"
+        );
+        assert!(
+            after.contains("next question"),
+            "the turn itself must still be drawn:\n{after}"
+        );
+        assert_eq!(
+            ui.suggestion_text(),
+            None,
+            "the slot itself must be empty after the supersede"
+        );
     }
 
     /// #513: the FIRST frame on the real terminal paints before the launch has spawned its key
@@ -20424,15 +20875,23 @@ mod tests {
     fn an_unchanged_frame_reuses_the_transcript_snapshot() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.push_line("first");
-        let (rows, _) = ui.snapshot();
-        let again = ui.snapshot().0;
+        let (rows, _, version) = ui.snapshot();
+        let (again, _, again_version) = ui.snapshot();
+        assert_eq!(
+            version, again_version,
+            "an unchanged frame must report the same version it took"
+        );
         assert!(
             Arc::ptr_eq(&rows, &again),
             "an unchanged frame must reuse the snapshot, not re-copy the history"
         );
         // A real mutation bumps the version, so the next frame must NOT reuse the stale table.
         ui.push_line("second");
-        let (grown, _) = ui.snapshot();
+        let (grown, _, grown_version) = ui.snapshot();
+        assert!(
+            grown_version > version,
+            "the snapshot must report the version its rows were read at"
+        );
         assert!(
             !Arc::ptr_eq(&rows, &grown),
             "an appended row must invalidate the snapshot"
@@ -20577,6 +21036,233 @@ mod tests {
             shown.contains("HELD_LINE_TEXT"),
             "the tick did not paint the held delta, so the streamed text lags its arrival: \
              {shown:?}"
+        );
+    }
+
+    // --- #555: a tick that changed nothing in the transcript must not repaint it ----------------
+
+    /// #555: 60 idle ticks across a model wait must paint the transcript pane at most ONCE.
+    ///
+    /// The measured profile of a 15 s model wait put ~35% of the main thread's cycles in ratatui's
+    /// text layout (`unicode_width::str_width` rfold, grapheme segmentation, `LineTruncator`,
+    /// `WordWrapper`) and ~11% in `Buffer::diff` — every 16.7 ms tick re-wrapped and re-segmented
+    /// the visible transcript for a status row that was the only thing moving. `TuiUi::tick` is
+    /// unconditional by design (#783), so the fix reuses the pane's cells when its inputs hold.
+    ///
+    /// The guard: ticks with an unchanged transcript, geometry and theme must still produce frames
+    /// but add at most one pane paint. Remove the cache hit and `pane_paints` tracks `draws`
+    /// one-for-one — the failing shape.
+    #[tokio::test]
+    async fn idle_ticks_reuse_the_transcript_pane_instead_of_repainting_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for i in 0..6 {
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: format!("transcript row {i} with enough words to wrap at eighty columns\n"),
+            })
+            .await;
+        }
+        // Settle: one tick warms the pane cache.
+        ui.tick();
+        let draws_before = ui.draws();
+        let paints_before = ui.pane_paints();
+        for _ in 0..60 {
+            ui.tick();
+        }
+        let draws = ui.draws() - draws_before;
+        let paints = ui.pane_paints() - paints_before;
+        assert!(
+            draws >= 60,
+            "the tick must still drive a frame every pass (#783): only {draws} of 60 drew"
+        );
+        assert!(
+            paints <= 1,
+            "60 unchanged ticks repainted the transcript pane {paints} times; the pane cache is \
+             not being hit (expected at most 1)"
+        );
+    }
+
+    /// #555 finding 1: the pane key's version must be the version the SNAPSHOT's rows were read
+    /// at — never a fresher one read later in the same frame.
+    ///
+    /// `draw` takes its rows from a version-keyed snapshot and then reads `transcript_version`
+    /// AGAIN to build the pane key. A write that lands between those two reads paints the OLD
+    /// rows under the NEWER version, so the next frame finds a key match and blits a pane the
+    /// write never reached. The status guard is the seam: `draw` reads `status` immediately after
+    /// its snapshot, so the draw thread parks there while this thread rewrites a row in place.
+    #[test]
+    fn a_write_between_the_snapshot_and_the_pane_key_still_reaches_the_screen() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.push_line("FIRST_ROW");
+        let version = *ui.transcript_version.lock().unwrap();
+        // Held for the whole of the draw thread's trip past its snapshot.
+        let status = ui.status.lock().unwrap();
+        std::thread::scope(|scope| {
+            let draw = scope.spawn(|| ui.draw());
+            for _ in 0..2_000 {
+                let taken = ui
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(v, _, _)| *v == version);
+                if taken {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let taken = ui
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(v, _, _)| *v == version);
+            assert!(taken, "the draw thread never took its snapshot");
+            // An in-place edit of the SAME length: same row count, same wrapped heights, same
+            // viewport window. Only the version moves — which is what makes this the stale key.
+            ui.splice_block(0, 1, &[Line::from("SECOND_ROW")]);
+            drop(status);
+            draw.join().unwrap();
+        });
+        let text = frame(&ui);
+        assert!(
+            text.contains("SECOND_ROW"),
+            "a write that landed inside a frame must be on screen by the next one:\n{text}"
+        );
+    }
+
+    /// #555 finding 2: a tail's version must track its CONTENT, not its byte count.
+    ///
+    /// Above [`TAIL_BYTES`] the read is always exactly 64 KiB, so a length-derived version freezes
+    /// and the pane cache serves the same cells forever — an opened shell/monitor tail stops
+    /// following the job. Below the cap a same-length rewrite is equally invisible.
+    #[test]
+    fn a_tail_version_changes_when_its_content_changes() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        let path = tmp_output("tail-version", b"AAAAAAAA\n");
+        let tail = TailView {
+            id: "s1".into(),
+            kind: crate::KIND_SHELL.into(),
+            label: "SAME_LENGTH_REWRITE".into(),
+            output_path: Some(path.clone()),
+        };
+        let (_, before) = ui.tail_lines(&tail);
+        // Same byte count, different bytes.
+        std::fs::write(&path, b"BBBBBBBB\n").unwrap();
+        let (_, rewritten) = ui.tail_lines(&tail);
+        assert_ne!(
+            before, rewritten,
+            "a same-length edit of the tail must move its version, or the pane freezes"
+        );
+
+        // Past the cap every read is exactly TAIL_BYTES, so only the content can move it.
+        let mut body = vec![b'a'; TAIL_BYTES as usize];
+        body.extend_from_slice(b"TAIL_ONE\n");
+        std::fs::write(&path, &body).unwrap();
+        let (_, capped) = ui.tail_lines(&tail);
+        body.extend_from_slice(b"TAIL_TWO\n");
+        std::fs::write(&path, &body).unwrap();
+        let (_, grown) = ui.tail_lines(&tail);
+        assert_ne!(
+            capped, grown,
+            "output appended past the 64 KiB cap must still move the tail's version"
+        );
+    }
+
+    /// #555 finding 4: the other half of the guard — a transcript that MOVED must invalidate the
+    /// cache, so a hit can never serve a pane the transcript has left behind.
+    #[tokio::test]
+    async fn a_transcript_change_between_ticks_repaints_the_pane() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.push_line("CACHED_ROW_TEXT");
+        ui.tick();
+        assert!(
+            painted(&ui).contains("CACHED_ROW_TEXT"),
+            "precondition: the first row must be on screen"
+        );
+        let paints_before = ui.pane_paints();
+        // A transcript edit with no draw of its own: only the version moves, so the next tick has
+        // to notice it. `push_line` is the same mutation every streaming append goes through.
+        ui.push_line("FRESH_ROW_AFTER_CHANGE");
+        ui.tick();
+        let repainted = ui.pane_paints() - paints_before;
+        assert!(
+            repainted >= 1,
+            "a transcript change must invalidate the pane cache, not hit it"
+        );
+        assert!(
+            painted(&ui).contains("FRESH_ROW_AFTER_CHANGE"),
+            "the row written between ticks must reach the screen:\n{:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #555 finding 4 (tail half): the guard that fails today — a tail whose file changed at the
+    /// SAME byte length must invalidate the pane cache and repaint. `tail_lines` deriving its
+    /// version from `bytes.len()` means the key holds, the cache blits the old cells, and the
+    /// opened shell/monitor pane stops following its job.
+    #[tokio::test]
+    async fn a_tail_content_change_repaints_the_pane() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        let path = tmp_output("tail-invalidate", b"TAIL_AAAA\n");
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![tail_row(
+                "s1",
+                "TAIL_ROWS",
+                crate::KIND_SHELL,
+                Some(path.clone()),
+            )],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        ui.open_background_row();
+        ui.tick();
+        assert!(
+            painted(&ui).contains("TAIL_AAAA"),
+            "precondition: the first tail line must be on screen"
+        );
+        let paints_before = ui.pane_paints();
+        std::fs::write(&path, b"TAIL_BBBB\n").unwrap();
+        ui.tick();
+        let repainted = ui.pane_paints() - paints_before;
+        assert!(
+            repainted >= 1,
+            "a tail whose content changed must invalidate the pane cache, not hit it"
+        );
+        assert!(
+            painted(&ui).contains("TAIL_BBBB"),
+            "the tail's new content must reach the screen:\n{:?}",
+            painted(&ui)
+        );
+    }
+
+    /// #555 finding 3: the child's opening `kind · label` brief row must bump the agent
+    /// transcript's version like every other mutator does.
+    ///
+    /// `AgentStarted` pushed straight into `AgentTranscript.lines`, leaving `version` untouched, so
+    /// an agent view whose pane cache was keyed on the pre-brief version kept serving the empty
+    /// pane and the brief row never appeared.
+    #[tokio::test]
+    async fn an_agent_started_brief_row_bumps_the_agent_version() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-brief".into(),
+            kind: "Explore".into(),
+            label: "map jack-core".into(),
+        })
+        .await;
+        let transcripts = ui.agent_transcripts.lock().unwrap();
+        let transcript = transcripts.get("spawn-brief").expect("child transcript");
+        assert!(
+            !transcript.lines.is_empty(),
+            "precondition: the brief row must have been pushed"
+        );
+        assert_eq!(
+            transcript.version, 1,
+            "the #387 brief row must bump the transcript version (it was left at {})",
+            transcript.version
         );
     }
 

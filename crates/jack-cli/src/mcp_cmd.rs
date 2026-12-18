@@ -135,6 +135,12 @@ pub async fn run(
 }
 
 /// `mcp list` — the observed runtime: header, a blank line, then one health line per server.
+///
+/// #382: `mcp list` is dispatched BEFORE `workspace_trust`, so it consults the non-refusing
+/// trust query itself. In an untrusted workspace a cwd-scoped server (`.mcp.json`,
+/// `.jack/settings.json`, the project plugin root) is NOT spawned — the row says it was not
+/// started because the workspace is untrusted and names the trust step. An explicit
+/// `--mcp-config` or a `user-settings` server is not cwd-scoped and still spawns as before.
 async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
@@ -143,12 +149,21 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
         Ok(servers) => servers,
         Err(code) => return code,
     };
+    let trusted = crate::cwd_is_trusted(&ctx.cwd);
 
     // The observed stdout is `Checking MCP server health...` + a blank line, then the server lines.
     println!("Checking MCP server health...");
     println!();
     for server in &servers {
         let label = command_line(server);
+        if server.cwd_scoped && !trusted {
+            eprintln!("{}", dump::untrusted_skip_line(&server.name));
+            println!(
+                "{}: {} - \u{2717} Not started (workspace is untrusted; run `jack --trust-workspace`)",
+                server.name, label
+            );
+            continue;
+        }
         let status = match &server.command {
             // Spawn + handshake: `Connected` is measured, not assumed (jack_mcp::connect).
             Some(command) => {
