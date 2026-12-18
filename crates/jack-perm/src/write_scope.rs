@@ -397,7 +397,8 @@ mod tests {
                 .await,
             Decision::Allow
         );
-        // The read side is untouched either way — `--add-dir` is not a write grant.
+        // An in-workspace write is untouched by the gate whatever the disarm state: the gate
+        // only ever speaks about a path OUTSIDE every permitted root.
         assert_eq!(
             WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), Vec::new())
                 .evaluate(&request("Write", write("/w/src/lib.rs")), &ctx("/w"))
