@@ -223,6 +223,15 @@ pub enum Expectation {
     /// grows is the same loss happening quietly. It reads one local directory, so a fresh
     /// `jack vitals` can answer it.
     HeldWriteOutbox,
+    /// The outbox's `dead-letter/` directory holds a write the drain gave up on (#561).
+    ///
+    /// `HeldWriteOutbox` counts the records still being retried; it says nothing about the writes
+    /// the drain has already STOPPED retrying — a definite 4xx refusal, a record that could not be
+    /// classified at all, an unparsable file. Those sit in `dead-letter/` waiting for a human to
+    /// re-state or discard them, and before this row no operator surface counted them, so a
+    /// growing dead-letter directory was a silent graveyard. The bytes are still on disk, so a
+    /// non-zero count is memory that was NOT stored and needs a decision — a WARN, not a FAIL.
+    OutboxDeadLetter,
     /// The OpenMP runtime the bundled reranker links is installed — #859.
     ///
     /// The requirement was documented (`docs/install-windows.md` names `libgomp1` twice) and nothing
@@ -320,6 +329,7 @@ impl Expectation {
             Self::SystemPlacement => "system-placement",
             Self::IndexFresh => "dynmem-index",
             Self::HeldWriteOutbox => "held-write-outbox",
+            Self::OutboxDeadLetter => "outbox-dead-letter",
             Self::LibgompPresent => "libgomp-present",
             Self::SettingsProfile => "settings-profile",
             Self::ActiveWaits => "active-waits",
@@ -392,6 +402,9 @@ impl Expectation {
                  rather than failed (#861, re-levelled by #252)"
             }
             Self::HeldWriteOutbox => "no memory write is waiting in the held-write outbox (#125)",
+            Self::OutboxDeadLetter => {
+                "no write the outbox gave up on is sitting in dead-letter (#561)"
+            }
             Self::LibgompPresent => {
                 "the OpenMP runtime the bundled reranker links is installed (#859)"
             }
@@ -513,6 +526,10 @@ impl Expectation {
                  each, so a backlog that does not shrink means the signing fence is starved — \
                  check for a session holding the signer, and that JACK_SAGE_OUTBOX is on a \
                  writable path",
+            ),
+            Self::OutboxDeadLetter => Some(
+                "each file is a write the drain stopped retrying — read the `.reason.txt` beside \
+                 it, re-state the fact if it matters, and remove the pair to clear the count",
             ),
             // #859: the package name is the fix on every distro family; the check overrides this
             // with the distro's own install command, which is the part a reader cannot derive.
@@ -710,6 +727,7 @@ pub fn run_all() -> Vec<Check> {
         check_managed_judge(config_home.as_deref()),
         check_held_backlog(config_home.as_deref()),
         check_held_outbox(),
+        check_outbox_dead_letter(),
         check_gate_verdict_source(config_home.as_deref()),
         check_gate_verdict_rate(config_home.as_deref()),
         check_binary(config_home.as_deref()),
@@ -3054,6 +3072,39 @@ fn check_held_outbox() -> Check {
         format!(
             "{pending} held writes are spooled in {} and not yet in the store — nothing is lost,              and the next memory write drains one record each",
             dir.display()
+        ),
+    )
+}
+
+/// Has the outbox given up on any write — and is that count visible (#561)?
+///
+/// The row above counts what the drain is still RETRYING. Nothing counted what it had STOPPED
+/// retrying: a definite 4xx refusal, a record whose read-back could not be classified at all, an
+/// unparsable file. Those live in `<outbox>/dead-letter/` with a `.reason.txt` beside them, and
+/// before this row no operator surface read the directory, so a growing dead-letter directory was
+/// a silent graveyard — exactly the quiet loss the outbox exists to prevent.
+///
+/// A non-zero count is memory that was NOT stored and needs a human decision, so it is a WARN. It
+/// reads one local directory, so a fresh `jack vitals` answers it, and SKIPs when the outbox is
+/// off.
+fn check_outbox_dead_letter() -> Check {
+    let expectation = Expectation::OutboxDeadLetter;
+    let Some(dir) = jack_sage::outbox::outbox() else {
+        return Check::skip(expectation, "no config home, so the outbox path is unknown");
+    };
+    let dead = jack_sage::outbox::dead_letter_count(&dir);
+    if dead == 0 {
+        return Check::pass(
+            expectation,
+            format!("no write has been dead-lettered in {}", dir.display()),
+        );
+    }
+    Check::warn(
+        expectation,
+        format!(
+            "{dead} writes were dead-lettered in {} — they are not in the store and will not be \
+             retried; read the `.reason.txt` beside each and re-state any that still matter",
+            dir.join(jack_sage::outbox::DEAD_LETTER_DIR_NAME).display()
         ),
     )
 }

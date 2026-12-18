@@ -93,3 +93,69 @@ without `--debug` has somewhere to keep the write.
 **Touched tests, all green on the same Jetson run** (cargo, jetson-agx-orin):
 `jack-core` `memory_capture`/`done_check_906`/`harness_fact_488`/`stop_gate` — 9 + 1 + 10 + 21
 passed; `jack-sage --lib -- outbox::tests:: http::tests::` — 15 passed.
+
+## Security review #561 — HIGH + MEDIUM + LOW fixes, with a test for each
+
+**The HIGH (durability).** `outbox.rs` wrote the record with a bare `file.write_all(&text)` —
+no `sync_all`, no atomic publish, no directory fsync — so `spool_unconfirmed` returned a path
+whose bytes were only in the page cache, and a failed write left a partial `<nanos>-<pid>-<n>.json`
+that the next drain could not parse. The record is now written to a `.<name>.tmp.<pid>.<seq>`
+sibling in the same directory, `sync_all`-ed, hard-linked into its final `.json` name (so the name
+only exists once the bytes are on the device), and the directory fsync-ed; a failed write or a
+failed publish removes the temp file and returns the error. The temp name carries no `.json`
+extension, so `spool_files` can never queue it.
+
+RED-proof tests (`crates/jack-sage/src/outbox.rs`, cargo, jetson-agx-orin):
+`a_record_is_synced_before_it_is_published_and_a_failure_leaves_nothing_behind` asserts the sync
+runs BEFORE the final name is linked, and that a failed sync and a failed link each leave NO
+`.json` and NO temp sibling; `spool_unconfirmed_publishes_one_complete_record_and_no_temp` asserts
+the returned path is the only file in the directory and parses.
+`test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 347 filtered out` (`cargo test -p jack-sage --lib outbox`).
+
+**The MEDIUMs / LOWs, each with a test.**
+- Read-back scoping (`wire.rs`): the content-only probe is now bounded by the spool's own write
+  time and is scoped to the spooled body's `domain_tag` and the signer's agent id, so another
+  lane's or domain's same-text record cannot retire this queued write, and a node that omits
+  `created_at` no longer lets a stale record retire it.
+  Re-runs: `wire::outbox_b2_b3_tests::an_older_record_does_not_retire_the_spool`,
+  `a_same_text_record_in_another_domain_or_from_another_agent_is_not_this_write`,
+  `the_spooled_domain_is_read_off_the_body_for_the_scoped_probe` — all ok.
+- Embedder outage / unclassifiable record (`wire.rs`): a record the read-back cannot classify
+  (accepted-but-unverified) is counted and at `OUTBOX_UNCLASSIFIED_MAX` dead-lettered with a
+  notice instead of `continue`-ing forever with no ceiling.
+  `an_unclassifiable_record_is_counted_and_eventually_dead_lettered` — ok (notice printed:
+  `… moved to dead-letter — the outbox could not classify this write after 16 drains …`).
+- Poisoned drain lock + retry latch (`wire.rs`): `drain_lock.try_lock()` now recovers
+  `TryLockError::Poisoned` with `into_inner` (as every other lock in the file does), and the
+  `retrying` `AtomicBool` is released by a `RetryLatchGuard` drop guard, so a panic cannot disable
+  outbox draining for the rest of the process.
+  `a_poisoned_drain_lock_still_drains_the_outbox`, `the_retry_latch_is_released_when_the_retrier_panics` — ok.
+- Queue privacy (`outbox.rs`): the queue directory is created `0o700` and every record, dead-letter
+  file and dead-letter note is `0o600` regardless of umask.
+  `the_queue_and_its_records_are_private_to_the_owner` — ok.
+- Cross-session replay (`outbox.rs`/`wire.rs`): `Spooled` now records the writing signer's agent
+  id, and the drain leaves a foreign record on disk for the session that owns the signer instead
+  of resubmitting session A's fact under session B's signer.
+  `a_record_from_another_signers_agent_is_not_submitted` — ok.
+- `dead-letter/` visibility (`vitals.rs`): a new `outbox-dead-letter` row counts the directory;
+  the registry test's `CHECK_IDS` was updated (29 ids).
+  `cargo test -p jack-cli --test vitals` → `test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured`.
+- Causal order / head-blocking (`wire.rs`): a failing record below `OUTBOX_DEFER_AFTER` holds the
+  queue in order; a head that reached the threshold is DEFERRED (skipped without consuming the
+  pass budget) so the per-write drain capped at 1 reaches the record behind it.
+  `a_failing_record_holds_the_queue_in_order_below_the_deferral_threshold`,
+  `a_perpetually_held_head_is_deferred_so_the_record_behind_it_is_reached` — ok.
+- Legacy queue migration (finding 6, `outbox.rs`): a queue an old build spooled under the
+  `--debug` path is moved into the live queue, without clobbering a record already present.
+  `a_legacy_debug_queue_is_migrated_into_the_live_queue` — ok.
+- `delivered()` no longer discards the removal error; the attempt sidecar is cleared only on
+  success. `delivered_reports_a_record_it_could_not_remove` — ok.
+
+**Regression guards kept green.** The 409-fence class stays spooled (`is_definite_refusal`,
+`wire.rs:1857-1865`) and a generic non-fence 409 is still `Fail`/dead-lettered:
+`cargo test -p jack-sage --test outbox_retry_no_double_write` →
+`test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s`.
+Full lib: `cargo test -p jack-sage --lib` →
+`test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.90s`.
+Clippy: `cargo clippy -p jack-sage --all-targets -- -D warnings` → `Finished dev profile`.
+Format: `rustfmt --edition 2021 --check` on the four touched files → `FMT_RC=0`.

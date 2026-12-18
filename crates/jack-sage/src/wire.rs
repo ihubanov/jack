@@ -91,6 +91,21 @@ pub const OUTBOX_RETRY_FIRST_MS: u64 = 1_000;
 /// #556: the ceiling on ONE backoff pause. There is deliberately NO ceiling on the number of
 /// attempts: a slow node must delay a write, never drop it, so a retry budget would be the bug.
 pub const OUTBOX_RETRY_MAX_MS: u64 = 30_000;
+/// #561 LOW: how many failed drains DEFER one record so the queue head cannot block the rest.
+///
+/// A record that has failed this many drains (a `Held` fence, a 5xx, a counted-unclassifiable
+/// read-back) is left on disk but skipped by later drains, so a perpetually-stuck head record
+/// stops starving the records behind it — the pre-#561 per-write drain took only the head and a
+/// stuck head meant nothing behind it was ever attempted.
+pub const OUTBOX_DEFER_AFTER: u32 = 8;
+/// #561 MEDIUM: how many drains a record may be UNCLASSIFIABLE for (its read-back could not
+/// answer: an embedder outage, an accepted-but-unverified write) before it is dead-lettered.
+///
+/// Below this the record stays spooled — a temporarily dead embedder must not cost the write.
+/// At the ceiling it is dead-lettered with a notice rather than walked forever: the pre-#561
+/// `_ => continue` with no counter left the record neither submitted nor dead-lettered, so the
+/// retrier spun on it indefinitely and the queue never reached zero.
+pub const OUTBOX_UNCLASSIFIED_MAX: u32 = 16;
 /// The recall **outcome feedback** RPC (#695): `POST /v1/memory/{memory_id}/outcome` with
 /// `{"outcome":"helped"|"hurt"|"unused"}` (node v11.25.11+; `api/rest/memory_outcome.go`).
 ///
@@ -1762,6 +1777,54 @@ fn spooled_content(body: &[u8]) -> Option<String> {
     (!content.is_empty()).then_some(content)
 }
 
+/// #561 MEDIUM: the domain a spooled submit body was aimed at.
+///
+/// The read-back probe used to be an UNSCOPED `RememberRequest::new(content)` (`domain: None`), so
+/// a same-text record in ANY domain could retire the spooled write and the queued fact was lost.
+/// A submit body always names its `domain_tag` (`submit_body` sets it from `write_domain`), so the
+/// probe is scoped to exactly that domain.
+fn spooled_domain(body: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    parsed
+        .get("domain_tag")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .map(str::to_string)
+}
+
+/// #561 MEDIUM: the domain and submitting agent a read-back match is scoped to.
+///
+/// `None` fields are unconstrained (the pre-#561 behaviour, kept for the ordinary post-submit
+/// read-back where the write is known by its accepted id anyway).
+#[derive(Clone, Copy, Default)]
+struct ReadbackScope<'a> {
+    /// The spooled body's `domain_tag` — a same-text record in another domain is not this write.
+    domain: Option<&'a str>,
+    /// The signer that wrote the record — another lane's same-text record is not this write.
+    agent: Option<&'a str>,
+}
+
+/// Whether a node record belongs to the domain a spooled write was aimed at. An empty node
+/// `domain_tag` is not evidence against the match (the node omitted it), so it passes.
+fn domain_in_scope(record: &WireMemoryRecord, scope: ReadbackScope<'_>) -> bool {
+    let Some(domain) = scope.domain.map(str::trim).filter(|d| !d.is_empty()) else {
+        return true;
+    };
+    let node_domain = record.domain_tag.trim();
+    node_domain.is_empty() || node_domain == domain
+}
+
+/// Whether a node record was submitted by the agent the spooled record belongs to. A node that
+/// reports no `submitting_agent` is not evidence against the match.
+fn agent_in_scope(record: &WireMemoryRecord, scope: ReadbackScope<'_>) -> bool {
+    let Some(agent) = scope.agent.map(str::trim).filter(|a| !a.is_empty()) else {
+        return true;
+    };
+    let node_agent = record.submitting_agent.trim();
+    node_agent.is_empty() || node_agent == agent
+}
+
 /// #561 B2: how far a node record's `created_at` may precede the spooled filename's timestamp and
 /// still count as the write that spooled (#561 security finding B2).
 ///
@@ -1922,6 +1985,17 @@ impl PreVerdict {
         } else {
             Self::Rejected(reason)
         }
+    }
+}
+
+/// #561 MEDIUM: releases the `retrying` latch on every exit path of the retrier thread, a panic
+/// included. One panic must not leave the latch claiming a retrier is alive when none is — that
+/// would stop the process draining the outbox for good.
+struct RetryLatchGuard(HttpSageTransport);
+
+impl Drop for RetryLatchGuard {
+    fn drop(&mut self) {
+        self.0.retrying.store(false, Ordering::SeqCst);
     }
 }
 
@@ -3418,27 +3492,39 @@ impl HttpSageTransport {
         request: &RememberRequest,
         accepted_id: Option<&str>,
     ) -> crate::write_audit::Readback {
-        self.write_readback_since(request, accepted_id, None)
+        self.write_readback_scoped(request, accepted_id, None, ReadbackScope::default())
     }
 
-    /// [`Self::write_readback`], bounded in time by a spooled record's own write time (#561 B2).
+    /// [`Self::write_readback`], bounded in time by a spooled record's own write time (#561 B2)
+    /// and scoped to the domain and signer the spooled record belongs to (#561 MEDIUM).
     ///
     /// A content match alone is not evidence that THIS write landed: the store may already hold
-    /// the same text from an earlier turn (a re-stated fact, or the same text in another domain).
+    /// the same text from an earlier turn, from another domain, or from another lane's agent.
     /// When `after_epoch_s` is given, a same-content record only counts as the write when its own
-    /// `created_at` is not earlier than `after_epoch_s - OUTBOX_READBACK_SKEW_SECONDS`.
-    fn write_readback_since(
+    /// `created_at` is not earlier than `after_epoch_s - OUTBOX_READBACK_SKEW_SECONDS`; and a
+    /// record outside `scope` (another domain, another submitting agent) never retires the spool.
+    fn write_readback_scoped(
         &self,
         request: &RememberRequest,
         accepted_id: Option<&str>,
         after_epoch_s: Option<i64>,
+        scope: ReadbackScope<'_>,
     ) -> crate::write_audit::Readback {
-        let query = RecallRequest::new(request.content.clone());
+        let mut query = RecallRequest::new(request.content.clone());
+        // #561 MEDIUM: the probe is scoped to the domain the spooled body was aimed at, so a
+        // same-text record in ANOTHER domain can never retire the queued write.
+        query.domain = scope
+            .domain
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+            .map(str::to_string);
         let mut readback = crate::write_audit::Readback::default();
         let landed = |records: &[WireMemoryRecord]| {
             records.iter().any(|record| {
                 accepted_id.is_some_and(|id| record.memory_id == id)
                     || (record.content.trim() == request.content.trim()
+                        && domain_in_scope(record, scope)
+                        && agent_in_scope(record, scope)
                         && record_since(&record.created_at, after_epoch_s))
             })
         };
@@ -3803,8 +3889,15 @@ impl HttpSageTransport {
         // #556: the retrier thread walks this queue alongside the per-write drain, and both would
         // submit the same spooled record and remove it twice. One walk at a time, shared by every
         // clone; a drain that cannot take the lock just skips — the record is safe on disk.
-        let Ok(_draining) = self.drain_lock.try_lock() else {
-            return;
+        //
+        // #561 MEDIUM: a POISONED mutex is not a held one. Every other lock in this file recovers
+        // with `PoisonError::into_inner`; `try_lock()` returning `Poisoned` used to fall into the
+        // `let Ok(..) else { return }` arm, so one panicking drain would have disabled outbox
+        // draining for the whole process — the exact opposite of what the queue is for.
+        let _draining = match self.drain_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
         };
         // #561 finding 5: the mutex above is per-PROCESS, and the outbox directory is shared by
         // every Jack process for this user (the fleet runs several lanes). A file lock on the
@@ -3822,36 +3915,78 @@ impl HttpSageTransport {
             eprintln!("{}", outbox_dead_letter_log(&bad, reason));
             let _ = crate::outbox::dead_letter(dir, &bad, reason);
         }
-        for record in crate::outbox::pending(dir).into_iter().take(max) {
-            // #561 finding 1: a record queued by the #556 slow-node path is one the node was
-            // HANDED a submit for and whose answer was lost to a deadline. A non-task submit
-            // carries NO idempotency key (there is no key for non-task memory — see
-            // `submit_class` and `a_fact_submit_carries_no_idempotency_key`), so it may already be
-            // committed on the node. Resubmitting the identical body there creates a SECOND COPY.
-            // The retry therefore looks the record up BY CONTENT first and retires the spooled
-            // copy when it is already in the store.
-            //
-            // The three outcomes are distinct and none is a guess:
-            //   * present (committed / held / superseded) -> retire the spooled copy;
-            //   * measured absent (404-equivalent: the read-back ran and saw nothing) -> submit,
-            //     because the record really was lost;
-            //   * not measured -> keep it spooled; "we could not tell" is not a licence to risk a
-            //     duplicate, and "accepted, unverified" is not proof the node holds it yet.
-            //
-            // #125: a HELD record never reached the node at all — the fence is checked before
-            // anything is signed or sent — so a resubmit there is provably safe and the read-back
-            // is skipped. It is the only check the #125 spool can need, and it costs an embed plus
-            // a query per record.
+        // #561 LOW/MEDIUM: two things the plain "walk and `continue` on failure" could not do:
+        //
+        //   * causal order — a record that is still being worked on holds the ones behind it, so
+        //     a fact does not land ahead of an earlier one that is still pending;
+        //   * head-blocking — a record that has already failed [`OUTBOX_DEFER_AFTER`] drains is
+        //     DEFERRED (left on disk, skipped this pass) so a perpetually-`Held` head cannot stop
+        //     every drain in the process from reaching the records behind it.
+        //
+        // A record that cannot be CLASSIFIED (an embedder outage, or an accepted-but-unverified
+        // write) is neither delivered nor refused; it is handed to the ceiling below instead of
+        // spinning forever (#561 MEDIUM).
+        // `blocked_attempts` is the attempt count of the earliest record this pass could not
+        // deliver. Below [`OUTBOX_DEFER_AFTER`] the rest of the queue waits behind it (causal
+        // order); once the head has reached the threshold it is DEFERRED and the records behind
+        // it are reached, so one stuck record cannot starve the queue for ever.
+        let queue = crate::outbox::pending(dir);
+        // Whether ANY record is still worth a first attempt. When every record in the queue is
+        // already deferred, the deferral is dropped and the queue is walked in order — deferral
+        // reorders the queue, it must never abandon it.
+        let any_fresh = queue
+            .iter()
+            .any(|record| crate::outbox::attempts(&record.path) < OUTBOX_DEFER_AFTER);
+        let mut blocked_attempts: Option<u32> = None;
+        let mut considered = 0usize;
+        for record in queue {
+            if considered >= max {
+                break;
+            }
+            if let Some(attempts) = blocked_attempts {
+                if attempts < OUTBOX_DEFER_AFTER {
+                    // An earlier record in this pass is still pending: leave the rest in order.
+                    break;
+                }
+            }
+            // A record that has already failed [`OUTBOX_DEFER_AFTER`] drains is DEFERRED here:
+            // skipped WITHOUT consuming the pass budget, so a perpetually-stuck head cannot stop
+            // the per-write drain from reaching the records behind it (#561 LOW).
+            if any_fresh && crate::outbox::attempts(&record.path) >= OUTBOX_DEFER_AFTER {
+                continue;
+            }
+            considered += 1;
+            // #561 MEDIUM: a record written by ANOTHER signer belongs to that session's drain.
+            // Resubmitting it here would sign session A's fact as session B's write (or be
+            // refused). Leave it on disk for the session that owns the signer.
+            if record
+                .agent
+                .as_deref()
+                .is_some_and(|agent| agent != self.signer.agent_id())
+            {
+                continue;
+            }
+            // #561 finding 1: records from the slow-node path are a write the node was HANDED and
+            // whose answer was lost to a deadline; a non-task submit carries NO idempotency key,
+            // so the drain reads the record back before resubmitting it. `Held` records (#125)
+            // never reached the node, so they skip the read-back.
             if record.intent == crate::outbox::SpoolIntent::Unconfirmed {
-                // #561 B2: a content match alone is NOT proof this write landed — the store may
-                // already hold the same text from an earlier turn (a re-stated fact, or the same
-                // text in another domain). Bound the match by the spool's own write time, read off
-                // its filename, so only a same-content record created around that attempt can
-                // retire it; anything older is absent and gets submitted.
+                // #561 B2: bound the content match by the spool's own write time so a record from
+                // an earlier turn cannot retire this write.
                 let spooled_at = crate::outbox::spooled_at_seconds(&record.path);
+                let domain = spooled_domain(&record.body);
+                // #561 MEDIUM: scoped to the spooled body's own domain AND to the signer that
+                // wrote the record, so another domain's (or another lane's) same-text record
+                // created inside the skew window cannot retire this queued write.
+                let own_agent = self.signer.agent_id().to_string();
+                let scope = ReadbackScope {
+                    domain: domain.as_deref(),
+                    agent: Some(&own_agent),
+                };
                 match spooled_content(&record.body).map(|content| {
-                    let probe = RememberRequest::new(content);
-                    self.write_readback_since(&probe, None, spooled_at)
+                    let mut probe = RememberRequest::new(content);
+                    probe.domain = domain.clone();
+                    self.write_readback_scoped(&probe, None, spooled_at, scope)
                         .confirmation()
                 }) {
                     Some(crate::write_audit::Confirmation::Committed)
@@ -3862,15 +3997,28 @@ impl HttpSageTransport {
                         continue;
                     }
                     Some(crate::write_audit::Confirmation::Missing) => {}
-                    // Unconfirmed / AcceptedUnverified, or a body with no usable content to look
-                    // up: the record stays spooled for the next drain.
-                    _ => continue,
+                    // #561 MEDIUM: a record the read-back could not CLASSIFY (embedder outage,
+                    // accepted-but-unverified, no usable content to look up) used to `continue`
+                    // forever with no ceiling — neither submitted nor dead-lettered, and the
+                    // queue never drained. It is counted now, and after
+                    // [`OUTBOX_UNCLASSIFIED_MAX`] drains it is dead-lettered with a notice so a
+                    // human sees it instead of a queue that silently never empties.
+                    _ => {
+                        if self.outbox_retire_unclassified(dir, &record) {
+                            continue;
+                        }
+                        let attempts = crate::outbox::note_attempt(&record.path);
+                        blocked_attempts.get_or_insert(attempts);
+                        continue;
+                    }
                 }
             }
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
             // already built, and re-entering would drain recursively.
             let Ok((status, parsed)) = self.submit_once(&url, &record.body) else {
+                let attempts = crate::outbox::note_attempt(&record.path);
+                blocked_attempts.get_or_insert(attempts);
                 continue;
             };
             let class = classify_submit(status, &parsed);
@@ -3889,11 +4037,38 @@ impl HttpSageTransport {
                 let _ = crate::outbox::dead_letter(dir, &record.path, &reason);
                 continue;
             }
-            // A `Held` fence is safe to resend (it is checked before signing), so that record
-            // stays spooled for the next drain. One attempt per write is deliberate: the record
-            // is safe on disk, so the fence has to free anyway, and a turn must not sleep through
-            // a backlog.
+            // #125/#561: a `Held` fence, a 5xx, a 429 or a 408 is retryable — the record stays
+            // spooled. The attempt is counted so a record that never clears is DEFERRED after
+            // [`OUTBOX_DEFER_AFTER`] drains rather than blocking the queue head for ever, and so
+            // the ordering rule above can tell "still being worked on" from "stuck".
+            crate::outbox::note_attempt(&record.path);
+            blocked_attempts.get_or_insert_with(|| crate::outbox::attempts(&record.path));
+            break;
         }
+    }
+
+    /// #561 MEDIUM: retire a spooled record whose read-back could not CLASSIFY it once the
+    /// unclassified-drain ceiling is reached. `true` when the record has left the queue.
+    ///
+    /// Deliberately conservative: below the ceiling the record stays spooled (a temporarily dead
+    /// embedder must not cost the write), and at the ceiling it is DEAD-LETTERED rather than
+    /// dropped — the bytes are still on disk for a human to re-state.
+    fn outbox_retire_unclassified(
+        &self,
+        dir: &std::path::Path,
+        record: &crate::outbox::Spooled,
+    ) -> bool {
+        if crate::outbox::attempts(&record.path) < OUTBOX_UNCLASSIFIED_MAX {
+            return false;
+        }
+        let reason = format!(
+            "the outbox could not classify this write after {} drains (the read-back could not \
+             answer), so it is no longer retried automatically",
+            OUTBOX_UNCLASSIFIED_MAX
+        );
+        eprintln!("{}", outbox_dead_letter_log(&record.path, &reason));
+        let _ = crate::outbox::dead_letter(dir, &record.path, &reason);
+        true
     }
 
     /// Drain what an earlier session left, **spawned** so the turn never waits on it (#125).
@@ -3927,7 +4102,6 @@ impl HttpSageTransport {
     pub fn drain_outbox_now(&self) {
         self.drain_outbox(EXIT_DRAIN_MAX);
     }
-
     /// #556: how many records are waiting in the durable outbox (0 when none is armed).
     fn outbox_pending(&self) -> usize {
         self.config
@@ -3976,7 +4150,12 @@ impl HttpSageTransport {
         let Ok(body) = self.submit_body(&armed) else {
             return false;
         };
-        let path = crate::outbox::spool_unconfirmed(dir, "sage_remember", &body);
+        let path = crate::outbox::spool_unconfirmed_as(
+            dir,
+            "sage_remember",
+            self.signer.agent_id(),
+            &body,
+        );
         eprintln!("{}", outbox_queue_log(&path));
         if path.is_none() {
             return false;
@@ -3992,6 +4171,12 @@ impl HttpSageTransport {
     /// for minutes, and a retry budget would drop exactly the write this issue is about. Only the
     /// PAUSE between attempts is capped ([`OUTBOX_RETRY_MAX_MS`]); the attempts themselves have no
     /// ceiling.
+    ///
+    /// #561 MEDIUM: the latch is released by a drop guard, not only on the loop's normal exit.
+    /// With a bare `AtomicBool::swap(true)` and a store at the bottom of the loop, one panic in
+    /// the retrier thread (a poisoned lock, a bad node answer) left the latch claiming a retrier
+    /// was alive when none was, so the process stopped draining the outbox for good. The guard
+    /// releases it on every exit path, panic included.
     pub fn spawn_outbox_retry(&self) {
         if self.config.outbox_path.is_none() {
             return;
@@ -4000,7 +4185,10 @@ impl HttpSageTransport {
             return;
         }
         let this = self.clone();
-        std::thread::spawn(move || this.retry_outbox_loop());
+        std::thread::spawn(move || {
+            let _armed = RetryLatchGuard(this.clone());
+            this.retry_outbox_loop();
+        });
     }
 
     /// The retrier body (#556): attempt the queue, sleep with doubling backoff, repeat until the
@@ -4105,10 +4293,14 @@ impl HttpSageTransport {
                     }
                     // #125: giving up here used to be a silent loss — the caller treats a
                     // commit as best-effort, so with enough concurrent sessions every write
-                    // eventually vanished. Spool it instead: a held write is safe to resend
-                    // because the fence is checked before anything is signed or sent.
+                    // eventually vanished. Spool it instead: a `Held` record never reached the
+                    // node at all (the fence is checked before anything is signed or sent), so a
+                    // resend is provably safe. That is NOT true of an `Unconfirmed` record, which
+                    // is why the two intents are distinguished on disk (#556/#561) and why the
+                    // drain reads an `Unconfirmed` record back before resubmitting it.
                     if let Some(dir) = self.config.outbox_path.as_deref() {
-                        let path = crate::outbox::spool(dir, tool, &body);
+                        let path =
+                            crate::outbox::spool_as(dir, tool, self.signer.agent_id(), &body);
                         if path.is_some() {
                             eprintln!("{}", outbox_spool_log(&path));
                         }
@@ -9454,6 +9646,280 @@ mod egress_tests {
             body.get("scope").and_then(Value::as_str),
             Some("federated"),
             "the unscoped body is still the federated one — the hole is the scope, not the arm"
+        );
+    }
+
+    /// #561 MEDIUM: the read-back is scoped to the spooled body's DOMAIN and AGENT, so another
+    /// lane's or domain's same-text record can never retire this queued write.
+    #[test]
+    fn a_same_text_record_in_another_domain_or_from_another_agent_is_not_this_write() {
+        let wire_record = |domain: &str, agent: &str| -> WireMemoryRecord {
+            serde_json::from_value(serde_json::json!({
+                "memory_id": "m1",
+                "content": "the spooled fact",
+                "memory_type": "fact",
+                "status": OBSERVED_STATUS_FILTER,
+                "confidence_score": 0.9,
+                "domain_tag": domain,
+                "submitting_agent": agent,
+                "created_at": "2026-12-18T20:00:00Z",
+            }))
+            .expect("a wire record deserialises")
+        };
+        let mine = ReadbackScope {
+            domain: Some("facts"),
+            agent: Some("agent-a"),
+        };
+        assert!(
+            domain_in_scope(&wire_record("facts", "agent-a"), mine),
+            "the same domain and agent is this write"
+        );
+        assert!(
+            !domain_in_scope(&wire_record("lessons", "agent-a"), mine),
+            "the same text in another domain is a DIFFERENT record and must not retire the spool"
+        );
+        assert!(
+            !agent_in_scope(&wire_record("facts", "agent-b"), mine),
+            "another lane's same-text record is a DIFFERENT record and must not retire the spool"
+        );
+        // A node that omits the field is not evidence against the match.
+        assert!(domain_in_scope(&wire_record("", "agent-a"), mine));
+        assert!(agent_in_scope(&wire_record("facts", ""), mine));
+        // No scope at all keeps the pre-#561 unconstrained behaviour.
+        let bare = ReadbackScope {
+            domain: None,
+            agent: None,
+        };
+        assert!(domain_in_scope(&wire_record("lessons", "agent-b"), bare));
+        assert!(agent_in_scope(&wire_record("lessons", "agent-b"), bare));
+    }
+
+    /// #561 MEDIUM: the read-back probe carries the spooled body's own domain, so the node's
+    /// query is filtered rather than asking an unscoped `domain_tag: ""` question.
+    #[test]
+    fn the_spooled_domain_is_read_off_the_body_for_the_scoped_probe() {
+        let body = serde_json::json!({
+            "content": "the spooled fact",
+            "domain_tag": "facts",
+            "confidence_score": 0.9,
+            "memory_type": "fact",
+            "provider": "jack",
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert_eq!(spooled_domain(&bytes).as_deref(), Some("facts"));
+        let blank = serde_json::json!({"content": "x", "domain_tag": "  "});
+        assert_eq!(
+            spooled_domain(&serde_json::to_vec(&blank).unwrap()),
+            None,
+            "a blank domain is unconstrained, not a filter on the empty string"
+        );
+        assert_eq!(
+            spooled_domain(b"not json"),
+            None,
+            "an unparsable body cannot scope the probe — the caller falls back"
+        );
+    }
+
+    /// #561 MEDIUM: an unclassifiable record (an embedder outage -> accepted but NOT verified)
+    /// must not `continue` forever: it is counted, and at [`OUTBOX_UNCLASSIFIED_MAX`] it is
+    /// dead-lettered so a human sees it instead of a queue that silently never empties.
+    #[test]
+    fn an_unclassifiable_record_is_counted_and_eventually_dead_lettered() {
+        let dir = outbox_scratch("unclassifiable");
+        let path = crate::outbox::spool_unconfirmed(
+            &dir,
+            "sage_remember",
+            br#"{"content":"the spooled fact","domain_tag":"facts"}"#,
+        )
+        .expect("the record spools");
+        let queued = crate::outbox::pending(&dir)
+            .into_iter()
+            .next()
+            .expect("a pending record");
+        let transport = transport_with_outbox("http://127.0.0.1:1", &dir); // never contacted
+
+        // Below the ceiling: the record stays.
+        for i in 0..OUTBOX_UNCLASSIFIED_MAX {
+            assert!(
+                !transport.outbox_retire_unclassified(&dir, &queued),
+                "at {i} accumulated attempts the record is still retried"
+            );
+            crate::outbox::note_attempt(&path);
+        }
+        // At the ceiling: it leaves the queue, in dead-letter, with a reason beside it.
+        assert!(
+            transport.outbox_retire_unclassified(&dir, &queued),
+            "at the ceiling the record is dead-lettered, not retried forever"
+        );
+        assert_eq!(crate::outbox::count(&dir), 0, "it leaves the queue");
+        assert_eq!(crate::outbox::dead_letter_count(&dir), 1, "it is visible");
+        assert!(
+            !path.exists(),
+            "the queue file must be moved, not left in place"
+        );
+    }
+
+    /// #561 MEDIUM: a POISONED drain mutex is not a held one — the drain must recover and still
+    /// deliver, not silently stop draining the outbox for the life of the process.
+    #[test]
+    fn a_poisoned_drain_lock_still_drains_the_outbox() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok]);
+        let dir = outbox_scratch("poisoned-lock");
+        crate::outbox::spool(&dir, "sage_remember", b"{\"content\":\"stranded\" }")
+            .expect("the record spools");
+
+        let t = transport_with_outbox(&endpoint, &dir);
+        let lock = std::sync::Arc::clone(&t.drain_lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.lock().unwrap();
+            panic!("a panic while holding the drain lock");
+        })
+        .join();
+        assert!(
+            t.drain_lock.is_poisoned(),
+            "the lock is poisoned by the panic"
+        );
+
+        t.drain_outbox_now();
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "a poisoned drain lock must not disable draining for the rest of the process"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "exactly one submit");
+    }
+
+    /// #561 MEDIUM: the `retrying` latch has a drop guard, so a panic in the retrier releases it.
+    /// Without the guard one panic disabled outbox draining for the rest of the process.
+    #[test]
+    fn the_retry_latch_is_released_when_the_retrier_panics() {
+        let t = transport_with_outbox("http://127.0.0.1:1", &outbox_scratch("latch"));
+        assert!(
+            !t.retrying.load(std::sync::atomic::Ordering::SeqCst),
+            "no retrier is running before the spawn"
+        );
+        let this = t.clone();
+        let _ = std::thread::spawn(move || {
+            let _armed = RetryLatchGuard(this);
+            panic!("the retrier thread panics");
+        })
+        .join();
+        assert!(
+            !t.retrying.load(std::sync::atomic::Ordering::SeqCst),
+            "a panicking retrier must release the latch, or nothing drains the outbox again"
+        );
+    }
+
+    /// #561 LOW: a record that has already failed [`OUTBOX_DEFER_AFTER`] drains is DEFERRED, so a
+    /// perpetually-`Held` head cannot block the per-write drain (capped at 1) from reaching the
+    /// record behind it.
+    #[test]
+    fn a_perpetually_held_head_is_deferred_so_the_record_behind_it_is_reached() {
+        let held = http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let ok = http_response("200 OK", r#"{"memory_id":"m2"}"#);
+        let (endpoint, seen) = serve_scripted(vec![held, ok]);
+        let dir = outbox_scratch("defer-head");
+        let t = transport_with_outbox(&endpoint, &dir);
+        let agent = t.signer.agent_id().to_string();
+        let head = crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            &agent,
+            b"{\"content\":\"stuck head\"}",
+        )
+        .expect("the head spools");
+        for _ in 0..OUTBOX_DEFER_AFTER {
+            crate::outbox::note_attempt(&head);
+        }
+        crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            &agent,
+            b"{\"content\":\"record behind\"}",
+        )
+        .expect("the second record spools");
+
+        // The per-write drain is capped at 1 — with the head deferred, the one attempt reaches the
+        // record BEHIND the stuck head.
+        t.drain_outbox(1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "the drain's single attempt must reach the second record"
+        );
+        assert_eq!(
+            request_body(&seen[0])["content"],
+            "record behind",
+            "the deferred head must not consume the whole drain budget"
+        );
+    }
+
+    /// #561 LOW: causal order — a record that failed on its first attempt holds the queue for THIS
+    /// pass, so records behind it are not delivered around it ahead of order.
+    #[test]
+    fn a_failing_record_holds_the_queue_in_order_below_the_deferral_threshold() {
+        let held = http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let ok = http_response("200 OK", r#"{"memory_id":"m2"}"#);
+        let (endpoint, seen) = serve_scripted(vec![held, ok]);
+        let dir = outbox_scratch("causal-order");
+        let t = transport_with_outbox(&endpoint, &dir);
+        let agent = t.signer.agent_id().to_string();
+        crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            &agent,
+            b"{\"content\":\"first record\"}",
+        )
+        .expect("the first record spools");
+        crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            &agent,
+            b"{\"content\":\"second record\"}",
+        )
+        .expect("the second record spools");
+
+        t.drain_outbox(usize::MAX);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a record that is still pending holds the ones behind it (causal order)"
+        );
+        assert_eq!(
+            crate::outbox::count(&dir),
+            2,
+            "neither record is lost: the first is retried next drain"
+        );
+    }
+
+    /// #561 MEDIUM: a record written under ANOTHER signer's agent id is left for that session's
+    /// drain — resubmitting it here would sign session A's fact as session B's write.
+    #[test]
+    fn a_record_from_another_signers_agent_is_not_submitted() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok]);
+        let dir = outbox_scratch("foreign-agent");
+        crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            "agent-someone-else",
+            b"{\"content\":\"their fact\"}",
+        )
+        .expect("the record spools");
+
+        let t = transport_with_outbox(&endpoint, &dir);
+        t.drain_outbox_now();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            0,
+            "another signer's record must not be submitted under this signer"
+        );
+        assert_eq!(
+            crate::outbox::count(&dir),
+            1,
+            "the record stays on disk for the session that owns the signer"
         );
     }
 }
