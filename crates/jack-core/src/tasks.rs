@@ -970,6 +970,31 @@ impl TaskRegistry {
         }
     }
 
+    /// Flip a live entry from the **foreground** half of the registry to the detached one (#470).
+    ///
+    /// A child registers `background: false` when it starts, because it holds the lead's own turn
+    /// and the working row already accounts for it. When that child is **promoted** to the
+    /// background (§11.3, [`crate::promotion`]) it no longer holds anything: it runs detached and
+    /// must be listed by [`Self::live_background`], counted by [`Self::running_background`] and
+    /// drawn by the footer's background-task list like any `run_in_background` child. Without the
+    /// flip the row keeps its foreground flag, so the count omits a helper that IS running detached
+    /// — the lane looked idle while the adopted helper was live (#470).
+    ///
+    /// Unknown ids are ignored (fail-open), and a terminal entry is left alone: a promotion racing
+    /// a finished run must not revive a closed row.
+    pub fn set_background(&self, id: &str) {
+        let mut entries = self.entries.lock_ok();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            // Only a live row moves: a promotion that races a finished run must not revive it.
+            if !entry.status.is_live() {
+                return;
+            }
+            entry.background = true;
+        }
+        drop(entries);
+        self.wake();
+    }
+
     /// Move a child to a terminal state. Unknown ids are ignored (fail-open).
     pub fn finish(&self, id: &str, status: TaskStatus) {
         if let Some(entry) = self
@@ -1711,6 +1736,50 @@ mod tests {
             registry.running_background(),
             "the list and the count still agree after a finish"
         );
+    }
+
+    /// #470: a foreground child that is **promoted** to the background moves out of the foreground
+    /// half of the registry — the detached count, the detached row list and the footer behind them
+    /// must pick it up at the promotion, not at the join.
+    #[test]
+    fn a_promoted_foreground_child_becomes_a_background_row() {
+        let registry = TaskRegistry::new();
+        registry.register(entry("fg", "implement the clear", false));
+        assert_eq!(
+            registry.running_background(),
+            0,
+            "a foreground child holds the lead's turn, so it is not a background row yet"
+        );
+
+        // The promotion: same entry, same status, only the flag moves.
+        registry.set_background("fg");
+        assert_eq!(
+            registry.running_background(),
+            1,
+            "a promoted child runs detached and must be counted"
+        );
+        let rows = registry.live_background();
+        assert_eq!(rows.len(), 1, "and it must be listed as a row");
+        assert_eq!(rows[0].id, "fg");
+        assert!(rows[0].background);
+        assert_eq!(
+            rows[0].status,
+            TaskStatus::Running,
+            "the flip is not a state transition: the child is still running"
+        );
+
+        // A terminal entry stays closed: a promotion racing a finished run must not revive it.
+        registry.finish("fg", TaskStatus::Completed);
+        registry.set_background("fg");
+        assert_eq!(
+            registry.running_background(),
+            0,
+            "a finished child is not revived by a late flip"
+        );
+
+        // An unknown id is a no-op, not a panic.
+        registry.set_background("never-registered");
+        assert_eq!(registry.running_background(), 0);
     }
 
     /// #399: a lead stops ONE of two running workers by its label; the other keeps running.
