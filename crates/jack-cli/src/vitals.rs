@@ -962,43 +962,17 @@ pub fn report_json(checks: &[Check]) -> Value {
 pub fn run_fast() -> Vec<Check> {
     let config_home = config_home();
     vec![
-        timed_fast_check("transcript-vectors", || {
-            check_transcript_vectors(config_home.as_deref())
-        }),
-        timed_fast_check("index-fresh", || check_index_fresh(config_home.as_deref())),
-        timed_fast_check("settings-profile", check_settings_profile),
-        timed_fast_check("system-placement", check_system_placement),
-        timed_fast_check("binary", || check_binary(config_home.as_deref())),
-        timed_fast_check("lesson-store", || {
-            check_lesson_store(config_home.as_deref())
-        }),
-        timed_fast_check("ceilings-clear-route", check_ceilings_clear_route),
-        timed_fast_check("stop-evidence", || {
-            check_stop_evidence(config_home.as_deref())
-        }),
-        timed_fast_check("outcome-feedback", || {
-            check_outcome_feedback(config_home.as_deref())
-        }),
-        timed_fast_check("hooks", || check_hooks(config_home.as_deref())),
+        check_transcript_vectors(config_home.as_deref()),
+        check_index_fresh(config_home.as_deref()),
+        check_settings_profile(),
+        check_system_placement(),
+        check_binary(config_home.as_deref()),
+        check_lesson_store(config_home.as_deref()),
+        check_ceilings_clear_route(),
+        check_stop_evidence(config_home.as_deref()),
+        check_outcome_feedback(config_home.as_deref()),
+        check_hooks(config_home.as_deref()),
     ]
-}
-
-/// One check of [`run_fast`], with its cost on the debug sink (#428).
-///
-/// The pass is a flat sequence with no per-check timing, so a 24.5 s median resume step could not
-/// be attributed to any of the ten checks — the whole reason the timing was added. One line per
-/// check, always (not only when slow): the cost of a check that is cheap is the baseline the
-/// expensive one is read against.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn timed_fast_check(name: &str, run: impl FnOnce() -> Check) -> Check {
-    let start = std::time::Instant::now();
-    let check = run();
-    jack_provider::debug::log(&format!(
-        "vitals: fast check `{name}` {} ms (level {:?})",
-        start.elapsed().as_millis(),
-        check.level
-    ));
-    check
 }
 
 /// The single line a startup pass prints (#708 layer 2).
@@ -1116,48 +1090,9 @@ pub fn print_startup_line() {
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 pub fn startup_line_once() -> Option<String> {
     static LINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    LINE.get_or_init(|| {
-        hold_startup_pass_for_test();
-        startup_line(&run_fast())
-    })
-    .clone()
-    .inspect(|line| jack_provider::debug::log(line))
-}
-
-/// Test-only seam (#428): hold the startup vitals pass so a test can prove the session answers
-/// input while it is still running, without depending on how slow a real store is.
-///
-/// When `JACK428_HOLD_VITALS` names a directory, the first pass in this process writes
-/// `<dir>/vitals-ready` and then blocks until `<dir>/vitals-go` exists, or the 60 s bound expires.
-/// The hold fires BEFORE the pass reads anything, so the session is demonstrably mid-pass — the
-/// condition the pinning gate needs to tell an off-path pass from one that holds the composer.
-///
-/// Only the first pass pauses (the in-session watch runs the tier checks again, and a second hold
-/// would wedge it). Unset in every ordinary run, and read once, so the cost when unset is a single
-/// `env::var`.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn hold_startup_pass_for_test() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static HELD: AtomicBool = AtomicBool::new(false);
-    let Ok(dir) = std::env::var("JACK428_HOLD_VITALS") else {
-        return;
-    };
-    if dir.is_empty() || HELD.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let dir = std::path::PathBuf::from(dir);
-    let ready = dir.join("vitals-ready");
-    let go = dir.join("vitals-go");
-    if std::fs::write(&ready, "held").is_err() {
-        return;
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !go.exists() {
-        if std::time::Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    LINE.get_or_init(|| startup_line(&run_fast()))
+        .clone()
+        .inspect(|line| jack_provider::debug::log(line))
 }
 
 // ---- layer 3: the in-session watch -----------------------------------------------------------
