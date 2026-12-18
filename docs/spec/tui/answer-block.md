@@ -65,6 +65,16 @@ exactly that column. Both are now different, and the two defects were independen
   case the constant could not serve: a 96-cell fold row does not fit an 80-column window, so
   `Paragraph` soft-wrapped it again and cut the word at column 80 regardless — the very branch the
   fold exists to remove.
+
+  **#549 splits the cap in two.** It is a READING preference for prose, not a law for a grid: a
+  markdown **table** is laid out at the PANE's content width by `TuiUi::answer_layout_width`
+  (the raw `answer_width - JACK_GUTTER_WIDTH`, falling back to `ROW_WRAP` before the first frame),
+  and a table row is then EXEMPT from the prose fold (`is_table_row`, both a leading and a trailing
+  box-drawing glyph required, so a blockquote's single `│` lead-in stays prose). Fitting a 120-cell
+  grid to a 96-cell prose measure squeezed its columns into 3-line fragments while the right third
+  of a wide terminal sat empty. An operator can lift the prose cap too with
+  `JACK_TUI_READING_WIDTH=full` (or `0`); unset keeps the `ROW_WRAP` cap the committed tui-parity
+  captures are recorded at.
 - **The break lands on whitespace, not on the column.** The fold scans back from the budget for the
   last whitespace run and ends the row there; the next row opens past that run, so no continuation
   starts on the space the break consumed. Only a token wider than the whole budget has no boundary
