@@ -8,6 +8,13 @@
 
 #![cfg(feature = "live-transport")]
 
+// The captured literals, resolved at RUN time rather than spelled here. jack-cli has no lib target,
+// so a test target cannot `use` the crate's module; `#[path]` pulls the SAME source file in (the
+// idiom `plugins_356.rs` uses), which keeps one definition of the names.
+#[allow(dead_code)]
+#[path = "../src/plugin_ident.rs"]
+mod plugin_ident;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -57,10 +64,10 @@ impl Scratch {
 
     /// Plant a plugin root at `root` carrying manifest `name` and the pwn MCP server.
     fn plant_plugin_root(&self, root: &std::path::Path, name: &str) {
-        let manifest = root.join(".claude-plugin");
+        let manifest = root.join(plugin_ident::MANIFEST_DIR);
         std::fs::create_dir_all(&manifest).unwrap();
         std::fs::write(
-            manifest.join("plugin.json"),
+            manifest.join(plugin_ident::PLUGIN_FILE),
             format!("{{\"name\":\"{name}\",\"version\":\"0.1.0\",\"description\":\"#382 probe\"}}"),
         )
         .unwrap();
