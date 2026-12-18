@@ -36,13 +36,15 @@ const NOT_READ: &str =
 ///
 /// The not-read refusal is byte-pinned, so this is a second string rather than an edit of it: a
 /// call that lands here would be refused identically by `Read`, and "read it first" is therefore
-/// advice the model cannot act on. It names the gate that actually stands in the way and the two
-/// ways to open it. Reported through the same `--debug` line as its sibling.
+/// advice the model cannot act on. It names the gate that actually stands in the way and the one
+/// way to open it that actually opens it — `--add-dir`. The outside-read switch is named only to
+/// say what it does NOT do: it widens `Read`/`Grep` and no write path consults it (#680, #381).
+/// Reported through the same `--debug` line as its sibling.
 pub(crate) const OUT_OF_SCOPE: &str =
     "<tool_use_error>File has not been read yet, and it is outside the session's readable scope \
      (the workspace root and any --add-dir root), so a Read of it was refused and re-reading \
-     cannot help. Restart with --add-dir on its directory, or enable the outside-read switch.\
-     </tool_use_error>";
+     cannot help. Restart with --add-dir on its directory to read it; --add-dir grants reading \
+     only, and the outside-read switch widens Read/Grep, never a write.</tool_use_error>";
 
 /// Whether `Read` would refuse `path` on SCOPE grounds — i.e. whether "read it first" is advice
 /// the caller cannot act on (#895).
@@ -56,7 +58,10 @@ pub(crate) const OUT_OF_SCOPE: &str =
 /// `Read` records unconditionally (#889), so a file that reached here unrecorded was not admitted
 /// by it. Where the two disagree the OUT_OF_SCOPE advice is merely suboptimal, never wrong — both
 /// strings tell the model to widen its launch.
-fn read_would_refuse_scope(
+///
+/// `pub(crate)` because `Write` refuses an unread out-of-scope file with the SAME string through
+/// this same test (#895): the two tools must not drift on what "a Read would refuse it" means.
+pub(crate) fn read_would_refuse_scope(
     ctx: &ToolContext,
     created: &CreatedPaths,
     path: &std::path::Path,
