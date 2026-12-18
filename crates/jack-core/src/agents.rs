@@ -3345,6 +3345,17 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                             outcome: None,
                         };
                     }
+                    // #470: the entry registered `background: false` because this child held the
+                    // lead's turn. It no longer does — it is running detached now — so flip the
+                    // row into the detached half of the registry. `running_background` and
+                    // `live_background` both filter on that flag, so without the flip a helper that
+                    // IS running off the turn was absent from the very view that exists to show
+                    // detached work (the footer's background-task rows and its count). The flag
+                    // also drives Esc's `cancel_foreground_tasks` (#371), which would otherwise
+                    // reach a child that had already left the lead's turn.
+                    if let Some(tasks) = self.tasks.as_ref() {
+                        tasks.set_background(&agent_id);
+                    }
                     // The dispatcher now witnesses this entry's exit, so this guard must let go:
                     // it would otherwise record a live promoted child `Failed` on return. The
                     // report, `SubagentStop` and the tree row all close at the join instead.
@@ -6777,6 +6788,27 @@ mod tests {
             other => panic!("expected tool result, got {other:?}"),
         }
         assert_eq!(tasks.running(), 1, "the promoted child is still running");
+        // #470: the promoted child is DETACHED now, so it must be in the detached half of the
+        // registry — the set `running_background` counts and `live_background` lists. It was
+        // registered `background: false` because it held the lead's turn; promotion moved it off
+        // that turn, and an entry that keeps the foreground flag is invisible to the very view
+        // that exists to show background work (the footer's background-task rows, and the Ctrl-K
+        // sweep that names those rows).
+        assert_eq!(
+            tasks.running_background(),
+            1,
+            "the promoted child left the lead's turn, so it must count as background"
+        );
+        let promoted = tasks.live_background();
+        assert_eq!(
+            promoted.len(),
+            1,
+            "the promoted child must be listed as a background row"
+        );
+        assert!(
+            promoted[0].background,
+            "the accepted entry is the detached one: {promoted:?}"
+        );
         assert!(
             channel.is_empty(),
             "no report until the child actually finishes"
