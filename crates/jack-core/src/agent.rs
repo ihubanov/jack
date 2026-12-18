@@ -6953,12 +6953,20 @@ impl Agent {
                 // back.
                 if child_bound.is_none() {
                     if let Some(loaded) = selector.loaded_now() {
-                        advertised = self
-                            .tools()
-                            .iter()
-                            .filter(|def| loaded.contains(&def.name))
-                            .cloned()
-                            .collect();
+                        // #431: APPEND-ONLY, not a fresh catalogue-order filter. A server-side
+                        // prefix cache keys on the request bytes in order, so re-sorting the
+                        // array on every mid-turn load shifts every definition after the
+                        // insertion point and the cache can reuse nothing past it. Keeping what
+                        // was already sent in place and pushing the newly loaded tools at the end
+                        // leaves the previous array a byte-identical prefix of the new one.
+                        advertised.retain(|def| loaded.contains(&def.name));
+                        let present: std::collections::HashSet<String> =
+                            advertised.iter().map(|def| def.name.clone()).collect();
+                        for def in self.tools().iter() {
+                            if loaded.contains(&def.name) && !present.contains(&def.name) {
+                                advertised.push(def.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -40851,6 +40859,81 @@ mod tests {
             names(1).contains(&"web_search".to_string()),
             "step 2 must advertise the tool loaded mid-turn, got {:?}",
             names(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mid_turn_load_appends_to_the_advertised_set_and_keeps_the_prefix() {
+        // #431: a tool loaded mid-turn must be APPENDED to the advertised array, never inserted
+        // at its catalogue position. A server-side prefix cache keys on the request bytes in
+        // order, so one insertion shifts every definition after it and the client can reuse
+        // nothing beyond that point. Measured on the fleet (`jack-3421295.txt`, 566 clean
+        // consecutive-request pairs): the 35 pairs whose tool list changed averaged a 7.5% cache
+        // hit, the 531 that did not averaged 71.6%.
+        //
+        // The catalogue is ordered `web_search` FIRST, `read_file` second, while the turn starts
+        // with only `read_file` loaded — so a catalogue-ordered rebuild puts `web_search` ahead
+        // of `read_file`, and step 2's FIRST element differs from step 1's.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::ToolCallDelta {
+                id: "c1".into(),
+                name: Some("web_search".into()),
+                arguments_json: r#"{"q":"rust"}"#.into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]).with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let selector = ScriptedSelector::new(&["read_file"], "");
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            // Deliberately catalogue-ordered with web_search FIRST.
+            vec![web_search_tool(), read_file_tool()],
+            Box::new(RecordingRunner {
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "expected the loading call, then the end turn");
+        let names = |i: usize| -> Vec<String> {
+            requests
+                .get(i)
+                .map(|r| r.tools.iter().map(|t| t.name.clone()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(names(0), ["read_file"], "step 1 carries the snapshot");
+        assert_eq!(
+            names(1),
+            ["read_file", "web_search"],
+            "a mid-turn load must be APPENDED so step 1's array stays a byte-identical prefix \
+             of step 2's; inserting at the catalogue position reorders the request and costs the \
+             server-side prefix cache everything from that definition on"
         );
     }
 
