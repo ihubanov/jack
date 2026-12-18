@@ -162,19 +162,28 @@ pub fn run_review(
     use std::task::{Context, Poll, Waker};
 
     use futures_util::Stream;
-    use jack_provider::{ContentBlock, Message, Provider, Request, Role};
+    use jack_provider::{ContentBlock, Message, Request, Role};
 
     let model = model.trim();
     if model.is_empty() {
         return None;
     }
+    // SECURITY (#547): the command and its streams are bytes the operator does not control
+    // (`!curl <url>`, `!cat <repo file>`) and carry the same credentials a Bash tool result does.
+    // The tool path screens its text through `jack_core::redact_secrets` (`turn.rs`); this path
+    // must not be the one that forgot, so the screen runs HERE — on the module's own entry point —
+    // before any of the three blocks is folded into the prompt. Idempotent, so a caller that
+    // screened the bytes itself loses nothing.
+    let command = jack_core::redact_secrets(command);
+    let stdout = jack_core::redact_secrets(stdout);
+    let stderr = jack_core::redact_secrets(stderr);
     let ask = Request {
         model: model.to_string(),
         system: None,
         messages: vec![Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: review_prompt(command, stdout, stderr, exit, recent),
+                text: review_prompt(&command, &stdout, &stderr, exit, recent),
             }],
             is_meta: false,
         }],
@@ -192,7 +201,12 @@ pub fn run_review(
         top_logprobs: None,
         output_format: None,
     };
-    let mut stream = provider.stream(ask).ok()?;
+    // SECURITY (#547 F2): the review inherits the SESSION's thinking mode unless it states its
+    // own, and this call is capped at 200 tokens — a reasoning reply spends that budget on
+    // `reasoning_content` and returns empty content, so the row is simply lost. The per-call
+    // knob is `CallOptions::side`, the same one the reasoning agent's side calls use.
+    let options = jack_provider::CallOptions::side("disabled", 3);
+    let mut stream = provider.stream_with(ask, options).ok()?;
     let mut assembler = jack_provider::TurnAssembler::new();
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -331,6 +345,272 @@ mod tests {
         assert_eq!(
             suggestion_line("The build passed.", SUGGESTION_MAX_CHARS).as_deref(),
             Some("The build passed.")
+        );
+    }
+
+    /// A provider that records every request it is handed and answers from a fixed reply.
+    ///
+    /// #547 F2: the per-call knobs ride on `stream_with`, and the trait's DEFAULT impl for it
+    /// drops them (`Provider::stream_with` forwards to `stream` and ignores the options). A spy
+    /// that only implements `stream` therefore cannot see the thinking mode at all, so this one
+    /// overrides `stream_with` and records the [`jack_provider::CallOptions`] beside the request.
+    struct SpyProvider {
+        reply: String,
+        seen: std::sync::Mutex<Vec<jack_provider::Request>>,
+        options: std::sync::Mutex<Vec<jack_provider::CallOptions>>,
+        refuse: bool,
+    }
+
+    impl SpyProvider {
+        fn new(reply: &str, refuse: bool) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                reply: reply.to_string(),
+                seen: std::sync::Mutex::new(Vec::new()),
+                options: std::sync::Mutex::new(Vec::new()),
+                refuse,
+            })
+        }
+
+        fn requests(&self) -> Vec<jack_provider::Request> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn options(&self) -> Vec<jack_provider::CallOptions> {
+            self.options.lock().unwrap().clone()
+        }
+    }
+
+    /// The concatenated text blocks of the one message a review request carries.
+    fn sent_text(request: &jack_provider::Request) -> String {
+        request.messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    impl jack_provider::Provider for SpyProvider {
+        fn name(&self) -> &str {
+            "spy"
+        }
+
+        fn quirks(&self) -> jack_provider::Quirks {
+            jack_provider::Quirks::VANILLA
+        }
+
+        fn stream(
+            &self,
+            request: jack_provider::Request,
+        ) -> Result<jack_provider::EventStream, jack_provider::ProviderError> {
+            self.seen.lock().unwrap().push(request);
+            if self.refuse {
+                return Err(jack_provider::ProviderError::Transport("down".into()));
+            }
+            let reply = self.reply.clone();
+            // The frame type is stated once so the vector needs no inference from the coercion.
+            let frames: Vec<Result<jack_provider::Event, jack_provider::ProviderError>> = vec![
+                Ok(jack_provider::Event::TextDelta { text: reply }),
+                Ok(jack_provider::Event::MessageStop {
+                    stop_reason: jack_provider::StopReason::EndTurn,
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(frames)))
+        }
+
+        /// #547 F2: record the per-call knobs. The trait default ignores them, so a spy without
+        /// this override cannot witness the thinking mode the review states.
+        fn stream_with(
+            &self,
+            request: jack_provider::Request,
+            options: jack_provider::CallOptions,
+        ) -> Result<jack_provider::EventStream, jack_provider::ProviderError> {
+            self.options.lock().unwrap().push(options);
+            self.stream(request)
+        }
+    }
+
+    /// #547 RED: the background review is a CHEAP, TOOL-FREE side request.
+    ///
+    /// This is the whole of #547 on the wire: the review is NOT a turn. It is handed the command,
+    /// its bounded output and the exit status and nothing else, and it is advertised NO tool — so
+    /// it cannot act and cannot drag the session behind it. The spy witnesses the request the
+    /// model is actually sent, so a later change that folds history in, re-advertises tools, or
+    /// re-opens the blocking dialog fails HERE rather than silently turning the row back into a
+    /// foreground turn.
+    #[test]
+    fn a_review_request_carries_no_history_and_no_tools() {
+        let spy = SpyProvider::new("You are checking the toolchain version.", false);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = spy.clone();
+        let suggestion = run_review(
+            &provider,
+            "test-model",
+            "rustc --version",
+            "rustc 1.87.0\n",
+            "",
+            "0",
+            "",
+        );
+        assert_eq!(
+            suggestion.as_deref(),
+            Some("You are checking the toolchain version."),
+            "the reply folds into the ONE row the renderer shows"
+        );
+
+        let seen = spy.requests();
+        assert_eq!(seen.len(), 1, "a review is ONE cheap side call");
+        let request = &seen[0];
+        assert!(
+            request.tools.is_empty(),
+            "#547: a review that could call a tool would be a turn again: {:?}",
+            request.tools
+        );
+        assert!(
+            request.stream,
+            "the wire adapters decode SSE only, so the side request must stream"
+        );
+        assert!(
+            request.max_tokens <= 512,
+            "the review is cheap: a reasoning model must not bill an essay to a background row \
+             (max_tokens={})",
+            request.max_tokens
+        );
+        assert_eq!(
+            request.messages.len(),
+            1,
+            "#547: the review carries the command and its output, never the session history"
+        );
+        assert_eq!(request.messages[0].role, jack_provider::Role::User);
+        let sent: String = request.messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sent.contains("rustc --version") && sent.contains("rustc 1.87.0"),
+            "the command and its output are the cheap context: {sent}"
+        );
+        assert!(
+            !sent.contains("<recent-turns>"),
+            "no session-history block when the caller passes none: {sent}"
+        );
+        assert!(
+            !sent.contains("AskUserQuestion"),
+            "#547: the background review is never asked to open a blocking dialog: {sent}"
+        );
+    }
+
+    /// #547 RED: the review FAILS OPEN at every step, so it can never wedge the session.
+    ///
+    /// A refused request, a mid-stream error and a reply with nothing in it all answer `None` —
+    /// the caller then draws NO row — and a missing model is refused before a request is issued
+    /// at all. That is what lets the review run detached beside the operator's typing.
+    #[test]
+    fn a_review_that_cannot_answer_draws_no_row() {
+        // The gateway refused the request outright.
+        let refusing = SpyProvider::new("", true);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = refusing.clone();
+        assert_eq!(
+            run_review(&provider, "test-model", "ls", "", "", "0", ""),
+            None,
+            "a refused request is 'no suggestion', not a failed session"
+        );
+        assert_eq!(
+            refusing.requests().len(),
+            1,
+            "the refusal was a real attempt, and it is still only one call"
+        );
+
+        // The model answered, but said nothing a row can carry.
+        let silent = SpyProvider::new("   \n", false);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = silent;
+        assert_eq!(
+            run_review(&provider, "test-model", "ls", "", "", "0", ""),
+            None,
+            "a reply with nothing to say draws no row rather than an empty one"
+        );
+
+        // No model configured: refuse BEFORE spending a call.
+        let unused = SpyProvider::new("should never be reached", false);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = unused.clone();
+        assert_eq!(
+            run_review(&provider, "  ", "ls", "", "", "0", ""),
+            None,
+            "a model-less review answers 'no suggestion'"
+        );
+        assert!(
+            unused.requests().is_empty(),
+            "a model-less review must not issue a request at all"
+        );
+    }
+
+    /// #547 (0) RED: the shell output handed to the model is REDACTED, exactly as the Bash tool
+    /// path screens its result through `jack_core::redact_secrets` (`turn.rs`).
+    ///
+    /// The command, its stdout and its stderr are all bytes the operator does not control
+    /// (`!cat .env`, `!curl -H ... <url>`), so a credential printed by one of them used to go
+    /// straight into the side request. The spy reads what the model is ACTUALLY sent: the secret
+    /// must be absent and the shipped `[REDACTED]` mask present.
+    #[test]
+    fn a_review_redacts_credentials_out_of_the_command_and_its_streams() {
+        // A `sk-` body of 24 lower-case letters is over the rule's 20-char minimum.
+        let secret = format!("sk-{}", "a".repeat(24));
+        let spy = SpyProvider::new("That printed an API key; rotate it.", false);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = spy.clone();
+        let stdout = format!("DEEPSEEK_KEY={secret}\n");
+        let stderr = format!("warning: leaked {secret}\n");
+        let command = format!("cat .env # {secret}");
+
+        let suggestion = run_review(&provider, "test-model", &command, &stdout, &stderr, "0", "");
+        assert_eq!(
+            suggestion.as_deref(),
+            Some("That printed an API key; rotate it."),
+            "the review still answers when its context was screened"
+        );
+
+        let sent = sent_text(&spy.requests()[0]);
+        assert!(
+            !sent.contains(&secret),
+            "the credential must never reach the model (#547 security): {sent}"
+        );
+        assert!(
+            sent.contains("[REDACTED]"),
+            "the shipped mask marks what was removed: {sent}"
+        );
+        // All THREE inputs are screened, not just stdout.
+        assert!(
+            !sent.contains("sk-aaaa"),
+            "command, stdout and stderr are each screened: {sent}"
+        );
+    }
+
+    /// #547 F2 RED: the review states its own thinking mode — OFF — for THIS call.
+    ///
+    /// The review inherits the session's thinking mode unless it says otherwise, and it runs under
+    /// a 200-token cap: a reasoning reply spends that budget on `reasoning_content` and comes back
+    /// with no content, so the row is lost. The per-call knob is `CallOptions`, carried on
+    /// `stream_with`; this asserts the side call actually carries `thinking: Some("disabled")`.
+    #[test]
+    fn a_review_states_thinking_disabled_for_its_own_call() {
+        let spy = SpyProvider::new("Rerun it under the same key.", false);
+        let provider: std::sync::Arc<dyn jack_provider::Provider> = spy.clone();
+        let _ = run_review(&provider, "test-model", "ls", "", "", "0", "");
+
+        let options = spy.options();
+        assert_eq!(
+            options.len(),
+            1,
+            "the review is ONE side call, so exactly one set of per-call knobs"
+        );
+        assert_eq!(
+            options[0].thinking,
+            Some("disabled"),
+            "the 200-token side call must force thinking OFF (#547 F2), never inherit the session's"
         );
     }
 }

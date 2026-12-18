@@ -1162,6 +1162,60 @@ static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// terminating paths answer it.
 static SESSION_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// #547 F1: may a DETACHED `!`-review thread still put its suggestion on the screen?
+///
+/// The review runs on its own thread (see the `!` intercept in [`run_interactive`]), so its answer
+/// can arrive after the operator has quit. By then the exit path has restored the terminal and the
+/// process is on its way out, and a repaint from that thread would be bytes written into the
+/// operator's SHELL — the same harm [`ensure_raw_mode`] and [`reassert_terminal_modes`] guard
+/// against, and for the same reason they ask [`SESSION_EXITING`] rather than a flag of their own.
+///
+/// So the liveness answer is reused, not reinvented: `SESSION_EXITING` is set only by the paths
+/// that END the session (the signal handler and `Drop`) and cleared by [`Screen::enter`].
+fn suggestion_may_draw() -> bool {
+    !SESSION_EXITING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// #547 F1: land a finished review's line, or drop it.
+///
+/// The ONE place a detached review answers the screen, so the two "must not land" rules sit
+/// together: the line belongs to the CURRENT command (a newer prompt or `!` bumped the
+/// generation), and the session is still alive (`alive`, from [`suggestion_may_draw`]). `set` is
+/// the `set_suggestion` call, taken as a closure so the decision is testable without a renderer.
+fn land_bang_suggestion(
+    gen_check: &std::sync::atomic::AtomicU64,
+    gen: u64,
+    alive: bool,
+    line: String,
+    set: impl FnOnce(Option<String>),
+) {
+    if gen_check.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return;
+    }
+    if !alive {
+        return;
+    }
+    set(Some(line));
+}
+
+/// #547 F4: write the `!`-command line into the SESSION JOURNAL.
+///
+/// Before #547 the `!` line fell through to the ordinary turn path, which records the operator's
+/// text with `record_prompt` before the model runs. #547 `continue`s locally — no turn runs — so
+/// that write was skipped and `!` commands vanished from the journal on disk. This is the one
+/// write the non-blocking path still owes, and the intercept calls it before the shell runs so the
+/// order matches the turn path: the prompt is on disk ahead of the work it asked for.
+///
+/// Best-effort like the turn path's own call: a journal error is announced, never fatal.
+fn journal_bang_line(session: Option<&std::sync::Arc<std::sync::Mutex<Session>>>, text: &str) {
+    if let Some(session) = session {
+        if let Err(err) = session.lock_ok().record_prompt(text) {
+            // #746: stderr here lands in the composer row and stays.
+            crate::notice_sink::emit(&format!("error: session: {err}"));
+        }
+    }
+}
+
 /// #428: set by the SIGWINCH handler. A pane hidden and shown again (a herdr pane switch), or a
 /// terminal that changes size, drops the surface the renderer painted; the key reader's tick
 /// consumes this and asks for a full repaint. Deliberately an atomic store: a signal handler may
@@ -5133,6 +5187,10 @@ pub async fn run_interactive(
                         text: text.clone(),
                     })
                     .await;
+                    // #547 F4: the `!` line is journalled, as it was when it fell through to the
+                    // turn path's own `record_prompt`. Written BEFORE the shell runs, which is the
+                    // turn path's order: the operator's ask is on disk ahead of the work.
+                    journal_bang_line(session.as_ref(), &text);
                     match run_shell(body, &cwd) {
                         Ok(out) => {
                             // One `Notice` per line: the renderer builds a single row per event and
@@ -5196,13 +5254,21 @@ pub async fn run_interactive(
                                     if let Some(line) = crate::bang_suggest::run_review(
                                         &provider, &model, &command, &stdout, &stderr, &exit, "",
                                     ) {
-                                        // #547: only land the line if this review is still the
-                                        // CURRENT one. A newer prompt or `!` bumped the generation
-                                        // while this thread was waiting on the model, and the row
-                                        // now belongs to that newer command.
-                                        if gen_check.load(Ordering::SeqCst) == gen {
-                                            review_ui.set_suggestion(Some(line));
-                                        }
+                                        // #547: land the line through the ONE gate that answers
+                                        // both "is this still the CURRENT command" (a newer prompt
+                                        // or `!` bumped the generation) and "is the session still
+                                        // ALIVE" (F1: this thread is detached, so by the time the
+                                        // model answers the exit path may have restored the
+                                        // terminal — a repaint then would write into the shell).
+                                        land_bang_suggestion(
+                                            &gen_check,
+                                            gen,
+                                            suggestion_may_draw(),
+                                            line,
+                                            |landed| {
+                                                review_ui.set_suggestion(landed);
+                                            },
+                                        );
                                     }
                                 });
                             }
@@ -10540,6 +10606,108 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #547 F1 RED: a DETACHED review must not draw into a terminal the session has given back.
+    ///
+    /// The review thread outlives the session's exit path: the operator quits while the model is
+    /// still answering, the exit path restores the terminal, and the thread's repaint would then
+    /// land in their SHELL. [`land_bang_suggestion`] is the one gate — it answers both "is this
+    /// still the CURRENT command" and "is the session still ALIVE" before it reaches
+    /// `set_suggestion`, and the live call site passes [`suggestion_may_draw`], which is
+    /// [`SESSION_EXITING`] the same way the terminal heal reads it.
+    ///
+    /// The `alive` answer is a parameter rather than the process flag so the test can witness the
+    /// after-exit case without a renderer and without flipping a global other tests read.
+    #[test]
+    fn a_detached_review_lands_only_while_the_session_is_alive() {
+        use std::sync::atomic::AtomicU64;
+        let gen = AtomicU64::new(7);
+
+        // Alive and current: the line lands, and it lands UNCHANGED (the row shortens for display,
+        // never on the way in — #547 F3).
+        let mut landed = None;
+        land_bang_suggestion(&gen, 7, true, "rerun the suite".into(), |s| landed = s);
+        assert_eq!(
+            landed.as_deref(),
+            Some("rerun the suite"),
+            "a live session gets its row"
+        );
+
+        // The session has ENDED: the terminal is restored, so the repaint is dropped.
+        let mut landed = None;
+        land_bang_suggestion(&gen, 7, false, "rerun the suite".into(), |s| landed = s);
+        assert_eq!(
+            landed, None,
+            "a review that answers after the exit must not draw (#547 F1)"
+        );
+
+        // A newer prompt superseded this review while the model was answering: also dropped.
+        let mut landed = None;
+        land_bang_suggestion(&gen, 6, true, "stale".into(), |s| landed = s);
+        assert_eq!(
+            landed, None,
+            "a superseded review must not label the newer command's output"
+        );
+
+        // A superseded review is dropped even when the session is gone: both rules hold at once.
+        let mut landed = None;
+        land_bang_suggestion(&gen, 6, false, "stale".into(), |s| landed = s);
+        assert_eq!(landed, None);
+    }
+
+    /// #547 F4 RED: the `!`-command line reaches the SESSION JOURNAL on disk.
+    ///
+    /// Before #547 a `!` line fell through to the ordinary turn path, whose `record_prompt` wrote
+    /// the operator's text to the journal. #547 answers the command locally and `continue`s — no
+    /// turn — so the journal lost every `!` command. This drives the shipped [`journal_bang_line`]
+    /// against a real `SessionStore` and reads the records back off disk, in order.
+    #[test]
+    fn a_bang_line_is_journalled_by_the_session() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "jack-547-bang-journal-{}-{stamp}",
+            std::process::id()
+        ));
+        let cwd = home.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = jack_core::session::new_session_id();
+        let session = std::sync::Arc::new(Mutex::new(store.create(&id).unwrap()));
+
+        journal_bang_line(Some(&session), "!ls -la crates");
+        // A second `!` APPENDS: the journal is the session's record, not a one-slot scratchpad.
+        journal_bang_line(Some(&session), "!git status");
+
+        let messages = store.load_messages(&id).unwrap();
+        let texts: Vec<String> = messages
+            .iter()
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["!ls -la crates".to_string(), "!git status".to_string()],
+            "both `!` lines are journalled, in order, with the prompt as the operator typed it \
+             (#547 F4): {messages:?}"
+        );
+        assert!(
+            messages.iter().all(|m| m.role == Role::User),
+            "a `!` line is the operator's own prompt: {messages:?}"
+        );
+
+        // No journal (`-p` / a non-persisting session) is a no-op, never a panic.
+        journal_bang_line(None, "!ls");
+    }
 
     /// #546: the `/status` report names the RUNNING build — the stamp this binary was compiled
     /// with, so an operator can see inside Jack which version they are on. The issue's RED test:

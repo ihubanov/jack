@@ -6238,98 +6238,177 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     sess.quit();
 }
 
-/// GATE 354 (#354) — a `!` command starts ONE model review turn carrying the command, its exit
-/// status and its output, and the model's choice prompt appears beneath the command's output.
+/// GATE 354 (#354) — a `!` command's review is a NON-BLOCKING suggestion, never a foreground turn.
 ///
-/// The command still runs locally and its output still renders as the session's own notice; the
-/// change is that ONE model turn follows, with `bash-input` / `bash-stdout` / `bash-stderr` /
-/// `exit-code` blocks so the model knows the USER ran it. The stub answers with the existing
-/// `AskUserQuestion` choice UI: the dialog must render after the output, and the operator's pick
-/// starts the continuation.
+/// The command still runs locally and its output still renders as the session's own notice, and
+/// ONE model request still follows it carrying the `bash-input` / `bash-stdout` / `bash-stderr` /
+/// `exit-code` blocks so the model knows the USER ran it. #547 took that request OFF the turn
+/// path: it is a cheap, tool-free side request whose whole answer is one suggestion row, so the
+/// operator's composer stays live while the model is still thinking.
+///
+/// The gateway HOLDS the review's reply until this gate releases it, so the pending window is a
+/// state the gate OWNS rather than a sleep: the command's output must already be on screen with
+/// the review still unanswered, the live composer must still take a keystroke, and the answer must
+/// then land as a row accepted with `ctrl+y` — a foreground review TURN leaves its reply in the
+/// transcript with nothing for the operator to accept.
 #[test]
 fn gate354_a_bang_command_starts_one_review_turn_and_shows_the_choice_prompt() {
     let _serial = pty_lock();
     let home = temp_home();
-    let ask = serde_json::json!({
-        "questions": [{
-            "question": "What next after the probe?",
-            "header": "Next step",
-            "options": [
-                {"label": "Rerun it", "description": "Run the command again"},
-                {"label": "Move on", "description": "Continue with the task"},
-            ],
-            "multiSelect": false,
-        }]
-    })
-    .to_string();
-    let (base, seen) = serve_seq_capturing(vec![
-        tool_use_turn_body("call_bang354", "AskUserQuestion", &ask),
-        text_turn_body("BANG354_PICK_DONE"),
-    ]);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind review gateway");
+    let addr = listener.local_addr().expect("review gateway addr");
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen);
+    // Held-until-released: `arrived` reports the review reached the wire, `released` is this
+    // gate's permission for the answer to be written.
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = Arc::clone(&released);
+    let body = text_turn_body("REVIEW354_DONE");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            // **One thread per connection** (the `serve_turn_and_hold_directives` pattern): a HELD
+            // review must not stall the accept loop, or every later call — including the judge
+            // this session borrows the same URL for — would queue behind the hold and read as a
+            // dead gateway.
+            let recorder = Arc::clone(&recorder);
+            let held = Arc::clone(&held);
+            let arrived_tx = arrived_tx.clone();
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let raw = read_full_request(&mut sock);
+                // #838: the judge borrows this URL; it is answered, never counted as the review.
+                if is_judge_request(&raw) {
+                    answer_judge(&mut sock);
+                    return;
+                }
+                recorder.lock().unwrap().push(raw.clone());
+                // Routed by what the call ASKS, not by connection ordinal: the review is the one
+                // request carrying the `!` tagged blocks, and it alone is HELD.
+                if String::from_utf8_lossy(&raw).contains("bash-input") {
+                    let _ = arrived_tx.send(());
+                    while !held.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        }
+    });
+    let base = format!("http://{addr}");
     let sess = Session::start(&base, &home);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    for b in b"!echo t354probe_output" {
-        sess.send(&[*b]);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    sess.send(b"\r"); // submit
+
+    sess.submit_prompt("!echo t354probe_output");
+    // (1) The output paints WITHOUT waiting for the model: the review is still held at the
+    //     gateway, so the render the operator sees first is the command's own.
     await_or_block!(
-        sess.wait_until(|s| {
-            let t = s.grid_text();
-            t.contains("t354probe_output") && t.contains("What next after the probe?")
-        }),
-        "the choice prompt did not appear after the `!` command's output (#354):\n{}",
+        sess.wait_until(|s| s.grid_text().contains("t354probe_output")),
+        "the `!` command's output never rendered:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|_| arrived_rx.try_recv().is_ok()),
+        "the `!` command started no review request (#354):\n{}",
         sess.grid_text()
     );
 
-    // Exactly ONE model request carried the command through the tagged blocks. The body is JSON,
-    // so newlines arrive escaped; match the escaped form.
-    let bodies: Vec<String> = seen
-        .lock()
-        .unwrap()
+    // (2) The composer is STILL LIVE while the review is unanswered — the operator is not held at
+    //     a modal prompt. Two keys, distinct enough not to collide with the prompt row itself.
+    sess.send(b"zq");
+    await_or_block!(
+        sess.wait_until(|s| s.composer_block().contains("zq")),
+        "the composer stopped taking keystrokes while the `!` review was pending (#547):\n{}",
+        sess.grid_text()
+    );
+
+    // (3) Release the answer: it lands as a suggestion ROW — not a transcript turn, not a dialog.
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("REVIEW354_DONE")),
+        "the background review never landed as a suggestion row (#547):\n{}",
+        sess.grid_text()
+    );
+    // `ctrl+y` ACCEPTS the row into the composer — the discriminator against the #354 foreground
+    // turn, whose reply sat in the transcript with nothing for the operator to take.
+    sess.send(&[0x19]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_block().contains("REVIEW354_DONE")),
+        "ctrl+y did not accept the review's suggestion into the composer (#547):\n{}",
+        sess.grid_text()
+    );
+    witness(
+        "`!` review ran as a background suggestion: output first, composer live while pending, \
+         ctrl+y accepted the row",
+    );
+
+    // (4) Exactly ONE review request reached the wire, carrying the tagged blocks. The body is
+    //     JSON, so newlines arrive escaped; match the escaped form.
+    let recorded = seen.lock().unwrap().clone();
+    let reviews: Vec<Vec<u8>> = recorded
         .iter()
-        .map(|r| String::from_utf8_lossy(r).into_owned())
-        .collect();
-    let review: Vec<&String> = bodies
-        .iter()
-        .filter(|b| b.contains("<bash-input>"))
+        .filter(|r| String::from_utf8_lossy(r).contains("bash-input"))
+        .cloned()
         .collect();
     assert_eq!(
-        review.len(),
+        reviews.len(),
         1,
-        "a `!` command must start exactly ONE review turn (#354); captured {} request(s)",
-        bodies.len()
+        "a `!` command must start exactly ONE review request (#354); captured {} request(s)",
+        recorded.len()
     );
-    let body = review[0];
+    let request_body = String::from_utf8_lossy(&reviews[0]).into_owned();
     assert!(
-        body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
-        "the review request must carry the command (bash-input): {body}"
-    );
-    assert!(
-        body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
-        "the review request must carry the command's stdout (bash-stdout): {body}"
+        request_body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
+        "the review request must carry the command (bash-input): {request_body}"
     );
     assert!(
-        body.contains("<bash-stderr>\\n</bash-stderr>"),
-        "the review request must carry the command's (empty) stderr (bash-stderr): {body}"
+        request_body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
+        "the review request must carry the command's stdout (bash-stdout): {request_body}"
     );
     assert!(
-        body.contains("<exit-code>\\n0\\n</exit-code>"),
-        "the review request must carry the exit status (exit-code): {body}"
+        request_body.contains("<bash-stderr>\\n</bash-stderr>"),
+        "the review request must carry the command's (empty) stderr (bash-stderr): {request_body}"
     );
-
-    // The operator picks with the choice UI; the pick starts the continuation.
-    sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
-    sess.send(b"\r");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("BANG354_PICK_DONE")),
-        "the operator's pick never started the next turn (#354):\n{}",
-        sess.grid_text()
+    assert!(
+        request_body.contains("<exit-code>\\n0\\n</exit-code>"),
+        "the review request must carry the exit status (exit-code): {request_body}"
+    );
+    // #547: the review is a CHEAP side request, never a turn — no tool is advertised and the
+    // session history is not folded in. Parsed, so the assertion does not depend on JSON spacing.
+    let json = request_json(&reviews[0]).expect("the review request body is JSON");
+    let advertised = json
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|t| t.len())
+        .unwrap_or(0);
+    assert_eq!(
+        advertised,
+        0,
+        "#547: a review that advertises a tool would be a turn again; tools = {:?}",
+        json.get("tools")
+    );
+    let messages = json
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(
+        messages,
+        1,
+        "#547: the review carries the command and its output, never the session history; \
+         messages = {:?}",
+        json.get("messages")
     );
     sess.quit();
 }
@@ -25803,8 +25882,8 @@ fn gate547_bang_review_lands_as_a_suggestion_row_accepted_by_ctrl_y() {
         sess.grid_text()
     );
 
-    // (1) the review's one-line suggestion reaches the bar — a non-blocking row, so the operator
-    //     is still at the prompt when it lands.
+    // (1) the review's one-line suggestion reaches the ACTIVITY pane above the composer — a
+    //     non-blocking row, so the operator is still at the prompt when it lands.
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("REVIEW547_DONE")),
         "the background review never landed on the suggestion row:\n{}",
