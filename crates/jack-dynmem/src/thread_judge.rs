@@ -773,6 +773,9 @@ enum NoAnswer {
     CallerBudget,
     NoReply,
     UnusableReply,
+    /// #468: the key was withheld — cleartext `http://` to a host that is neither loopback nor
+    /// private, so nothing was sent. The operator's fix is the URL, not the network.
+    KeyWithheld,
 }
 
 #[cfg(feature = "live-transport")]
@@ -789,6 +792,8 @@ impl NoAnswer {
             Self::NoReply => "no_answer",
             // The call ran, was reached, and carried no usable verdict.
             Self::UnusableReply => "unusable_reply",
+            // The key was withheld: cleartext http to a non-private host, nothing was sent.
+            Self::KeyWithheld => "key_withheld",
         }
     }
 
@@ -799,6 +804,7 @@ impl NoAnswer {
             2 => Self::SpawnFailed,
             3 => Self::CallerBudget,
             4 => Self::UnusableReply,
+            5 => Self::KeyWithheld,
             _ => Self::NoReply,
         }
     }
@@ -810,6 +816,7 @@ impl NoAnswer {
             Self::SpawnFailed => 2,
             Self::CallerBudget => 3,
             Self::UnusableReply => 4,
+            Self::KeyWithheld => 5,
         }
     }
 }
@@ -898,15 +905,24 @@ impl JudgeTransport for LiveTransport {
                             std::sync::atomic::Ordering::SeqCst,
                         );
                     }
+                    // #468: the key was withheld and NOTHING was sent. Its own reason token, so
+                    // the operator is sent to the URL rather than to the network.
+                    crate::judge::JudgeCall::KeyWithheld => {
+                        last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
+                        last_reason.store(
+                            NoAnswer::KeyWithheld.index(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
                     crate::judge::JudgeCall::Answered(_) => {
                         last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 let verdict = match outcome {
                     crate::judge::JudgeCall::Answered(map) => Some(map),
-                    crate::judge::JudgeCall::Unusable | crate::judge::JudgeCall::Unreachable => {
-                        None
-                    }
+                    crate::judge::JudgeCall::Unusable
+                    | crate::judge::JudgeCall::Unreachable
+                    | crate::judge::JudgeCall::KeyWithheld => None,
                 };
                 // The receiver is gone when the caller gave up; the verdict is simply dropped.
                 let _ = tx.send(verdict);
