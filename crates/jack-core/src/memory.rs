@@ -1556,8 +1556,13 @@ mod tests {
             "queued records ARE stored durably, so the failure arm must not deny them: {receipt}"
         );
         assert!(
-            !receipt.contains("re-state"),
-            "re-stating a queued record is a duplicate write: {receipt}"
+            !receipt.contains("re-state anything"),
+            "re-stating a queued record is a duplicate write, so the failure arm must not \
+             INSTRUCT the model to re-state it: {receipt}"
+        );
+        assert!(
+            receipt.contains("do NOT re-state"),
+            "the failure arm must forbid re-stating the queued records: {receipt}"
         );
 
         // A pure queueing (nothing lost) keeps the reassurance.

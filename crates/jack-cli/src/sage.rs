@@ -7302,8 +7302,15 @@ mod tests {
                     } else if path == jack_sage::EMBED_PATH {
                         http_json(r#"{"embedding":[0.1,0.2,0.3]}"#)
                     } else if path == jack_sage::HYBRID_PATH || path == jack_sage::QUERY_PATH {
-                        if body.get("status_filter").and_then(Value::as_str)
-                            == Some(jack_sage::OBSERVED_STATUS_FILTER)
+                        // #561 finding 1: the node reports the fact ONLY once it has actually
+                        // accepted a submit. A node cannot hold a record it never answered for —
+                        // and answering the read-back with it while it is merely spooled made
+                        // the (correct) read-back-before-resubmit retire the record as ALREADY
+                        // in the store, so the retry never happened.
+                        let committed = seen.lock().unwrap().iter().any(|c| c == fact);
+                        if committed
+                            && body.get("status_filter").and_then(Value::as_str)
+                                == Some(jack_sage::OBSERVED_STATUS_FILTER)
                         {
                             http_json(
                                 &json!({

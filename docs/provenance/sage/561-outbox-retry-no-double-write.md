@@ -48,5 +48,28 @@ made replayable — the four-call supersession protocol needs the old id, which 
 not carry. An evidence upload that fails at queue time leaves the record unqueued rather than
 queued without the evidence link.
 
+**CI RED at `237396c28` — two tests, and which side was wrong (proven by a Jetson run).**
+`pr-gate` run `50323818290` failed with exactly two tests:
+
+* `memory::tests::a_queued_receipt_names_every_other_count_and_never_hides_a_loss` panicked at
+  `crates/jack-core/src/memory.rs:1558` with the receipt
+  `memory: the commit failed part-way (connection reset). 2 fact(s) are QUEUED in the durable
+  outbox and WILL be retried until the node accepts them — do NOT re-state those.` The assertion
+  was `!receipt.contains("re-state")`, which cannot tell a **prohibition** ("do NOT re-state") from
+  an **instruction** ("re-state anything that must persist"). Finding 4 asks for the prohibition,
+  so the **assertion was wrong**: it now asserts `!contains("re-state anything")` and
+  `contains("do NOT re-state")`.
+* `sage::tests::a_commit_read_timeout_must_not_drop_the_turns_staged_facts` panicked at
+  `crates/jack-cli/src/sage.rs:7402` (`delivered == false`). The Jetson witness showed the spool
+  WAS written and the retrier DID drain it:
+  `WITNESS #556 spooled_on_disk=2`,
+  `sage-submit: node slow, commit QUEUED at …json (will retry until the node accepts it)`,
+  then `sage-submit: spooled record at … is ALREADY in the store (an earlier submit timed out
+  after committing); retired without resubmitting` and `WITNESS #556 submits_seen=[]`. The
+  finding-1 read-back-before-resubmit behaved as designed; the **mock node was wrong** — it
+  answered the observed-lane query with the fact record before it had accepted any submit (the
+  slow connection only slept, never committed), so it claimed to hold a record it never took. The
+  mock now reports the fact only once `submits` actually contains it.
+
 No reference source tree was consulted; the only inputs are `docs/spec/`, `conformance/fixtures/`
 and this crate's own tests.
