@@ -374,7 +374,7 @@ fn add_dir_does_not_pre_approve_an_out_of_root_write() {
     let (_home, stdout) = drive(
         ws.path(),
         write_call_sse(&target, "probe\n"),
-        &["--add-dir", &root],
+        &["--add-dir", root.as_str()],
     );
     let text = tool_result_text(&frames(&stdout));
 
@@ -399,7 +399,7 @@ fn add_write_dir_pre_approves_the_same_out_of_root_write() {
     let (_home, stdout) = drive(
         ws.path(),
         write_call_sse(&target, "probe\n"),
-        &["--add-write-dir", &root],
+        &["--add-write-dir", root.as_str()],
     );
     let text = tool_result_text(&frames(&stdout));
 
