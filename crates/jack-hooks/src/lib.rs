@@ -1805,7 +1805,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::remove_var("JACK_CHILD_ENV_ALLOW");
-        std::env::set_var("JACK_TEST_API_KEY", "hook-test-secret-value");
+        std::env::set_var("TEST_API_KEY", "hook-test-secret-value");
 
         let dir = tmp();
         let hook = Hook {
@@ -1820,14 +1820,14 @@ mod tests {
         };
         let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_secs(5));
 
-        std::env::remove_var("JACK_TEST_API_KEY");
+        std::env::remove_var("TEST_API_KEY");
 
         let stdout = match outcome {
             HookOutcome::Ok { stdout } => stdout,
             other => panic!("an `env` hook must exit 0 and be Ok, got {other:?}"),
         };
         assert!(
-            !stdout.contains("JACK_TEST_API_KEY"),
+            !stdout.contains("TEST_API_KEY"),
             "the hook child printed a secret-bearing NAME in its environment:\n{stdout}"
         );
         assert!(
@@ -1847,9 +1847,9 @@ mod tests {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::env::set_var("JACK_TEST_API_KEY", "hook-test-secret-value");
+        std::env::set_var("TEST_API_KEY", "hook-test-secret-value");
         std::env::set_var("SAGE_TEST_AGENT_KEY", "hook-test-sage-value");
-        std::env::set_var("JACK_CHILD_ENV_ALLOW", "JACK_TEST_API_KEY");
+        std::env::set_var("JACK_CHILD_ENV_ALLOW", "TEST_API_KEY");
 
         let dir = tmp();
         let hook = Hook {
@@ -1865,7 +1865,7 @@ mod tests {
         let outcome = run_one_with_timeout(&hook, &json!({}), &dir, Duration::from_secs(5));
 
         std::env::remove_var("JACK_CHILD_ENV_ALLOW");
-        std::env::remove_var("JACK_TEST_API_KEY");
+        std::env::remove_var("TEST_API_KEY");
         std::env::remove_var("SAGE_TEST_AGENT_KEY");
 
         let stdout = match outcome {
@@ -1873,7 +1873,7 @@ mod tests {
             other => panic!("an `env` hook must exit 0 and be Ok, got {other:?}"),
         };
         assert!(
-            stdout.contains("JACK_TEST_API_KEY=hook-test-secret-value"),
+            stdout.contains("TEST_API_KEY=hook-test-secret-value"),
             "the allow-listed variable must reach the hook child:\n{stdout}"
         );
         assert!(
