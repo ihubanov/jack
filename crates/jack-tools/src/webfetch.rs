@@ -746,8 +746,9 @@ mod tests {
             .await;
         match out {
             Outcome::Error { message } => assert!(
-                message.contains("169.254.169.254") || message.contains("link-local"),
-                "refusal must name the metadata destination: {message:?}"
+                message.contains("SSRF guard, #391") && message.contains("cloud-metadata"),
+                "refusal must be the guard's own, naming the metadata destination (a bare \
+                 connect error echoes the URL and must not count): {message:?}"
             ),
             other => panic!("metadata fetch must be refused, got {other:?}"),
         }
@@ -847,8 +848,9 @@ mod tests {
         let _ = handle.join();
         match out {
             Outcome::Error { message } => assert!(
-                message.contains("169.254.169.254") || message.contains("cloud-metadata"),
-                "redirect refusal must name the metadata destination: {message:?}"
+                message.contains("SSRF guard, #391") && message.contains("cloud-metadata"),
+                "a redirect hop to metadata must be refused BY THE GUARD, not by a failed \
+                 connect (reqwest echoes the URL in its error): {message:?}"
             ),
             other => panic!("redirect to metadata must be refused, got {other:?}"),
         }

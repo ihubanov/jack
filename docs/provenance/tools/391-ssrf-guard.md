@@ -18,3 +18,14 @@ endpoint and a redirect could hop there too; nothing checked the resolved addres
 - `precheck_destination` runs in `call()` in every build; `validate_destination` (feature-gated)
   adds the DNS-resolved check and the connection pinning.
 - `Cargo.toml` adds the `net` feature to the optional `tokio` dep for `lookup_host`.
+- **A refusal assertion must anchor on the guard's own wording, not on the address.** `reqwest`'s
+  `Error` Display appends `for url ({url})`, so a plain failed connect to `169.254.169.254`
+  already satisfies `message.contains("169.254.169.254")`. In the RED arm (guard neutered) the
+  first version of `redirect_to_metadata_is_refused` PASSED for that reason. Both metadata tests
+  now require `contains("SSRF guard, #391") && contains("cloud-metadata")` — a connect error
+  cannot produce either string, so the test is RED when the guard is gone.
+- **RED evidence (Jetson, guard neutered in `precheck_destination` and in the per-hop address
+  loop, tests kept, `--features webfetch`):** first run was 2 failed / 1 passed —
+  `redirect_to_metadata_is_refused` was a false RED. `loopback_target_is_refused` failed with
+  "the guard must refuse BEFORE connecting — a connection to the loopback server arrived" (the
+  watcher observed the connection).
