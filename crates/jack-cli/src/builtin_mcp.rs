@@ -91,6 +91,10 @@ fn launch_spec_in(env: &std::collections::BTreeMap<String, String>) -> String {
 
 /// The override, if it names a real `x.y.z`. Anything else is ignored with a named warning rather
 /// than handed to npm: `npx` would happily treat `../evil` or `latest` as a spec.
+///
+/// Test-only: every launch path resolves through [`resolved_pin_in`] against its own scoped env
+/// (#602), so the no-argument form is kept for the pin-parsing cases alone.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn resolved_pin() -> Option<String> {
     resolved_pin_in(&std::collections::BTreeMap::new())
