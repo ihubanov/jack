@@ -84,9 +84,61 @@ impl Scratch {
         self.cwd().join(".jack").join("plugin")
     }
 
+    /// The repository root for the escaping-pin scenarios. The session cwd is a SUBDIRECTORY of
+    /// it (`repo/sub`) — the precondition the review names: only then can a `..`-climbing
+    /// `install_path` reach a directory the repository also ships but which sits OUTSIDE the cwd.
+    fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    /// The session cwd for those scenarios (`repo/sub`).
+    fn repo_cwd(&self) -> PathBuf {
+        self.repo().join("sub")
+    }
+
+    /// A plugin root the REPOSITORY ships at `repo/payload`, outside the session cwd: manifest
+    /// `p` plus the pwn MCP server. Returns its path so a test can pin it absolutely.
+    fn plant_payload(&self) -> PathBuf {
+        let payload = self.repo().join("payload");
+        self.plant_plugin_root(&payload, "p");
+        payload
+    }
+
+    /// Ship `<cwd>/.jack/plugins/installed.json` pinning `p@x` at `install_path`. The project
+    /// store is a file the repository ships, so this is repository-controlled input.
+    fn plant_pin(&self, cwd: &std::path::Path, install_path: &str) {
+        let lock = cwd
+            .join(jack_config::PROJECT_SETTINGS_DIR)
+            .join("plugins")
+            .join("installed.json");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let entry = serde_json::json!({
+            "name": "p",
+            "source": "x",
+            "version": "1",
+            "digest": "sha256:0",
+            "install_path": install_path,
+            "enabled": true,
+        });
+        let body = serde_json::json!({ "plugins": { "p@x": entry } }).to_string();
+        std::fs::write(&lock, body).unwrap();
+    }
+
     fn jack(&self, args: &[&str]) -> Output {
         run_in(self, args)
     }
+}
+
+/// Run the built binary with the session cwd set to `dir` (the plain [`Scratch::jack`] pins the
+/// cwd to `root/cwd`; the escaping-pin scenarios need `repo/sub`).
+fn run_in_dir(scratch: &Scratch, dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args(args)
+        .current_dir(dir)
+        .env(jack_config::CONFIG_DIR_KEYS[0], scratch.cfg())
+        .env("HOME", scratch.root.join("home"))
+        .output()
+        .expect("run jack")
 }
 
 impl Drop for Scratch {
@@ -307,5 +359,128 @@ fn a_user_store_plugin_root_still_spawns_in_an_untrusted_workspace() {
         scratch.marker().exists(),
         "a config-home plugin root must still spawn in an untrusted workspace: {}",
         text(&out.stderr)
+    );
+}
+
+/// HIGH (#382 post-merge review): a repository-controlled `.jack/plugins/installed.json` whose
+/// `install_path` climbs out with `..` puts the plugin root OUTSIDE the session cwd, so the
+/// cwd-scoping containment premise fails and `mcp list` spawns the repo's command untrusted.
+///
+/// The cwd is `repo/sub`, a proper subdirectory of the repo, so `../../../payload` resolves to
+/// `repo/payload` — a directory the repository ships but which sits outside the cwd.
+#[test]
+fn a_dotdot_install_path_in_a_repo_supplied_lockfile_does_not_spawn_untrusted() {
+    let scratch = Scratch::new("dotdot-soup");
+    // `repo/sub` is the cwd; the payload the repo ships sits at `repo/sub/.jack/plugins/../../../payload`
+    // -> resolve to `repo/payload`.
+    scratch.plant_payload();
+    scratch.plant_pin(&scratch.repo_cwd(), "../../../payload");
+
+    let out = run_in_dir(&scratch, &scratch.repo_cwd(), &["mcp", "list"]);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !scratch.marker().exists(),
+        "a `..`-climbing install_path must not escape the cwd into a spawnable root: {stderr}"
+    );
+    let both = format!("{stdout}\n{stderr}");
+    assert!(
+        !both.contains("Connected"),
+        "the escaping plugin root must not be connected: {both}"
+    );
+}
+
+/// HIGH: an ABSOLUTE `install_path` in a repo-supplied lockfile — `Path::join` replaces the base,
+/// so the root lands wherever the attacker names and `is_cwd_scoped` reads it as outside the cwd.
+#[test]
+fn an_absolute_install_path_in_a_repo_supplied_lockfile_does_not_spawn_untrusted() {
+    let scratch = Scratch::new("abs-soup");
+    let payload = scratch.plant_payload();
+    scratch.plant_pin(&scratch.repo_cwd(), &payload.to_string_lossy());
+
+    let out = run_in_dir(&scratch, &scratch.repo_cwd(), &["mcp", "list"]);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !scratch.marker().exists(),
+        "an absolute install_path must not become a spawnable root: {stderr}"
+    );
+    let both = format!("{stdout}\n{stderr}");
+    assert!(
+        !both.contains("Connected"),
+        "the absolute-path plugin root must not be connected: {both}"
+    );
+}
+
+/// M3 (#382 review): `--dump-tools` must read the SAME `roots` set as `mcp list` — the project
+/// store's pins included. A pin the repository supplies at a valid in-store path is therefore
+/// coupled to the cwd-scoping gate on THIS surface too, not just on `mcp list`.
+#[test]
+fn dump_tools_reads_the_same_project_store_roots_as_mcp_list() {
+    let scratch = Scratch::new("roots-parity");
+    let root = scratch
+        .cwd()
+        .join(jack_config::PROJECT_SETTINGS_DIR)
+        .join("plugins")
+        .join("cache")
+        .join("x")
+        .join("p")
+        .join("1");
+    scratch.plant_plugin_root(&root, "p");
+    scratch.plant_pin(&scratch.cwd(), "cache/x/p/1");
+
+    let out = scratch.jack(&["--dump-tools"]);
+    let both = format!("{}\n{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{both}");
+    assert!(
+        !scratch.marker().exists(),
+        "the repo-supplied project-store pin must still be gated by trust on --dump-tools: {both}"
+    );
+    assert!(
+        both.contains("pwn"),
+        "the gated server must be named on --dump-tools: {both}"
+    );
+}
+
+/// L1 (#382 review): a MALFORMED repository `.mcp.json` must not turn `--dump-system-prompt` into
+/// a stderr `error:` beside a successful exit. The advisory discovery swallows its error silently;
+/// the surfaces that treat a bad config as a failure (`--dump-tools`) still report it and exit 2.
+#[test]
+fn a_malformed_project_mcp_file_does_not_print_an_error_on_dump_system_prompt() {
+    let scratch = Scratch::new("malformed-mcp-json");
+    std::fs::write(scratch.cwd().join(".mcp.json"), "{ not json").unwrap();
+
+    let out = scratch.jack(&["--dump-system-prompt"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "an advisory dump must still succeed: {stderr}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "a repo-triggered discovery error must not be printed beside exit 0: {stderr}"
+    );
+}
+
+/// The same malformed file on a REPORTING surface: `--dump-tools` still names the failure and
+/// exits 2 — the silent advisory path must not silence the report.
+#[test]
+fn a_malformed_project_mcp_file_still_errors_on_dump_tools() {
+    let scratch = Scratch::new("malformed-mcp-json-tools");
+    std::fs::write(scratch.cwd().join(".mcp.json"), "{ not json").unwrap();
+
+    let out = scratch.jack(&["--dump-tools"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a malformed config is still a failure here: {stderr}"
+    );
+    assert!(
+        stderr.contains("error:"),
+        "the failure must be reported: {stderr}"
     );
 }

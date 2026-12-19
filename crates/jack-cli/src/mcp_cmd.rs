@@ -149,7 +149,7 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
         Ok(servers) => servers,
         Err(code) => return code,
     };
-    let trusted = crate::cwd_is_trusted();
+    let trusted = crate::cwd_is_trusted(&ctx.cwd);
 
     // The observed stdout is `Checking MCP server health...` + a blank line, then the server lines.
     println!("Checking MCP server health...");
