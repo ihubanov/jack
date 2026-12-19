@@ -255,37 +255,14 @@ const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(5
 /// message reaches the idle lead promptly, long enough that an idle REPL is not busy-looping.
 const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// #555: the rate the LIVE tick repaints at — the one number that bounds main-thread repaint cost
-/// for the whole duration of a model wait.
-///
-/// The symbolized capture of a live session put 53.2% of the main `jack` thread's stacks under
-/// `ratatui::…::Terminal::draw`/`flush` and 57.6% under the interactive loop, i.e. the cost is the
-/// FRAME — not the async runtime (tokio-rt-worker 98.6% parked) and not a busy loop. Every wake
-/// buys a full-screen `Buffer::diff`, a full-screen pane-cache blit and the terminal write, so the
-/// wake rate is the lever. The 60 Hz ticker (`16_667us`) that #766 added for the spinner's colour
-/// fade drove it at 60 fps for a model wait that moves only three cells.
-///
-/// A ticker fire is only an *animation* frame between events, and the motion it carries is:
-///   * the spinner's glyph step, which is 120 ms (`status.rs::Spinner::frame`) — sampled here at
-///     ~30 fps, still about 3.6 frames per step, so the step is never missed; and
-///   * the footer marquee, whose hold and pace are ALREADY calibrated in frames of the 30 fps
-///     animation (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`).
-///
-/// So 30 fps is the rate this codebase already refers its motion to, and #555 puts the ticker on
-/// it. The measured ceiling an identical-frame skip could reach was ~35% (the shade eases on the
-/// fractional remainder, so the spinner changes its `(glyph, shade)` triple on 65% of 16 ms ticks) —
-/// cutting the PAINT RATE is the lever that actually halves the work. A held streamed frame
-/// (`stream_pending`) is still flushed by its own `ui.tick()`.
-const LIVE_TICK: std::time::Duration = std::time::Duration::from_micros(33_333);
-
 /// #133: how often the idle loop repaints while the footer chip has background dots to animate.
 ///
 /// The idle poll is 500 ms, which is four glyph steps of the 120 ms spinner — dots repainted only
-/// there would visibly stutter. This is the same cadence the in-turn ticker runs at (#766, #555),
-/// so the chip's dots and the main spinner step together rather than against each other. It is
-/// ARMED only while a shell or sub-agent runs, so an idle session with nothing in the background
-/// still wakes on the 500 ms poll alone.
-const CHIP_ANIM_TICK: std::time::Duration = LIVE_TICK;
+/// there would visibly stutter. This is the same cadence the in-turn ticker runs at (#766), so the
+/// chip's dots and the main spinner step together rather than against each other. It is ARMED only
+/// while a shell or sub-agent runs, so an idle session with nothing in the background still wakes
+/// on the 500 ms poll alone.
+const CHIP_ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(16_667);
 
 /// #551: how long a question dialog may sit unanswered in an UNATTENDED session before it is
 /// resolved as declined. This is defence in depth, not the fix — the fix is that an unattended
@@ -6550,10 +6527,16 @@ pub async fn run_interactive(
                 // the turn's own clock rather than counted from frames, so backpressure can only
                 // drop ease frames — a coalesced tick lands further along the fade, never behind a
                 // glyph step it would have drawn. The row diffs, so only the changed cells repaint.
-                let mut ticker = tokio::time::interval(LIVE_TICK);
+                let mut ticker = tokio::time::interval(std::time::Duration::from_micros(16_667));
                 // The first tick of a fresh interval is immediate; consume it so the loop's first
                 // pass does not paint an extra frame the turn's own `TurnStarted` already drew.
                 ticker.tick().await;
+                // #835: the marquee's hold and pace are calibrated in frames of the load
+                // animation's 30 fps (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`), while
+                // this ticker runs at 60 Hz for the spinner's colour fade. Stepping on every pass
+                // would scroll and expire both holds at twice the rate the issue asks for, so the
+                // marquee advances on every OTHER pass and keeps its ~9 cols/s.
+                let mut marquee_divider = 0u8;
                 // #91: how many of `reports_inbox`'s oldest entries this turn has already
                 // forwarded to the fold. The turn PEEKS rather than drains, because two other
                 // readers own what the queue itself decides: the idle relay branch keys its
@@ -6590,13 +6573,11 @@ pub async fn run_interactive(
                             // a fitting notice, a half-typed composer, an open panel or reduced
                             // motion leaves the frame byte-identical and costs no motion — the
                             // ticker itself is the turn's, so nothing needs its own timer.
-                            //
-                            // #555: the ticker is NOW the 30 fps the marquee's hold and pace are
-                            // calibrated in (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`), so
-                            // it advances on every pass; the old every-OTHER divider existed only to
-                            // undo the 60 Hz ticker and would now halve the scroll to ~4.5 cols/s.
                             if ui.marquee_scrolls() {
-                                ui.marquee_advance();
+                                marquee_divider = marquee_divider.wrapping_add(1);
+                                if marquee_divider % 2 == 0 {
+                                    ui.marquee_advance();
+                                }
                             }
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
@@ -10705,40 +10686,6 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
-
-    /// #555 RED: the in-turn ticker must not wake the renderer at 60 Hz for a model wait.
-    ///
-    /// The symbolized profile of a live session put 53.2% of the main `jack` thread's stacks under
-    /// `ratatui::…::Terminal::draw`/`flush`, and the residual after the pane cache was merged was
-    /// `Buffer::diff` 49% — the cost is the FRAME. The in-turn ticker at 60 Hz (`16_667us`, added
-    /// by #766 for the spinner's colour fade) drove that frame rate for the whole length of a
-    /// model wait, and the only thing moving was three cells of a spinner plus the footer marquee.
-    ///
-    /// Driven against a REAL `tokio::time::interval(LIVE_TICK)` (the same constructor the loop
-    /// uses), so this fails on the 60 Hz ticker by counting wakes, not by re-reading a constant:
-    /// 300 ms of wait is ~9 wakes at 30 fps and ~18 at 60 Hz, and the bound is 12. The tick also
-    /// has to stay inside the 120 ms spinner glyph step so no step is ever dropped.
-    #[tokio::test]
-    async fn a_model_wait_does_not_wake_the_renderer_at_sixty_hertz() {
-        let mut iv = tokio::time::interval(LIVE_TICK);
-        // The first tick of a fresh interval is immediate, as the turn loop consumes it.
-        iv.tick().await;
-        let start = std::time::Instant::now();
-        let mut wakes = 0u32;
-        while start.elapsed() < std::time::Duration::from_millis(300) {
-            iv.tick().await;
-            wakes += 1;
-        }
-        assert!(
-            wakes <= 12,
-            "a 300 ms model wait woke the renderer {wakes} times at LIVE_TICK={LIVE_TICK:?}; a \
-             60 Hz ticker gives ~18 and burns the main thread on frames that only move a spinner"
-        );
-        assert!(
-            LIVE_TICK * 3 < std::time::Duration::from_millis(120),
-            "LIVE_TICK={LIVE_TICK:?} leaves fewer than two frames per 120 ms spinner glyph step"
-        );
-    }
 
     /// #547 F1 RED: a DETACHED review must not draw into a terminal the session has given back.
     ///
