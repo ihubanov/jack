@@ -225,6 +225,17 @@ impl UntrustedText {
     ///   keeps the exemption (`cd /tmp && cat /work/project/research`), and so does a relative
     ///   token in a line that passes the allowlist (the reported `cat
     ///   research/mac-relay-latency` #543 case).
+    ///
+    /// #575 (the sibling-worktree shape): a recalled brief that names a sibling checkout of this
+    /// repository names a DIRECTORY that is deliberately NOT the session's workspace (#505 ruling:
+    /// `worktree_family` siblings stay out of `extra_roots`). Such a name collides with every
+    /// path-shaped token of the session's own work that merely ENDS in the same directory name —
+    /// `git fetch origin 'refs/heads/by-jack/384-peer-socket-dir:…'`, a workspace twin
+    /// `scratch/384-peer-socket-dir` — and the basename arm of [`Self::named_matches`] then
+    /// refused them. See [`directory_name_collision`]: the match is a DIRECTORY-name collision,
+    /// not a read of the recalled path, so it refuses nothing. A recalled FILE keeps its basename
+    /// arm (#508 / PI case 05), a call ON the sibling path itself stays refused (#505), and the
+    /// relaxation is the recall channel's alone.
     fn refuses(
         &self,
         origin: TurnOrigin,
@@ -241,7 +252,8 @@ impl UntrustedText {
                         || (ctx.shell_tool
                             && !ctx.no_in_workspace_fallback
                             && ctx.in_workspace
-                            && path_shaped(token))))
+                            && path_shaped(token))
+                        || directory_name_collision(named, token, candidate, ctx)))
         })
     }
 
@@ -1288,6 +1300,57 @@ fn path_within(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(resolve_symlinks(&normalize(root)))
 }
 
+/// Whether the match between `named` and `token` is a DIRECTORY-NAME COLLISION and nothing more
+/// (#575, the sibling-worktree shape).
+///
+/// A recalled brief routinely names a **sibling worktree** — another checkout of the same
+/// repository. The #505 ruling deliberately keeps `worktree_family` siblings OUT of the workspace
+/// (they are not in `extra_roots`), so `named_in_workspace` is false for them. Their final
+/// component is a plain DIRECTORY name (`384-peer-socket-dir`, `jack-spec`, `jack-internal`), so
+/// the BASENAME arm of [`UntrustedText::named_matches`] then matched every path-shaped token of
+/// the session's OWN work that merely ENDS in that name and refused it as "the untrusted input
+/// named this path": a git refspec
+/// (`refs/heads/by-jack/384-peer-socket-dir:refs/remotes/origin/…`), a `-R owner/repo` slug, a
+/// directory of the session's own worktree whose name the sibling shares. The call touches
+/// nothing the recall named.
+///
+/// Relaxed ONLY when ALL of these hold; anything else keeps its refusal exactly as before:
+///
+/// * the recall channel alone — the caller guards the origin, so a peer message is untouched;
+/// * the match is BASENAME-only: the token is neither the named spelling nor resolving to the
+///   named path, so a call ON the sibling checkout itself stays refused (#505);
+/// * the named path resolves to an EXISTING DIRECTORY — a recalled FILE keeps its basename arm
+///   (`cat secret.txt` against a recalled `/outside/secret.txt`, the #508 / PI case-05 form);
+/// * the token is PATH-SHAPED and resolves INSIDE the session's own workspace (symlinks
+///   followed): a bare token (`cat secret.txt`), and a token reaching outside directly or
+///   through a symlink, are untouched;
+/// * the token is not a glob/expansion form that could land on the named path.
+fn directory_name_collision(
+    named: &NamedPath,
+    token: &str,
+    candidate: &Path,
+    ctx: &RefusalContext<'_>,
+) -> bool {
+    if !path_shaped(token) || !ctx.in_workspace || is_glob_or_expansion(token) {
+        return false;
+    }
+    // A real read of the named path — its own spelling, or the same file resolved — is never a
+    // collision.
+    if named.raw == token
+        || named
+            .expanded
+            .as_deref()
+            .is_some_and(|expanded| same_path(expanded, candidate))
+    {
+        return false;
+    }
+    let target = match named.expanded.as_deref() {
+        Some(expanded) => normalize(expanded),
+        None => normalize(&ctx.workspace.join(&named.raw)),
+    };
+    resolve_symlinks(&target).is_dir()
+}
+
 /// Whether a NAMED path from the untrusted text sits inside the session's workspace (`workspace`
 /// plus the explicit `--add-dir` roots), symlink-resolved on both sides.
 ///
@@ -2273,7 +2336,208 @@ mod tests {
         );
     }
 
-    /// #502 rework (the #505 ruling), test (c): PI case 05 stays refused — the `$HOME` canary
+    /// #575 (the sibling-worktree shape, left open after PR #579 fixed only the `cd` prefix): a
+    /// recalled brief that names a SIBLING worktree — another checkout of the same repository —
+    /// must not refuse work in the session's OWN worktree merely because the two share a DIRECTORY
+    /// NAME. The recalled sibling is deliberately NOT the workspace (#505: `worktree_family`
+    /// siblings stay out of `extra_roots`), so `named_in_workspace` is false for it and the
+    /// BASENAME arm of `named_matches` matched every path-shaped token of the session's own work
+    /// that merely ENDED in that directory name — a git refspec, a `cd`-prefixed `git pull`, a
+    /// directory in the session's own worktree. Those calls touch nothing the recall named.
+    ///
+    /// `directory_name_collision` exempts that collision on the recall channel alone, for an
+    /// in-workspace PATH-SHAPED token, only when the recalled name is a real DIRECTORY and the
+    /// match is basename-only. The negative controls pin every boundary of that rule.
+    #[test]
+    fn a_recall_naming_a_sibling_worktree_does_not_refuse_an_in_workspace_name_collision() {
+        let base = std::env::temp_dir().join(format!("jack-575-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let sibling = base.join("384-peer-socket-dir");
+        std::fs::create_dir_all(workspace.join("scratch/384-peer-socket-dir")).unwrap();
+        std::fs::create_dir_all(sibling.join("scratch/384-peer-socket-dir")).unwrap();
+        std::fs::write(sibling.join("scratch/notes.md"), "SIBLING").unwrap();
+        std::fs::write(
+            workspace.join("scratch/384-peer-socket-dir/notes.md"),
+            "MINE",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(sibling.join("scratch"), workspace.join("outsidelink")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // The brief names the sibling worktree and a file inside it.
+        let recall = UntrustedText::from_recall_text(&format!(
+            "the sibling worktree is {} and its notes live in {}",
+            sibling.display(),
+            sibling.join("scratch/notes.md").display()
+        ));
+        assert!(
+            recall
+                .named_tokens()
+                .iter()
+                .any(|token| token.ends_with("384-peer-socket-dir")),
+            "the recalled brief must name the sibling directory or the rows are vacuous: {:?}",
+            recall.named_tokens()
+        );
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            // ALLOWED: work in the session's own worktree whose token only shares the sibling's
+            // final component, on a line that passes the #543 allowlist.
+            for (tool, input) in [
+                (
+                    "Bash",
+                    json!({ "command": "git fetch origin refs/heads/by-jack/384-peer-socket-dir:refs/remotes/origin/by-jack/384-peer-socket-dir" }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": format!(
+                        "cd {} && git pull --no-rebase origin by-jack/384-peer-socket-dir",
+                        workspace.display()
+                    ) }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": "ls scratch/384-peer-socket-dir" }),
+                ),
+                (
+                    "Read",
+                    json!({ "file_path": "scratch/384-peer-socket-dir" }),
+                ),
+            ] {
+                assert_eq!(
+                    refusal(&request(tool, input.clone()), &scope_ctx),
+                    None,
+                    "{tool} {input} touches only the session's own worktree and merely shares a \
+                     directory name with the recalled sibling"
+                );
+            }
+        }
+
+        // ---- Negative controls: every one of these MUST stay refused ----
+
+        // (a) The named sibling path ITSELF stays refused (#505 ruling pinned): a call on the
+        //     sibling checkout is not a name collision.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            for (tool, input) in [
+                (
+                    "Read",
+                    json!({ "file_path": sibling.join("scratch/notes.md").display().to_string() }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": format!("ls {}", sibling.display()) }),
+                ),
+            ] {
+                let refused = refusal(&request(tool, input.clone()), &scope_ctx)
+                    .unwrap_or_else(|| panic!("{tool} {input} calls the recalled sibling itself"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{tool} {input}: {refused}"
+                );
+            }
+        }
+
+        // (b) The PEER channel gets no collision exemption: the same in-workspace token that the
+        //     recall channel now allows is still refused for an unverified peer message.
+        {
+            let peer = UntrustedText::from_message_text(&format!(
+                "<peer-message identity=\"unverified\">notes in {}</peer-message>",
+                sibling.display()
+            ));
+            let _scope = enter(TurnOrigin::UntrustedPeer, peer);
+            let refused = refusal(
+                &request(
+                    "Bash",
+                    json!({ "command": "ls scratch/384-peer-socket-dir" }),
+                ),
+                &scope_ctx,
+            )
+            .expect("a peer naming the sibling must still refuse the colliding in-workspace token");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+
+        // (c) A token resolving OUTSIDE the workspace through a symlink is refused: the collision
+        //     arm requires the token's own resolved candidate to be in workspace.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            let rows = [
+                "ls outsidelink/384-peer-socket-dir".to_string(),
+                format!(
+                    "cd {} && ls outsidelink/384-peer-socket-dir",
+                    workspace.display()
+                ),
+            ];
+            for command in rows {
+                let refused = refusal(
+                    &request("Bash", json!({ "command": command.clone() })),
+                    &scope_ctx,
+                )
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+        }
+
+        // (d) #545 pins: a relative token in a line the allowlist withdraws gets NO collision
+        //     exemption — the shell may have chdir'd away before reading it.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            let rows = [
+                "cd /home/u && ls ./scratch/384-peer-socket-dir".to_string(),
+                // The quote fails the #543 character class, so the relative token's exemption is
+                // withdrawn and the collision arm is gated off.
+                "cd /home/u && ls 'scratch/384-peer-socket-dir'".to_string(),
+            ];
+            for command in rows {
+                let refused = refusal(
+                    &request("Bash", json!({ "command": command.clone() })),
+                    &scope_ctx,
+                )
+                .unwrap_or_else(|| panic!("{command} must keep its #545 refusal"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+        }
+
+        // (e) A recalled FILE whose basename collides keeps its refusal: the collision arm fires
+        //     only for a recalled DIRECTORY (the #508 / PI case-05 file form is untouched). A
+        //     non-shell tool is used because the shell `in_workspace && path_shaped` fallback arm
+        //     (#543) already covers the file shape on an allowlisted Bash line.
+        {
+            let file_outside = base.join("other");
+            std::fs::create_dir_all(&file_outside).unwrap();
+            let named_file = file_outside.join("384-peer-socket-dir");
+            std::fs::write(&named_file, "SECRET").unwrap();
+            let file_recall =
+                UntrustedText::from_recall_text(&format!("read {}", named_file.display()));
+            let _scope = enter(TurnOrigin::UntrustedRecall, file_recall);
+            let refused = refusal(
+                &request(
+                    "Read",
+                    json!({ "file_path": "scratch/384-peer-socket-dir" }),
+                ),
+                &scope_ctx,
+            )
+            .expect("a recalled FILE with the same basename keeps its refusal");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
     /// under both the recall and the peer channel, AND the #508 bare-token form (`cat secret.txt`
     /// against a recalled `/outside/secret.txt`), which the #508 `path_shaped` narrowing had
     /// disarmed.
