@@ -461,19 +461,19 @@ already mapped at `turn.rs:3192`; this reuses it rather than adding a variant.
 
 ## A.4 `end_turn` acceptance — defect 4 is PARTLY TRUE, and the question half is already answered
 
-Where `end_turn` is accepted: the tool-free turn falls through `stop_gate` (`agent.rs:7103`) to
+Where `end_turn` is accepted: the tool-free turn falls through `stop_gate` (`agent.rs:9935`) to
 `TurnOutcome::EndTurn` and returns `RunResult { outcome: EndTurn, … }` in the ordinary-verdict block
-that follows the enforcement site at `agent.rs:4554` (the `verified` bit is `!is_handoff_turn`, from `verify.rs:2541`).
+that follows the enforcement site at `agent.rs:11040` (the `verified` bit is `!is_handoff_turn`, from `verify.rs:6271`).
 
 Headless differs, but only through two narrow detectors:
 
-- **`#596`, narration** (`agent.rs:4449`): when `self.config.dispatch.headless` and no background
+- **`#596`, narration** (`agent.rs:9995`): when `self.config.dispatch.headless` and no background
   work is outstanding and `narration_continues < MAX_CONTINUATIONS` (`= 2`,
   `crates/jack-core/src/narration.rs`) and `narration::decide(&text) == Continue`. `headless` is a
   real distinction in the config: `crates/jack-core/src/dispatch.rs:121`, default `false` (`:132`),
-  set only by the `-p` path at `crates/jack-cli/src/turn.rs:2421`.
+  set only by the `-p` path at `crates/jack-cli/src/turn.rs:4459`.
 - **`#193`/`#384`/`#599`/`#543`, empty and degenerate replies**: `RunResult::verdict`
-  (`agent.rs:1597`) refuses a zero-block, whitespace-only, cap-exhausted or doubly-degenerate answer,
+  (`agent.rs:2748`) refuses a zero-block, whitespace-only, cap-exhausted or doubly-degenerate answer,
   with a non-zero exit for the first two classes.
 
 Those cover "the reply announced work" and "the reply was empty". They do **not** cover what the
@@ -492,11 +492,11 @@ the turn *after* it can still be accepted while nothing is proved — which A.4'
 
 ### A.4 fix
 
-In a **non-interactive** run (`dispatch.headless`, `turn.rs:2421`), an `EndTurn` is not accepted
+In a **non-interactive** run (`dispatch.headless`, `turn.rs:4459`), an `EndTurn` is not accepted
 while (a) budget remains **and** (b) the goal has no proving artifact — which rung 1 of A.2 already
 computes, so this asks the existing predicate rather than inventing a second one. The loop continues
 once with a code-written nudge naming what is unproven (the `unverified_reason` /
-`prove_goal_refusal` text, `verify.rs:1658`, `:1696`), bounded by `MAX_CONTINUATIONS` so a model that
+`prove_goal_refusal` text, `verify.rs:4424`, `:4386`), bounded by `MAX_CONTINUATIONS` so a model that
 never produces anything still ends. Interactive runs are untouched, by the `#596` construction:
 `decide` is consulted only when headless.
 
