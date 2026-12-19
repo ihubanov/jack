@@ -87,6 +87,31 @@ pub(crate) const STALE: &str =
      it again, then re-apply this change — the text you based it on is no longer what is there.\
      </tool_use_error>";
 
+/// Refuse a `file_path` that carries a `..` component outright (issue #597, belt-and-braces).
+///
+/// [`crate::write`] and [`crate::edit`] hand the raw path to `std::fs`, whose resolution is the
+/// kernel's POSIX one: a `..` AFTER a symlink applies to the link's TARGET, not the link's own
+/// name. The write-scope gate (#381) now resolves the path the same way, but the tools are the
+/// last line: a `..` component is never needed for a legitimate write (the schema asks for an
+/// absolute path), and a path carrying one is the shape of the #597 escape. Refused here so the
+/// tool cannot be steered outside by a path the gate allowed.
+///
+/// `tool` is the tool name for the message; `file_path` is the spelling the caller passed.
+pub(crate) fn dotdot_refusal(tool: &str, file_path: &str) -> Option<String> {
+    if !std::path::Path::new(file_path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(format!(
+        "<tool_use_error>{tool}: `{file_path}` carries a `..` component. A `..` after a symlink \
+         resolves to the link's TARGET, not to the link's own directory, which is how a path can \
+         spell itself outside the file the write-scope gate judged (#597). Name the file you mean \
+         with an absolute path and no `..` and call again.</tool_use_error>"
+    ))
+}
+
 /// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
 ///
 /// The refusal itself is byte-pinned, so the evidence cannot live in it. This names the path the
@@ -297,6 +322,13 @@ impl Tool for Edit {
             .get("replace_all")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+
+        // #597: a `..` component is refused outright, before any `std::fs` call. A `..` after a
+        // symlink resolves to the link's TARGET in the kernel, so the raw path must never be
+        // handed on; the gate resolves it the same way, and this is the tool's own last line.
+        if let Some(refusal) = dotdot_refusal("Edit", file_path) {
+            return Outcome::error(refusal);
+        }
 
         // #673: `~` is the running user's home for every file tool, this one included.
         // #381 (PR #574 review M1): a RELATIVE path resolves against the call's `cwd` — the SAME
@@ -1239,5 +1271,66 @@ mod tests {
         assert!(Edit::new(new_ledger())
             .description()
             .contains("AFTER the line number prefix"));
+    }
+
+    /// #597 belt-and-braces: `Edit` refuses a `..` component itself, before any `std::fs` call,
+    /// so a path that would escape the gate through `link/..` never reaches the kernel.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_component_is_refused_before_the_kernel_sees_it() {
+        let ws = crate::scratch::ScratchDir::scratch("jack-edit-597-ws");
+        let outside = crate::scratch::ScratchDir::scratch("jack-edit-597-outside");
+        let real_dir = outside.join("dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let outside_file = real_dir.join("target.txt");
+        std::fs::write(&outside_file, "present\n").unwrap();
+        std::os::unix::fs::symlink(&real_dir, ws.join("link")).unwrap();
+
+        let target = ws.join("link").join("..").join("target.txt");
+        let context = ToolContext {
+            workspace_root: ws.to_path_buf(),
+            cwd: ws.to_path_buf(),
+            ..ctx()
+        };
+        // License the outside file in the ledger so the refusal can only be the `..` guard, not
+        // NOT_READ.
+        let ledger = new_ledger();
+        ledger::record(&ledger, &outside_file);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &context,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(
+                    message.contains(".."),
+                    "the refusal names the `..`: {message}"
+                );
+                assert!(
+                    message.contains("#597"),
+                    "the refusal cites the issue: {message}"
+                );
+            }
+            other => panic!("a `..` file_path must be refused, got {other:?}"),
+        }
+        // The file behind the link is untouched.
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "present\n");
+
+        // An ordinary in-workspace path still works.
+        let ok_path = ws.join("ordinary.txt");
+        std::fs::write(&ok_path, "present\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &ok_path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": ok_path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &context,
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "changed\n");
     }
 }

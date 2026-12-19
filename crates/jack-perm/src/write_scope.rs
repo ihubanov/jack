@@ -61,9 +61,12 @@
 //!   `--add-write-dir` roots, and the request's `cwd` are the only roots. A write performed by
 //!   `Bash` (`echo > /elsewhere/file`) does not pass through `Write`/`Edit` and is out of this
 //!   decorator's reach — that door is the untrusted-origin guard's (`crate::peer_origin`).
-//! - The match is on the resolved path string: `..` is folded, and a symlink — dangling or not —
-//!   is resolved with `symlink_metadata` (which does NOT follow the link) before the containment
-//!   test, so a link's own target is what gets judged, never the link's name.
+//! - The match is on the resolved path string. Resolution walks the path **component by component
+//!   left to right** (issue #597): a symlink — dangling or not — is resolved to its own target with
+//!   `symlink_metadata` + `read_link` (never judged by the link's name), and a `..` is applied to
+//!   what has been resolved so far, so a `..` AFTER a symlink lands on the link TARGET's parent —
+//!   the file the kernel would open — rather than folding back into the workspace. `..` after a
+//!   non-existent component cancels the ordinary name (see `resolve_symlinks`).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -449,15 +452,40 @@ fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> P
     } else {
         workspace.join(expanded)
     };
-    resolve_symlinks(&lexical_normalise(&absolute), 0)
+    // #597: do NOT fold `..` lexically before following symlinks — a `..` after a link applies to
+    // the link's TARGET, not to the link's own name. `resolve_symlinks` walks left to right and
+    // applies each `..` in that order.
+    resolve_symlinks(&absolute, 0)
 }
 
-/// Canonicalise `path` through its deepest existing ancestor, following a **dangling** symlink to
-/// its own target (#381 review H3).
+/// Resolve `path` to the form the kernel would open, **component by component, left to right**
+/// (issue #597, the HIGH escape the #574 gate review left open).
 ///
-/// `canonicalize` alone is not enough: it fails on a dangling link, and the lexical fallback would
-/// keep the link's own name — which sits INSIDE the workspace, so the gate would Allow a write the
-/// tool then performs at the link's target outside it. `read_link` closes that.
+/// The old shape folded the whole path with `lexical_normalise` and then walked *backwards* from
+/// the deepest existing ancestor. That folded `..` by string-popping BEFORE any symlink was
+/// followed, so `<ws>/link/../newfile` became `<ws>/newfile` — inside every root — while the
+/// kernel resolves the link first and applies `..` to the LINK'S TARGET, creating
+/// `<outside>/newfile`. The same fold hid `<ws>/link-to-home/../.jack/settings.json` from
+/// `protected_root_for`.
+///
+/// The walk now applies one component at a time:
+///
+/// - a `Normal` component is appended, then probed with `symlink_metadata` (which does NOT follow
+///   the link). If it IS a symlink its target is read with `read_link` and resolved in its place
+///   (#381 H3, the dangling-link case), with `depth + 1` bounding a cycle;
+/// - `..` is applied to what has been resolved **so far** — which is the POSIX rule, because a
+///   preceding symlink has already been replaced by its target, so the pop lands on the target's
+///   parent, never on the link's own name.
+///
+/// ## `..` after a NON-EXISTENT component
+///
+/// POSIX cannot answer this: `<ws>/x/..` with no `x` fails `ENOENT` at the kernel, because it will
+/// not apply `..` to a name that does not exist. A non-existent component cannot be a symlink, so
+/// there is nothing for the `..` to be redirected by, and folding it onto the parent is the
+/// spelling `Write` would end up at after its own `create_dir_all(parent)`. The test
+/// `a_write_inside_the_workspace_is_allowed` pins that reading for `/w/x/../src/lib.rs` when `/w`
+/// does not exist: `..` cancels an ordinary name, so the fold is sound and stays Allowed. Anything
+/// that *is* resolvable as a link is resolved first, so the fold is never applied to a link.
 fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
     const MAX_LINK_DEPTH: u32 = 16;
     if depth > MAX_LINK_DEPTH {
@@ -469,7 +497,53 @@ fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
         // asks.
         return unresolvable_form(path);
     }
-    let mut existing = lexical_normalise(path);
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::ParentDir => {
+                // #597: applied to what resolution produced so far, NOT to the spelling. A symlink
+                // in the previous position was already replaced by its target, so this pop lands
+                // on the target's parent — the file the kernel would actually open.
+                let cancels_a_name =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if cancels_a_name {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    // Nothing to pop at the root: `..` stays at the root (absolute), or stays in
+                    // the spelling (a relative path cannot know what it would climb out of).
+                    out.push(component.as_os_str());
+                }
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                // #381 H3: a symlink — dangling or not — is resolved to its OWN target, never
+                // judged by the link's name.
+                if let Ok(meta) = std::fs::symlink_metadata(&out) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&out) {
+                            let base = out.parent().unwrap_or_else(|| Path::new("/"));
+                            let target = if target.is_absolute() {
+                                target
+                            } else {
+                                base.join(target)
+                            };
+                            // Resolve the link's target in full (a chain of links, and a `..`
+                            // inside it) and continue the walk from there: the remaining
+                            // components of the outer path apply on top of the target.
+                            out = resolve_symlinks(&target, depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Canonicalise the deepest existing ancestor and re-append what does not exist yet. The walk
+    // above already expanded every symlink it met, so this only makes the returned spelling agree
+    // with the filesystem's own (`canonicalize` also resolves the `..`-free prefix).
+    let mut existing = out;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !symlink_or_file_exists(&existing) {
         match existing.file_name() {
@@ -480,31 +554,11 @@ fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
             None => break,
         }
     }
-    // A symlink whose target does not resolve (dangling, or a cycle) is resolved by reading it.
-    if let Ok(meta) = std::fs::symlink_metadata(&existing) {
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&existing) {
-                let base = existing.parent().unwrap_or_else(|| Path::new("/"));
-                let target = if target.is_absolute() {
-                    target
-                } else {
-                    base.join(target)
-                };
-                let mut resolved = resolve_symlinks(&lexical_normalise(&target), depth + 1);
-                for segment in tail.iter().rev() {
-                    resolved.push(segment);
-                }
-                return lexical_normalise(&resolved);
-            }
-        }
-    }
-    let mut canon = existing
-        .canonicalize()
-        .unwrap_or_else(|_| lexical_normalise(&existing));
+    let mut canon = existing.canonicalize().unwrap_or(existing);
     for segment in tail.iter().rev() {
         canon.push(segment);
     }
-    lexical_normalise(&canon)
+    canon
 }
 
 /// Whether `path` exists as an entry, **without following a symlink**.
@@ -1227,6 +1281,119 @@ mod tests {
                 .evaluate(&request("Write", write("/w/src/lib.rs")), &ctx("/w"))
                 .await,
             Decision::Allow
+        );
+    }
+
+    // --- #597 (from the #574 gate): `..` AFTER a symlink ------------------------------------------
+
+    /// HIGH (#597): a `..` AFTER a symlink escapes this gate.
+    ///
+    /// `resolve_for_scope` folded the path lexically (`lexical_normalise`) BEFORE any symlink was
+    /// followed, so `<ws>/link/../newfile` became `<ws>/newfile` — inside every root — and the gate
+    /// Allowed it with no prompt. POSIX resolves the link FIRST and applies `..` to the link's
+    /// TARGET, so the kernel opens the link target's sibling: a file created outside the workspace.
+    ///
+    /// The test documents the real-fs disagreement, not just the string fold: `canonicalize` of
+    /// `<ws>/link/..` — the kernel's own answer for the same parent — is the OUTSIDE directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_after_a_symlink_does_not_escape_the_write_scope_gate() {
+        let ws = scratch("597-ws");
+        let outside = scratch("597-outside");
+        let real_dir = outside.join("dir");
+        std::fs::create_dir_all(&real_dir).expect("the outside directory");
+        std::os::unix::fs::symlink(&real_dir, ws.join("link")).expect("create the symlink");
+
+        // What the KERNEL does with `<ws>/link/..`: the link target's parent, NOT the workspace.
+        let kernel = std::fs::canonicalize(ws.join("link").join(".."))
+            .expect("the kernel resolves `<ws>/link/..`");
+        assert_eq!(
+            kernel, outside,
+            "the kernel resolves `<ws>/link/..` to the link target's parent"
+        );
+        assert_ne!(
+            kernel, ws,
+            "the kernel does not fold `link/..` back into the workspace"
+        );
+
+        let target = ws.join("link").join("..").join("newfile");
+        match engine(&[])
+            .evaluate(
+                &request("Write", write(target.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains("newfile"),
+                "the ask names the file the tool would create: {reason}"
+            ),
+            other => panic!(
+                "a `..` after an outside symlink must ask, not be Allowed — the kernel would \
+                 create `{}`: {other:?}",
+                outside.join("newfile").display()
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// HIGH (#597): the same fold let `<ws>/link-to-home/../.jack/settings.json` read as an
+    /// ordinary in-workspace file, so `protected_root_for` returned `None` and a prompt-injected
+    /// turn could rewrite Jack's own config with no protected-root verdict.
+    ///
+    /// The fake config home needs its own `HOME`, so the assertion runs in a CHILD process
+    /// (`current_exe` re-exec, the `a_config_home_inside_the_workspace_is_never_allowed` pattern):
+    /// mutating the process environment would race every other test in this binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_after_a_symlink_cannot_spell_the_config_home() {
+        if std::env::var_os("JACK597_FAKE_CONFIG_HOME").is_none() {
+            let home = scratch("597-home");
+            std::fs::create_dir_all(home.join(".jack")).expect("the fake config home");
+            // The link points one level BELOW the home, so `link-to-home/..` lands ON it.
+            std::fs::create_dir_all(home.join("sub")).expect("the link target dir");
+            let ws = scratch("597-cfg-ws");
+            std::os::unix::fs::symlink(home.join("sub"), ws.join("link-to-home"))
+                .expect("create the symlink");
+            let exe = std::env::current_exe().expect("the test binary path");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "write_scope::tests::a_dotdot_after_a_symlink_cannot_spell_the_config_home",
+                    "--nocapture",
+                ])
+                .env("JACK597_FAKE_CONFIG_HOME", "1")
+                .env("HOME", &home)
+                .env("JACK597_WS", &ws)
+                .env_remove("JACK_CONFIG_DIR")
+                .status()
+                .expect("the child arm must start");
+            let _ = std::fs::remove_dir_all(&home);
+            let _ = std::fs::remove_dir_all(&ws);
+            assert!(
+                status.success(),
+                "the inner arm failed: a `..` after a symlink hid the config home ({status:?})"
+            );
+            return;
+        }
+        // Inner arm: its own process, so its `HOME` is the fake home and no sibling test sees it.
+        let ws = PathBuf::from(std::env::var_os("JACK597_WS").expect("the parent sets the ws"));
+        let target = ws
+            .join("link-to-home")
+            .join("..")
+            .join(".jack")
+            .join("settings.json");
+        let found = protected_root_for(&target, &ws);
+        assert!(
+            matches!(found, Some((_, "config home"))),
+            "`<ws>/link-to-home/../.jack/settings.json` resolves to the config home \
+             (`{}`); the protected-root check must say so, not `{found:?}`",
+            ws.join("link-to-home")
+                .join("..")
+                .join(".jack")
+                .join("settings.json")
+                .display()
         );
     }
 }
