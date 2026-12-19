@@ -629,19 +629,44 @@ pub fn dead_letter(dir: &Path, path: &Path, reason: &str) -> Option<PathBuf> {
     Some(target)
 }
 
-/// Remove a delivered record. `false` when the removal failed.
+/// Remove a delivered record from the queue directory `dir`. `false` when the removal failed.
 ///
 /// #561 LOW: the pre-#561 code discarded the error with a comment saying "a held write is safe to
 /// resend". That is no longer true for an [`SpoolIntent::Unconfirmed`] record — it may already be
 /// committed, so a record that could not be removed is a record the next walk will read back and
 /// re-check. The caller is told, so a permanently unremovable file is visible instead of silent.
-pub fn delivered(path: &Path) -> bool {
-    let removed = match std::fs::remove_file(path) {
+///
+/// #582: the unlink is synced to `dir` once it succeeded, the same durability step
+/// [`publish_record`] takes on the other side of the queue. A `Held` record skips the read-back,
+/// so a crash that loses the unlink resurrects it and the next drain resubmits it as a duplicate
+/// fact. See [`delivered_with`] for the injectable form the ordering claim is asserted through.
+pub fn delivered(dir: &Path, path: &Path) -> bool {
+    delivered_with(
+        dir,
+        path,
+        |path: &Path| std::fs::remove_file(path),
+        sync_directory,
+    )
+}
+
+/// [`delivered`] with the unlink and the directory sync **injectable**, so the ordering claim
+/// (#582) is asserted deterministically instead of inferred: the sync must run **after** the
+/// unlink, and a removal that failed must not report success.
+fn delivered_with(
+    dir: &Path,
+    path: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+    sync_dir: impl Fn(&Path),
+) -> bool {
+    let removed = match remove(path) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     };
     delivered_extras(path);
+    if removed {
+        sync_dir(dir);
+    }
     removed
 }
 
@@ -875,7 +900,7 @@ mod tests {
         let dir = scratch("deliver");
         let keep = spool(&dir, "sage_remember", br#"{"content":"keep"}"#).unwrap();
         let drop = spool(&dir, "sage_remember", br#"{"content":"drop"}"#).unwrap();
-        delivered(&drop);
+        delivered(&dir, &drop);
         assert_eq!(count(&dir), 1);
         let pending = pending(&dir);
         assert_eq!(pending.len(), 1);
@@ -1197,7 +1222,7 @@ mod tests {
         // A directory at the record's path makes `remove_file` fail.
         std::fs::create_dir_all(&stuck).unwrap();
         assert!(
-            !delivered(&stuck),
+            !delivered(&dir, &stuck),
             "a removal that failed must be reported, not swallowed"
         );
         std::fs::remove_dir(&stuck).unwrap();
@@ -1209,7 +1234,7 @@ mod tests {
             "the attempt sidecar exists until the record is delivered"
         );
         assert!(
-            delivered(&good),
+            delivered(&dir, &good),
             "a record that was removed reports success"
         );
         assert!(!good.exists(), "it leaves the queue");
@@ -1217,5 +1242,54 @@ mod tests {
             !attempts_path(&good).exists(),
             "the attempt sidecar must not outlive the record"
         );
+    }
+
+    /// #582: the unlink that removes a delivered record is synced to the queue directory, the
+    /// same durability step [`publish_record`] takes on the other side of the queue.
+    ///
+    /// A `Held` record skips the read-back (#125), so a crash that loses the unlink resurrects it
+    /// and the next drain resubmits it as a duplicate fact. The ordering is what matters, so it is
+    /// asserted through the injectable form: the directory sync must run AFTER the unlink
+    /// returned, and a removal that FAILED must not report success or sync.
+    #[test]
+    fn delivered_syncs_the_directory_after_removing_the_record() {
+        let dir = scratch("delivered-sync");
+        let record = spool(&dir, "sage_remember", br#"{"content":"kept"}"#).unwrap();
+        assert!(record.exists());
+
+        let record_at_sync = std::cell::RefCell::new(None);
+        let syncs = std::cell::Cell::new(0u32);
+        assert!(delivered_with(
+            &dir,
+            &record,
+            |path: &Path| std::fs::remove_file(path),
+            |dir: &Path| {
+                syncs.set(syncs.get() + 1);
+                *record_at_sync.borrow_mut() = Some(dir.join(record.file_name().unwrap()).exists());
+            },
+        ));
+        assert!(!record.exists(), "the record leaves the queue");
+        assert_eq!(
+            syncs.get(),
+            1,
+            "the removal must be synced to the directory"
+        );
+        assert_eq!(
+            *record_at_sync.borrow(),
+            Some(false),
+            "the directory sync must run AFTER the unlink, or a crash can lose it"
+        );
+
+        // A failed removal: reported, and the directory is not synced for nothing.
+        let stuck = dir.join("00000000000000000000-1-2.json");
+        std::fs::create_dir_all(&stuck).unwrap();
+        let failed_syncs = std::cell::Cell::new(0u32);
+        assert!(!delivered_with(
+            &dir,
+            &stuck,
+            |path: &Path| std::fs::remove_file(path),
+            |_dir: &Path| failed_syncs.set(failed_syncs.get() + 1),
+        ));
+        assert_eq!(failed_syncs.get(), 0, "a failed removal must not sync");
     }
 }
