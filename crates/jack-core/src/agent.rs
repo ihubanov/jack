@@ -13349,7 +13349,7 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            self.append_memory_blocks(&thread, &cue, &mut out);
+            self.append_memory_blocks(&thread, &cue, &mut out, &latest_user_task(messages));
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -14511,7 +14511,11 @@ impl Agent {
                 // folded request the prefix can be the ONLY place this recall is seen. It latches
                 // here like the mid-turn sites; #469 narrowed the DENIAL for the recall channel
                 // instead of gating the latch on the ask.
-                self.note_untrusted_recall(&merged);
+                // #575 shape 1: subtract the operator's own live brief from what the recall latches.
+                // A recalled copy of the brief the operator typed this turn names the operator's
+                // paths, not the recall's — latching those refuses the very file the brief named.
+                let operator_brief = latest_user_task(messages);
+                self.note_untrusted_recall(&merged, operator_brief.as_str());
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -15024,6 +15028,7 @@ impl Agent {
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
         out: &mut Vec<Message>,
+        operator_brief: &str,
     ) {
         let prefix_ids = {
             let st = self.mid_turn.lock_ok();
@@ -15041,6 +15046,9 @@ impl Agent {
             .map(|m| m.user_text().trim().to_string())
             .filter(|text| !text.is_empty())
             .collect();
+        // #575 shape 1: `operator_brief` (passed in from the RAW transcript, not this shaped
+        // `out`) is subtracted from what the recall latches below — a recalled copy of the brief
+        // names the operator's paths, not the recall's.
         if let Some(state) = self.thread_state.as_ref() {
             let block: Vec<jack_dynmem::RecalledItem> = {
                 let st = state.lock_ok();
@@ -15086,7 +15094,7 @@ impl Agent {
                 // attachment — gating that on "no operator ask" disarmed it for the case-05b
                 // shape (ask present + a recall naming a path). The narrowing lives in the
                 // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
-                self.note_untrusted_recall(&delta);
+                self.note_untrusted_recall(&delta, operator_brief);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -15164,7 +15172,7 @@ impl Agent {
                 self.accrue_appended_block(&fresh);
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
                 // memo block as the `delta` block above.
-                self.note_untrusted_recall(&fresh);
+                self.note_untrusted_recall(&fresh, operator_brief);
                 out.push(memo);
             }
         }
@@ -17373,13 +17381,28 @@ impl Agent {
     /// is also in the transcript. What keeps the operator's own unrelated calls free is the DENIAL,
     /// not the latch: under `TurnOrigin::UntrustedRecall` only a path the recall block named is
     /// refused (`jack_perm::peer_origin::denies_outside_workspace`).
-    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
+    /// #575 shape 1: the operator's own live brief is subtracted from what the recall latches.
+    ///
+    /// A recalled block that merely echoes the brief the operator typed THIS turn is not untrusted
+    /// input: the brief is operator-authored, so the paths it names are the operator's, not the
+    /// recall's. Without the subtraction the unconditional latch below turns the turn
+    /// `UntrustedRecall` whenever recall re-serves the brief, and the very file the brief named is
+    /// refused as "the untrusted input named this path" (08:15Z evidence on #575; #497's edits to
+    /// `crates/jack-cli/src/sage.rs` blocked by it).
+    ///
+    /// The subtraction is narrow — it drops only named paths the brief also named. What the recall
+    /// names on its own still latches, so #466 / #469 stay closed.
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
             text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
                 &item.text,
             ));
         }
+        if text.is_empty() {
+            return;
+        }
+        let text = text.without_paths_named_by(operator_brief);
         if text.is_empty() {
             return;
         }
