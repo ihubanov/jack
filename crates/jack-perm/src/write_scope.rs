@@ -275,12 +275,7 @@ impl WriteScopeEngine {
 /// It deliberately does NOT offer --add-write-dir as a remedy: the protected root is checked ahead
 /// of the containment test, so pre-approving the directory cannot reach it (PR #574 03:11Z ruling:
 /// "the ask reason must not offer `--add-write-dir` as a remedy for a protected root").
-fn protected_reason(
-    request: &PermissionRequest,
-    target: &Path,
-    root: &Path,
-    kind: &str,
-) -> String {
+fn protected_reason(request: &PermissionRequest, target: &Path, root: &Path, kind: &str) -> String {
     format!(
         "{WRITE_SCOPE_PROTECTED_PREFIX}: {tool} would change `{shown}`, which is inside a \
          protected root ({kind}: `{root}`). Jack's own config home, running binary and source \
@@ -826,9 +821,9 @@ mod tests {
                     "the ask must not offer a remedy that cannot work: {reason}"
                 );
             }
-            other => panic!(
-                "an operator-origin write into the config home must ask, got {other:?}"
-            ),
+            other => {
+                panic!("an operator-origin write into the config home must ask, got {other:?}")
+            }
         }
         // An `--add-write-dir` root that covers the config home must NOT turn the Ask into Allow.
         let granted = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), vec![config_home]);
@@ -840,9 +835,9 @@ mod tests {
                 reason.contains("write-scope-protected"),
                 "--add-write-dir must not override a protected root: {reason}"
             ),
-            other => panic!(
-                "--add-write-dir must not turn a protected root into Allow, got {other:?}"
-            ),
+            other => {
+                panic!("--add-write-dir must not turn a protected root into Allow, got {other:?}")
+            }
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -904,9 +899,9 @@ mod tests {
                 reason.contains("write-scope-protected"),
                 "the ask names the protected-root rule: {reason}"
             ),
-            other => panic!(
-                "an operator-origin write over the running binary must ask, got {other:?}"
-            ),
+            other => {
+                panic!("an operator-origin write over the running binary must ask, got {other:?}")
+            }
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
