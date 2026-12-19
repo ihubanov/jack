@@ -16877,13 +16877,6 @@ impl Agent {
             );
             return None;
         }
-        // **#590**: whether this is a stated-but-not-done block that the turn's own final message
-        // structurally proves: axis (C) voted, and the reply ends by announcing an action the turn
-        // did not take. Read off the reply with the same detector the narration arms use
-        // (`narration::decide`), so it is a fact about THIS turn and not the judge's opinion — the
-        // same standing a failing check read off the call log has.
-        let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
-            && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
         let decision = StopDecision {
             axis: verdict.axis,
             reason: verdict.reason,
@@ -16894,19 +16887,7 @@ impl Agent {
             judge_unreachable: false,
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
-            //
-            // **#590**: EXCEPT when the block is axis (C) and this turn's own final message
-            // announces an action the turn ends without taking. That is not an opinion about the
-            // work: it is read off the reply by the same structural detector the narration arms
-            // use (`narration::decide`, `narration::announces_future_work`), exactly as a failing
-            // check is read off the call log, so it is evidence ABOUT THIS TURN and the
-            // evidence-free waiver below must not withdraw it. Without this, axis (C) — a judge
-            // vote by construction — could never refuse while `refusal_evidence` is default-ON:
-            // the gate formed the block, the confirm pass upheld it (verify_confirm=1.00), and
-            // the waiver turned it into `noop` and let the turn end with the announced edit
-            // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
-            // judge's opinion is untouched.
-            cites_check: stated_but_not_done,
+            cites_check: false,
             // The judge's vote on its own; no CI row was read.
             waiting: false,
             runs: Vec::new(),
