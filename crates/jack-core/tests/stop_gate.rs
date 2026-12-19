@@ -211,6 +211,19 @@ fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: Verification
         .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
 }
 
+/// #605: the same agent on the HEADLESS (`-p`) path. `decide` is consulted only when headless
+/// (the #596 construction the spec states), so every row that expects the axis (C) narration to
+/// refuse has to stand here.
+fn headless_agent(
+    provider: SharedStub,
+    judge: Arc<ScriptedJudge>,
+    settings: VerificationSettings,
+) -> Agent {
+    let mut cfg = config(settings);
+    cfg.dispatch.headless = true;
+    Agent::new(Box::new(provider), cfg).with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+}
+
 /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides them
 /// for a PASSING test, so a witness printed with `eprintln!` would never reach the CI trace (same
 /// discipline as `witness()` in `agent.rs` and `tests/tui_pty.rs`). `fd 2` belongs to the harness:
@@ -2056,6 +2069,12 @@ async fn a_block_that_cites_a_check_still_refuses_with_the_switch_on() {
 async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            // #605: on the HEADLESS path the `#596` narration arm (`agent.rs:9995`) answers a
+            // narrating tool-free turn itself — before `stop_verify` runs — while
+            // `narration_continues < MAX_CONTINUATIONS` (= 2). So the budget is spent first:
+            // three narrating turns, and only the third reaches the gate.
+            .with_script(text_turn("Continuing: I need to update that function"))
+            .with_script(text_turn("Continuing: I need to update that function"))
             .with_script(text_turn("Continuing: I need to update that function"))
             .with_script(text_turn("done — the function is updated and checked")),
     );
@@ -2077,7 +2096,7 @@ async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on()
         declared_unmet: false,
         ..gate(true)
     };
-    let result = agent(provider.clone(), judge, settings)
+    let result = headless_agent(provider.clone(), judge, settings)
         .run_with(vec![user(REQUEST)], Some(&recorder))
         .await
         .expect("the run terminates");
@@ -2098,14 +2117,85 @@ async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on()
         observed(&recorder)
     );
     assert_eq!(
-        result.turns, 2,
-        "the announced-but-unmade work buys the correction turn it was reported to be denied"
+        result.turns, 4,
+        "two narration continues (the #596 budget), the block turn, and the correction turn the \
+         announced-but-unmade work was reported to be denied"
     );
     assert_eq!(
         provider.requests().len(),
-        2,
-        "the refusal reached the model as a second request, not a silent conclusion"
+        4,
+        "the refusal reached the model as a further request, not a silent conclusion"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
-    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false turns=2");
+    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false turns=4");
+}
+
+/// #605: the same shape on the INTERACTIVE path. `decide` is consulted only when headless (the
+/// `#596` construction, `docs/spec/core/task-acceptance-surface.md:501`, and now the `#605` gate
+/// on the axis-(C) condition in `stop_verify`), so an interactive run whose (C) block rests on a
+/// narrating sentence must NOT be refused on it: the block keeps `cites_check: false`, the
+/// evidence-free waiver withdraws it as `noop`, and the turn ends unverified.
+///
+/// Before the gate this row was RED: `stated_but_not_done` did not look at
+/// `self.config.dispatch.headless`, so the interactive run got `cites_check: true`, the block
+/// stood and the run bought a correction turn — interactive behaviour the spec says must not
+/// move.
+#[tokio::test]
+async fn an_interactive_stated_but_not_done_block_is_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("Continuing: I need to update that function"))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    // DELIBERATELY `agent`, not `headless_agent`: the interactive path is what this row pins.
+    let result = agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "noop".to_string()),
+        ],
+        "an interactive (C) block is not evidence: the waiver withdraws it"
+    );
+    assert_eq!(
+        result.turns, 1,
+        "the interactive run is not bought a correction turn on a narrating sentence"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "no second request was made of the interactive model"
+    );
+    assert!(
+        !result.verified,
+        "a withdrawn block is NOT a pass: the judge voted to block and nothing proved the work"
+    );
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("a withdrawn block still says why the turn is unverified");
+    assert!(
+        reason.contains(jack_core::verify::EVIDENCE_WAIVED_MARKER),
+        "the reason carries its own marker ({reason})"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #605 headless=false axis=C refusal_evidence=on block=noop turns=1");
 }

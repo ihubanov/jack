@@ -16882,7 +16882,13 @@ impl Agent {
         // did not take. Read off the reply with the same detector the narration arms use
         // (`narration::decide`), so it is a fact about THIS turn and not the judge's opinion — the
         // same standing a failing check read off the call log has.
+        //
+        // **#605**: `decide` is consulted ONLY when headless — the #596 construction the spec
+        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run
+        // has a reader who can say "you did not finish", so its (C) block keeps
+        // `cites_check: false` exactly like (A) and (B).
         let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
+            && self.config.dispatch.headless
             && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
         let decision = StopDecision {
             axis: verdict.axis,
@@ -16895,9 +16901,11 @@ impl Agent {
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
             //
-            // **#590**: EXCEPT when the block is axis (C) and this turn's own final message
-            // announces an action the turn ends without taking. That is not an opinion about the
-            // work: it is read off the reply by the same structural detector the narration arms
+            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605: `decide` is
+            // consulted only when headless, the #596 construction), and this turn's own final
+            // message announces an action the turn ends without taking. That is not an opinion
+            // about the work: it is read off the reply by the same structural detector the
+            // narration arms
             // use (`narration::decide`, `narration::announces_future_work`), exactly as a failing
             // check is read off the call log, so it is evidence ABOUT THIS TURN and the
             // evidence-free waiver below must not withdraw it. Without this, axis (C) — a judge
