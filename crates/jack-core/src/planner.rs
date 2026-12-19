@@ -2251,7 +2251,11 @@ mod tests {
         events.push(store::Event::Brief { ts: 100 });
         let graph = graph_of(&events);
         assert_eq!(graph.brief_ms(), 100, "the brief is recorded on the graph");
-        assert_eq!(graph.stale_subtasks_for(100).len(), 10, "all ten rows are stale");
+        assert_eq!(
+            graph.stale_subtasks_for(100).len(),
+            10,
+            "all ten rows are stale"
+        );
 
         let frontier = Frontier::of(&graph);
         assert_eq!(
