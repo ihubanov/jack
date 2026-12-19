@@ -275,9 +275,7 @@ impl ReviewClient {
         let url = format!("{}{path}", self.endpoint);
         let headers = self.operator_headers(&url)?;
         let sent = http::request_timeout(&url, "GET", &headers, &[], self.timeout);
-        let response = sent.map_err(|e| {
-            SageError::Transport(format!("SAGE node unreachable at {}: {e}", self.endpoint))
-        })?;
+        let response = sent.map_err(|e| crate::wire::transport_error(&self.endpoint, &e))?;
         if response.status != 200 {
             return Err(status_error(
                 response.status,
@@ -341,9 +339,7 @@ impl ReviewClient {
         })
         .to_string();
         let sent = http::request_timeout(&url, "POST", &headers, body.as_bytes(), self.timeout);
-        let response = sent.map_err(|e| {
-            SageError::Transport(format!("SAGE node unreachable at {}: {e}", self.endpoint))
-        })?;
+        let response = sent.map_err(|e| crate::wire::transport_error(&self.endpoint, &e))?;
         if response.status != 200 {
             return Err(status_error(
                 response.status,

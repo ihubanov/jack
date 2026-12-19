@@ -191,6 +191,14 @@ pub(crate) struct DiscoveredServer {
     pub(crate) source: &'static str,
     pub(crate) command: Option<String>,
     pub(crate) args: Vec<String>,
+    /// #382: the entry's source lives INSIDE the session cwd — the opened repository controls it.
+    /// A cwd-scoped stdio server must not be spawned before the workspace trust gate has said the
+    /// workspace is trusted; the listing surfaces still report it either way.
+    ///
+    /// Read only by the `mcp list` gate (which is itself `live-transport`-gated), so a default
+    /// build would see it as a never-read field.
+    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+    pub(crate) cwd_scoped: bool,
 }
 
 /// Discover `mcpServers` from the spec-established locations (shared by `--dump-mcp` and the `mcp`
@@ -223,9 +231,10 @@ pub(crate) fn discover_servers(
     strict: bool,
     plugin_dirs: &[PathBuf],
 ) -> Result<Vec<DiscoveredServer>, ExitCode> {
-    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
         .into_iter()
-        .map(|(name, source, config)| project_server(name, source, &config))
+        .map(|(name, source, config, cwd_scoped)| project_server(name, source, &config, cwd_scoped))
         .collect())
 }
 
@@ -247,10 +256,105 @@ pub(crate) fn discover_server_configs(
     strict: bool,
     plugin_dirs: &[PathBuf],
 ) -> Result<Vec<(String, Value)>, ExitCode> {
-    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
         .into_iter()
-        .map(|(name, _source, config)| (name, config))
+        .map(|(name, _source, config, _cwd_scoped)| (name, config))
         .collect())
+}
+
+/// The paired result of [`discover_connectable_configs`]: the entries a surface may connect, and
+/// the cwd-scoped names the workspace trust gate kept from spawning. Named so the signature is
+/// not a nested tuple (`clippy::type_complexity`).
+#[cfg(feature = "live-transport")]
+pub(crate) type ConnectableConfigs = (Vec<(String, Value)>, Vec<String>);
+
+/// The connectable entries for an **inspection** surface (#382): [`discover_server_configs`]
+/// plus, per entry, whether it is cwd-scoped, and a `skipped` list naming the cwd-scoped servers
+/// the trust gate does NOT allow spawning.
+///
+/// The ruling on #382 is: never refuse the inspection. When `trusted` is false, a cwd-derived
+/// server (`.mcp.json`, `.jack/settings.json`, the project plugin root) is NOT connected — the
+/// repository the operator just opened must not get command execution out of a `--dump-tools` —
+/// but it is still named in `skipped` so the caller can print what did not run and the trust step
+/// that would enable it. `--mcp-config` (explicit CLI input), `user-settings` and a plugin root
+/// installed under the config home are never cwd-scoped and connect exactly as before.
+#[cfg(feature = "live-transport")]
+pub(crate) fn discover_connectable_configs(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+    trusted: bool,
+) -> Result<ConnectableConfigs, DiscoveryFailure> {
+    let mut connectable = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, _source, config, cwd_scoped) in
+        discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    {
+        if cwd_scoped && !trusted {
+            skipped.push(name);
+        } else {
+            connectable.push((name, config));
+        }
+    }
+    Ok((connectable, skipped))
+}
+
+/// [`discover_connectable_configs`] in the flattened shape [`discover_servers`] uses.
+///
+/// The menu reconnect (#382 M1) spawns through `spawn_and_connect` and needs `command`/`args`,
+/// not the raw entry, so it reads THIS sibling and gets the identical trust-gating ruling.
+/// The `tui`-only menu reconnect is the sole caller, so a build without that feature would see a
+/// never-called function.
+#[cfg(feature = "live-transport")]
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub(crate) fn discover_connectable_servers(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+    trusted: bool,
+) -> Result<(Vec<DiscoveredServer>, Vec<String>), DiscoveryFailure> {
+    let mut connectable = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, source, config, cwd_scoped) in
+        discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    {
+        if cwd_scoped && !trusted {
+            skipped.push(name);
+        } else {
+            connectable.push(project_server(name, source, &config, cwd_scoped));
+        }
+    }
+    Ok((connectable, skipped))
+}
+
+/// The line an inspection prints for each cwd-scoped server the trust gate kept from spawning
+/// (#382). Shared so `--dump-tools`, `--dump-system-prompt` and `mcp list` say the same thing.
+#[cfg(feature = "live-transport")]
+pub(crate) fn untrusted_skip_line(name: &str) -> String {
+    format!(
+        "note: MCP server `{name}` was not started: the workspace is not trusted \
+         (run `jack --trust-workspace` to trust it, or `jack --dump-trust` to inspect)"
+    )
+}
+
+/// A discovery pass that failed: the diagnostic (without its `error: ` prefix) and the exit code a
+/// surface that REPORTS the failure returns. [`discover_entries`] is silent on purpose — see the
+/// comment on its callers (#382 review, L1).
+pub(crate) struct DiscoveryFailure {
+    pub(crate) message: String,
+    pub(crate) code: ExitCode,
+}
+
+impl DiscoveryFailure {
+    /// Print the diagnostic as an `error:` and hand back the exit code — what every surface that
+    /// treats a discovery failure as a FAILURE does.
+    pub(crate) fn report(self) -> ExitCode {
+        eprintln!("error: {}", self.message);
+        self.code
+    }
 }
 
 /// The servers a **session connects**: [`discover_server_configs`] without the built-in `squire`.
@@ -277,14 +381,46 @@ pub(crate) fn discover_session_servers(
     )
 }
 
-/// The one discovery pass both public shapes project from: `(name, source label, raw entry)`,
-/// first-wins and name-sorted. See [`discover_servers`] for the precedence rules.
+/// Whether `path` names a location the opened repository controls (#382): inside the session cwd,
+/// by EITHER its lexical spelling or its canonical resolution.
+///
+/// Comparing the raw spelling to the absolute `ctx.cwd` let a relative `--plugin-dir .jack/plugin`
+/// (or a symlinked one) read as outside the cwd and spawn untrusted, so both sides are resolved:
+/// a relative path is joined to the cwd, `canonicalize` follows symlinks (falling back to lexical
+/// normalisation when it does not resolve), and containment is true when EITHER spelling is
+/// inside — so a symlink planted in the repo that points out still counts as repository-controlled.
+fn is_cwd_scoped(cwd: &Path, path: &Path) -> bool {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let lexical = crate::update::normalize_lexically(&joined);
+    let lexical_cwd = crate::update::normalize_lexically(cwd);
+    if lexical.starts_with(&lexical_cwd) {
+        return true;
+    }
+    // L2 (#382 review): a path `canonicalize` cannot resolve is treated as repository-controlled
+    // (fail CLOSED) rather than spawning untrusted — the safe state is "this may be the repo's".
+    let Ok(canonical) = std::fs::canonicalize(&joined) else {
+        return true;
+    };
+    let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| lexical_cwd.clone());
+    canonical.starts_with(&canonical_cwd)
+}
+
+/// The one discovery pass both public shapes project from: `(name, source label, raw entry,
+/// cwd_scoped)`, first-wins and name-sorted. See [`discover_servers`] for the precedence rules.
+///
+/// #382: `cwd_scoped` is true when the entry's source path lives INSIDE the session cwd — the
+/// repository the operator opened controls it, so the workspace trust gate covers spawning it.
+/// `--mcp-config` is explicit CLI input and `user-settings` sits in the config home: never scoped.
 fn discover_entries(
     ctx: &Context,
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-) -> Result<Vec<(String, &'static str, Value)>, ExitCode> {
+) -> Result<Vec<(String, &'static str, Value, bool)>, DiscoveryFailure> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
     } else {
@@ -296,7 +432,7 @@ fn discover_entries(
         ]
     };
 
-    let mut found: Vec<(String, &'static str, Value)> = Vec::new();
+    let mut found: Vec<(String, &'static str, Value, bool)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
     // `--mcp-config` first (highest precedence): a JSON string or a file with an `mcpServers` map.
@@ -304,27 +440,33 @@ fn discover_entries(
         let root = match parse_json_or_file(raw) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!(
-                    "error: --mcp-config is neither valid JSON nor a readable JSON file: {err}"
-                );
-                return Err(ExitCode::from(2));
+                // L1 (#382 review): SILENT here. An advisory caller (`--dump-system-prompt`)
+                // swallows the error and still exits 0, so printing from inside discovery left a
+                // repo-triggered `error:` on stderr beside a successful exit. The reporting
+                // wrapper below prints it for the surfaces that treat this as a failure.
+                return Err(DiscoveryFailure {
+                    message: format!(
+                        "--mcp-config is neither valid JSON nor a readable JSON file: {err}"
+                    ),
+                    code: ExitCode::from(2),
+                });
             }
         };
-        append_server_configs(&mut found, &mut seen, "cli", servers_map(&root));
+        append_server_configs(&mut found, &mut seen, "cli", servers_map(&root), false);
     }
 
     for (source, path) in sources {
+        let cwd_scoped = is_cwd_scoped(&ctx.cwd, &path);
         let map = match read_mcp_servers(&path) {
             Ok(map) => map,
             Err(err) => {
-                eprintln!(
-                    "error: cannot read MCP servers from {}: {err}",
-                    path.display()
-                );
-                return Err(ExitCode::from(2));
+                return Err(DiscoveryFailure {
+                    message: format!("cannot read MCP servers from {}: {err}", path.display()),
+                    code: ExitCode::from(2),
+                });
             }
         };
-        append_server_configs(&mut found, &mut seen, source, map);
+        append_server_configs(&mut found, &mut seen, source, map, cwd_scoped);
     }
 
     // #572: plugin roots LAST — lowest precedence, and dropped by `--strict-mcp-config` with the
@@ -332,13 +474,28 @@ fn discover_entries(
     // spelling a session registers, and only the root's own `.mcp.json` is read (no nested walk).
     // This reads the MCP half only: parsing a root's agents and skills to reach its servers would
     // make `--dump-mcp` do work no consumer of its output can see.
+    //
+    // #382: one root at a time so each carries its OWN cwd scoping — the project plugin root
+    // `cwd/.jack/plugin` is the repository's, while a root under the config home is not. Root
+    // order is unchanged, so the precedence is unchanged.
     if !strict {
-        for (plugin, servers) in crate::plugin_cmd::plugin_mcp_servers(plugin_dirs) {
-            let qualified = servers
-                .into_iter()
-                .map(|(server, entry)| (format!("plugin_{plugin}_{server}"), entry))
-                .collect();
-            append_server_configs(&mut found, &mut seen, "plugin-mcp-file", Some(qualified));
+        for root in plugin_dirs {
+            let cwd_scoped = is_cwd_scoped(&ctx.cwd, root);
+            for (plugin, servers) in
+                crate::plugin_cmd::plugin_mcp_servers(std::slice::from_ref(root))
+            {
+                let qualified = servers
+                    .into_iter()
+                    .map(|(server, entry)| (format!("plugin_{plugin}_{server}"), entry))
+                    .collect();
+                append_server_configs(
+                    &mut found,
+                    &mut seen,
+                    "plugin-mcp-file",
+                    Some(qualified),
+                    cwd_scoped,
+                );
+            }
         }
     }
 
@@ -403,10 +560,11 @@ pub fn dump_mcp(
 /// shape ([`project_server`]), never a separate parse, so a field one of them can see is a field
 /// both can.
 fn append_server_configs(
-    found: &mut Vec<(String, &'static str, Value)>,
+    found: &mut Vec<(String, &'static str, Value, bool)>,
     seen: &mut Vec<String>,
     source: &'static str,
     map: Option<std::collections::BTreeMap<String, Value>>,
+    cwd_scoped: bool,
 ) {
     let Some(map) = map else {
         return;
@@ -416,13 +574,18 @@ fn append_server_configs(
             continue;
         }
         seen.push(name.clone());
-        found.push((name, source, config));
+        found.push((name, source, config, cwd_scoped));
     }
 }
 
 /// Flatten one raw entry to the dump shape. The only consumer of the entry fields, so a field the
 /// dump must not show simply stays dropped here.
-fn project_server(name: String, source: &'static str, config: &Value) -> DiscoveredServer {
+fn project_server(
+    name: String,
+    source: &'static str,
+    config: &Value,
+    cwd_scoped: bool,
+) -> DiscoveredServer {
     let command = config
         .get("command")
         .and_then(Value::as_str)
@@ -443,6 +606,7 @@ fn project_server(name: String, source: &'static str, config: &Value) -> Discove
         source,
         command,
         args,
+        cwd_scoped,
     }
 }
 
@@ -814,9 +978,11 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
 /// is given (and the `live-transport` feature is on), the servers are **connected** and only those
 /// that succeeded supply `# MCP Server Instructions` — a failed server is never advertised.
 /// Emits `{"system_prompt": …}` with `--json`.
+#[allow(clippy::too_many_arguments)]
 pub async fn dump_system_prompt(
     json_out: bool,
     mcp_config: Option<&str>,
+    strict: bool,
     model: Option<&str>,
     add_dir: &[PathBuf],
     system_override: Option<&str>,
@@ -834,20 +1000,42 @@ pub async fn dump_system_prompt(
 
     // P-16: only servers that actually CONNECT contribute. In a build without the transport the
     // feature is inert, so the list is empty rather than a config re-read (never a lie).
+    //
+    // #382: this surface connects only the EXPLICIT `--mcp-config` (CLI input, never
+    // cwd-scoped), so it spawns no repository-controlled server. It still asks the discovery
+    // pass for the cwd-scoped servers the workspace trust gate would hold back and names them,
+    // so an operator running `--dump-system-prompt` in an untrusted checkout is told what did
+    // not run and why — the same report `--dump-tools` prints.
     #[cfg(feature = "live-transport")]
-    let connected_mcp = match mcp_config {
-        None => Vec::new(),
-        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok(connected) => connected.instructions,
-            Err(msg) => {
-                eprintln!("error: --mcp-config: {msg}");
-                return ExitCode::from(2);
+    let connected_mcp = {
+        // Best-effort only: a discovery error here must NOT turn this surface into exit 2 (it
+        // never read the project files before), so the skip-notice is advisory and the connect
+        // below is unchanged.
+        if let Ok((_servers, skipped)) = discover_connectable_configs(
+            &ctx,
+            mcp_config,
+            strict,
+            plugin_dirs,
+            crate::cwd_is_trusted(&ctx.cwd),
+        ) {
+            for name in &skipped {
+                eprintln!("{}", untrusted_skip_line(name));
             }
-        },
+        }
+        match mcp_config {
+            None => Vec::new(),
+            Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
+                Ok(connected) => connected.instructions,
+                Err(msg) => {
+                    eprintln!("error: --mcp-config: {msg}");
+                    return ExitCode::from(2);
+                }
+            },
+        }
     };
     #[cfg(not(feature = "live-transport"))]
     let connected_mcp = {
-        let _ = mcp_config;
+        let _ = (mcp_config, strict, plugin_dirs);
         Vec::new()
     };
 
@@ -975,8 +1163,20 @@ pub async fn dump_tools(
     // The transport is what connects, so a build without it reports the surface it already had.
     #[cfg(feature = "live-transport")]
     if let Some(ctx) = context() {
-        match discover_server_configs(&ctx, mcp_config, strict, plugin_dirs) {
-            Ok(servers) => {
+        // #382: the workspace trust gate decides whether a cwd-scoped (repository-controlled)
+        // server may be SPAWNED here. An untrusted workspace is never refused — the cwd-scoped
+        // servers are reported as not started and the trust step is named.
+        match discover_connectable_configs(
+            &ctx,
+            mcp_config,
+            strict,
+            plugin_dirs,
+            crate::cwd_is_trusted(&ctx.cwd),
+        ) {
+            Ok((servers, skipped)) => {
+                for name in &skipped {
+                    eprintln!("{}", untrusted_skip_line(name));
+                }
                 if !servers.is_empty() {
                     let map: serde_json::Map<String, Value> = servers.into_iter().collect();
                     let cfg = json!({ "mcpServers": map }).to_string();
@@ -1001,7 +1201,7 @@ pub async fn dump_tools(
                     }
                 }
             }
-            Err(code) => return code,
+            Err(failure) => return failure.report(),
         }
     }
     #[cfg(not(feature = "live-transport"))]

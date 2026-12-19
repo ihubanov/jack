@@ -29,7 +29,6 @@
 //! recorded in the startup line, not applied to route messages.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -96,7 +95,9 @@ fn next_sequence(path: &Path) -> u64 {
 /// number, so the counter never advances across a line that was never written — otherwise an
 /// unrelated ENOSPC would look like a tampered log.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    // #386: the debug log carries session excerpts, so it is created owner-only and an existing
+    // one is narrowed — the config home's 0700 is the directory guard, this restates it on the file.
+    let mut file = jack_config::open_private_append(path)?;
     // One `write_all` per line: the provider's request thread and the agent loop log concurrently,
     // and an `O_APPEND` write of a complete line cannot interleave with another. (`write!` would
     // issue several writes — timestamp, marker, message — and two threads could weave them.)

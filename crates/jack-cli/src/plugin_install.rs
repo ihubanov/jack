@@ -57,9 +57,34 @@ pub fn installed_roots(store: &Store) -> Vec<PathBuf> {
     installed
         .values()
         .filter(|entry| entry.enabled)
-        .map(|entry| plugins_dir(&store.home).join(&entry.install_path))
+        .filter_map(|entry| pin_root(store, entry))
         .filter(|root| root.is_dir())
         .collect()
+}
+
+/// The plugin root one pin names, or `None` when it escapes `<config-home>/plugins` (#382 review).
+///
+/// `install_path` is read out of `installed.json`, and the PROJECT store is a file the repository
+/// ships (`<cwd>/.jack/plugins/installed.json`), so the value is attacker-controlled. `Path::join`
+/// REPLACES the base when the argument is absolute, and a `..` component climbs out — either way
+/// the root lands outside the session cwd, where #382's containment premise ("repository-controlled
+/// ⇒ inside the cwd") no longer holds and the server would be spawned untrusted. The parse refuses
+/// both spellings (`installed`), and this re-checks containment on the resolved path so a symlink
+/// planted inside the store cannot escape either.
+pub(crate) fn pin_root(store: &Store, entry: &InstalledPlugin) -> Option<PathBuf> {
+    let base = plugins_dir(&store.home);
+    let lexical_base = crate::update::normalize_lexically(&base);
+    let candidate = base.join(&entry.install_path);
+    let lexical = crate::update::normalize_lexically(&candidate);
+    if !lexical.starts_with(&lexical_base) {
+        return None;
+    }
+    let canonical_base = std::fs::canonicalize(&base).unwrap_or(lexical_base);
+    let canonical = std::fs::canonicalize(&candidate).unwrap_or(lexical);
+    if !canonical.starts_with(&canonical_base) {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// `<config-home>/plugins/cache` — resolved payloads (#160 §3 step 6).
@@ -289,6 +314,29 @@ impl Store {
                     path.display()
                 ));
             };
+            // #382 review: `install_path` must stay INSIDE `<config-home>/plugins`. It is read
+            // from a file the repository can supply (the project store), and `Path::join` replaces
+            // the base when the argument is absolute while `..` climbs out — either spelling would
+            // put the plugin root outside the cwd, where the #382 trust gate reads it as not
+            // repository-controlled and spawns the repo's MCP server untrusted.
+            let is_escape = install_path.is_empty() || install_path.contains('\0') || {
+                let path = Path::new(&install_path);
+                path.is_absolute()
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+            };
+            if is_escape {
+                return Err(format!(
+                    "{} entry `{key}` has an install_path outside the plugin store: `{install_path}`",
+                    path.display()
+                ));
+            }
             out.insert(
                 key.clone(),
                 InstalledPlugin {
@@ -375,7 +423,8 @@ fn read_json(path: &Path) -> Result<Option<serde_json::Value>, String> {
 /// caller's `BTreeMap`, two-space indent, trailing newline).
 fn write_json(path: &Path, doc: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        // #578: the parent chain is born owner-only; the file itself is 0600 via write_atomically.
+        jack_config::create_private_dir_all(parent)
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     }
     let body = serde_json::to_string_pretty(doc)

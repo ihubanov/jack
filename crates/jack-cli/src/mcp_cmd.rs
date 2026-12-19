@@ -135,6 +135,12 @@ pub async fn run(
 }
 
 /// `mcp list` — the observed runtime: header, a blank line, then one health line per server.
+///
+/// #382: `mcp list` is dispatched BEFORE `workspace_trust`, so it consults the non-refusing
+/// trust query itself. In an untrusted workspace a cwd-scoped server (`.mcp.json`,
+/// `.jack/settings.json`, the project plugin root) is NOT spawned — the row says it was not
+/// started because the workspace is untrusted and names the trust step. An explicit
+/// `--mcp-config` or a `user-settings` server is not cwd-scoped and still spawns as before.
 async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
@@ -143,12 +149,21 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
         Ok(servers) => servers,
         Err(code) => return code,
     };
+    let trusted = crate::cwd_is_trusted(&ctx.cwd);
 
     // The observed stdout is `Checking MCP server health...` + a blank line, then the server lines.
     println!("Checking MCP server health...");
     println!();
     for server in &servers {
         let label = command_line(server);
+        if server.cwd_scoped && !trusted {
+            eprintln!("{}", dump::untrusted_skip_line(&server.name));
+            println!(
+                "{}: {} - \u{2717} Not started (workspace is untrusted; run `jack --trust-workspace`)",
+                server.name, label
+            );
+            continue;
+        }
         let status = match &server.command {
             // Spawn + handshake: `Connected` is measured, not assumed (jack_mcp::connect).
             Some(command) => {
@@ -436,12 +451,6 @@ fn add_to(extra: &[String], layers: &jack_config::SettingsLayers) -> ExitCode {
     };
     servers.insert(name.clone(), serde_json::Value::Object(entry));
 
-    if let Some(parent) = path.parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            eprintln!("error: {}: {err}", parent.display());
-            return ExitCode::from(1);
-        }
-    }
     let body = match serde_json::to_string_pretty(&root) {
         Ok(body) => body,
         Err(err) => {
@@ -449,7 +458,10 @@ fn add_to(extra: &[String], layers: &jack_config::SettingsLayers) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Err(err) = std::fs::write(path, format!("{body}\n")) {
+    // #578: this file records `clientSecret` and env pairs. `create_dir_all` + `std::fs::write`
+    // applied the umask, so a fresh `--scope user` home was born 0755 and the secret-bearing
+    // `settings.json` 0644. `write_private` creates parent dirs 0700 and the file 0600.
+    if let Err(err) = jack_config::write_private(path, format!("{body}\n").as_bytes()) {
         eprintln!("error: {}: {err}", path.display());
         return ExitCode::from(1);
     }
@@ -676,5 +688,42 @@ mod tests {
         let value = jack_config::read_layer(&layers.local).unwrap().unwrap();
         assert_eq!(value["theme"], "dark");
         assert_eq!(value["mcpServers"].as_object().unwrap().len(), 2);
+    }
+
+    /// #578 HIGH 1: `--scope user` writes a secret-bearing `settings.json` — it must be 0600 in a
+    /// 0700 parent, whatever the umask, instead of the umask's 0644/0755.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_scoped_add_writes_the_settings_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("user-scope-mode");
+        let layers = layers(&dir);
+        assert_eq!(
+            add_to(
+                &tokens(&[
+                    "-s",
+                    "user",
+                    "-e",
+                    "CLIENT_SECRET=s3cr3t",
+                    "secret-srv",
+                    "npx",
+                    "srv"
+                ]),
+                &layers
+            ),
+            ExitCode::SUCCESS
+        );
+        let mode = std::fs::metadata(&layers.user)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "user settings.json must be 0600");
+        let dir_mode = std::fs::metadata(layers.user.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "the user settings dir must be 0700");
     }
 }

@@ -1530,6 +1530,13 @@ pub struct TuiUi<B: Backend> {
     /// update reminder is not this turn's business: it belongs to the session and stands until the
     /// operator restarts.
     ambient_notice: Mutex<Option<String>>,
+    /// #547: the pending `!`-command **suggestion** — one line the background review produced.
+    ///
+    /// NOT a dialog and NOT a turn: the operator keeps typing, and the row simply sits on the
+    /// identity bar until it is accepted (the live `ctrl+y` chord the row names) or SUPERSEDED.
+    /// The driver owns the supersede rule (a new prompt or a new `!` clears it); this slot only
+    /// holds what the last background review said.
+    suggestion: Mutex<Option<String>>,
     /// #835: the marquee's frame counter, advanced by [`Self::marquee_tick`] while a live notice
     /// overflows the bar. A COUNTER and not an elapsed clock so a scripted renderer can step the
     /// animation deterministically; the offset is derived from it by [`marquee_window`].
@@ -2100,6 +2107,7 @@ impl<B: Backend> TuiUi<B> {
             schedules: Mutex::new(0),
             live_notice: Mutex::new(None),
             ambient_notice: Mutex::new(None),
+            suggestion: Mutex::new(None),
             marquee_frame: AtomicU64::new(0),
             pool_wait: std::sync::Arc::new(crate::PoolWait::default()),
             background_tasks: Mutex::new(0),
@@ -4353,6 +4361,55 @@ impl<B: Backend> TuiUi<B> {
         }
         self.marquee_frame.store(0, Ordering::Relaxed);
         self.draw();
+    }
+
+    /// #547: the pending `!`-command **suggestion** — the one line a background review produced.
+    ///
+    /// Deliberately NOT a [`UiEvent`] and NOT a dialog: the review runs on its own thread beside
+    /// the session, so the value arrives whenever it arrives and the operator's typing is never
+    /// gated on it. A plain setter is the same shape [`Self::set_ambient_notice`] uses, and for
+    /// the same reason — an event emitted from a background thread competes with the turn loop's
+    /// own ordering for no gain.
+    ///
+    /// `None` clears it: that is the SUPERSEDE half of #547, applied by the driver when a new
+    /// prompt or a new `!` makes the old suggestion no longer about anything.
+    ///
+    /// SECURITY (#547 F3): the FULL text is what is STORED. `crate::notice::shorten` is a DISPLAY
+    /// rendering (it drops absolute paths and raw uuids), so applying it here meant `ctrl+y`
+    /// pasted the shortened form into the composer and the operator's command lost its path. The
+    /// shortening now happens at the ONE place that draws the row (`activity_lines`), so the
+    /// drawn row stays one trimmed line while the accepted text is whole.
+    pub fn set_suggestion(&self, message: Option<String>) {
+        {
+            let mut slot = self.suggestion.lock().unwrap();
+            if *slot == message {
+                return;
+            }
+            *slot = message;
+        }
+        self.draw();
+    }
+
+    /// #547: the pending suggestion text, for the `ctrl+y` accept.
+    ///
+    /// `None` when there is nothing to accept, which is the answer the key reader reports as a
+    /// notice rather than eating the chord silently.
+    #[must_use]
+    pub fn suggestion_text(&self) -> Option<String> {
+        self.suggestion.lock().unwrap().clone()
+    }
+
+    /// #547: TAKE the pending suggestion — the `ctrl+y` accept path.
+    ///
+    /// Taking rather than reading is the point: accepting CONSUMES the row, so a second `ctrl+y`
+    /// answers "no suggestion to accept" instead of pasting the same line in twice. `None` when
+    /// nothing is pending.
+    pub fn take_suggestion(&self) -> Option<String> {
+        let taken = self.suggestion.lock().unwrap().take();
+        if taken.is_some() {
+            self.draw();
+        }
+        taken
     }
 
     /// #835: one marquee frame — advance the animation and repaint. A no-op when the notice fits,
@@ -7353,7 +7410,21 @@ impl<B: Backend> TuiUi<B> {
     fn activity_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
         let cards = self.tool_cards.lock().unwrap().clone();
         let agents = self.agent_rows.lock().unwrap().clone();
-        if cards.is_empty() && agents.is_empty() {
+        // #547: the pending `!`-review suggestion owns a row here for the same reason a running
+        // tool card does: it is LIVE state about the command just run, pinned above the composer.
+        // It is not a transcript row and not a dialog, so it cannot be scrolled out of sight and
+        // never moves the footer's own rows around.
+        // #547 F3: the slot holds the FULL text (`set_suggestion` no longer shortens), so the
+        // display rendering — no absolute paths, no raw uuids, one row — is applied HERE and only
+        // here. The `ctrl+y` accept reads the slot, not this, so the operator pastes what the
+        // review actually said.
+        let suggestion = self
+            .suggestion
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|text| crate::notice::shorten(&text));
+        if cards.is_empty() && agents.is_empty() && suggestion.is_none() {
             return (Vec::new(), Vec::new());
         }
         // #472: read once, so every row in this frame agrees on whether the raw child calls are
@@ -7580,11 +7651,36 @@ impl<B: Backend> TuiUi<B> {
             )));
         }
         let cap = ACTIVITY_MAX as usize;
+        // #547: the suggestion row is built BEFORE the cap so its cell can be reserved. A
+        // suggestion the pane clipped away would be advice the operator was never shown, so the
+        // agent tree gives up the row instead of the suggestion. The chord comes from the LIVE
+        // keymap (T-50), never a hardcoded string: a rebound accept key renames itself here, and
+        // an unbound action shows a plain label rather than advertising a key that does nothing.
+        let suggestion_row = suggestion.map(|suggestion| {
+            let chord = self
+                .keymap
+                .lock()
+                .unwrap()
+                .composer_binding(ComposerKey::AcceptSuggestion)
+                .map(|key| key.label())
+                .unwrap_or_else(|| "accept".to_string());
+            // Two cells of the row go to the `\u{2192} ` lead, so the line is fitted to what is
+            // left; `row` pads out to `w` afterwards, exactly as it does for every agent row. The
+            // final `take` clamps the fitter's own `+12` word-slack, so the drawn row can never
+            // exceed the pane and lose its `\u{2026}` to the pane edge.
+            let room = w.saturating_sub(2);
+            let fitted = fit_line(&format!("{chord} \u{2192} {suggestion}"), room);
+            let text: String = fitted.chars().take(room).collect();
+            row(format!("\u{2192} {text}"), accent)
+        });
         // The pane's total is capped (#319). `out` holds the agent tree at this point and is
         // pinned above the composer, so it keeps its rows unless it would fill the pane alone.
-        out.truncate(cap);
+        out.truncate(cap.saturating_sub(usize::from(suggestion_row.is_some())));
         // A row the cap cut away has no cell to click, so it must not stay in the hit table.
         agent_rows_at.retain(|(index, _)| *index < out.len());
+        if let Some(line) = suggestion_row {
+            out.push(line);
+        }
         if blocks.is_empty() {
             return (out, agent_rows_at);
         }
@@ -8468,6 +8564,9 @@ impl<B: Backend> TuiUi<B> {
             // #771: the bottom bar is one row, or two when `ui.status_lines=2`. The extra row is
             // taken from the transcript's `Min(1)` above it, so a two-line session shortens the
             // conversation by exactly the line it draws — never more.
+            // #547: the pending `!`-review suggestion draws in the ACTIVITY pane (above the
+            // composer, beside the live tool cards and agent tree), so it does NOT ride the bar's
+            // second row and the bar spends no extra row on it.
             let status_h = self.status_lines();
             // #792: the `AskUserQuestion` dialog is no longer painted OVER the transcript — it takes
             // its own region below the status bar, so the assistant text that explains what is
@@ -12321,6 +12420,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
+                // #547: the operator's own turn SUPERSEDES a pending `!`-review suggestion. The
+                // advice answered a command that is now behind them; leaving it in the activity
+                // pane would put a stale line above a conversation that has moved on. Cleared here
+                // rather than only in the driver so ANY `UserTurn` — a delivered queued prompt, an
+                // autonomous turn, a replay — drops it. No `draw()`: `emit` repaints the frame once
+                // at its own end, so a second one here would paint the same frame twice.
+                self.suggestion.lock().unwrap().take();
                 self.push_user_turn(&text);
             }
             // #799: an inbound peer message opened this turn. It is an EXCHANGE (a rule opens it,
@@ -13040,6 +13146,111 @@ mod tests {
         buffer_text(term.backend().buffer())
     }
 
+    /// #547 RED: the `!`-review SUGGESTION must be a row that does NOT block. It is published by a
+    /// plain setter (the `set_ambient_notice` shape, so a background review thread can post it
+    /// without an event round-trip), it draws on the frame, and the operator's own next turn
+    /// retires it.
+    ///
+    /// Today there is no such surface: the review is a FOREGROUND turn whose advice arrives as a
+    /// modal `AskUserQuestion` dialog, so the operator must answer it before typing anything. This
+    /// test does not compile until `set_suggestion` exists — that is the RED state.
+    #[tokio::test]
+    async fn suggestion_row_draws_and_is_cleared_by_the_next_operator_turn() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("run the failing test?".to_string()));
+        let drawn = frame(&ui);
+        assert!(
+            drawn.contains("run the failing test?"),
+            "the suggestion row must be drawn on the frame (#547):\n{drawn}"
+        );
+        // The operator moving on supersedes it.
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "next".into(),
+        })
+        .await;
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("run the failing test?"),
+            "the next operator turn must clear the suggestion (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 RED: an explicit `None` retires the suggestion with no turn in between — a review that
+    /// came back with nothing to suggest must not leave a stale row on screen.
+    #[test]
+    fn suggestion_row_is_removed_by_an_explicit_clear() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("try git status".to_string()));
+        assert!(frame(&ui).contains("try git status"));
+        ui.set_suggestion(None);
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("try git status"),
+            "an explicit `None` must remove the suggestion row (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 RED: ACCEPTING the suggestion retires the row as well — `take_suggestion` is the
+    /// `ctrl+y` path, and it CONSUMES the line. A second accept must answer "nothing to accept"
+    /// rather than paste the same advice in twice, and the row must leave the frame it was drawn
+    /// on, so the operator is never shown a suggestion they already took.
+    #[test]
+    fn accepting_the_suggestion_consumes_the_row() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("rerun the suite".into()));
+        assert!(
+            frame(&ui).contains("rerun the suite"),
+            "the pending suggestion must be drawn before it is accepted"
+        );
+        assert_eq!(
+            ui.take_suggestion().as_deref(),
+            Some("rerun the suite"),
+            "the FIRST accept hands the one-line suggestion back"
+        );
+        assert_eq!(
+            ui.take_suggestion(),
+            None,
+            "a second accept must not paste the same line in twice"
+        );
+        let drawn = frame(&ui);
+        assert!(
+            !drawn.contains("rerun the suite"),
+            "an accepted suggestion must leave the frame (#547):\n{drawn}"
+        );
+    }
+
+    /// #547 F3 RED: the suggestion is shortened for DISPLAY ONLY — what `ctrl+y` accepts is the
+    /// WHOLE line.
+    ///
+    /// `crate::notice::shorten` drops absolute paths down to their last component. Applying it in
+    /// `set_suggestion` meant the accepted text was the shortened form, so the operator's composer
+    /// got `tests.sh` where the review had said
+    /// `/home/u/projects/jack/crates/jack-cli/tests.sh`. The row must still read short (it is
+    /// one line in a narrow pane), and the accept must hand back the original in full.
+    #[test]
+    fn the_suggestion_is_shortened_for_display_but_accepted_in_full() {
+        const FULL: &str = "run /home/u/projects/jack/crates/jack-cli/tests.sh";
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some(FULL.into()));
+
+        let drawn = frame(&ui);
+        assert!(
+            drawn.contains("tests.sh"),
+            "the row still draws the review's advice:\n{drawn}"
+        );
+        assert!(
+            !drawn.contains("/home/u/projects/jack/crates/jack-cli/tests.sh"),
+            "the DRAWN row is the shortened rendering (#547 F3):\n{drawn}"
+        );
+
+        assert_eq!(
+            ui.take_suggestion().as_deref(),
+            Some(FULL),
+            "the accept path must hand back the FULL text, never the display shortening"
+        );
+    }
+
     /// The STATUS ROW of a fresh frame (#835). The footer is the last drawn row, so this reads it
     /// there rather than searching the whole frame — a notice's words can also appear in the
     /// transcript, and a whole-frame `contains` would pass on that copy alone.
@@ -13101,6 +13312,53 @@ mod tests {
         let mut err = std::io::stderr();
         let _ = err.write_all(format!("{line}\n").as_bytes());
         let _ = err.flush();
+    }
+
+    /// #547: the `!`-review suggestion is drawn in the ACTIVITY pane above the composer, naming
+    /// the LIVE accept chord, and a `UserTurn` clears it.
+    ///
+    /// Both halves read the DRAWN frame (`frame`), so this witnesses what the operator sees: a
+    /// suggestion that only sat in its slot would fail the first assertion, and a row that
+    /// outlived the operator's next prompt would fail the second.
+    #[tokio::test]
+    async fn a_suggestion_draws_in_the_activity_pane_and_a_user_turn_clears_it() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_suggestion(Some("rerun the suite".into()));
+        let screen = frame(&ui);
+        assert!(
+            screen.contains("rerun the suite"),
+            "the pending suggestion must be drawn, not just stored:\n{screen}"
+        );
+        assert!(
+            screen.contains("^Y"),
+            "the row must name the LIVE accept chord (T-50):\n{screen}"
+        );
+        assert_eq!(
+            ui.suggestion_text().as_deref(),
+            Some("rerun the suite"),
+            "the accept path must still see the pending line"
+        );
+
+        // The operator's own turn supersedes it: the advice was about a command now behind them.
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "next question".into(),
+        })
+        .await;
+        let after = frame(&ui);
+        assert!(
+            !after.contains("rerun the suite"),
+            "a `UserTurn` must clear the pending suggestion:\n{after}"
+        );
+        assert!(
+            after.contains("next question"),
+            "the turn itself must still be drawn:\n{after}"
+        );
+        assert_eq!(
+            ui.suggestion_text(),
+            None,
+            "the slot itself must be empty after the supersede"
+        );
     }
 
     /// #513: the FIRST frame on the real terminal paints before the launch has spawned its key

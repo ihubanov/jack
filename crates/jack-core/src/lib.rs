@@ -310,12 +310,12 @@ pub use agent::coalesce_user_prompts;
 pub use agent::is_harness_block;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
-    EmptyTurn, NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunCounters, RunResult,
-    SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput, ToolRunner, TurnObserver,
-    TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS, EMPTY_EXHAUSTED_BUDGET,
-    EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX, EMPTY_REPLY_RETRY_MAX,
-    EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET, FOLD_MARKER, JACK_SYSTEM_PROMPT,
-    SHELL_REPORT_MARKER,
+    EmptyTurn, NotificationChannel, PromptOrigin, PromptQueue, QueuedPrompt, ReportFold,
+    RunCounters, RunResult, SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput,
+    ToolRunner, TurnObserver, TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS,
+    EMPTY_EXHAUSTED_BUDGET, EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX,
+    EMPTY_REPLY_RETRY_MAX, EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET, FOLD_MARKER,
+    JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,

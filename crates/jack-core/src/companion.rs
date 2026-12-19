@@ -871,6 +871,12 @@ impl TurnObserver for CompanionTap {
     fn user_message_injected(&self, text: &str) {
         self.inner.user_message_injected(text);
     }
+
+    /// #400: forward the non-operator injection too — the default would collapse it into
+    /// `user_message_injected` above and the pane would draw untrusted text as the operator's row.
+    fn user_message_injected_meta_seq(&self, seq: u64, text: &str) {
+        self.inner.user_message_injected_meta_seq(seq, text);
+    }
 }
 
 /// Raise a **memory write** event on an optionally-armed bus.
