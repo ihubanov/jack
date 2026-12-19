@@ -1,0 +1,9 @@
+# Provenance — core — the recall latch subtracts every operator brief and live pin (#575 shape 4)
+
+Observed in the operator's own fleet debug logs on 0.2.4547, then reproduced by a proof-first
+test. No reference behaviour is claimed here: the incident and the reproduction are both defects
+in Jack's own recall latch.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-19 | **The operator's own brief is not always the newest turn.** A path named by an OLDER operator brief (or carried by a live pin whose turn has folded away or belongs to a previous process) was left in the recall latch, so the turn became `TurnOrigin::UntrustedRecall` and the very file the operator's own brief named was refused as "the untrusted input named this path". The subtraction now collects EVERY non-meta operator turn in the transcript, each cut at its first harness block (`user_words`), PLUS the live pins (`ThreadState::pins`). Model-authored text contributes nothing. Read-only finding posted on #575: core `~/.jack/debug/jack-3104187.txt` line 449 (14:38:35Z, `crates/jack-perm/src/write_scope.rs`), pin set at lines 98/2941/6716; eve `jack-3268385.txt` lines 4197 and 5004 (`askonce/bb84/doctor.py`, `tools/bb84-init-mutation-proof.py`); architect `jack-3103895.txt` rows 32852/32880/32908 (operator text naming `crates/jack-cli/src/sage.rs`, no pin naming it). | `crates/jack-core/src/agent.rs` (`operator_remembered_words`, `Agent::operator_remembered_words`, `note_untrusted_recall` call site); graded by `agent::recall_origin_latch_469::an_older_operator_briefs_named_path_is_not_latched_when_a_later_turn_recalls_it` (arm A older turn in transcript, arm B pin-only with the turn folded away, control: a recalled outside path still refused). **NOT MEASURED ON THIS MACHINE — the test ran on the remote CI executor, not locally.** | `docs/spec/core/cli-surface.md` | `crates/jack-core/src/agent.rs` |
