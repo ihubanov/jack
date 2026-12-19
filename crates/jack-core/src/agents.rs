@@ -3963,6 +3963,13 @@ impl TurnObserver for ChildToolObserver {
             inner.user_message_injected(text);
         }
     }
+    /// #400: forward the non-operator injection, or the pane below would receive it through
+    /// `user_message_injected` and draw untrusted text under the operator's attribution.
+    fn user_message_injected_meta_seq(&self, seq: u64, text: &str) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.user_message_injected_meta_seq(seq, text);
+        }
+    }
 }
 
 /// [`run_child_for_report`] over an **owned** child, handing the child back with its outcome.

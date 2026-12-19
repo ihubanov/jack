@@ -877,7 +877,7 @@ fn resolve_link_target(root: &Path, link_path: &Path, target: &Path) -> PathBuf 
 ///
 /// Used for dangling symlink targets (where `canonicalize` fails): a `..` pops the previous
 /// component, but never above the root (`/`), so an escaping target still starts outside `root`.
-fn normalize_lexically(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for component in path.components() {

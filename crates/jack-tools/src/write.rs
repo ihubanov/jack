@@ -102,8 +102,15 @@ impl Tool for Write {
         let existed = path.exists();
 
         // §1: an existing file must have been Read; a new file needs no prior read.
+        //
+        // #895: "read it first" is advice the model cannot act on when a `Read` of the path would
+        // itself be refused on SCOPE grounds, so that case refuses with the one OUT_OF_SCOPE string
+        // `Edit` also uses, through the same test — the two tools must not drift.
         if existed && !ledger::has(&self.ledger, &path) {
             crate::edit::refuse_not_read(&self.ledger, &path);
+            if crate::edit::read_would_refuse_scope(ctx, &self.created, &path) {
+                return Outcome::error(crate::edit::OUT_OF_SCOPE);
+            }
             return Outcome::error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
@@ -240,6 +247,32 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
+    }
+
+    /// #895: an existing file that was never read AND that a `Read` would refuse on SCOPE grounds
+    /// refuses with the one `OUT_OF_SCOPE` string `Edit` uses — not the plain "read it first",
+    /// which is advice the model cannot act on because the `Read` would be refused identically.
+    #[tokio::test]
+    async fn an_unread_out_of_scope_file_is_refused_as_out_of_scope() {
+        let root = path("scope-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = path("scope-outside");
+        std::fs::write(&outside, "keep\n").unwrap();
+        let scoped = ToolContext {
+            workspace_root: root.to_path_buf(),
+            ..ctx()
+        };
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": outside.to_str().unwrap(), "content": "overwrite" }),
+                &scoped,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, crate::edit::OUT_OF_SCOPE),
+            other => panic!("expected the out-of-scope refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n"); // untouched
     }
 
     /// #887: a `Write` OVER an existing file whose bytes changed since the read. A `Write` replaces
