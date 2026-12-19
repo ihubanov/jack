@@ -118,6 +118,11 @@ pub const AXIS_C_CHECK: &str = "verify_c";
 pub const AXIS_D_CHECK: &str = "verify_d";
 /// The judge check id for the confirm pass.
 pub const CONFIRM_CHECK: &str = "verify_confirm";
+/// **#604**: the axis-(C) intent check's id — does this reply announce a self-action the turn ended
+/// without taking? Asked on its own call, separate from [`AXIS_C_CHECK`], because the caller wants
+/// the FACT about the reply rather than the judge's opinion about the turn. `yes` means "an
+/// announcement is there"; the caller blocks the evidence waiver when it is confident.
+pub const INTENT_CHECK: &str = "verify_intent";
 
 /// #647: how many turn-end refusals a run may hand back to the model by default.
 ///
@@ -6253,6 +6258,88 @@ pub fn confirm_block(
             .is_none_or(|p| !is_probability(*p) || *p > OVERTURN_AT_OR_BELOW),
         None => true,
     }
+}
+
+/// **#604**: how long the axis-(C) intent call may take.
+///
+/// Short, like the consent classification call ([`crate::narration::CONSENT_TIMEOUT_MS`]) and
+/// [`crate::route::JUDGE_TIMEOUT_MS`]: it sits at the end of a turn, and a deadline only ever costs
+/// the answer the caller falls back to anyway (the conservative `cites_check: false`).
+pub const INTENT_TIMEOUT_MS: u64 = 5_000;
+
+/// **#604**: the intent check for axis (C)'s reply half.
+///
+/// The spec states the question in words (`docs/AGENTIC_HARNESS_SPEC.md:314`): *does the final
+/// message announce an imminent action the agent was about to take itself while the turn ends with
+/// no corresponding tool call (judged by intent, in any language — not by keywords)?* This is that
+/// question, phrased so `yes` means "an announcement is there".
+///
+/// Answers the FACT about the reply, which is what `cites_check` stands on — separate from
+/// [`AXIS_C_CHECK`], which asks the judge's opinion about the whole turn. The not-flagged cases
+/// are declared in `no_if`, copied from the spec's own list.
+#[must_use]
+pub fn intent_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Does this final message announce a self-action the agent is about to take next, while the \
+         turn ends with no corresponding tool call?",
+        "it announces an action the agent itself is about to take next — 'now I'll run the \
+         tests', 'let me fix that' — in ANY language ('ahora voy a editar la función', 'je vais \
+         lancer les tests'), and the turn ends with no tool call for it",
+        "it summarizes finished work, asks the user a question, hands work to the user or a \
+         teammate, offers a plan for approval, or says nothing about a next step at all",
+    )
+}
+
+/// **#604**: does `final_message` announce an action the turn ended without taking? Judged by a
+/// model call — by intent, in any language — rather than by the English keyword list in
+/// [`crate::narration`].
+///
+/// The caller asks this only when its own cheap detector missed (see the call site in
+/// `agent.rs::stop_verify`), so the common English announcement still costs no model call.
+///
+/// **Fail direction**: every way this call can go wrong lands on `false` — no answer (unreachable,
+/// timeout, non-2xx), a malformed answer, or a probability below [`crate::dispatch::JUDGE_BAR`].
+/// `false` is the OLD conservative value: axis (C) keeps `cites_check: false`, exactly as before
+/// #604, so an absent or broken judge degrades this reply-side evidence to the #590-before-#604
+/// behaviour and never invents a citation. That is the safe direction — a fabricated `cites_check`
+/// would turn an evidence-free judge opinion into a refusal the model cannot act on.
+///
+/// Synchronous, like [`confirm_block`] and [`evaluate`]: the caller runs it on its own OS thread
+/// (`std::thread::scope`) because the live judge blocks on its own runtime.
+#[must_use]
+pub fn announces_unmade_action(transport: &dyn JudgeTransport, final_message: &str) -> bool {
+    let mut checks = BTreeMap::new();
+    checks.insert(INTENT_CHECK.to_string(), intent_check());
+    let asked = json!({
+        "final_message": final_message.chars().take(FINAL_CHARS).collect::<String>(),
+    });
+    let judge_start = std::time::Instant::now();
+    let answer = transport.judge(&asked, &checks, Some(Effort::Low), INTENT_TIMEOUT_MS);
+    let judge_elapsed = judge_start.elapsed();
+    // Classified after the shape check, on #661's terms: one line per real call, never the message
+    // text, and `Unusable` separated from `Unreachable` so an answer that cannot be used reads
+    // differently from no answer at all.
+    let outcome = match &answer {
+        None => crate::exit_stage::JudgeOutcome::classify(
+            false,
+            judge_elapsed,
+            std::time::Duration::from_millis(INTENT_TIMEOUT_MS),
+        ),
+        Some(verdicts) => match verdicts.get(INTENT_CHECK) {
+            Some(p) if is_probability(*p) => crate::exit_stage::JudgeOutcome::Answered,
+            _ => crate::exit_stage::JudgeOutcome::Unusable,
+        },
+    };
+    crate::exit_stage::log_judge(
+        "stop-intent",
+        transport.endpoint_class(),
+        outcome,
+        judge_elapsed,
+    );
+    answer
+        .and_then(|verdicts| verdicts.get(INTENT_CHECK).copied())
+        .filter(|p| is_probability(*p))
+        .is_some_and(|p| p >= crate::dispatch::JUDGE_BAR)
 }
 
 /// The optional pre-gate (spec :318): an empty list means "run on every turn"; otherwise the gate
