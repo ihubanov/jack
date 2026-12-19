@@ -330,13 +330,10 @@ pub(crate) fn append_capped(path: &Path, record: &Value, cap: u64) {
         return;
     }
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        // #578: the audit log is diagnostic but under the config home; born owner-only with its home.
+        let _ = jack_config::create_private_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = jack_config::open_private_append(path) {
         let _ = file.write_all(line.as_bytes());
     }
 }

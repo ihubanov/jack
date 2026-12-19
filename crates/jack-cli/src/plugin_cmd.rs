@@ -1034,9 +1034,13 @@ fn report_unconsumed_at(
     shown.append(&mut fresh);
     // Advisory in every direction: an unwritable config home costs one repeated warning on the
     // next start, never this session.
-    if std::fs::create_dir_all(config_home).is_ok() {
+    // #386: the tip ledger lives in the config home, so creating that home here goes through the
+    // ONE choke point — born owner-only, never the umask's 0755.
+    if let Ok(privacy) = jack_config::ensure_private_config_home(config_home) {
+        jack_config::report_tightened(privacy, config_home);
         if let Ok(body) = serde_json::to_string(&shown) {
-            let _ = std::fs::write(shown_ledger(config_home), body);
+            // #578: the ledger file is written 0600 via the private helper, not at the umask.
+            let _ = jack_config::write_private(&shown_ledger(config_home), body.as_bytes());
         }
     }
     said

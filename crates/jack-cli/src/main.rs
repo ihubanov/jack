@@ -703,6 +703,15 @@ struct Cli {
     #[arg(long = "add-dir", value_name = "directories", num_args = 1..)]
     add_dir: Vec<PathBuf>,
 
+    // #381: the WRITE sibling of `--add-dir`. A write (Write/Edit/NotebookEdit) whose target is
+    // outside the workspace is ASKED of the operator, not silently allowed and not refused; naming
+    // the directory here is the explicit pre-approval, so an operator task that edits a sibling
+    // checkout stops prompting. Deliberately a SEPARATE list: an `--add-dir` root grants reading
+    // only and stays read-only for writes. Repeatable, space-separated like `--add-dir`.
+    /// Additional directories tools may write. Repeatable.
+    #[arg(long = "add-write-dir", value_name = "directories", num_args = 1..)]
+    add_write_dir: Vec<PathBuf>,
+
     // Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
     /// Output the version number.
     #[arg(short = 'V', long, visible_short_alias = 'v', action = ArgAction::SetTrue)]
@@ -736,9 +745,10 @@ struct Cli {
     invoke_tool_commit: bool,
 
     // #750 test surface: judge one tool request through the session's permission FLOOR and print
-    // the decision, without running the tool. A `--invoke-tool` denial test would execute the read
-    // (`invoke_tool` has no engine), which is the very secret leak the guard exists to stop, so the
-    // decision has to be reachable on its own. Hidden.
+    // the decision, without running the tool. `--invoke-tool` now carries the same write-scope
+    // chain (#381) but it EXECUTES the call, so it cannot grade a decision that must be observed
+    // without running anything (the read it would execute is the very secret leak the credential
+    // floor exists to stop) — the deciding has to be reachable on its own. Hidden.
     /// Judge one tool request through the permission floor and print the decision.
     #[arg(long = "check-permission", value_name = "tool", hide = true)]
     check_permission: Option<String>,
@@ -1731,6 +1741,22 @@ async fn run(mut cli: Cli) -> ExitCode {
         println!("{}", jack_tui::build_stamp::build_stamp());
         return ExitCode::SUCCESS;
     }
+    // #386: the ONE choke point for the config home's mode. It is the parent of every transcript,
+    // trust record and ledger Jack writes, so the DIRECTORY is what keeps them private; restating
+    // `0600` at each writer is the shape that decays. An EXISTING home that is group- or
+    // world-readable is tightened here — once, on every path that can write state. A missing home
+    // is NOT created here: read-only verbs (`takeover session list`, `--dump-*`) must leave no
+    // directory behind, and creation is routed through the same helper at the site that first
+    // writes (`TrustStore::record`, the session store, the debug sink).
+    // Placed above every acting arm on purpose; `--version` returns above this and writes nothing.
+    // Best-effort: an error is logged nowhere and gates nothing — this is a permission fix, never
+    // a refusal (#386 requires no behaviour change).
+    let home = config_home();
+    if let Ok(privacy) = jack_config::tighten_existing_config_home(&home) {
+        if let Some(notice) = jack_config::privacy_notice(privacy, &home) {
+            eprintln!("{notice}");
+        }
+    }
     // #169: Jack's OWN `agents` command ACTS — and it is the ONE arm that CONSUMES `--plugin-dir`,
     // so it dispatches first; every other acting arm sits BELOW the plugin-dir guard (#280).
     if let Some(TopSubcommand::Agents {
@@ -2293,7 +2319,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             // `debug::line` write failing with a bare "No such file or directory" and no statement of
             // WHY the directory could not be made (a permission, a full disk, a file in the way). The
             // run continues — a debug sink is diagnostics, not the work — but it says so.
-            if let Err(err) = std::fs::create_dir_all(parent) {
+            if let Err(err) = jack_config::create_private_dir_all(parent) {
                 eprintln!(
                     "warning: could not create the debug-log directory {}: {err}",
                     parent.display()
@@ -2549,7 +2575,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     }
 
     if let Some(tool) = cli.check_permission.clone() {
-        return check_permission(&tool, cli.input.as_deref()).await;
+        return check_permission(&tool, cli.input.as_deref(), &cli.add_write_dir).await;
     }
 
     if cli.redact_stdin {
@@ -2561,6 +2587,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             &name,
             cli.input.as_deref(),
             &cli.add_dir,
+            &cli.add_write_dir,
             &cli.plugin_dir,
             cli.invoke_tool_commit,
             cli.schedule_owner.as_deref(),
@@ -2569,7 +2596,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     }
 
     if let Some(script) = cli.invoke_tool_script.clone() {
-        return invoke_tool_script(&script, &cli.add_dir).await;
+        return invoke_tool_script(&script, &cli.add_dir, &cli.add_write_dir).await;
     }
 
     // #626: one idle-tick pass, printing what came due — the off-terminal half of the gate. Exit 0
@@ -2725,6 +2752,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                     plan: &plan,
                     skip_permissions,
                     add_dir: &cli.add_dir,
+                    add_write_dir: &cli.add_write_dir,
                     allowed_tools: &cli.allowed_tools,
                     disallowed_tools: &cli.disallowed_tools,
                     json_schema: json_schema.clone(),
@@ -2782,6 +2810,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 cli.messaging_socket_path.as_deref(),
                 skip_permissions,
                 &cli.add_dir,
+                &cli.add_write_dir,
                 sys.as_deref(),
                 sys_append.as_deref(),
                 &cli.allowed_tools,
@@ -2899,6 +2928,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 plan: &plan,
                 skip_permissions,
                 add_dir: &cli.add_dir,
+                add_write_dir: &cli.add_write_dir,
                 allowed_tools: &cli.allowed_tools,
                 disallowed_tools: &cli.disallowed_tools,
                 json_schema,
@@ -3160,6 +3190,33 @@ fn session_plan(
     Ok((plan, as_name.map(str::to_string)))
 }
 
+/// The single-tool surfaces' permission chain: the write-scope gate over the shipped floors.
+///
+/// #381 (PR #574 review M3): `--check-permission` and `--invoke-tool` must judge through the SAME
+/// chain — the gate sat on `--check-permission` only, so `--invoke-tool Write` executed a write
+/// with no permission engine in the path at all. Sharing one builder here is the fix: the deciding
+/// surface and the executing surface can no longer drift apart, and `--add-dir` is deliberately
+/// NOT an argument (the read widening and the write widening are two lists).
+///
+/// The inner engines are `RulesEngine::allow_all` underneath the two shipped floors: this surface
+/// is a test seam whose job is to show the session's FLOOR, never the user's policy.
+fn single_tool_permission_chain(add_write_dir: &[PathBuf]) -> Arc<dyn jack_perm::PermissionEngine> {
+    use jack_perm::{BuiltinRedirectEngine, CredentialStoreEngine, RulesEngine, WriteScopeEngine};
+    // #778: the built-in-redirect floor is part of the shipped policy, so the test surface must
+    // show it — a caller asking "what does Jack decide" gets the same answer the session would.
+    // `allow_all` underneath keeps any `deny` attributable to a floor rather than to a rule.
+    // #381: the write-scope gate goes on the same chain, ABOVE the credential floor, so a Write
+    // outside the workspace answers `ask` here exactly as it would in a live session; a deny from
+    // the floor under it still wins (the gate checks its inner verdict first), and an
+    // `--add-write-dir` root pre-approves the write.
+    Arc::new(WriteScopeEngine::new(
+        Arc::new(CredentialStoreEngine::new(Arc::new(
+            BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all())),
+        ))),
+        add_write_dir.to_vec(),
+    ))
+}
+
 /// Jack's own single-tool test surface (#46): run one built-in tool and print its outcome as one
 /// JSON object `{tool, status, content, data}` — `content` is the model-facing `tool_result`
 /// content, `data` the record-level `toolUseResult` (an object on success, a string `"Error: …"`
@@ -3176,11 +3233,12 @@ fn session_plan(
 /// credential floor refuse this*, not *what does the session's policy say*, and a permissive inner
 /// engine makes any `deny` attributable to the floor alone. Nothing is executed — the tool is never
 /// constructed and never called.
-async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
-    use jack_perm::{
-        BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext,
-        PermissionEngine, PermissionRequest, RulesEngine, WorkspaceTrust,
-    };
+async fn check_permission(
+    tool: &str,
+    input_json: Option<&str>,
+    add_write_dir: &[PathBuf],
+) -> ExitCode {
+    use jack_perm::{Decision, PermissionContext, PermissionRequest, WorkspaceTrust};
 
     let input: Value = match input_json {
         None => json!({}),
@@ -3192,12 +3250,7 @@ async fn check_permission(tool: &str, input_json: Option<&str>) -> ExitCode {
             }
         },
     };
-    // #778: the built-in-redirect floor is part of the shipped policy, so the test surface must
-    // show it — a caller asking "what does Jack decide" gets the same answer the session would.
-    // `allow_all` underneath keeps any `deny` attributable to a floor rather than to a rule.
-    let engine = CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(Arc::new(
-        RulesEngine::allow_all(),
-    ))));
+    let engine = single_tool_permission_chain(add_write_dir);
     let request = PermissionRequest {
         call_id: "check-permission".into(),
         tool: tool.to_string(),
@@ -3233,6 +3286,7 @@ async fn invoke_tool(
     name: &str,
     input_json: Option<&str>,
     add_dir: &[PathBuf],
+    add_write_dir: &[PathBuf],
     plugin_dirs: &[PathBuf],
     commit: bool,
     schedule_owner: Option<&str>,
@@ -3312,6 +3366,48 @@ async fn invoke_tool(
         scratch_tmpdir: None,
         shim_path: None,
     };
+    // #381 (PR #574 review M3): the single-tool surface EXECUTES the call, so it must judge it
+    // through the same permission chain the live session uses — before this it built no engine at
+    // all and `--invoke-tool Write --input '{"file_path":"/elsewhere/x",…}'` wrote outside the
+    // workspace with nothing asked. Only an `Allow` dispatches the tool; an `Ask` lands as
+    // `denied` (this surface has no approver — the same fail-closed answer `ToolRuntime::invoke`
+    // gives a non-interactive turn), and a `Deny` (the protected-root floor) as `denied` with its
+    // reason. `--add-write-dir` is the only write grant passed in; `--add-dir` is read-only.
+    let verdict = {
+        use jack_perm::{PermissionContext, PermissionRequest, WorkspaceTrust};
+        let engine = single_tool_permission_chain(add_write_dir);
+        let request = PermissionRequest {
+            call_id: "invoke-tool".into(),
+            tool: name.to_string(),
+            input: input.clone(),
+        };
+        let perm_ctx = PermissionContext {
+            workspace_root: ctx.workspace_root.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        engine.evaluate(&request, &perm_ctx).await
+    };
+    if !matches!(verdict, jack_perm::Decision::Allow) {
+        let reason = match verdict {
+            jack_perm::Decision::Deny { reason } => reason,
+            // No approver here (#381): fail closed rather than run an out-of-scope write unprompted,
+            // the same answer `ToolRuntime::invoke` gives. The reason carries the gate's wording.
+            jack_perm::Decision::Ask { reason } => {
+                format!("{reason} (no interactive approver available; denied)")
+            }
+            jack_perm::Decision::Allow => unreachable!("filtered above"),
+        };
+        println!(
+            "{}",
+            json!({
+                "tool": name,
+                "status": "denied",
+                "content": reason,
+                "data": Value::String(format!("Error: {}", unwrap_tool_use_error(&reason))),
+            })
+        );
+        return ExitCode::SUCCESS;
+    }
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {
         Outcome::Ok { content, data } => ("ok", content, data),
@@ -3381,7 +3477,11 @@ async fn invoke_tool(
 /// The script is `[{"name": "Read", "input": {...}}, …]`, run in ARRAY ORDER — the order is the
 /// subject (`a read recorded after the edit that checks it is no use`), so it is never reordered.
 /// A call that fails does not stop the script: the point is to see what the next call does.
-async fn invoke_tool_script(script: &std::path::Path, add_dir: &[PathBuf]) -> ExitCode {
+async fn invoke_tool_script(
+    script: &std::path::Path,
+    add_dir: &[PathBuf],
+    add_write_dir: &[PathBuf],
+) -> ExitCode {
     let raw = match std::fs::read_to_string(script) {
         Ok(raw) => raw,
         Err(err) => {
@@ -3425,6 +3525,40 @@ async fn invoke_tool_script(script: &std::path::Path, add_dir: &[PathBuf]) -> Ex
                                  "data": Value::Null }));
             continue;
         };
+        // #381 (PR #574 review M3): the script surface EXECUTES each call, so each must pass the
+        // SAME permission chain the single-call surface and the live session use. An `Ask` is a
+        // `denied` here (this surface has no approver — the fail-closed answer `ToolRuntime::invoke`
+        // gives a non-interactive turn); a `Deny` (the protected-root floor) carries its reason.
+        let verdict = {
+            use jack_perm::{PermissionContext, PermissionRequest, WorkspaceTrust};
+            let engine = single_tool_permission_chain(add_write_dir);
+            let request = PermissionRequest {
+                call_id: format!("invoke-tool-script:{name}"),
+                tool: name.to_string(),
+                input: input.clone(),
+            };
+            let perm_ctx = PermissionContext {
+                workspace_root: ctx.workspace_root.clone(),
+                trust: WorkspaceTrust::Trusted,
+            };
+            engine.evaluate(&request, &perm_ctx).await
+        };
+        if !matches!(verdict, jack_perm::Decision::Allow) {
+            let reason = match verdict {
+                jack_perm::Decision::Deny { reason } => reason,
+                jack_perm::Decision::Ask { reason } => {
+                    format!("{reason} (no interactive approver available; denied)")
+                }
+                jack_perm::Decision::Allow => unreachable!("filtered above"),
+            };
+            results.push(json!({
+                "tool": name,
+                "status": "denied",
+                "content": reason,
+                "data": Value::String(format!("Error: {}", unwrap_tool_use_error(&reason))),
+            }));
+            continue;
+        }
         let (status, content, data) = match tool.call(input, &ctx).await {
             Outcome::Ok { content, data } => ("ok", content, data),
             Outcome::Error { message } => (
