@@ -55,6 +55,13 @@ fn agent_over_config(
     bodies: impl IntoIterator<Item = String>,
     config: AgentConfig,
 ) -> (Agent, Arc<AtomicUsize>) {
+    // #621: the fast ladder now spans 110 s (5/15/30/60 s), and these rows walk it to its end
+    // with the shipped sleeper. `JACK_RETRY_WAIT_CAP_MS` already caps every `retry_sleep_default`
+    // wait (#297), so cap it to 1 ms here: the count assertions stay a millisecond-scale check
+    // instead of a two-minute one. The schedule itself is pinned by the unit test
+    // `the_empty_transport_retry_schedule_spans_about_two_minutes`, which drives the ladder
+    // through an injected sleeper and so sees the real rung values.
+    std::env::set_var("JACK_RETRY_WAIT_CAP_MS", "1");
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = ReplayTransport {
         bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),
@@ -85,7 +92,10 @@ fn user(text: &str) -> Message {
 /// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
 /// product side). Every count below derives from it, so a budget change moved in one place here
 /// cannot leave an arm pinning the old number.
-const TRIES: usize = 3;
+///
+/// #621: derived from the shipped constant — the ladder is one table now
+/// (`EMPTY_REPLY_RETRY_WAITS_MS`), so this row moves with it instead of copying the old literal.
+const TRIES: usize = jack_core::EMPTY_REPLY_RETRY_MAX as usize;
 
 /// Serialises the two rows that mutate process-global environment.
 ///
@@ -533,12 +543,17 @@ async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
     std::env::set_var("JACK_EMPTY_ESCAPE_BASE_MS", "1");
     std::env::remove_var("JACK_STALL_NOTIFY_CMD");
 
-    // One burst is the first call plus every retry. The escape rounds are backoff sleeps between
-    // them, not extra calls, so this is TRIES + 1 and not one more.
-    let per_burst = 1 + TRIES as u32;
+    // #621: the real call arithmetic. A turn walks the whole fast ladder (the first ask plus
+    // `TRIES` retries), THEN every escape round — an escape round `continue`s and issues a model
+    // call, so it costs one just like a retry does. Turns 1..`EMPTY_REFIRE_MAX` each pay that
+    // ladder; the turn that reaches the bound then reseeds `EMPTY_RECOVER_ROUNDS` times before the
+    // honest ending, one call each. The old `(1 + TRIES) * bursts` happened to equal 16 for a
+    // three-rung ladder and silently stopped matching once the ladder became four.
+    let ladder = 1 + TRIES as u32 + jack_core::EMPTY_ESCAPE_ROUNDS;
     let bursts = jack_core::EMPTY_REFIRE_MAX + jack_core::EMPTY_RECOVER_ROUNDS;
+    let expected_calls = jack_core::EMPTY_REFIRE_MAX * ladder + jack_core::EMPTY_RECOVER_ROUNDS;
     let (agent, calls) = agent_over_config(
-        (0..(per_burst * bursts)).map(|_| EMPTY_REPLY.to_string()),
+        (0..expected_calls).map(|_| EMPTY_REPLY.to_string()),
         AgentConfig {
             unattended: true,
             ..Default::default()
@@ -622,7 +637,7 @@ async fn the_refire_bound_is_reached_and_the_last_burst_stops() {
     // Each burst walked its own full ladder, so the reseeds were real calls and none were skipped.
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        (per_burst * bursts) as usize,
+        expected_calls as usize,
         "every burst walks the ladder and each reseed costs model calls"
     );
 
