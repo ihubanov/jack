@@ -9075,7 +9075,9 @@ mod report_313_tests {
     async fn a_failed_report_pass_is_named_in_what_the_lead_receives() {
         /// The whole ladder: the first ask plus every retry (`EMPTY_REPLY_RETRY_MAX`), so the
         /// first pass really does END EMPTY instead of spending the `Err` frame on a retry.
-        const EMPTY_TURNS: usize = 4;
+        /// Derived from the constant so a #621-style retune cannot leave this fixture one call
+        /// short of the ladder — with a dry tail the extra call spent the `Err` frame as a retry.
+        const EMPTY_TURNS: usize = 1 + crate::EMPTY_REPLY_RETRY_MAX as usize;
         let factory = |_spec: &SubagentSpec| {
             // #686: the first pass must still END EMPTY — that is this test's premise, because an
             // empty report is what makes the #313 nudge pass run at all. #813 turned the single
