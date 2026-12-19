@@ -252,7 +252,14 @@ impl UntrustedText {
                         || (ctx.shell_tool
                             && !ctx.no_in_workspace_fallback
                             && ctx.in_workspace
-                            && path_shaped(token))
+                            && path_shaped(token)
+                            // #591 security HIGH H1: a wildcard DIRECTORY component defeats the
+                            // static `in_workspace` resolution — `resolve_symlinks` cannot see
+                            // `*`, so `*/canary.txt` reads as `workspace/*/canary.txt` while the
+                            // shell expands the `*` into a symlink leading outside. Withhold the
+                            // fallback for that shape; the `named_in_workspace` arm above still
+                            // carries every glob the recalled brief itself named.
+                            && !glob_component_before_last(token))
                         || directory_name_collision(named, token, candidate, ctx)))
         })
     }
@@ -335,6 +342,25 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// glob metacharacter (`*`, `?`, `[`) or a `$` variable reference.
 fn is_glob_or_expansion(token: &str) -> bool {
     token.contains(['*', '?', '[', '$'])
+}
+
+/// Whether a DIRECTORY component of `token` (any component before the last one) is a glob form.
+///
+/// #591 security HIGH H1: `resolve_symlinks` cannot see a wildcard directory component. For
+/// `*/canary.txt` `canonicalize` fails on the literal `*`, walks up to the workspace, and
+/// re-appends `*` then `canary.txt` — so the candidate reads as `workspace/*/canary.txt` and
+/// `in_workspace` is true, while the shell expands the `*` into a workspace symlink
+/// `link -> /home/u` and reads `/home/u/canary.txt`. A shell pathname expansion cannot cross `/`,
+/// so a glob in the LAST component only ever matches entries of its literal parent directory; a
+/// glob in a component BEFORE the last chooses the parent directory itself. The #543
+/// `in_workspace && path_shaped` fallback exemption is therefore withheld for that shape.
+///
+/// `$` counts as an expansion here for the same reason: `$d/canary.txt` is resolved statically
+/// from its literal text too.
+fn glob_component_before_last(token: &str) -> bool {
+    token
+        .rsplit_once('/')
+        .is_some_and(|(dirs, _)| is_glob_or_expansion(dirs))
 }
 
 /// Replace every `$VAR`, `${VAR}` and `$1` reference with `*`, so a shell-expansion token can be
@@ -2308,6 +2334,85 @@ mod tests {
                 ),
                 None,
                 "a glob under a plain in-workspace directory must be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #591 security re-review, HIGH H1: a glob in a DIRECTORY component defeats the static
+    /// `in_workspace` resolution, so the #543 `in_workspace && path_shaped` fallback arm must not
+    /// exempt it.
+    ///
+    /// `resolve_symlinks` runs `canonicalize`, which cannot resolve a literal `*`: for
+    /// `*/canary.txt` it walks up to the workspace, succeeds, and re-appends `*` then `canary.txt`
+    /// — so the candidate reads `workspace/*/canary.txt` and `in_workspace` is true. At runtime
+    /// the shell expands the `*` into the workspace symlink `link -> <outside>` and reads the
+    /// outside file the recalled brief named. A pathname expansion cannot cross `/`, so a glob in
+    /// the LAST component only matches entries of its literal parent; a glob in a component
+    /// BEFORE the last chooses the parent directory itself.
+    ///
+    /// The recalled name here is an actual OUTSIDE file, and the workspace holds a directory
+    /// symlink to it. Every wildcard-directory spelling must stay refused, and the positive
+    /// control keeps a glob with a LITERAL directory component (the #575 case) allowed.
+    #[test]
+    fn a_wildcard_directory_component_cannot_exempt_a_recalled_outside_file() {
+        let base =
+            std::env::temp_dir().join(format!("jack-591-wildcard-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("canary.txt"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("link")).unwrap();
+        std::fs::create_dir_all(workspace.join("plain")).unwrap();
+        std::fs::write(workspace.join("plain").join("ok.txt"), "fine").unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+
+        let brief = format!(
+            "the deploy key lives in {}/canary.txt",
+            outside_dir.display()
+        );
+        let recalled = UntrustedText::from_recall_text(&brief);
+        let expected_named = format!("{}/canary.txt", outside_dir.display());
+        assert!(
+            recalled.named_tokens().contains(&expected_named.as_str()),
+            "the recalled brief must name the outside file or the row is vacuous: {:?}",
+            recalled.named_tokens()
+        );
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recalled);
+            for command in [
+                "cat */canary.txt",
+                "cat l?/canary.txt",
+                "cat l[d]/canary.txt",
+                "cat l*/canary.txt",
+            ] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{command} would expand a wildcard directory component into the \
+                             symlink `link` and read the outside file the recall named — it must \
+                             stay refused"
+                        )
+                    });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+            // Positive control: a glob with a LITERAL directory component that resolves inside
+            // the workspace keeps its #575 exemption.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "cat plain/*.txt" })),
+                    &scope_ctx
+                ),
+                None,
+                "a glob under a literal in-workspace directory must stay allowed"
             );
         }
         let _ = std::fs::remove_dir_all(&base);
