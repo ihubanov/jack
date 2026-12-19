@@ -734,6 +734,32 @@ jobs:
           echo "tui_pty: $n gates PASSED (run summary, not --list; floor $FLOOR)"
           rm -f "$log"
 
+      # #497: the queued-after-commit acceptance proof. The file carries
+      # `#![cfg(all(unix, feature = "live-transport", feature = "tui"))]`, and no job in this gate
+      # compiled jack-cli with its own `tui` feature except the `--test tui_pty` line above — so the
+      # file compiled to zero tests and the pipeline reported a vacuous green while the defect was
+      # open (measured: `--features live-transport` alone gives "running 0 tests ... 0 passed",
+      # exit 0). NAMED `--test` so a failure is attributable, with the same non-vacuity floor shape
+      # as the #502 smoke gate: a 0-test run exits 0, so the floor is what makes that run RED.
+      - name: queued-after-commit proof (#497) + the non-vacuity floor
+        run: |
+          set -uo pipefail
+          FLOOR=1
+          log=$(mktemp)
+          cargo test -p jack-cli --features tui --test queued_after_commit_497 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          [ "$rc" -eq 0 ] || { echo "queued_after_commit_497: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
+          # The pattern stops after `test <name> ... `: the test spawns the real binary under a pty
+          # and its own stderr may land on the same line, so an anchored `ok$` would match nothing
+          # on a green run. A FAILED test still fails the step through the rc check above.
+          ran=$(grep -cE '^test a_message_sent_while_the_post_turn_commit_runs_is_still_delivered \.\.\. ' "$log" || true)
+          if [ "$ran" -lt "$FLOOR" ]; then
+            echo "queued_after_commit_497: only $ran test(s) ran, floor is $FLOOR — the acceptance proof did not run (#497)"
+            rm -f "$log"; exit 1
+          fi
+          echo "queued_after_commit_497: $ran test(s) ran (floor $FLOOR)"
+          rm -f "$log"
+
 
   sage-node:
     name: sage-node (linux x64, from the pin)
