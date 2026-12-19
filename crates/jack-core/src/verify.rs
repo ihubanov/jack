@@ -784,6 +784,46 @@ fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
 }
 
+/// Whether `host` is a source-file name (`isolated.py`, `verify.rs`, …) rather than a host (#634).
+///
+/// The endpoint scan takes the `[a-z0-9.-]` run before `:digits` as the host, so a `file.ext:LINE`
+/// cite in a task statement becomes `host = file.ext` and a port above [`MIN_ENDPOINT_PORT`]. A
+/// dotted name whose last label is a known source-file extension is a file reference, never a
+/// host; the caller keeps any host reached through an explicit `http(s)://` scheme regardless.
+fn is_source_file_name(host: &str) -> bool {
+    let Some((_, ext)) = host.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "py" | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "go"
+            | "md"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "rb"
+            | "sh"
+            | "sql"
+            | "html"
+            | "css"
+            | "xml"
+            | "txt"
+            | "csv"
+    )
+}
+
 /// The first confident failure of the #600 check, if any — a `StopVerdict` on axis (A), so it
 /// reuses the existing one-correction-turn and confirm machinery.
 ///
@@ -872,6 +912,14 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
         // `start == idx` above skips a bare `:8080`, so a scanned host is never empty; `localhost`
         // is kept exactly as written (no prefix stripping, which would corrupt `localhostfoo`).
         let host = lower[start..idx].to_string();
+        // #634: a `file.ext:LINE` cite in the task statement is a source location, not a served
+        // endpoint. The host scan takes the whole run before the colon, so `isolated.py:1354` named
+        // `isolated.py` as a host and blocked the turn on an endpoint nothing serves. A host
+        // reached through an explicit `http(s)://` scheme is kept whatever it is called.
+        let url_host = lower[..start].ends_with("://");
+        if !url_host && is_source_file_name(&host) {
+            continue;
+        }
         // The span is `host` + the colon at `idx` + the digits, so the end is `idx + 1 + len`.
         push(host, port, lower[start..idx + 1 + digits.len()].to_string());
     }
@@ -7167,6 +7215,55 @@ mod tests {
                 port: 9000,
                 named: "localhostfoo:9000".to_string(),
             }]
+        );
+    }
+
+    /// #634: a `file:line` cite in the task statement is a source location, not a served endpoint.
+    ///
+    /// The scan takes the `[a-z0-9.-]` run before `:` as the host, so a review brief naming
+    /// `isolated.py:1354` became endpoint `isolated.py:1354` and the stop-gate blocked the turn on
+    /// an endpoint nothing serves. A host whose last dotted label is a known source-file extension
+    /// is a file reference, never a host; real endpoints still yield their criterion.
+    #[test]
+    fn a_file_line_citation_is_never_read_as_a_served_endpoint() {
+        for prose in [
+            "review isolated.py:1354 and report the bug",
+            "check crates/jack-core/src/verify.rs:807, which is where it lives",
+            "crates/jack-core/src/verify.rs:1354 is the offending line",
+            "the helper at foo.ts:42 is wrong",
+        ] {
+            let task = TaskStatement::from_text(prose);
+            assert!(
+                task.criteria
+                    .iter()
+                    .all(|c| !matches!(c, Criterion::Endpoint { .. })),
+                "{prose:?} must yield no endpoint, got {:?}",
+                task.criteria
+            );
+        }
+
+        let task = TaskStatement::from_text(
+            "serve it on localhost:8080, http://127.0.0.1:3000/ and api.example.com:8443",
+        );
+        let hosts: Vec<(String, u16)> = task
+            .criteria
+            .iter()
+            .filter_map(|c| match c {
+                Criterion::Endpoint { host, port, .. } => Some((host.clone(), *port)),
+                Criterion::Artifact { .. } => None,
+            })
+            .collect();
+        assert!(
+            hosts.contains(&("localhost".to_string(), 8080)),
+            "localhost:8080 must still be an endpoint, got {hosts:?}"
+        );
+        assert!(
+            hosts.contains(&("127.0.0.1".to_string(), 3000)),
+            "http://127.0.0.1:3000 must still be an endpoint, got {hosts:?}"
+        );
+        assert!(
+            hosts.contains(&("api.example.com".to_string(), 8443)),
+            "api.example.com:8443 must still be an endpoint, got {hosts:?}"
         );
     }
 
