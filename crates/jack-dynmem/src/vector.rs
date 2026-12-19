@@ -3852,16 +3852,52 @@ mod tests {
     }
 
     /// Release it, and wait for the held migrator to be done.
+    ///
+    /// #592: "done" means the rebuild lock is FREE, not merely that a terminal marker is on disk.
+    /// The migrator writes its terminal marker from inside its critical section and drops the lock
+    /// only when it returns, so a caller that takes the lock next (the drift test does) could win
+    /// the marker-wait and lose the lock. Poll the lock as well, so the release is waited for too.
     fn release_and_wait(dir: &Path) {
         let _ = std::fs::remove_file(crate::migration::hold_path(dir));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
-            if crate::migration::read(dir).is_some_and(|s| !s.is_running()) {
+            if crate::migration::read(dir).is_some_and(|s| !s.is_running())
+                && crate::migration::try_lock(dir).is_some()
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the migration never reached a terminal state");
+    }
+
+    /// #592: the seed migrator writes its terminal marker while it still holds the rebuild lock, so
+    /// "the marker is terminal" must not be enough for [`release_and_wait`] to return. The holder
+    /// here takes the lock on its own thread, writes the marker, keeps the lock ~100 ms and only
+    /// then releases it. Taking the lock INSIDE the thread keeps `Lock` off the move: it is only
+    /// `Send` on Unix.
+    #[test]
+    fn release_and_wait_waits_for_the_rebuild_lock_not_only_the_marker() {
+        let d = tmpdir("release-wait-lock");
+        std::fs::create_dir_all(&d).unwrap();
+        let for_thread = d.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            let held = crate::migration::try_lock(&for_thread)
+                .expect("the holder thread takes the rebuild lock");
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        rx.recv().unwrap();
+        crate::migration::write(&d, &crate::migration::State::ended("complete", None, 0, 0)).ok();
+        release_and_wait(&d);
+        assert!(
+            crate::migration::try_lock(&d).is_some(),
+            "release_and_wait returned while the migrator still held the rebuild lock"
+        );
+        releaser.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn index_rows(dir: &Path) -> usize {
