@@ -3451,6 +3451,49 @@ mod tests {
         );
     }
 
+    /// #575 shape 2, security delta review of #609 (MEDIUM): an OUTPUT redirect that stands ALONE
+    /// in its own segment — no command words beside it — is still opened LOCALLY by the shell.
+    /// Here `&` is a `Token::Separator`, so the redirect target `~/secret` lands in a fresh,
+    /// WORDLESS segment; `segments()` pushed a segment only when `current.words` was non-empty, so
+    /// the whole segment (including its recorded `output_redirects`) was dropped before
+    /// `ssh_remote_and_local_texts` could place the target in the LOCAL half. The remote text of
+    /// the first segment spells `~/secret` the same way, so with no LOCAL occurrence the remote-ONLY
+    /// predicate (`in_remote > 0 && in_local == 0`) skipped the target entirely — yet the shell
+    /// opens `&> ~/secret` on THIS machine before `ssh` runs.
+    #[test]
+    fn an_ssh_wordless_output_redirect_segment_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        let command = "ssh example-host 'cat ~/secret' &> ~/secret";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "a redirect target alone in a segment is still opened locally and must stay \
+             refused: {command}"
+        );
+    }
+
+    /// The BARE spelling of the same wordless-segment shape: a lone `> ~/secret` with no command
+    /// before it. `segments()` drops this wordless segment too, so the redirect target never
+    /// reaches the LOCAL half; the shell opens `> ~/secret` locally. Also exercises the `;`
+    /// separator form (`ssh host 'cat ~/secret' ; > ~/secret`), where the same target stands alone
+    /// in its own segment.
+    #[test]
+    fn a_bare_wordless_output_redirect_is_refused() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        for command in ["> ~/secret", "ssh example-host 'cat ~/secret' ; > ~/secret"] {
+            assert!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+                "a redirect target alone in a segment is opened locally and must stay \
+                 refused: {command}"
+            );
+        }
+    }
+
     /// #575 shape 2, security re-review of #609 finding 3 (MEDIUM-HIGH): only `$(` and backtick
     /// tripped the early return; a `<(…)`/`>(…)` process substitution is expanded LOCALLY too, so
     /// a line carrying one must exempt nothing.

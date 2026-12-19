@@ -599,7 +599,7 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
         match &tokens[i] {
             Token::Word(word) => current.words.push(word.clone()),
             Token::Separator => {
-                if !current.words.is_empty() {
+                if !current.words.is_empty() || !current.output_redirects.is_empty() {
                     result.push(std::mem::take(&mut current));
                 }
             }
@@ -625,7 +625,7 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
         }
         i += 1;
     }
-    if !current.words.is_empty() {
+    if !current.words.is_empty() || !current.output_redirects.is_empty() {
         result.push(current);
     }
     result
