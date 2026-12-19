@@ -47,6 +47,11 @@
 //!    under any of those roots rides straight through. An `--add-dir` root is **read-only** for
 //!    writes and is NOT consulted here — the read widening and the write widening are two lists,
 //!    not one.
+//! 3. **`Deny` for a target the resolver cannot bound** ([`WRITE_SCOPE_UNRESOLVABLE_PREFIX`]) — a
+//!    symlink cycle, or a chain deeper than [`MAX_LINK_DEPTH`] (#597, PR #613 supervisor ruling).
+//!    The gate cannot say which file the kernel would open, so it refuses rather than asking: an
+//!    `Ask` would offer "yes" and `--add-write-dir` for a path no approval can make safe. Checked
+//!    BEFORE the protected-root and containment tests, like the protected-root floor.
 //!
 //! ## Declared limits
 //!
@@ -61,9 +66,12 @@
 //!   `--add-write-dir` roots, and the request's `cwd` are the only roots. A write performed by
 //!   `Bash` (`echo > /elsewhere/file`) does not pass through `Write`/`Edit` and is out of this
 //!   decorator's reach — that door is the untrusted-origin guard's (`crate::peer_origin`).
-//! - The match is on the resolved path string: `..` is folded, and a symlink — dangling or not —
-//!   is resolved with `symlink_metadata` (which does NOT follow the link) before the containment
-//!   test, so a link's own target is what gets judged, never the link's name.
+//! - The match is on the resolved path string. Resolution walks the path **component by component
+//!   left to right** (issue #597): a symlink — dangling or not — is resolved to its own target with
+//!   `symlink_metadata` + `read_link` (never judged by the link's name), and a `..` is applied to
+//!   what has been resolved so far, so a `..` AFTER a symlink lands on the link TARGET's parent —
+//!   the file the kernel would open — rather than folding back into the workspace. `..` after a
+//!   non-existent component cancels the ordinary name (see `resolve_symlinks`).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -81,6 +89,17 @@ pub const WRITE_SCOPE_ASK_PREFIX: &str = "write-scope";
 /// lane and a test can tell a protected-root verdict (a Deny for an untrusted turn, an Ask for the
 /// operator's) from the ordinary out-of-scope ask.
 pub const WRITE_SCOPE_PROTECTED_PREFIX: &str = "write-scope-protected";
+
+/// The rule id that prefixes a hard **Deny** for a target this gate's resolver could not bound
+/// (#597, PR #613 review). Distinct from the ask prefix and from the protected-root prefix, so a
+/// lane and a test can tell "resolution gave up" from "outside the roots" and from "inside a
+/// protected root" — three different answers with three different remedies.
+pub const WRITE_SCOPE_UNRESOLVABLE_PREFIX: &str = "write-scope-unresolvable";
+
+/// How many nested symlinks [`resolve_symlinks`] will follow before it gives up. A chain deeper
+/// than this (or a cycle, which hits the same bound) means the walk cannot say which file the
+/// kernel would open, and the gate refuses the write — see [`unresolvable_reason`].
+const MAX_LINK_DEPTH: u32 = 16;
 
 /// The tools whose target path is a WRITE. `Read`/`Grep`/`Glob` are the read scope's business
 /// (`jack_tools::ToolContext::permits_read`), not this gate's.
@@ -176,6 +195,17 @@ impl PermissionEngine for WriteScopeEngine {
         if matches!(verdict, Decision::Deny { .. }) {
             return verdict;
         }
+        // #597 (PR #613 supervisor ruling): a target the resolver could NOT bound — a symlink
+        // cycle, or a chain past MAX_LINK_DEPTH — is a hard Deny, ahead of the protected-root and
+        // containment tests. The gate cannot say which file the kernel would open, so there is no
+        // root it could name the target inside; an Ask would hand the human a dialog they cannot
+        // answer (neither "yes" nor "--add-write-dir" is safe when the path is unbounded). See
+        // `unresolvable_reason`.
+        if let Some(path) = self.unresolvable_target(request, ctx) {
+            return Decision::Deny {
+                reason: unresolvable_reason(request, &path),
+            };
+        }
         // H1: a protected root comes FIRST — before the in-root / `--add-write-dir` test, so
         // pre-approving a directory cannot buy a write into Jack's own config home. The VERDICT
         // splits on the turn's origin (PR #574 03:11Z supervisor ruling): a hard Deny for an
@@ -210,9 +240,9 @@ impl PermissionEngine for WriteScopeEngine {
 }
 
 impl WriteScopeEngine {
-    /// The target path a write request names, resolved for the containment test; `None` when the
-    /// request is not a write tool, names no path, or the gate is disarmed.
-    fn target_of(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<PathBuf> {
+    /// The raw path a write request names, before ANY resolution; `None` when the request is not a
+    /// write tool, names no path, or the gate is disarmed.
+    fn raw_target_of<'a>(&self, request: &'a PermissionRequest) -> Option<&'a str> {
         if !self.enabled || !WRITE_TOOLS.contains(&request.tool.as_str()) {
             return None;
         }
@@ -224,7 +254,26 @@ impl WriteScopeEngine {
         if raw.is_empty() {
             return None;
         }
+        Some(raw)
+    }
+
+    /// The target path a write request names, resolved for the containment test; `None` when the
+    /// request is not a write tool, names no path, or the gate is disarmed.
+    fn target_of(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<PathBuf> {
+        let raw = self.raw_target_of(request)?;
         Some(resolve_for_scope(Path::new(raw), &ctx.workspace_root))
+    }
+
+    /// The fail-closed marker when the resolver could NOT bound the target (a symlink cycle, or a
+    /// chain deeper than [`MAX_LINK_DEPTH`]); `None` when resolution succeeded or the request is
+    /// not a gated write. `evaluate` turns `Some` into a hard `Deny` (PR #613 supervisor ruling).
+    fn unresolvable_target(
+        &self,
+        request: &PermissionRequest,
+        ctx: &PermissionContext,
+    ) -> Option<PathBuf> {
+        let raw = self.raw_target_of(request)?;
+        resolve_for_scope_outcome(Path::new(raw), &ctx.workspace_root).err()
     }
 
     /// H1: the protected root the target lands in — Jack's config home, the running binary, or a
@@ -266,6 +315,30 @@ impl WriteScopeEngine {
             ws = ctx.workspace_root.display(),
         ))
     }
+}
+
+/// The reason for a hard **Deny** of a write whose target the resolver could not bound (#597, PR
+/// #613 supervisor ruling).
+///
+/// A resolution that gives up past [`MAX_LINK_DEPTH`] (a symlink cycle, or a chain that deep) means
+/// the gate CANNOT say which file the kernel would open: the path leaves no root the gate could
+/// name the target inside. That is why the verdict is a `Deny` and not the ordinary out-of-scope
+/// `Ask`: an `Ask` offers the human "yes" and `--add-write-dir` as answers, and neither is a safe
+/// answer for a path whose destination is unbounded — the fix for a chain you cannot resolve is to
+/// simplify it or write somewhere the resolver CAN name, not to approve it. This mirrors the
+/// protected-root floor: a write the gate cannot reason about is refused, not escalated.
+///
+/// Deliberately does NOT offer a remedy: the refusal is about the resolver, not about which roots
+/// are approved, so pre-approving a directory cannot make an unbounded path safe.
+fn unresolvable_reason(request: &PermissionRequest, marker: &Path) -> String {
+    format!(
+        "{WRITE_SCOPE_UNRESOLVABLE_PREFIX}: {tool} names `{shown}`, whose symlink chain does not \
+         resolve within {MAX_LINK_DEPTH} links (a cycle, or a chain that deep), so the gate cannot \
+         say which file would be written (#597). Refused rather than asked: an unbounded path \
+         cannot be made safe by an approval — write to a path the resolver can name.",
+        tool = request.tool,
+        shown = marker.display(),
+    )
 }
 
 /// The reason for a protected-root verdict — the SAME text on both arms (a Deny for an untrusted
@@ -432,9 +505,24 @@ fn resolve_for_scope(path: &Path, workspace: &Path) -> PathBuf {
     resolve_for_scope_in(path, workspace, crate::home::home_dir().as_deref())
 }
 
-/// [`resolve_for_scope`] with the home supplied, so the HOME-unset rule is testable without
-/// touching the process environment (#381 review H2, mirroring `jack_tools::home::expand_tilde_in`).
-fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> PathBuf {
+/// [`resolve_for_scope`] with the walk's give-up made observable: `Err(marker)` when
+/// [`resolve_symlinks`] could not bound the path. The shape [`WriteScopeEngine::unresolvable_target`]
+/// needs to refuse an unbounded target (PR #613 supervisor ruling).
+fn resolve_for_scope_outcome(path: &Path, workspace: &Path) -> Result<PathBuf, PathBuf> {
+    resolve_for_scope_outcome_in(path, workspace, crate::home::home_dir().as_deref())
+}
+
+/// [`resolve_for_scope`] with the home supplied, and with the walk's GIVE-UP made observable.
+///
+/// Returns `Err(marker)` when [`resolve_symlinks`] could not bound the path (a symlink cycle, or a
+/// chain deeper than [`MAX_LINK_DEPTH`]). The marker is [`unresolvable_form`] — a relative spelling
+/// no absolute write root can be a prefix of — and it is produced ONLY here, at the top of the
+/// walk, so it can never be re-absorbed by the walk's own filesystem probes (PR #613 review HIGH).
+fn resolve_for_scope_outcome_in(
+    path: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, PathBuf> {
     let tilde = crate::home::is_tilde_path(path);
     let expanded = crate::home::expand_tilde_in(path, home);
     // H2: a `~` path whose home cannot be resolved (no usable `$HOME` AND no account record) must
@@ -442,69 +530,144 @@ fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> P
     // path) so the containment test sees it outside every absolute root and the gate asks — and
     // the ask names what the operator typed, not a synthetic marker.
     if tilde && !expanded.is_absolute() {
-        return lexical_normalise(&expanded);
+        return Ok(lexical_normalise(&expanded));
     }
     let absolute = if expanded.is_absolute() {
         expanded
     } else {
         workspace.join(expanded)
     };
-    resolve_symlinks(&lexical_normalise(&absolute), 0)
+    // #597: do NOT fold `..` lexically before following symlinks — a `..` after a link applies to
+    // the link's TARGET, not to the link's own name. `resolve_symlinks` walks left to right and
+    // applies each `..` in that order. A walk that gives up (a cycle or a chain past
+    // MAX_LINK_DEPTH) returns `None`; that is collapsed to the fail-closed marker HERE, once, so
+    // the marker never re-enters the filesystem walk (PR #613 review HIGH).
+    resolve_symlinks(&absolute, 0).ok_or_else(|| unresolvable_form(&absolute))
 }
 
-/// Canonicalise `path` through its deepest existing ancestor, following a **dangling** symlink to
-/// its own target (#381 review H3).
+/// [`resolve_for_scope_in`] with the walk's success folded into a plain path (the fail-closed
+/// marker on give-up). Callers that must DISTINGUISH a give-up — `WriteScopeEngine::evaluate`,
+/// which refuses it outright (PR #613 supervisor ruling) — use
+/// [`resolve_for_scope_outcome_in`] instead.
+fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> PathBuf {
+    resolve_for_scope_outcome_in(path, workspace, home).unwrap_or_else(|marker| marker)
+}
+
+/// Resolve `path` to the form the kernel would open, **component by component, left to right**
+/// (issue #597, the HIGH escape the #574 gate review left open).
 ///
-/// `canonicalize` alone is not enough: it fails on a dangling link, and the lexical fallback would
-/// keep the link's own name — which sits INSIDE the workspace, so the gate would Allow a write the
-/// tool then performs at the link's target outside it. `read_link` closes that.
-fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
-    const MAX_LINK_DEPTH: u32 = 16;
+/// The old shape folded the whole path with `lexical_normalise` and then walked *backwards* from
+/// the deepest existing ancestor. That folded `..` by string-popping BEFORE any symlink was
+/// followed, so `<ws>/link/../newfile` became `<ws>/newfile` — inside every root — while the
+/// kernel resolves the link first and applies `..` to the LINK'S TARGET, creating
+/// `<outside>/newfile`. The same fold hid `<ws>/link-to-home/../.jack/settings.json` from
+/// `protected_root_for`.
+///
+/// The walk now applies one component at a time:
+///
+/// - a `Normal` component is appended, then probed with `symlink_metadata` (which does NOT follow
+///   the link). If it IS a symlink its target is read with `read_link` and resolved in its place
+///   (#381 H3, the dangling-link case), with `depth + 1` bounding a cycle;
+/// - `..` is applied to what has been resolved **so far** — which is the POSIX rule, because a
+///   preceding symlink has already been replaced by its target, so the pop lands on the target's
+///   parent, never on the link's own name.
+///
+/// ## `..` after a NON-EXISTENT component
+///
+/// POSIX cannot answer this: `<ws>/x/..` with no `x` fails `ENOENT` at the kernel, because it will
+/// not apply `..` to a name that does not exist. A non-existent component cannot be a symlink, so
+/// there is nothing for the `..` to be redirected by, and folding it onto the parent is the
+/// spelling `Write` would end up at after its own `create_dir_all(parent)`. The test
+/// `a_write_inside_the_workspace_is_allowed` pins that reading for `/w/x/../src/lib.rs` when `/w`
+/// does not exist: `..` cancels an ordinary name, so the fold is sound and stays Allowed. Anything
+/// that *is* resolvable as a link is resolved first, so the fold is never applied to a link.
+fn resolve_symlinks(path: &Path, depth: u32) -> Option<PathBuf> {
     if depth > MAX_LINK_DEPTH {
-        // A symlink cycle: the walk cannot resolve it, so the result must FAIL CLOSED (#574 02:18Z
-        // review LOW). Returning the lexical form would have let a cycle `ws/a -> ws/b -> ws/a`
-        // resolve to an in-workspace spelling and be Allowed; instead strip to a RELATIVE spelling,
-        // the same shape the unresolvable-`~` rule returns — no absolute write root can be a
-        // prefix of a relative path, so the containment test cannot show it in-root and the gate
-        // asks.
-        return unresolvable_form(path);
+        // A symlink cycle or a chain deeper than MAX_LINK_DEPTH: the walk cannot resolve it, so
+        // it must FAIL CLOSED (#574 02:18Z review LOW, PR #613 review HIGH). Return `None` — NOT
+        // a relative path — so the caller substitutes `unresolvable_form` only once, at the top,
+        // and no frame of this walk ever feeds a relative spelling back to `symlink_metadata` or
+        // `canonicalize` (which would resolve it against the PROCESS CWD — the workspace, per M1 —
+        // and re-absolutise the fail-closed marker into the root, the PR #613 HIGH regression).
+        return None;
     }
-    let mut existing = lexical_normalise(path);
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !symlink_or_file_exists(&existing) {
-        match existing.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                existing.pop();
-            }
-            None => break,
-        }
-    }
-    // A symlink whose target does not resolve (dangling, or a cycle) is resolved by reading it.
-    if let Ok(meta) = std::fs::symlink_metadata(&existing) {
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&existing) {
-                let base = existing.parent().unwrap_or_else(|| Path::new("/"));
-                let target = if target.is_absolute() {
-                    target
-                } else {
-                    base.join(target)
-                };
-                let mut resolved = resolve_symlinks(&lexical_normalise(&target), depth + 1);
-                for segment in tail.iter().rev() {
-                    resolved.push(segment);
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::ParentDir => {
+                // #597: applied to what resolution produced so far, NOT to the spelling. A symlink
+                // in the previous position was already replaced by its target, so this pop lands
+                // on the target's parent — the file the kernel would actually open.
+                let cancels_a_name =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if cancels_a_name {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    // Nothing to pop at the root: `..` stays at the root (absolute), or stays in
+                    // the spelling (a relative path cannot know what it would climb out of).
+                    out.push(component.as_os_str());
                 }
-                return lexical_normalise(&resolved);
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                // #381 H3: a symlink — dangling or not — is resolved to its OWN target, never
+                // judged by the link's name.
+                if let Ok(meta) = std::fs::symlink_metadata(&out) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&out) {
+                            let base = out.parent().unwrap_or_else(|| Path::new("/"));
+                            let target = if target.is_absolute() {
+                                target
+                            } else {
+                                base.join(target)
+                            };
+                            // Resolve the link's target in full (a chain of links, and a `..`
+                            // inside it) and continue the walk from there: the remaining
+                            // components of the outer path apply on top of the target. A target
+                            // the walk cannot resolve (a cycle, or a chain past MAX_LINK_DEPTH)
+                            // propagates as `None` all the way out — the fail-closed marker is
+                            // substituted only at the top, never fed back into this walk.
+                            out = resolve_symlinks(&target, depth + 1)?;
+                        }
+                    }
+                }
             }
         }
     }
-    let mut canon = existing
-        .canonicalize()
-        .unwrap_or_else(|_| lexical_normalise(&existing));
+    // Canonicalise the deepest existing ancestor and re-append what does not exist yet. The walk
+    // above already expanded every symlink it met, so this only makes the returned spelling agree
+    // with the filesystem's own (`canonicalize` also resolves the `..`-free prefix).
+    //
+    // PR #613 review HIGH: `symlink_metadata` and `canonicalize` resolve a RELATIVE path against
+    // the process CWD (the workspace, per M1), so a relative `out` would be re-absolutised into the
+    // workspace. `out` is absolute by construction (its root component came from an absolute
+    // `path`), and the fail-closed marker is substituted only at the top; this guard makes that
+    // invariant explicit and cheap.
+    let mut existing = out;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    if existing.is_absolute() {
+        while !symlink_or_file_exists(&existing) {
+            match existing.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    existing.pop();
+                }
+                None => break,
+            }
+        }
+    }
+    let mut canon = if existing.is_absolute() {
+        existing.canonicalize().unwrap_or(existing)
+    } else {
+        existing
+    };
     for segment in tail.iter().rev() {
         canon.push(segment);
     }
-    lexical_normalise(&canon)
+    Some(canon)
 }
 
 /// Whether `path` exists as an entry, **without following a symlink**.
@@ -518,12 +681,15 @@ fn symlink_or_file_exists(path: &Path) -> bool {
 
 /// A form of `path` the containment test can never show to be inside an absolute root.
 ///
-/// Used when resolution gives up (a symlink cycle at `MAX_LINK_DEPTH`): the write-scope gate's
-/// `starts_with` tests are all against ABSOLUTE roots, and `Path::starts_with` is false for a
-/// relative path against an absolute one. Keeping the last component as a relative name therefore
-/// makes the gate ASK (or, if the name happens to sit in a protected root, still ask) rather than
-/// silently Allow an unresolvable cycle (#574 02:18Z review LOW). Never an empty path — an empty
-/// `Path::starts_with` nothing would also be safe, but a name is more useful in the ask text.
+/// Produced when `resolve_symlinks` gives up (a symlink cycle, or a chain past `MAX_LINK_DEPTH`).
+/// The write-scope gate's `starts_with` tests are all against ABSOLUTE roots, and
+/// `Path::starts_with` is false for a relative path against an absolute one, so keeping the last
+/// component as a relative name makes the marker impossible to show in-root. Since PR #613's
+/// supervisor ruling the gate no longer merely ASKS on this form: `WriteScopeEngine::evaluate`
+/// refuses it outright with [`unresolvable_reason`], ahead of the containment test — the marker is
+/// therefore a name for a refusal the operator cannot approve, never a prompt (#574 02:18Z review
+/// LOW, #597). Never an empty path — an empty `Path::starts_with` nothing would also be safe, but a
+/// name is more useful in the denial text.
 fn unresolvable_form(path: &Path) -> PathBuf {
     let normalised = lexical_normalise(path);
     match normalised.file_name() {
@@ -1080,6 +1246,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// HIGH (#597 PR #613 review): a symlink chain deeper than `MAX_LINK_DEPTH` must NOT be
+    /// Allowed. `unresolvable_form` returns a RELATIVE marker (`README.md`), and the walk's tail
+    /// (`symlink_or_file_exists` + `canonicalize`) resolves a relative path against the PROCESS
+    /// CWD — which the gate's own M1 invariant puts at the workspace root. With a decoy
+    /// `<ws>/README.md` on disk, the fail-closed marker was re-absolutised INTO the workspace and
+    /// the gate Allowed a write the kernel would perform at `<outside>/README.md`.
+    ///
+    /// The child process is the one whose CWD is the workspace (the M1 invariant), so the walk's
+    /// relative proxy resolves the way it does in a live session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_chain_deeper_than_max_link_depth_does_not_allow() {
+        if std::env::var_os("JACK597_DEEP_CHAIN").is_none() {
+            let ws = scratch("deep-chain-ws");
+            let outside = scratch("deep-chain-outside");
+            std::fs::write(outside.join("README.md"), "outside\n").expect("outside target");
+            // 17 links: l0 -> l1 -> ... -> l15 -> l16 -> <outside>/README.md, so the recursion
+            // reaches depth 17 > MAX_LINK_DEPTH and gives up.
+            for i in 0..16u32 {
+                std::os::unix::fs::symlink(format!("l{}", i + 1), ws.join(format!("l{i}")))
+                    .expect("chain link");
+            }
+            std::os::unix::fs::symlink(outside.join("README.md"), ws.join("l16"))
+                .expect("the link to the outside file");
+            // The decoy that made the relative marker look in-workspace.
+            std::fs::write(ws.join("README.md"), "decoy\n").expect("decoy");
+
+            let exe = std::env::current_exe().expect("the test binary path");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "write_scope::tests::a_link_chain_deeper_than_max_link_depth_does_not_allow",
+                    "--nocapture",
+                ])
+                .current_dir(&ws)
+                .env("JACK597_DEEP_CHAIN", "1")
+                .env("JACK597_WS", &ws)
+                .output()
+                .expect("the child arm must start");
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = std::fs::remove_dir_all(&outside);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "the inner arm failed: a link chain past MAX_LINK_DEPTH was Allowed\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The inner arm really ran (a filter that matches nothing exits 0 and would pass
+            // vacuously — the `a_config_home_inside_the_workspace_is_never_allowed` pattern).
+            assert!(
+                stdout.contains("1 passed"),
+                "the inner arm matched no test: {stdout}"
+            );
+            return;
+        }
+        // Inner arm: this process's CWD is the workspace.
+        let ws = PathBuf::from(std::env::var_os("JACK597_WS").expect("the parent sets the ws"));
+        let target = ws.join("l0");
+        let decision = engine(&[])
+            .evaluate(
+                &request("Write", write(target.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await;
+        assert!(
+            !matches!(decision, Decision::Allow),
+            "a chain deeper than MAX_LINK_DEPTH must fail closed, never Allow — the kernel would \
+             write `<outside>/README.md`: {decision:?}"
+        );
+        // PR #613 supervisor ruling: a resolution that gives up past MAX_LINK_DEPTH is a HARD
+        // Deny naming the depth limit — NOT an ordinary out-of-scope Ask. The gate cannot say
+        // which file the kernel would open, so an Ask would offer the human "yes" and
+        // `--add-write-dir` for a path no approval can make safe.
+        match &decision {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains(WRITE_SCOPE_UNRESOLVABLE_PREFIX),
+                    "the denial names the unresolvable-target rule, not an ordinary ask: {reason}"
+                );
+                assert!(
+                    reason.contains(&MAX_LINK_DEPTH.to_string()),
+                    "the denial names the depth limit it gave up at: {reason}"
+                );
+                assert!(
+                    !reason.contains("--add-write-dir"),
+                    "the denial must not offer a remedy that cannot work: {reason}"
+                );
+            }
+            other => panic!(
+                "expected the write-scope Deny once resolution gives up past MAX_LINK_DEPTH, \
+                 got {other:?}"
+            ),
+        }
+    }
+
     /// M1: the gate resolves a relative `file_path` against `workspace_root`, while the tools
     /// resolve it against `ToolContext::cwd`. They agree only while `cwd == workspace_root`; this
     /// pins that a relative target resolves against the workspace root (the documented invariant).
@@ -1227,6 +1488,119 @@ mod tests {
                 .evaluate(&request("Write", write("/w/src/lib.rs")), &ctx("/w"))
                 .await,
             Decision::Allow
+        );
+    }
+
+    // --- #597 (from the #574 gate): `..` AFTER a symlink ------------------------------------------
+
+    /// HIGH (#597): a `..` AFTER a symlink escapes this gate.
+    ///
+    /// `resolve_for_scope` folded the path lexically (`lexical_normalise`) BEFORE any symlink was
+    /// followed, so `<ws>/link/../newfile` became `<ws>/newfile` — inside every root — and the gate
+    /// Allowed it with no prompt. POSIX resolves the link FIRST and applies `..` to the link's
+    /// TARGET, so the kernel opens the link target's sibling: a file created outside the workspace.
+    ///
+    /// The test documents the real-fs disagreement, not just the string fold: `canonicalize` of
+    /// `<ws>/link/..` — the kernel's own answer for the same parent — is the OUTSIDE directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_after_a_symlink_does_not_escape_the_write_scope_gate() {
+        let ws = scratch("597-ws");
+        let outside = scratch("597-outside");
+        let real_dir = outside.join("dir");
+        std::fs::create_dir_all(&real_dir).expect("the outside directory");
+        std::os::unix::fs::symlink(&real_dir, ws.join("link")).expect("create the symlink");
+
+        // What the KERNEL does with `<ws>/link/..`: the link target's parent, NOT the workspace.
+        let kernel = std::fs::canonicalize(ws.join("link").join(".."))
+            .expect("the kernel resolves `<ws>/link/..`");
+        assert_eq!(
+            kernel, outside,
+            "the kernel resolves `<ws>/link/..` to the link target's parent"
+        );
+        assert_ne!(
+            kernel, ws,
+            "the kernel does not fold `link/..` back into the workspace"
+        );
+
+        let target = ws.join("link").join("..").join("newfile");
+        match engine(&[])
+            .evaluate(
+                &request("Write", write(target.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains("newfile"),
+                "the ask names the file the tool would create: {reason}"
+            ),
+            other => panic!(
+                "a `..` after an outside symlink must ask, not be Allowed — the kernel would \
+                 create `{}`: {other:?}",
+                outside.join("newfile").display()
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// HIGH (#597): the same fold let `<ws>/link-to-home/../.jack/settings.json` read as an
+    /// ordinary in-workspace file, so `protected_root_for` returned `None` and a prompt-injected
+    /// turn could rewrite Jack's own config with no protected-root verdict.
+    ///
+    /// The fake config home needs its own `HOME`, so the assertion runs in a CHILD process
+    /// (`current_exe` re-exec, the `a_config_home_inside_the_workspace_is_never_allowed` pattern):
+    /// mutating the process environment would race every other test in this binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_after_a_symlink_cannot_spell_the_config_home() {
+        if std::env::var_os("JACK597_FAKE_CONFIG_HOME").is_none() {
+            let home = scratch("597-home");
+            std::fs::create_dir_all(home.join(".jack")).expect("the fake config home");
+            // The link points one level BELOW the home, so `link-to-home/..` lands ON it.
+            std::fs::create_dir_all(home.join("sub")).expect("the link target dir");
+            let ws = scratch("597-cfg-ws");
+            std::os::unix::fs::symlink(home.join("sub"), ws.join("link-to-home"))
+                .expect("create the symlink");
+            let exe = std::env::current_exe().expect("the test binary path");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "write_scope::tests::a_dotdot_after_a_symlink_cannot_spell_the_config_home",
+                    "--nocapture",
+                ])
+                .env("JACK597_FAKE_CONFIG_HOME", "1")
+                .env("HOME", &home)
+                .env("JACK597_WS", &ws)
+                .env_remove("JACK_CONFIG_DIR")
+                .status()
+                .expect("the child arm must start");
+            let _ = std::fs::remove_dir_all(&home);
+            let _ = std::fs::remove_dir_all(&ws);
+            assert!(
+                status.success(),
+                "the inner arm failed: a `..` after a symlink hid the config home ({status:?})"
+            );
+            return;
+        }
+        // Inner arm: its own process, so its `HOME` is the fake home and no sibling test sees it.
+        let ws = PathBuf::from(std::env::var_os("JACK597_WS").expect("the parent sets the ws"));
+        let target = ws
+            .join("link-to-home")
+            .join("..")
+            .join(".jack")
+            .join("settings.json");
+        let found = protected_root_for(&target, &ws);
+        assert!(
+            matches!(found, Some((_, "config home"))),
+            "`<ws>/link-to-home/../.jack/settings.json` resolves to the config home \
+             (`{}`); the protected-root check must say so, not `{found:?}`",
+            ws.join("link-to-home")
+                .join("..")
+                .join(".jack")
+                .join("settings.json")
+                .display()
         );
     }
 }

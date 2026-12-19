@@ -97,6 +97,12 @@ impl Tool for Write {
         let Some(content) = input.get("content").and_then(Value::as_str) else {
             return Outcome::error("Write: missing required `content`");
         };
+        // #597: a `..` component is refused outright, before any `std::fs` call. A `..` after a
+        // symlink resolves to the link's TARGET in the kernel, so the raw path must never be
+        // handed on; the gate resolves it the same way, and this is the tool's own last line.
+        if let Some(refusal) = crate::edit::dotdot_refusal("Write", file_path) {
+            return Outcome::error(refusal);
+        }
         // #673: `~` is the running user's home for every file tool, this one included.
         // #381 (PR #574 review M1): a RELATIVE path resolves against the call's `cwd` — the SAME
         // base `Read` uses — so the file the write-scope gate judges and the file this tool writes
@@ -195,7 +201,7 @@ impl Tool for Write {
 mod tests {
     use super::*;
     use crate::ledger::new_ledger;
-    use crate::scratch::ScratchFile;
+    use crate::scratch::{ScratchDir, ScratchFile};
     // Aliased: the bare name would shadow the `Write` tool this module tests.
     use std::io::Write as _;
 
@@ -481,5 +487,68 @@ mod tests {
              disagreed about which file the write targets (M1)"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #597 belt-and-braces: `Write` refuses a `..` component itself, before any `std::fs` call,
+    /// so a path that would escape the gate through `link/..` never reaches the kernel.
+    ///
+    /// The fixture is the real escape: `ws/link -> outside`, and the target is `<ws>/link/../newfile`
+    /// (which the kernel would create as `<outside>/newfile`). The tool must refuse, and NOTHING may
+    /// be created outside — nor the in-workspace spelling the lexical fold would have produced.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dotdot_component_is_refused_before_the_kernel_sees_it() {
+        let ws = ScratchDir::scratch("jack-write-597-ws");
+        let outside = ScratchDir::scratch("jack-write-597-outside");
+        let real_dir = outside.join("dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, ws.join("link")).unwrap();
+
+        let target = ws.join("link").join("..").join("newfile");
+        let context = ToolContext {
+            workspace_root: ws.to_path_buf(),
+            cwd: ws.to_path_buf(),
+            ..ctx()
+        };
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": "escaped" }),
+                &context,
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(
+                    message.contains(".."),
+                    "the refusal names the `..`: {message}"
+                );
+                assert!(
+                    message.contains("#597"),
+                    "the refusal cites the issue: {message}"
+                );
+            }
+            other => panic!("a `..` file_path must be refused, got {other:?}"),
+        }
+        // Nothing was created: not the kernel's `<outside>/newfile`, not `<ws>/newfile`.
+        assert!(
+            !outside.join("newfile").exists(),
+            "the escape target was created"
+        );
+        assert!(
+            !ws.join("newfile").exists(),
+            "the folded spelling was created"
+        );
+
+        // An ordinary in-workspace path still works.
+        let ok_path = ws.join("ordinary.txt");
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": ok_path.to_str().unwrap(), "content": "ok" }),
+                &context,
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "ok");
     }
 }

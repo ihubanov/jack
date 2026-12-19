@@ -176,6 +176,33 @@ pub fn split_domain(leaf: &str) -> String {
     format!("{}.{}", split_base_domain(), leaf)
 }
 
+/// The lesson namespace the spec names, re-homed under the companion's owned base (#397).
+///
+/// `docs/spec/dynmem/reasoning-agent.md` §6.2 names the lesson bucket
+/// `jack-lessons/<project>/<role>/<domain>`, deliberately outside the memory gate's facts prefix.
+/// That string is **not** under any domain the companion owns, and SAGE grants write authority
+/// only through `ResolveAppV23OwningAncestor`: a principal may write a domain whose
+/// dot-separated ancestor it owns. The companion owns only [`split_base_domain()`] (`jack.agents`,
+/// or `JACK_SAGE_DOMAIN` when set), so the spec namespace is refused
+/// `403 domain_claim_restricted` (retryable:false) and the lesson is NOT stored.
+///
+/// SAGE resolves the ancestor on the **dot** separator, so the owned home is prepended as a
+/// sub-domain: `jack.agents.jack-lessons/<project>/<role>/<domain>`. The slash tail is kept (the
+/// live node accepts it and the session's own reads round-trip on it). The mapping is idempotent
+/// and leaves an already-owned domain alone, so a second call or an explicitly-owned domain is a
+/// no-op.
+#[must_use]
+pub fn lesson_wire_domain(domain: &str) -> String {
+    let base = split_base_domain();
+    if domain == base
+        || domain.starts_with(&format!("{base}."))
+        || domain.starts_with(&format!("{base}/"))
+    {
+        return domain.to_string();
+    }
+    format!("{base}.{domain}")
+}
+
 /// The domain `fact` memories are written to, and the ONLY domain the memory gate judges.
 #[must_use]
 pub fn facts_domain() -> String {
@@ -5615,7 +5642,9 @@ impl HttpSageTransport {
     /// node refuses the write, [`SageError::Malformed`] when the submit carries no id.
     pub fn write_domain_memory(&self, domain: &str, content: &str) -> Result<String, SageError> {
         let mut request = RememberRequest::new(content);
-        request.domain = Some(domain.to_string());
+        // #397: the spec's lesson namespace has no ancestor the companion owns, so the write is
+        // re-homed under `split_base_domain()` before it leaves (see `lesson_wire_domain`).
+        request.domain = Some(lesson_wire_domain(domain));
         // A lesson record is written by Jack itself, not asserted by a model turn, so it is not
         // subject to the #919 grounding split.
         request.grounded = true;
@@ -5645,7 +5674,9 @@ impl HttpSageTransport {
         let url = format!(
             "{}{MEMORY_PATH}/list?domain={}&limit={LESSON_LIST_LIMIT}&sort=newest",
             self.config.endpoint,
-            url_encode(domain),
+            // #397: read the same re-homed domain the write used, or a stored lesson is never
+            // read back.
+            url_encode(&lesson_wire_domain(domain)),
         );
         let headers = self.auth_headers("GET", signed_path(&url), &[])?;
         self.ensure_egress(&url)?;
@@ -5814,6 +5845,172 @@ mod egress_tests {
             seen.iter()
                 .any(|(m, p, _)| m == "POST" && p.contains("/memory/mem-1/outcome")),
             "the outcome report must name the node id, saw {seen:?}"
+        );
+        drop(seen);
+        let _ = server.join();
+    }
+
+    /// #397: the domain a lesson write leaves on the wire must sit under the companion's OWNED
+    /// home domain.
+    ///
+    /// SAGE grants write authority through `ResolveAppV23OwningAncestor`: a principal may write a
+    /// domain whose ancestor (the dot-separated prefix) it owns, and nothing else. The companion
+    /// owns only `split_base_domain()` (`jack.agents`, or `JACK_SAGE_DOMAIN` when set), so the
+    /// spec's lesson namespace `jack-lessons/<project>/<role>/<domain>` — slash-separated, under no
+    /// owned ancestor — is refused `403 domain_claim_restricted` (retryable:false) and every
+    /// lesson migration loses its write.
+    ///
+    /// This test drives the REAL lesson write and reads the `domain_tag` that the client actually
+    /// put on the wire, so it fails on a tree that sends the spec namespace verbatim.
+    #[test]
+    fn a_lesson_write_leaves_under_the_companions_owned_ancestor() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
+        let addr = listener.local_addr().expect("stub node addr");
+        listener
+            .set_nonblocking(true)
+            .expect("stub node accepts without blocking");
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+
+        let server = std::thread::spawn(move || {
+            let idle_after = std::time::Duration::from_millis(800);
+            let mut idle_since = std::time::Instant::now();
+            loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    if idle_since.elapsed() >= idle_after {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                idle_since = std::time::Instant::now();
+                sock.set_nonblocking(false).ok();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
+                        let need = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= sep + 4 + need {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let mut lines = text.lines();
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let sep = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
+                let body = text.get(sep..).unwrap_or_default().to_string();
+                seen_writer
+                    .lock()
+                    .unwrap()
+                    .push((method, path.clone(), body));
+
+                let payload = if path.contains("/memory/submit") {
+                    r#"{"accepted":true,"memory_id":"mem-1","status":"committed"}"#
+                } else if path.contains("/embed") {
+                    r#"{"embedding":[0.1,0.2,0.3],"len":3}"#
+                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
+                    r#"{"results":[{"memory_id":"mem-1","content":"{\"record\":\"lesson\"}","memory_type":"fact","status":"committed","confidence_score":0.9}],"total_count":1,"filtered":{}}"#
+                } else if path.contains("/memory/list") {
+                    r#"{"memories":[],"total":0,"has_more":false}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+
+        let cfg = HttpSageConfig {
+            endpoint: format!("http://{addr}"),
+            embed_endpoint: format!("http://{addr}"),
+            embed_model: "test-model".into(),
+            embedder_configured: false,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+            replaces: false,
+            evidence: false,
+            federation: RecallScope::Local,
+            write_audit_path: None,
+            embed_api_key: None,
+            recall_timeout: Duration::from_secs(60),
+            outbox_path: None,
+        };
+        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
+
+        let scope_domain = "jack-lessons/jack/dev/recovery";
+        transport
+            .write_domain_memory(scope_domain, r#"{"record":"lesson"}"#)
+            .expect("the node mints a lesson memory id");
+        let _ = transport.list_domain_memories(scope_domain);
+
+        let base = split_base_domain();
+        let seen = seen.lock().unwrap();
+        let submit_body = seen
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p.contains("/memory/submit"))
+            .map(|(_, _, body)| body.clone())
+            .expect("the lesson write must reach the node's submit route");
+        let parsed: Value = serde_json::from_str(&submit_body).expect("submit body is JSON");
+        let tag = parsed
+            .get("domain_tag")
+            .and_then(Value::as_str)
+            .expect("the submit body carries a domain_tag");
+
+        assert!(
+            tag == base
+                || tag.starts_with(&format!("{base}."))
+                || tag.starts_with(&format!("{base}/")),
+            "#397: the lesson write left under domain_tag {tag:?}, which has NO ancestor the \
+             companion owns (it owns {base:?}). SAGE resolves write authority through \
+             ResolveAppV23OwningAncestor, so the node refuses this write 403 \
+             domain_claim_restricted (retryable:false) and the lesson is NOT stored. The scope \
+             namespace {scope_domain:?} must be mapped onto an owned sub-domain of {base:?}."
+        );
+
+        let list_path = seen
+            .iter()
+            .find(|(m, p, _)| m == "GET" && p.contains("/memory/list"))
+            .map(|(_, p, _)| p.clone())
+            .expect("the lesson read must reach the node's list route");
+        let listed = list_path
+            .split("domain=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .unwrap_or_default();
+        assert_eq!(
+            listed,
+            url_encode(tag),
+            "#397: the lesson READ asks for a different domain than the WRITE used, so a stored \
+             lesson would never be read back (list asked for {listed:?}, write used {tag:?})"
         );
         drop(seen);
         let _ = server.join();
