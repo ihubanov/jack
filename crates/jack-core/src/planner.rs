@@ -518,6 +518,18 @@ impl Frontier {
     /// what makes `> 1` reachable and the frontier able to move at all.
     #[must_use]
     pub fn of(graph: &store::Graph) -> Self {
+        // #581: rows that predate the newest brief belong to another task and must not act here.
+        // The pool already refuses to dispatch them (`graph_workers`'s `stale_filtered`), so the
+        // frontier was the last place an old plan's rows could still do damage: ten `exhausted`
+        // rows from a closed issue read as `stalled=10`, a stalled frontier branches, and the
+        // planner spent an inference — and dispatched workers — on rows nobody had asked for.
+        //
+        // `brief_ms() == 0` (no brief recorded, or a graph recorded before this existed) makes the
+        // set empty, so an unarmed graph keeps exactly the frontier it always had. A row the
+        // operator deliberately resumed carries a fresh state record and is therefore not stale
+        // (`Graph::stale_subtasks_for` reads the row's own timestamps).
+        let stale = graph.stale_subtasks_for(graph.brief_ms());
+
         // Rows in flight: `running` is the "being worked" state. An absent state reads as `open`
         // (matching `Graph::state`), which is queued, not ready. `blocked`/`exhausted` are counted
         // into `settled` below instead — they are not executable, so they are not ready.
@@ -525,14 +537,24 @@ impl Frontier {
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
             .filter(|n| matches!(graph.state(&n.id), Some(store::NodeState::Running)))
+            .filter(|n| !stale.iter().any(|id| id == &n.id))
             .map(|n| n.id.as_str())
             .collect();
 
         // `running` is here as well as in `ready`, so that [`Self::stalled`] is a subtraction and
         // not a second guess: see the field's doc.
+        //
+        // #581: the stale filter applies here too and this is the half the reported incident
+        // actually went through. The debug log read `ready=0 stalled=10` and still ran an
+        // inference: `ready` was already 0, so the ten came from `settled` alone, and
+        // `branches()` is `ready > 1 || stalled > 0`. Leaving another task's `blocked`/`exhausted`
+        // rows in `settled` keeps `stalled > 0` for ever, so the gate keeps answering `Planner`
+        // with nothing left to plan. Filtering both sides is what makes a graph whose rows all
+        // belong to a previous brief report the frontier it really has: empty.
         let settled = graph
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
+            .filter(|n| !stale.iter().any(|id| id == &n.id))
             .filter(|n| {
                 matches!(
                     graph.state(&n.id),
@@ -2201,6 +2223,101 @@ mod tests {
             Split::Collapse,
             "a serial chain spends no planner inference (#611 note 33216)"
         );
+    }
+
+    /// #581: a resumed session's stale rows from an earlier brief must not branch the frontier.
+    ///
+    /// The incident's debug log read `jack-planner: inference trigger=blocked ready=0 stalled=10`
+    /// and still ran a planner inference, which dispatched three workers on a closed issue. Ten
+    /// rows left `exhausted` by an earlier plan were counted into `settled`, so `stalled()` was 10
+    /// while `ready` was 0, and `branches()` is `ready > 1 || stalled > 0`.
+    ///
+    /// With the brief arriving after every row, those rows belong to another task: the frontier
+    /// must be empty and the split `Collapse`. The pool already refuses to dispatch them
+    /// (`graph_workers::stale_filtered`); the frontier was the last place they could branch.
+    #[test]
+    fn stale_exhausted_rows_from_an_earlier_brief_do_not_branch_the_frontier() {
+        let mut events = vec![node("g", store::NodeKind::Goal)];
+        for id in ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"] {
+            events.push(node(id, store::NodeKind::Subtask));
+            events.push(edge("g", id, store::EdgeKind::Spawns));
+            events.push(store::Event::State {
+                id: id.to_string(),
+                state: store::NodeState::Exhausted,
+                ts: 2,
+            });
+        }
+        // The operator's new brief arrives AFTER the stale rows, so they predate it.
+        events.push(store::Event::Brief { ts: 100 });
+        let graph = graph_of(&events);
+        assert_eq!(graph.brief_ms(), 100, "the brief is recorded on the graph");
+        assert_eq!(graph.stale_subtasks_for(100).len(), 10, "all ten rows are stale");
+
+        let frontier = Frontier::of(&graph);
+        assert_eq!(
+            frontier.ready_total(),
+            0,
+            "no row is in flight for the current brief"
+        );
+        assert_eq!(
+            frontier.stalled(),
+            0,
+            "ten stale exhausted rows are not a stalled frontier (#581)"
+        );
+        assert_eq!(
+            Split::of(&frontier),
+            Split::Collapse,
+            "a resumed session's stale rows spend no planner inference"
+        );
+    }
+
+    /// #581 control: the filter is on BRIEF age, not on the row's own state. A row the operator
+    /// deliberately re-opened after the brief is live again, so the fix cannot be "ignore exhausted
+    /// rows".
+    #[test]
+    fn a_row_resumed_after_the_brief_is_still_a_frontier() {
+        let graph = graph_of(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            store::Event::State {
+                id: "s1".to_string(),
+                state: store::NodeState::Running,
+                ts: 200,
+            },
+            store::Event::Brief { ts: 100 },
+        ]);
+        assert!(
+            graph.stale_subtasks_for(100).is_empty(),
+            "a row touched after the brief is not stale"
+        );
+        let frontier = Frontier::of(&graph);
+        assert_eq!(frontier.ready_total(), 1);
+        assert_eq!(Split::of(&frontier), Split::Collapse);
+    }
+
+    /// #581: with no brief recorded (a graph written before #276), the frontier is exactly what it
+    /// was — an exhausted row still counts as stalled, or `branches()` would lose its only arm.
+    #[test]
+    fn without_a_brief_an_exhausted_row_still_counts_as_stalled() {
+        let graph = graph_of(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            store::Event::State {
+                id: "s1".to_string(),
+                state: store::NodeState::Exhausted,
+                ts: 2,
+            },
+        ]);
+        assert_eq!(graph.brief_ms(), 0, "no brief record");
+        let frontier = Frontier::of(&graph);
+        assert_eq!(
+            frontier.stalled(),
+            1,
+            "an unarmed graph keeps the stalled count it always had"
+        );
+        assert!(frontier.branches());
     }
 
     /// A finished goal contributes nothing, even with work still open under it.
