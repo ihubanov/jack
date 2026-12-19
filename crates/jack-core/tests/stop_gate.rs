@@ -2109,5 +2109,5 @@ async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on()
         "the refusal reached the model as a second request, not a silent conclusion"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
-    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false correction_turns=1");
+    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false turns=2");
 }
