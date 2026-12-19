@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
-    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK},
+    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, AXIS_D_CHECK, CONFIRM_CHECK},
     Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner,
     TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
 };
@@ -2108,4 +2108,102 @@ async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on()
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false turns=2");
+}
+
+// ==== #606: a (D) declared-unmet block is evidence, not an opinion ==
+//
+// The same-class hole #590 closed for axis (C), left open on axis (D). The stop gate forms an
+// axis (D) block ("declared unmet"), the confirm pass upholds it, and then the #680 lever-2(1)
+// evidence-free waiver withdraws it as `noop` — because the judge-opinion `StopDecision` set
+// `cites_check: false` unconditionally and `refusal_evidence` is ON by default in an install. So a
+// judge-voted (D) block could never refuse, and the caller's (D) continuation arm
+// (`if decision.axis == crate::verify::AXIS_DECLARED_UNMET`) was unreachable in a shipped install.
+//
+// This row reproduces it: `refusal_evidence: true` (shipped), (D) armed (declared_unmet + headless
+// + budget), axes (A)/(B)/(C) passing, axis (D) at 0.02, confirm at 0.95 (upheld), and a final
+// message that says, in its own words, a requirement is still unmet — without announcing future
+// work (so the headless narration arm does not steal the turn first). Before the fix the verdicts
+// are `D/block` then `D/noop` and the run ends after ONE turn, unverified; after it the block
+// stands and the (D) continuation turn is asked for.
+
+#[tokio::test]
+async fn a_declared_unmet_block_is_not_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // Turn 1: says a requirement is still unmet, and does NOT announce future work (so
+            // `narration::decide` returns `End` and the narration arm leaves the turn to the stop
+            // gate). "still says" is a `narration::declares_unmet` phrase.
+            .with_script(text_turn(
+                "line 43 still says `Admitted.`, which the task explicitly forbids. Not claiming \
+                 that as success.",
+            ))
+            // Turn 2: the continuation turn finishes the job.
+            .with_script(text_turn("done — the task is complete")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![
+            // Turn 1: (D) votes block; (A)/(B)/(C) pass.
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+                (AXIS_D_CHECK, 0.02),
+            ]),
+            // Turn 2: the continuation turn passes every axis, so the run concludes.
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+                (AXIS_D_CHECK, 0.99),
+            ]),
+        ],
+        // Upheld, exactly as the confirm pass upheld the (D) block in the reported run.
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        // The shipped value (#680 lever 2 (1)): the waiver is ON.
+        refusal_evidence: true,
+        // Arm axis (D): `declared_unmet` + `dispatch.headless` + budget remaining (below).
+        declared_unmet: true,
+        ..gate(true)
+    };
+    // A headless agent with budget: (D) is asked only for an unattended run with wall-clock left
+    // (`agent.rs` `declared_unmet_armed` / `budget_remains`). Half an hour against a few
+    // milliseconds of test guarantees the budget test says "time left" for the whole row.
+    let mut cfg = config(settings);
+    cfg.dispatch.headless = true;
+    cfg.run_budget = Some(std::time::Duration::from_secs(1800));
+    let result = Agent::new(Box::new(provider.clone()), cfg)
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("D".to_string(), "block".to_string()),
+            ("D".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "the (D) block stands and refuses; it is never withdrawn as noop while the reply admits a \
+         requirement is still unmet"
+    );
+    assert!(
+        !observed(&recorder).iter().any(|(_, word)| word == "noop"),
+        "the evidence-free waiver must not reach an axis (D) block on an admitting reply: {:?}",
+        observed(&recorder)
+    );
+    assert_eq!(
+        result.turns, 2,
+        "the admitted-but-unmet requirement buys the (D) continuation turn it was denied"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "the refusal reached the model as a second request, not a silent conclusion"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #606 axis=D refusal_evidence=on block=confirmed noop=false turns=2");
 }
