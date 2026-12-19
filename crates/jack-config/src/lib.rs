@@ -92,10 +92,12 @@ impl SettingsLayers {
 
 /// The one operator-facing notice for a config home Jack just narrowed (#386, #578 LOW 7).
 ///
-/// `None` unless the home was actually [`ConfigHomePrivacy::Tightened`]: creation is normal and
-/// already-private is a no-op, so only a silent mode change warrants a line. Every call site
-/// (the startup check in `main.rs` and the writers in `session`, `trust`, `tips`, `plugin_cmd`)
-/// reports through this so none of them tighten silently.
+/// `None` unless the home was actually [`ConfigHomePrivacy::Tightened`]: creation is normal,
+/// already-private is a no-op, and an EMPTY home is narrowed without a word
+/// ([`ConfigHomePrivacy::TightenedEmpty`]) — there was nothing in it for another user to read, so
+/// only a home that already held content warrants a line. Every call site (the startup check in
+/// `main.rs` and the writers in `session`, `trust`, `tips`, `plugin_cmd`) reports through this so
+/// none of them tighten a populated home silently.
 #[must_use]
 pub fn privacy_notice(privacy: ConfigHomePrivacy, home: &Path) -> Option<String> {
     matches!(privacy, ConfigHomePrivacy::Tightened).then(|| {
@@ -109,8 +111,9 @@ pub fn privacy_notice(privacy: ConfigHomePrivacy, home: &Path) -> Option<String>
 /// Emit [`privacy_notice`] to stderr when a home was actually narrowed (#578 LOW 7).
 ///
 /// The writer-side counterpart of the startup check in `main.rs` — a home first created by a
-/// writer is born 0700, and one that an older Jack left group-readable is narrowed here. Either
-/// way the operator hears about a mode change instead of finding it silently later.
+/// writer is born 0700, and one that an older Jack left group-readable is narrowed here. A home
+/// that already held content is reported, so the operator hears about the mode change instead of
+/// finding it silently later; an empty one is narrowed without a word (#578).
 pub fn report_tightened(privacy: ConfigHomePrivacy, home: &Path) {
     if let Some(notice) = privacy_notice(privacy, home) {
         eprintln!("{notice}");
@@ -142,8 +145,12 @@ pub enum ConfigHomePrivacy {
     Created,
     /// The home existed and was already owner-only.
     AlreadyPrivate,
-    /// The home existed group- or world-accessible and was tightened to [`CONFIG_HOME_MODE`].
+    /// The home existed group- or world-accessible, held content, and was tightened to
+    /// [`CONFIG_HOME_MODE`] — the one case worth a notice (#578).
     Tightened,
+    /// The home existed group- or world-accessible but held no entries, so nothing an outsider
+    /// could have read was exposed; it is tightened to [`CONFIG_HOME_MODE`] silently (#578).
+    TightenedEmpty,
 }
 
 /// Ensure the config home exists and is **owner-only** — the ONE choke point (#386).
@@ -212,10 +219,28 @@ pub fn tighten_existing_config_home(config_home: &Path) -> std::io::Result<Confi
         return Err(invalid_target(config_home, "not owned by the current user"));
     }
     if meta_mode(&meta) & 0o077 != 0 {
+        // An EMPTY home is tightened without a word (#578): there was nothing in it for another
+        // user to read, so a notice would only report a mode change on a directory that holds
+        // nothing yet. A home that already had entries is the one worth telling the operator about.
+        let empty = directory_is_empty(config_home);
         set_mode(config_home, CONFIG_HOME_MODE)?;
-        return Ok(ConfigHomePrivacy::Tightened);
+        return Ok(if empty {
+            ConfigHomePrivacy::TightenedEmpty
+        } else {
+            ConfigHomePrivacy::Tightened
+        });
     }
     Ok(ConfigHomePrivacy::AlreadyPrivate)
+}
+
+/// Whether `dir` holds no entries at all (#578).
+///
+/// An UNREADABLE directory is reported as non-empty: when the contents cannot be observed, the
+/// notice is the safe default rather than silence.
+fn directory_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
 }
 
 /// A path this module refuses to touch, with the reason in the error text (#578).
@@ -2858,11 +2883,32 @@ mod tests {
             ConfigHomePrivacy::AlreadyPrivate
         );
 
-        // An EXISTING group/world-readable home is tightened, and the result SAYS so.
+        // An EMPTY home that is group/world-readable is tightened silently (#578): there was
+        // nothing in it for another user to read, so no notice is warranted.
+        set_mode(&home, 0o755).unwrap();
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::TightenedEmpty
+        );
+        assert_eq!(
+            privacy_notice(ConfigHomePrivacy::TightenedEmpty, &home),
+            None,
+            "an empty home must be tightened without a word"
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, CONFIG_HOME_MODE);
+
+        // A home that already HELD content is tightened AND reported — that is the case an
+        // outsider could have read.
+        std::fs::write(home.join("settings.json"), "{}").unwrap();
         set_mode(&home, 0o755).unwrap();
         assert_eq!(
             ensure_private_config_home(&home).unwrap(),
             ConfigHomePrivacy::Tightened
+        );
+        assert!(
+            privacy_notice(ConfigHomePrivacy::Tightened, &home).is_some(),
+            "a populated home must report the tightening"
         );
         let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, CONFIG_HOME_MODE);
