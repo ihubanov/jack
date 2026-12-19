@@ -701,9 +701,13 @@ mod tests {
         assert_eq!(
             add_to(
                 &tokens(&[
-                    "-s", "user",
-                    "-e", "CLIENT_SECRET=s3cr3t",
-                    "secret-srv", "npx", "srv"
+                    "-s",
+                    "user",
+                    "-e",
+                    "CLIENT_SECRET=s3cr3t",
+                    "secret-srv",
+                    "npx",
+                    "srv"
                 ]),
                 &layers
             ),

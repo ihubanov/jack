@@ -203,7 +203,10 @@ pub fn tighten_existing_config_home(config_home: &Path) -> std::io::Result<Confi
     // `symlink_metadata` does not follow a link, so a symlink is refused here rather than having
     // its target narrowed (`chmod` on a path follows the link).
     if !meta.is_dir() {
-        return Err(invalid_target(config_home, "not a plain directory (symlink or non-directory)"));
+        return Err(invalid_target(
+            config_home,
+            "not a plain directory (symlink or non-directory)",
+        ));
     }
     if !owned_by_current_user(&meta) {
         return Err(invalid_target(config_home, "not owned by the current user"));
@@ -2988,7 +2991,10 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
         assert!(err.to_string().contains("directory"), "{err}");
         let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(target_mode, 0o755, "the symlink's target must not be narrowed");
+        assert_eq!(
+            target_mode, 0o755,
+            "the symlink's target must not be narrowed"
+        );
 
         // A regular file is not a config home.
         let file = root.join("regular");
@@ -3017,12 +3023,18 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
 
-        assert!(open_private_append(&link).is_err(), "append must not follow a symlink");
+        assert!(
+            open_private_append(&link).is_err(),
+            "append must not follow a symlink"
+        );
         assert!(
             open_private_truncate(&link).is_err(),
             "truncate must not follow a symlink"
         );
-        assert!(open_private_new(&link).is_err(), "create_new must refuse a symlink");
+        assert!(
+            open_private_new(&link).is_err(),
+            "create_new must refuse a symlink"
+        );
 
         // The target keeps its content and its mode — the refusal narrowed nothing.
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
@@ -3045,7 +3057,10 @@ mod tests {
         let spill = root.join("tool-output").join("paste-1.txt");
 
         write_private(&spill, b"secret pasted text").unwrap();
-        assert_eq!(std::fs::read_to_string(&spill).unwrap(), "secret pasted text");
+        assert_eq!(
+            std::fs::read_to_string(&spill).unwrap(),
+            "secret pasted text"
+        );
         let file_mode = std::fs::metadata(&spill).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, PRIVATE_FILE_MODE, "the spill file must be 0600");
         let dir_mode = std::fs::metadata(spill.parent().unwrap())

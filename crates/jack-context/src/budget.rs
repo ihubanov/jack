@@ -234,7 +234,10 @@ mod tests {
         let path = root.join("tool-output").join("paste.txt");
 
         assert!(spill_payload(&path, b"pasted secret text"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pasted secret text");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "pasted secret text"
+        );
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600,

@@ -8233,7 +8233,8 @@ pub(crate) fn wipe() -> Result<String, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
-    jack_config::create_private_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    jack_config::create_private_dir_all(&home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
 
@@ -8601,7 +8602,8 @@ fn start_locked(
             home.join("bin").join("sage-gui").display()
         )
     })?;
-    jack_config::create_private_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    jack_config::create_private_dir_all(home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
 
     // #695: THE MANDATORY PRE-UPGRADE SNAPSHOT, before the child ever opens the database.
     //
