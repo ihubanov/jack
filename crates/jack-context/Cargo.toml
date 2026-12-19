@@ -15,3 +15,5 @@ description = "Jack's context-window pipeline (spec §5): token estimation (§15
 # The wire-neutral content-block + usage types the estimator runs over. A dep-light leaf.
 jack-provider.workspace = true
 serde_json.workspace = true
+# The owner-only spill writer (#578): a pasted-text spill is plain text under the config home.
+jack-config = { path = "../jack-config" }

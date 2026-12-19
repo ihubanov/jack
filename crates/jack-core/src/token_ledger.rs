@@ -387,12 +387,11 @@ pub fn record(session_id: &str, record: &LedgerRecord<'_>) -> Option<String> {
 /// touch the operator's config home.
 fn append_to(dir: &Path, session_id: &str, line: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    std::fs::create_dir_all(dir)?;
+    // #386: the ledger lives under `<config-home>/ledger`, so the directory is created through the
+    // ONE choke point, and the file itself is born owner-only.
+    jack_config::create_private_dir_all(dir)?;
     let path = dir.join(format!("{session_id}.jsonl"));
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = jack_config::open_private_append(&path)?;
     file.write_all(line.as_bytes())?;
     file.write_all(b"\n")
 }

@@ -90,6 +90,36 @@ impl SettingsLayers {
     }
 }
 
+/// The one operator-facing notice for a config home Jack just narrowed (#386, #578 LOW 7).
+///
+/// `None` unless the home was actually [`ConfigHomePrivacy::Tightened`]: creation is normal,
+/// already-private is a no-op, and an EMPTY home is narrowed without a word
+/// ([`ConfigHomePrivacy::TightenedEmpty`]) — there was nothing in it for another user to read, so
+/// only a home that already held content warrants a line. Every call site (the startup check in
+/// `main.rs` and the writers in `session`, `trust`, `tips`, `plugin_cmd`) reports through this so
+/// none of them tighten a populated home silently.
+#[must_use]
+pub fn privacy_notice(privacy: ConfigHomePrivacy, home: &Path) -> Option<String> {
+    matches!(privacy, ConfigHomePrivacy::Tightened).then(|| {
+        format!(
+            "jack: tightened {} to owner-only (0700) — it was group- or world-readable",
+            home.display()
+        )
+    })
+}
+
+/// Emit [`privacy_notice`] to stderr when a home was actually narrowed (#578 LOW 7).
+///
+/// The writer-side counterpart of the startup check in `main.rs` — a home first created by a
+/// writer is born 0700, and one that an older Jack left group-readable is narrowed here. A home
+/// that already held content is reported, so the operator hears about the mode change instead of
+/// finding it silently later; an empty one is narrowed without a word (#578).
+pub fn report_tightened(privacy: ConfigHomePrivacy, home: &Path) {
+    if let Some(notice) = privacy_notice(privacy, home) {
+        eprintln!("{notice}");
+    }
+}
+
 /// Resolve **the** config home: an explicit `JACK_CONFIG_DIR` (non-empty) if set, else
 /// `$HOME/.jack`. Jack has exactly ONE config home — `~/.jack` — so there is no candidate list and
 /// no legacy fallback (#153; operator ruling 2026-10-13).
@@ -99,6 +129,366 @@ pub fn resolve_config_home(config_dir: Option<&str>, home: &Path) -> PathBuf {
         Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
         _ => home.join(JACK_CONFIG_DIR_NAME),
     }
+}
+
+/// The mode a Jack-created config home carries: **owner-only** (#386).
+///
+/// The config home is the parent of every transcript, trust record and ledger Jack writes, so its
+/// mode is what keeps them private. Restating `0600` at each of the writers is the shape that
+/// decays; one owner-only directory inherits privacy down the whole tree.
+pub const CONFIG_HOME_MODE: u32 = 0o700;
+
+/// What [`ensure_private_config_home`] found and did to the config home (#386).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigHomePrivacy {
+    /// The home did not exist and was created [`CONFIG_HOME_MODE`].
+    Created,
+    /// The home existed and was already owner-only.
+    AlreadyPrivate,
+    /// The home existed group- or world-accessible, held content, and was tightened to
+    /// [`CONFIG_HOME_MODE`] — the one case worth a notice (#578).
+    Tightened,
+    /// The home existed group- or world-accessible but held no entries, so nothing an outsider
+    /// could have read was exposed; it is tightened to [`CONFIG_HOME_MODE`] silently (#578).
+    TightenedEmpty,
+}
+
+/// Ensure the config home exists and is **owner-only** — the ONE choke point (#386).
+///
+/// A fresh config home is created [`CONFIG_HOME_MODE`] whatever the umask, so nothing created
+/// below it is ever born group- or world-readable. An EXISTING home that is group- or
+/// world-accessible is tightened to the same mode, and [`ConfigHomePrivacy::Tightened`] is what a
+/// caller reports to the operator so a silent mode change is not silent.
+///
+/// Best-effort by contract: the I/O error is returned for a caller that wants to log it, but no
+/// caller may REFUSE a run because of it — this is a permission fix, never a gate.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the directory, reading its metadata, or setting its mode.
+pub fn ensure_private_config_home(config_home: &Path) -> std::io::Result<ConfigHomePrivacy> {
+    reject_parent_components(config_home)?;
+    let existed = match std::fs::symlink_metadata(config_home) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if !existed {
+        // Created at 0700 by `mkdir(2)` itself (#578): the create-then-chmod pair left a window in
+        // which the home existed group- or world-readable before the chmod landed.
+        create_dir_all_owner_only(config_home)?;
+        return Ok(ConfigHomePrivacy::Created);
+    }
+    tighten_existing_config_home(config_home)
+}
+
+/// Tighten an EXISTING config home that is group- or world-accessible; never create one (#386).
+///
+/// This is the startup call site: it runs on every path that can write state, but a read-only verb
+/// (`takeover session list`, `--dump-*`) must not leave a directory behind that was not there
+/// before — several acceptance rows assert exactly that. A missing home means no state was ever
+/// written, so creation is left to [`ensure_private_config_home`] at the site that first writes.
+///
+/// `JACK_CONFIG_DIR` is user-supplied, so the target is checked before its mode is touched (#578):
+/// a path with `..` (`~/.jack/..` is `$HOME`), a symlink, a non-directory and a directory owned by
+/// another user are all REFUSED with an error instead of being chmodded. The error gates nothing —
+/// callers treat tightening as best-effort — but a refused target is never silently narrowed.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path that is not a directory Jack may own (see above), or the underlying
+/// I/O error from reading the metadata or setting the mode.
+pub fn tighten_existing_config_home(config_home: &Path) -> std::io::Result<ConfigHomePrivacy> {
+    reject_parent_components(config_home)?;
+    let meta = match std::fs::symlink_metadata(config_home) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigHomePrivacy::AlreadyPrivate)
+        }
+        Err(err) => return Err(err),
+    };
+    // `symlink_metadata` does not follow a link, so a symlink is refused here rather than having
+    // its target narrowed (`chmod` on a path follows the link).
+    if !meta.is_dir() {
+        return Err(invalid_target(
+            config_home,
+            "not a plain directory (symlink or non-directory)",
+        ));
+    }
+    if !owned_by_current_user(&meta) {
+        return Err(invalid_target(config_home, "not owned by the current user"));
+    }
+    if meta_mode(&meta) & 0o077 != 0 {
+        // An EMPTY home is tightened without a word (#578): there was nothing in it for another
+        // user to read, so a notice would only report a mode change on a directory that holds
+        // nothing yet. A home that already had entries is the one worth telling the operator about.
+        let empty = directory_is_empty(config_home);
+        set_mode(config_home, CONFIG_HOME_MODE)?;
+        return Ok(if empty {
+            ConfigHomePrivacy::TightenedEmpty
+        } else {
+            ConfigHomePrivacy::Tightened
+        });
+    }
+    Ok(ConfigHomePrivacy::AlreadyPrivate)
+}
+
+/// Whether `dir` holds no entries at all (#578).
+///
+/// An UNREADABLE directory is reported as non-empty: when the contents cannot be observed, the
+/// notice is the safe default rather than silence.
+fn directory_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+}
+
+/// A path this module refuses to touch, with the reason in the error text (#578).
+fn invalid_target(path: &Path, why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("refusing to tighten {}: {why}", path.display()),
+    )
+}
+
+/// Refuse a path carrying a `..` component (#578).
+///
+/// `~/.jack/..` resolves to `$HOME`: `metadata` and `set_permissions` would then check and chmod
+/// the home directory instead of the config home.
+fn reject_parent_components(path: &Path) -> std::io::Result<()> {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(invalid_target(path, "path contains `..`"));
+    }
+    Ok(())
+}
+
+/// Whether `meta`'s owner is the process's effective uid (#578).
+///
+/// Unix only: Windows carries a different ownership model, and the mode calls there are no-ops.
+#[cfg(unix)]
+fn owned_by_current_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` takes no argument, has no precondition and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_current_user(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// The permission bits of `meta`, or `0` where the platform has none.
+fn meta_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Create `dir` (and any missing ancestor) at [`CONFIG_HOME_MODE`] in the `mkdir` itself (#578).
+///
+/// `DirBuilderExt::mode(0o700)` is applied by `mkdir(2)` BEFORE the directory is visible, so a
+/// watcher cannot traverse it in the create-to-chmod window the old pair left open. The umask can
+/// only REMOVE bits from the requested mode, so `0o700` comes out `0o700` whatever the umask.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating a directory or reading an existing one.
+fn create_dir_all_owner_only(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => return Err(invalid_target(dir, "path exists and is not a directory")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(parent) = dir.parent() {
+        create_dir_all_owner_only(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(CONFIG_HOME_MODE);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        // Another writer won the race and made it; fine as long as it IS a directory.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Write `body` to `path` as an owner-only file, creating the parent chain owner-only too (#578).
+///
+/// The replacement for a plain `create_dir_all(parent)` + `std::fs::write(path, …)` pair: both of
+/// those apply the umask, which is how a secret-bearing settings file landed 0644 under a 0755
+/// home. An existing file is opened for truncation and narrowed on the open HANDLE, never by path.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the directories or the file, or from writing `body`.
+pub fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all_owner_only(parent)?;
+        }
+    }
+    let mut file = open_private_truncate(path)?;
+    file.write_all(body)
+}
+
+/// Open `path` for writing, creating it owner-only and truncating an existing one (#578).
+///
+/// The handle-based sibling of [`write_private`] for a caller that streams to the file (a monitor
+/// log, an atomic-write temp file). `mode` applies at creation; an existing file is narrowed on
+/// the HANDLE, never by path.
+///
+/// # Errors
+///
+/// The underlying I/O error from opening the file.
+pub fn open_private_truncate(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+        // #578 LOW 6: a symlink at the target path would redirect the open elsewhere. On unix we
+        // refuse to follow one outright rather than narrow its target.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    narrow_handle(&file);
+    Ok(file)
+}
+
+/// Narrow an open file's HANDLE to [`PRIVATE_FILE_MODE`] (#578).
+///
+/// On the handle, not the path: `std::fs::set_permissions(path, …)` follows a symlink and races a
+/// replacement, so a pre-existing symlink at the path would get its TARGET chmod-ed. Best-effort:
+/// `mode` applied at creation is already right for a fresh file.
+fn narrow_handle(file: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+}
+
+/// The mode a Jack-created private FILE carries: owner read/write only (#386).
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Set `path`'s mode where the platform has mode bits, and do nothing where it does not.
+///
+/// Windows carries the user's own DACL under `%APPDATA%`; mapping `0600` onto an ACL would be a
+/// different, unmeasured mechanism, so the call is a no-op there rather than a wrong claim.
+///
+/// # Errors
+///
+/// The underlying I/O error from setting the permissions.
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Open `path` for appending, creating it owner-only and narrowing one that already exists.
+///
+/// Defence in depth for the session transcript (#386): the config home is already `0700`, so the
+/// directory is what carries the guarantee; this restates it on the FILE in case a transcript
+/// written before #386 is still `0644`.
+///
+/// The narrowing goes through the open handle (#578), never `set_mode(path, …)`: the path form
+/// follows a symlink, so a pre-existing link at a transcript path would have its TARGET chmod-ed.
+///
+/// # Errors
+///
+/// The underlying I/O error from opening the file.
+pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+        // #578 LOW 6: a symlink at the target path would redirect the open elsewhere. On unix we
+        // refuse to follow one outright rather than narrow its target.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    // `mode` applies at CREATION only, so an existing transcript keeps its old bits until now.
+    narrow_handle(&file);
+    Ok(file)
+}
+
+/// Create `path` exclusively (`create_new`) owner-only — the atomic-write temp file (#386).
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the file, including
+/// [`std::io::ErrorKind::AlreadyExists`] when `path` is already taken.
+pub fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+        // #578 LOW 6: a symlink at the target path would redirect the open elsewhere. On unix we
+        // refuse to follow one outright rather than narrow its target.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Create `dir` (and any missing ancestor) **owner-only**, whatever the umask (#386).
+///
+/// The second choke point, for a writer that creates a SUBDIRECTORY rather than the config home
+/// itself (`<config-home>/dynmem`, `/debug`, `/sessions`, `/ledger`). A plain `create_dir_all(dir)`
+/// creates every missing ancestor — including the config home — at the umask's 0755, so the whole
+/// tree is world-readable even though no file inside it is. This narrows every directory it
+/// created, the config home among them, to [`CONFIG_HOME_MODE`].
+///
+/// Best-effort by contract, like [`ensure_private_config_home`]: a permission fix, never a gate.
+///
+/// # Errors
+///
+/// The underlying I/O error from creating the directory or setting a created directory's mode.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    // Each directory is created at 0700 by `mkdir(2)` itself, so nothing this call creates is ever
+    // visible group- or world-readable, and an existing ancestor above the config home — `$HOME` —
+    // is never touched (only a missing directory is created) (#578).
+    create_dir_all_owner_only(dir)
 }
 
 /// Jack's managed *content* directory (skills/agents/commands), under `/etc/jack`.
@@ -2464,5 +2854,268 @@ mod tests {
         std::fs::write(&file, r#"{"other":1}"#).unwrap();
         assert!(read_mcp_servers(&file).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #386: a fresh config home is born owner-only (0700) whatever the umask, an existing private
+    /// one is left alone, and a group/world-readable one is tightened AND reported — the one choke
+    /// point every writer goes through.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_config_home_is_born_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("cfg");
+
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::Created
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, CONFIG_HOME_MODE,
+            "a fresh config home must be owner-only"
+        );
+
+        // Second call: already private, nothing to report.
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::AlreadyPrivate
+        );
+
+        // An EMPTY home that is group/world-readable is tightened silently (#578): there was
+        // nothing in it for another user to read, so no notice is warranted.
+        set_mode(&home, 0o755).unwrap();
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::TightenedEmpty
+        );
+        assert_eq!(
+            privacy_notice(ConfigHomePrivacy::TightenedEmpty, &home),
+            None,
+            "an empty home must be tightened without a word"
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, CONFIG_HOME_MODE);
+
+        // A home that already HELD content is tightened AND reported — that is the case an
+        // outsider could have read.
+        std::fs::write(home.join("settings.json"), "{}").unwrap();
+        set_mode(&home, 0o755).unwrap();
+        assert_eq!(
+            ensure_private_config_home(&home).unwrap(),
+            ConfigHomePrivacy::Tightened
+        );
+        assert!(
+            privacy_notice(ConfigHomePrivacy::Tightened, &home).is_some(),
+            "a populated home must report the tightening"
+        );
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, CONFIG_HOME_MODE);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: the startup call tightens an existing home but must NOT create one — a read-only verb
+    /// (`--dump-*`, `takeover session list`) must leave no directory behind.
+    #[test]
+    fn tightening_never_creates_a_missing_config_home() {
+        let root = std::env::temp_dir().join(format!("jack-cfg386b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("cfg");
+        assert_eq!(
+            tighten_existing_config_home(&home).unwrap(),
+            ConfigHomePrivacy::AlreadyPrivate
+        );
+        assert!(!home.exists(), "tighten must not create the config home");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: a Jack-created state file is owner-only at creation, and an existing world-readable
+    /// one is narrowed on the next append.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_born_0600_and_older_ones_are_narrowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let fresh = root.join("fresh.jsonl");
+        let created = open_private_append(&fresh).unwrap();
+        drop(created);
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_FILE_MODE, "a fresh file must be 0600");
+
+        // A file written before #386 keeps its old 0644 bits until the next write narrows it.
+        let old = root.join("old.jsonl");
+        std::fs::write(&old, "x").unwrap();
+        set_mode(&old, 0o644).unwrap();
+        let appended = open_private_append(&old).unwrap();
+        drop(appended);
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, PRIVATE_FILE_MODE,
+            "an existing transcript must be narrowed to 0600"
+        );
+
+        // The atomic-write temp file: created exclusively, owner-only.
+        let tmp = root.join(".tmp");
+        let new = open_private_new(&tmp).unwrap();
+        drop(new);
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, PRIVATE_FILE_MODE);
+        assert!(
+            open_private_new(&tmp).is_err(),
+            "create_new must refuse an existing file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #386: a SUBDIRECTORY writer creates the config home too, so `create_private_dir_all` narrows
+    /// every directory it created — the home among them — while leaving an existing ancestor alone.
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_all_narrows_every_directory_it_creates() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg386d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The ancestor the caller already had is NOT Jack's to chmod.
+        set_mode(&root, 0o755).unwrap();
+
+        let home = root.join(".jack");
+        let dynmem = home.join("dynmem");
+        create_private_dir_all(&dynmem).unwrap();
+
+        for dir in [home.as_path(), dynmem.as_path()] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                CONFIG_HOME_MODE,
+                "a directory this call created must be owner-only: {}",
+                dir.display()
+            );
+        }
+        let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            root_mode, 0o755,
+            "an existing ancestor above the config home must be left alone"
+        );
+
+        // A second call on an existing tree is a no-op, not an error.
+        create_private_dir_all(&dynmem).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #578 MEDIUM 3: tightening REFUSES a path that is not a plain directory Jack may own — a path
+    /// with `..` (which would chmod `$HOME`), a symlink (which would chmod its target), a regular
+    /// file, and a directory owned by another user. None of them is narrowed; each names why.
+    #[cfg(unix)]
+    #[test]
+    fn tightening_refuses_a_path_that_is_not_a_plain_owned_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg578m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // `..` is refused before any metadata call — `~/.jack/..` is `$HOME`.
+        let dotdot = root.join("cfg").join("..");
+        let err = tighten_existing_config_home(&dotdot).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains(".."), "{err}");
+
+        // A symlink is refused rather than having its TARGET narrowed.
+        let target = root.join("shared");
+        std::fs::create_dir_all(&target).unwrap();
+        set_mode(&target, 0o755).unwrap();
+        let link = root.join("cfg-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = tighten_existing_config_home(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("directory"), "{err}");
+        let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            target_mode, 0o755,
+            "the symlink's target must not be narrowed"
+        );
+
+        // A regular file is not a config home.
+        let file = root.join("regular");
+        std::fs::write(&file, "x").unwrap();
+        set_mode(&file, 0o644).unwrap();
+        let err = tighten_existing_config_home(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o644, "a file must not be chmod-ed as a home");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #578 LOW 6: a private open refuses to follow a symlink at the target path, so a pre-existing
+    /// link at a transcript or ledger path cannot redirect the write or its narrowing elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn private_opens_refuse_a_symlink_at_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg578l6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        set_mode(&victim, 0o644).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(
+            open_private_append(&link).is_err(),
+            "append must not follow a symlink"
+        );
+        assert!(
+            open_private_truncate(&link).is_err(),
+            "truncate must not follow a symlink"
+        );
+        assert!(
+            open_private_new(&link).is_err(),
+            "create_new must refuse a symlink"
+        );
+
+        // The target keeps its content and its mode — the refusal narrowed nothing.
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #578 HIGH 2 + MEDIUM 4: `write_private` is the spill/writer path — it creates the parent
+    /// chain 0700 and the file 0600 whatever the umask, so a pasted payload is never world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn write_private_creates_owner_only_dirs_and_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-cfg578h2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let spill = root.join("tool-output").join("paste-1.txt");
+
+        write_private(&spill, b"secret pasted text").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&spill).unwrap(),
+            "secret pasted text"
+        );
+        let file_mode = std::fs::metadata(&spill).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, PRIVATE_FILE_MODE, "the spill file must be 0600");
+        let dir_mode = std::fs::metadata(spill.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, CONFIG_HOME_MODE, "the spill dir must be 0700");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
