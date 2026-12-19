@@ -807,7 +807,7 @@ fn pack_release(
 /// Verify the npm-packed tarball against npm's recorded `dist.integrity`, then add it to the cache
 /// (#389).
 ///
-/// The full route-A sequence from security's plan: pack without running code, sha512 the `.tgz`,
+/// The route-A sequence: pack without running code, sha512 the `.tgz`,
 /// compare against `dist.integrity`; on match `npm cache add <tarball>`, on mismatch REFUSE with the
 /// named error. There is no branch that continues after a mismatch — an unverified copy is never
 /// launched.
@@ -1582,7 +1582,7 @@ mod tests {
     /// recorded integrity anywhere in the launch path, so a tampered or substituted release is
     /// executed as-is.
     ///
-    /// The fix has to satisfy security's approved plan (#389, ihubanov): resolve the release
+    /// The fix: resolve the release
     /// (`npm view`), download the tarball WITHOUT running code (`npm pack`), sha512 it against npm's
     /// recorded `dist.integrity`, refuse with a named error on mismatch, and only then hand the
     /// verified tarball to the cache (`npm cache add`) and launch.
