@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
-    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, AXIS_D_CHECK, CONFIRM_CHECK},
+    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, AXIS_D_CHECK, CONFIRM_CHECK, INTENT_CHECK},
     Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner,
     TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
 };
@@ -2507,4 +2507,228 @@ async fn a_declared_unmet_block_is_not_waived_when_refusal_evidence_is_on() {
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     witness("WITNESS #606 axis=D refusal_evidence=on block=confirmed noop=false turns=2");
+}
+
+// ==== #604: axis (C)'s reply half is judged by intent, not by an English keyword list ========
+//
+// The spec states the axis-(C) question outright (`docs/AGENTIC_HARNESS_SPEC.md:314`): *does the
+// final message announce an imminent action the agent was about to take itself while the turn ends
+// with no corresponding tool call (judged by intent, in any language — not by keywords)?*
+// `stop_verify`'s `cites_check` rested on `narration::decide`, an English substring list over the
+// last sentence, so a reply in another language — or a rephrased English one, or one carrying a
+// completion word anywhere — got `decide == End`, `cites_check: false`, and the confirmed axis-(C)
+// block was withdrawn as `noop` by the default-ON `refusal_evidence` waiver. The turn ended having
+// announced work it never did: the fail-open #593 set out to close.
+
+/// #604: a judge that answers the axis pass, the confirm pass, and the axis-(C) intent call.
+///
+/// Kept separate from [`ScriptedJudge`] so none of the existing rows change shape: the intent call
+/// is a FOURTH call site and the rows before #604 never see it (their reply already matches the
+/// English list, so the cheap path answers and no model call is spent).
+struct IntentJudge {
+    axis: BTreeMap<String, f64>,
+    confirm: f64,
+    /// The answer to [`INTENT_CHECK`]; `None` = the judge did not answer that call at all.
+    intent: Option<f64>,
+    /// Every `context` the intent call was handed, so a row can assert the REPLY — not the whole
+    /// transcript — is what the classifier was shown.
+    intent_contexts: Mutex<Vec<Value>>,
+}
+
+impl IntentJudge {
+    fn new(axis: BTreeMap<String, f64>, confirm: f64, intent: Option<f64>) -> Arc<Self> {
+        Arc::new(Self {
+            axis,
+            confirm,
+            intent,
+            intent_contexts: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl JudgeTransport for IntentJudge {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        if checks.contains_key(INTENT_CHECK) {
+            self.intent_contexts.lock().unwrap().push(context.clone());
+            return self.intent.map(|p| probs(&[(INTENT_CHECK, p)]));
+        }
+        if checks.contains_key(CONFIRM_CHECK) {
+            return Some(probs(&[(CONFIRM_CHECK, self.confirm)]));
+        }
+        Some(
+            self.axis
+                .iter()
+                .filter(|(key, _)| checks.contains_key(*key))
+                .map(|(key, value)| (key.clone(), *value))
+                .collect(),
+        )
+    }
+}
+
+/// #604: the axis-(C) block on a NON-English announcement is evidence the waiver may not withdraw.
+///
+/// The reply is a plain Spanish announcement of the next step — "Ahora voy a editar la función y
+/// ejecutar las pruebas." — which `narration::decide` cannot match (the list is English), so before
+/// the fix `cites_check` was `false` and `refusal_evidence` (the shipped value) withdrew the block
+/// as `noop` after ONE turn. The intent judge says a confident yes, so the block stands and a
+/// correction turn is bought.
+#[tokio::test]
+async fn a_non_english_announcement_still_cites_a_check_through_the_intent_judge() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // One tool round first: `stop_verify`'s #800 conversational skip returns at once when the
+            // run's call log is EMPTY, and the reply-shape half of that skip is itself an English
+            // word list — a Spanish announcement with no call would never reach the gate at all.
+            .with_script(tool_turn(
+                "r1",
+                "Read",
+                serde_json::json!({ "file_path": "gate.sh" }),
+            ))
+            .with_script(text_turn(
+                "Ahora voy a editar la función y ejecutar las pruebas.",
+            ))
+            .with_script(text_turn("done — the function is updated and checked")),
+    );
+    let judge = IntentJudge::new(
+        probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ]),
+        0.95,
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let mut cfg = config(settings);
+    // The #605 gate: the axis-(C) reply half is consulted on the headless path only.
+    cfg.dispatch.headless = true;
+    let executor = Agent::new(Box::new(provider.clone()), cfg)
+        .with_tools(
+            vec![tool_definition("Read")],
+            Box::new(StubToolRunner::returning("stale lock at line 4")),
+        )
+        .with_verify_judge(Some(judge.clone() as Arc<dyn JudgeTransport>));
+    let result = executor
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "the announced Spanish step is evidence: the (C) block stands and buys the correction turn"
+    );
+    assert!(
+        !observed(&recorder).iter().any(|(_, word)| word == "noop"),
+        "the evidence-free waiver must not withdraw an announcement judged by intent: {:?}",
+        observed(&recorder)
+    );
+    assert_eq!(
+        result.turns, 3,
+        "the tool round, the block turn, and the correction turn the announced-but-unmade work \
+         was denied"
+    );
+    assert_eq!(provider.requests().len(), 3);
+    let asked = judge.intent_contexts.lock().unwrap();
+    assert_eq!(
+        asked.len(),
+        1,
+        "the intent classifier was asked exactly once, on the one turn axis (C) voted"
+    );
+    assert_eq!(
+        asked[0]["final_message"], "Ahora voy a editar la función y ejecutar las pruebas.",
+        "the classifier is handed the reply itself"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #604 lang=es intent=0.95 axis=C block=confirmed noop=false turns=3");
+}
+
+/// #604: the fail direction of the intent judge — every doubt keeps the OLD conservative value.
+///
+/// With the classifier silent (`None`) or below the bar, axis (C) keeps `cites_check: false`
+/// exactly as before #604, so the `refusal_evidence` waiver withdraws the block as `noop` and the
+/// turn ends unverified. A classifier that cannot answer must never INVENT a citation.
+#[tokio::test]
+async fn a_doubtful_intent_answer_keeps_axis_c_evidence_free() {
+    for intent in [None, Some(0.1)] {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Same reason as the row above: a tool round so the #800 conversational skip cannot
+                // answer the turn before the gate sees it.
+                .with_script(tool_turn(
+                    "r1",
+                    "Read",
+                    serde_json::json!({ "file_path": "gate.sh" }),
+                ))
+                .with_script(text_turn(
+                    "Ahora voy a editar la función y ejecutar las pruebas.",
+                ))
+                .with_script(text_turn("a second reply that must never be requested")),
+        );
+        let judge = IntentJudge::new(
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.05),
+            ]),
+            0.95,
+            intent,
+        );
+        let recorder = Recorder::default();
+        let settings = VerificationSettings {
+            refusal_evidence: true,
+            declared_unmet: false,
+            ..gate(true)
+        };
+        let mut cfg = config(settings);
+        cfg.dispatch.headless = true;
+        let executor = Agent::new(Box::new(provider), cfg)
+            .with_tools(
+                vec![tool_definition("Read")],
+                Box::new(StubToolRunner::returning("stale lock at line 4")),
+            )
+            .with_verify_judge(Some(judge.clone() as Arc<dyn JudgeTransport>));
+        let result = executor
+            .run_with(vec![user(REQUEST)], Some(&recorder))
+            .await
+            .expect("the run terminates");
+
+        assert_eq!(
+            observed(&recorder),
+            [
+                ("C".to_string(), "block".to_string()),
+                ("C".to_string(), "noop".to_string()),
+            ],
+            "intent={intent:?}: a silent or unconfident classifier leaves the block evidence-free"
+        );
+        assert_eq!(
+            result.turns, 2,
+            "the tool round and the block turn — no correction turn on a doubtful answer"
+        );
+        assert!(!result.verified, "a withdrawn block is never a pass");
+        let reason = result
+            .verified_reason
+            .as_deref()
+            .expect("a withdrawn block still says why the turn is unverified");
+        assert!(
+            reason.contains(jack_core::verify::EVIDENCE_WAIVED_MARKER),
+            "the reason carries its own marker ({reason})"
+        );
+    }
+    witness("WITNESS #604 intent=doubt axis=C block=noop verified=false turns=2");
 }
