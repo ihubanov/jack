@@ -850,13 +850,14 @@ mod tests {
     #[test]
     fn a_tilde_target_expands_through_the_shared_seam() {
         let ws = scratch("tilde-seam-ws");
-        let home = Path::new("/home/alice");
+        let home = scratch("tilde-seam-home");
         assert_eq!(
-            resolve_for_scope_in(Path::new("~/notes/x.md"), &ws, Some(home)),
-            PathBuf::from("/home/alice/notes/x.md"),
+            resolve_for_scope_in(Path::new("~/notes/x.md"), &ws, Some(&home)),
+            home.join("notes/x.md"),
             "the gate resolves `~` the same way the tools do"
         );
         let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// M2: `MultiEdit` is in the repo's other write-tool lists, so the gate must cover it.
