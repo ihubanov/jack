@@ -934,7 +934,12 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     let tmpdir = squire_tmpdir_from_env().ok_or_else(no_squire_tmpdir_error)?;
     ensure_squire_tmpdir(&tmpdir)?;
     let mut command = Command::new("npx");
-    command.args(args_for(version, port));
+    // #389: spawn the EXACT release whose tarball was just verified, never the floating tag. The
+    // `@latest` spec would be resolved a second time BY `npx`, so the child could install a
+    // different release from the one whose bytes Jack checked — a TOCTOU gap between the check and
+    // the launch. `@latest` is still how the release is chosen (the operator's ruling); it is only
+    // ever resolved once, here.
+    command.args(args_for(Some(&release.version), port));
     // #385: the bundled server is a tool child — a third-party `npx` launch has no business
     // seeing the session's credentials. Applied BEFORE the explicit env overrides below, so
     // TMPDIR/PATH/DISPLAY still reach it.
@@ -1633,6 +1638,55 @@ mod tests {
             "the release must be resolved and integrity-checked BEFORE `npx` is spawned (#389): \
              verifier at byte {verify_at}, spawn at byte {spawn_at}"
         );
+    }
+
+    /// #389: the spawned argv carries the VERIFIED release, never the floating `@latest` tag.
+    ///
+    /// The defect this pins: `start()` resolved and integrity-verified the release npm would serve
+    /// for `@latest`, then handed `npx` the operator's unresolved spec (`None` pin →
+    /// `@sniffski/squire@latest`). `npx` re-resolved the tag and could install a different,
+    /// UNVERIFIED release than the bytes Jack had just checked. The rule is "latest is resolved at
+    /// launch, and that exact resolved version is what runs": the spawn must name the resolved
+    /// `release.version`.
+    ///
+    /// Asserted on the source, like the #389 ordering test above, because driving `start()` end to
+    /// end needs Xvfb and a real registry. The needles are assembled with `concat!` so the test's
+    /// own text cannot satisfy the `source.contains` it is checking — the positive needle only
+    /// occurs at the fixed spawn site, the negative one only at the pre-fix site.
+    #[test]
+    fn the_spawned_argv_carries_the_verified_version_never_at_latest() {
+        let source = include_str!("bundled_squire.rs");
+        // The fixed call: the spawn names the resolved release, not the requested spec.
+        let verified = concat!("args_for(Some(&release", ".version), port)");
+        // The pre-fix call: the spawn re-passed the unresolved spec (the tag on a `None` pin).
+        let floating = concat!("args_for(version", ", port)");
+        assert!(
+            source.contains(verified),
+            "the launcher must spawn the EXACT release it verified, not the spec it was asked \
+             for: `{verified}` (#389)"
+        );
+        assert!(
+            !source.contains(floating),
+            "the launcher must never hand `npx` the unresolved spec after verifying a specific \
+             release: `{floating}` re-resolves the tag and can install an unverified copy (#389)"
+        );
+    }
+
+    /// #389: the argv the fixed spawn builds — for a verified release the package spec is exactly
+    /// that version and no element is a floating tag. The MCP flags must be undisturbed.
+    #[test]
+    fn a_verified_version_is_pinned_in_the_spawned_argv() {
+        let argv = args_for(Some("1.40.0"), 18401);
+        assert!(
+            argv.contains(&"@sniffski/squire@1.40.0".to_string()),
+            "the verified release must be named exactly: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.ends_with("@latest")),
+            "no argv element may be a floating tag after verification: {argv:?}"
+        );
+        assert!(argv.contains(&"--httpStream".to_string()), "{argv:?}");
+        assert!(argv.contains(&"--port=18401".to_string()), "{argv:?}");
     }
 
     /// #389: the positive control. A tarball whose sha512 matches npm's recorded `dist.integrity`

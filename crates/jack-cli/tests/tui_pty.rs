@@ -19603,9 +19603,10 @@ fn write_executable(path: &std::path::Path, body: &str) {
 /// repaints only cells whose buffer value changed and the buffer never held those bytes.
 ///
 /// The launch is made to run through `npx` without touching the network: a fake `npx` that exits
-/// immediately sits first on `PATH`, and a fake `node` answers the version floor. So the install
-/// notice is raised (it is emitted BEFORE the connect) and the connect then fails fast — the gate
-/// never installs anything.
+/// immediately sits first on `PATH`, a fake `node` answers the version floor, and a fake `npm`
+/// answers the #389 release verification offline (view/pack/cache against a fixture whose sha512
+/// matches the packed bytes). So the install notice is raised (it is emitted BEFORE the connect)
+/// and the connect then fails fast — the gate never installs anything.
 ///
 /// Two assertions, and BOTH are needed:
 ///   (a) the notice was NOT dropped — it reached the transcript. A sink that silently swallowed it
@@ -19622,6 +19623,23 @@ fn gate128_the_first_squire_call_leaves_the_composer_row_clean() {
     std::fs::create_dir_all(&bin).expect("fake bin dir");
     write_executable(&bin.join("node"), "#!/bin/sh\necho v22.12.0\n");
     write_executable(&bin.join("npx"), "#!/bin/sh\nexit 1\n");
+    // #389: the launcher resolves and integrity-verifies the Squire release BEFORE it spawns
+    // `npx` (`npm view` → `npm pack` → sha512 vs `dist.integrity` → `npm cache add`). Without a
+    // stub here the real `npm` on PATH answers offline/unparseably and the launch is refused
+    // before the install notice is ever raised. This stub always answers 9.9.9 (the gate pins
+    // `JACK_SQUIRE_VERSION=9.9.9`) and packs bytes whose sha512 is the recorded integrity, so the
+    // verification passes offline. The integrity below is the sha512 of the exact payload the
+    // `pack` branch writes, computed independently (`python3 hashlib.sha512`).
+    write_executable(
+        &bin.join("npm"),
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           view) printf '%s' '{\"version\":\"9.9.9\",\"dist.integrity\":\"sha512-6NA7pkE5Hes67FqR/NhOm60MihsSLl8PZeTpO9/AVBtZDpkGhX9Xa9Frs62lyQnmNLNdMrvhKbYFKpSgfzv0IQ==\",\"dist.tarball\":\"https://registry.npmjs.org/@sniffski/squire/-/squire-9.9.9.tgz\"}' ;;\n\
+           pack) for last; do :; done; printf '%s' 'VERIFIED TARBALL BYTES 9.9.9' > \"$last/sniffski-squire-9.9.9.tgz\" ;;\n\
+           cache) exit 0 ;;\n\
+         esac\n\
+         exit 0\n",
+    );
     let path = format!(
         "{}:{}",
         bin.display(),
