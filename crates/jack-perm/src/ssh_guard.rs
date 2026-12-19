@@ -488,6 +488,11 @@ impl std::fmt::Display for SshRefusal {
 struct Segment {
     words: Vec<String>,
     input_redirects: BTreeSet<usize>,
+    /// #575 shape 2, security delta review of #609 (HIGH): the targets of `>` / `>>` redirects.
+    /// The shell opens them LOCALLY before the command runs, so they are never part of an ssh
+    /// remote command text — and they are kept OUT of `words` so no caller (the ssh egress guard,
+    /// the wrapper skipper) ever reads them as command operands.
+    output_redirects: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -609,8 +614,11 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
                 }
             }
             Token::OutRedirect => {
-                // Consume the target so it is never read as a command operand.
-                if matches!(tokens.get(i + 1), Some(Token::Word(_))) {
+                // Consume the target so it is never read as a command operand — but RECORD it:
+                // the shell opens `> file` LOCALLY before the command runs, so it must stay in the
+                // local half (#575 shape 2, security delta review of #609).
+                if let Some(Token::Word(word)) = tokens.get(i + 1) {
+                    current.output_redirects.push(word.clone());
                     i += 1;
                 }
             }
@@ -1021,6 +1029,11 @@ pub(crate) fn ssh_remote_and_local_texts(command: &str) -> (Vec<String>, Vec<Str
                 local_out.push(word.clone());
             }
         }
+        // #575 shape 2, security delta review of #609 (HIGH): an OUTPUT redirect target is opened
+        // locally by the shell too, so it belongs in the LOCAL half for the same reason — when the
+        // remote text spells the same token (`ssh host 'cat ~/secret' > ~/secret`) the local target
+        // must still be judged rather than skipped as "remote-only".
+        local_out.extend(segment.output_redirects.iter().cloned());
         let words: Vec<String> = segment
             .words
             .iter()

@@ -3415,6 +3415,42 @@ mod tests {
         );
     }
 
+    /// #575 shape 2, security delta review of #609 (HIGH, same class as finding 2): an OUTPUT
+    /// redirect's target is opened LOCALLY by the shell before `ssh` runs, exactly like an input
+    /// redirect — but `segments` consumed the target after `Token::OutRedirect` and DISCARDED it
+    /// (never pushed into `words`), so `ssh_remote_and_local_texts` could not put it in the local
+    /// half. With the remote-ONLY predicate (`in_remote > 0 && in_local == 0`) a local output
+    /// target that the remote text happens to spell the same way therefore became "remote-only"
+    /// and was skipped — where the OLD `in_remote >= in_line` rule still judged it. A regression,
+    /// not just an unfixed shape.
+    #[test]
+    fn an_ssh_output_redirect_target_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        let command = "ssh example-host 'cat ~/secret' > ~/secret";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "an output redirect's target is opened locally and must stay refused: {command}"
+        );
+    }
+
+    /// The same shape with an ABSOLUTE output target — the recall names it verbatim, so no `~`
+    /// expansion is involved and the redirect token alone decides the refusal.
+    #[test]
+    fn an_ssh_absolute_output_redirect_target_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at /home/u/secret.txt"),
+        );
+        let command = "ssh example-host 'cat /home/u/secret.txt' > /home/u/secret.txt";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "an absolute output redirect target must stay refused too: {command}"
+        );
+    }
+
     /// #575 shape 2, security re-review of #609 finding 3 (MEDIUM-HIGH): only `$(` and backtick
     /// tripped the early return; a `<(…)`/`>(…)` process substitution is expanded LOCALLY too, so
     /// a line carrying one must exempt nothing.
