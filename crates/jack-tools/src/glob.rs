@@ -70,57 +70,70 @@ fn is_anchored_outside(pattern: &str) -> bool {
     Path::new(pattern).is_absolute() || pattern.split('/').any(|c| c == "..")
 }
 
-/// Collect `base`-relative matches by walking `base`, pruning build/VCS dirs and capping the work.
-///
-/// Returns the matches and whether the cap was reached (so the caller can say the result is
-/// incomplete rather than presenting a stopped search as a complete one).
-fn collect_matches(base: &Path, pattern: &str) -> (Vec<(PathBuf, SystemTime)>, bool) {
-    // A pattern that points outside `base` is not expressible as a relative walk — fall back to
-    // the previous behavior for it. The prune cannot apply there, which is a known and accepted
-    // gap: the SCOPE gate above has already confined the base to the workspace.
-    if is_anchored_outside(pattern) {
-        let full = base.join(pattern);
-        let matched = glob::glob(&full.to_string_lossy())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|p| {
-                let modified = p
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                (p, modified)
-            })
-            .collect();
-        return (matched, false);
-    }
-
-    // `Pattern::matches_path_with` is used directly rather than `glob::glob`, but the options must
-    // reproduce what `glob()` does, because the conformance fixtures were captured against it:
-    // `case_sensitive: true` (`MatchOptions::new()`, NOT `default()`) and
-    // `require_literal_separator: true`. The latter is not optional here — `glob_with` FORCES it to
-    // true regardless of what the caller passes (glob-0.3.4/src/lib.rs:171-175), because a `*`
-    // that crossed `/` would make `*.txt` match `sub/a.txt`, which the observed tool never did.
-    let Ok(compiled) = glob::Pattern::new(pattern) else {
-        return (Vec::new(), false);
-    };
-    let options = glob::MatchOptions {
+/// The match options `glob::glob` applied, reproduced so the walks and the conformance fixtures
+/// agree (#574): `case_sensitive: true` (`MatchOptions::new()`, NOT `default()`) and
+/// `require_literal_separator: true`. The latter is not optional here — `glob_with` FORCES it to
+/// true regardless of what the caller passes (glob-0.3.4/src/lib.rs:171-175), because a `*` that
+/// crossed `/` would make `*.txt` match `sub/a.txt`, which the observed tool never did.
+fn match_options() -> glob::MatchOptions {
+    glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,
         require_literal_leading_dot: false,
-    };
+    }
+}
 
+/// Whether a single pattern component carries glob metacharacters.
+fn has_metachars(component: &str) -> bool {
+    component.contains('*') || component.contains('?') || component.contains('[')
+}
+
+/// Split an anchored-outside pattern into its metachar-free directory prefix and the remainder.
+///
+/// `../outside/**/*.txt` splits into (`../outside`, `**/*.txt`) and `/abs/**/*` into (`/abs`,
+/// `**/*`): the prefix is the directory the walk starts at and the remainder is matched against
+/// paths relative to it. A pattern with no metacharacters keeps its whole path in the prefix and
+/// leaves an empty remainder — it names one path, so there is nothing to walk.
+fn split_static_prefix(pattern: &str) -> (PathBuf, PathBuf) {
+    let mut prefix = PathBuf::new();
+    let mut remainder = PathBuf::new();
+    let mut anchored = false;
+    for component in Path::new(pattern).components() {
+        let text = component.as_os_str().to_string_lossy().into_owned();
+        if anchored || has_metachars(&text) {
+            anchored = true;
+            remainder.push(component.as_os_str());
+        } else {
+            prefix.push(component.as_os_str());
+        }
+    }
+    (prefix, remainder)
+}
+
+/// Walk `walk_root`, collecting every entry whose path relative to it matches `compiled`.
+///
+/// The work is bounded by `max_scanned` VISITED ENTRIES, not by matches: a pattern that matches
+/// nothing still stops, which is the property `glob::glob` could not give — it yields only matched
+/// paths, so a cap on its iterator never fires for a pattern like `/**/*.nomatch` (#390 review
+/// MEDIUM). The shared build/VCS prune applies here too. Returns the matches and whether the cap
+/// was reached.
+fn walk_matches(
+    walk_root: &Path,
+    compiled: &glob::Pattern,
+    options: glob::MatchOptions,
+    max_scanned: usize,
+) -> (Vec<(PathBuf, SystemTime)>, bool) {
     let mut matched = Vec::new();
     let mut scanned = 0usize;
     // An explicit stack instead of recursion: a deep tree must not risk the thread's stack, and a
     // bounded walk is easier to read as a loop with one exit for the cap.
-    let mut queue: Vec<PathBuf> = vec![base.to_path_buf()];
+    let mut queue: Vec<PathBuf> = vec![walk_root.to_path_buf()];
     while let Some(dir) = queue.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue; // unreadable directory — skip, don't fail the whole glob
         };
         for entry in entries.flatten() {
-            if scanned >= crate::scan::GLOB_MAX_SCANNED {
+            if scanned >= max_scanned {
                 return (matched, true);
             }
             scanned += 1;
@@ -138,7 +151,7 @@ fn collect_matches(base: &Path, pattern: &str) -> (Vec<(PathBuf, SystemTime)>, b
             // reported matching DIRECTORIES as well as files. That is preserved deliberately: this
             // issue is about bounding the walk, not about changing what an existing pattern
             // returns. (`ffi`'s captured `*.txt` case has no directory matches either way.)
-            if let Ok(relative) = path.strip_prefix(base) {
+            if let Ok(relative) = path.strip_prefix(walk_root) {
                 if compiled.matches_path_with(relative, options) {
                     let modified = entry
                         .metadata()
@@ -153,6 +166,77 @@ fn collect_matches(base: &Path, pattern: &str) -> (Vec<(PathBuf, SystemTime)>, b
         }
     }
     (matched, false)
+}
+
+/// Collect `base`-relative matches by walking `base`, pruning build/VCS dirs and capping the work.
+///
+/// Returns the matches and whether the cap was reached (so the caller can say the result is
+/// incomplete rather than presenting a stopped search as a complete one).
+fn collect_matches(
+    base: &Path,
+    pattern: &str,
+    ctx: &ToolContext,
+    max_scanned: usize,
+) -> (Vec<(PathBuf, SystemTime)>, bool) {
+    // A pattern that points outside `base` is not expressible as a relative walk — fall back to a
+    // walk from the pattern's own static prefix. The same counted walk does the work, so the
+    // shared build/VCS prune and the entry cap apply here too, and the SCOPE gate above confined
+    // the BASE, not the pattern: an absolute pattern or a `..` climb reaches a directory that is
+    // not a read root, so every match is filtered through `permits_read` (#390).
+    //
+    // The bound is on ENTRIES VISITED (via `walk_matches`), not on iterator yields: `glob::glob`
+    // yields only matched paths, so a cap over it never fired for a pattern that matched nothing —
+    // `{"pattern":"/**/*.nomatch"}` walked the filesystem unbounded (review MEDIUM), and `glob`
+    // followed symlinked directories too (`PathWrapper::from_dir_entry` falls back to
+    // `fs::metadata`), so it could enter `/proc`, `/sys` and symlink cycles. The counted walk
+    // counts every entry it visits and does not descend a symlink.
+    if is_anchored_outside(pattern) {
+        let (prefix, remainder) = split_static_prefix(pattern);
+        let walk_root = if prefix.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(&prefix)
+        };
+        // The pattern's own ROOT is checked before any traversal. A pattern anchored outside a
+        // readable root (`/**/*.nomatch`, `../elsewhere/*`) names a directory the session may not
+        // read, so there is nothing there to find and no reason to pay for the walk — the review's
+        // LOW item about traversal before the per-match filter. Refusing here makes that cost zero
+        // rather than a capped 200k entries of I/O. The per-MATCH `permits_read` filter below is
+        // still applied: `..` can climb back inside a readable root, and that match must survive.
+        if !ctx.permits_read(&walk_root) {
+            return (Vec::new(), false);
+        }
+        let (candidates, capped) = if remainder.as_os_str().is_empty() {
+            // A pattern with no metacharacters names a single path; there is nothing to walk.
+            let mut found = Vec::new();
+            if walk_root.exists() {
+                let modified = walk_root
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                found.push((walk_root.clone(), modified));
+            }
+            (found, false)
+        } else {
+            match glob::Pattern::new(&remainder.to_string_lossy()) {
+                Ok(compiled) => walk_matches(&walk_root, &compiled, match_options(), max_scanned),
+                Err(_) => (Vec::new(), false),
+            }
+        };
+        let matched = candidates
+            .into_iter()
+            .filter(|(path, _)| ctx.permits_read(path))
+            .collect();
+        return (matched, capped);
+    }
+
+    // `Pattern::matches_path_with` is used directly rather than `glob::glob`, but the options must
+    // reproduce what `glob()` does, because the conformance fixtures were captured against it;
+    // see `match_options` for why both values are pinned.
+    let Ok(compiled) = glob::Pattern::new(pattern) else {
+        return (Vec::new(), false);
+    };
+    walk_matches(base, &compiled, match_options(), max_scanned)
 }
 
 /// The `Glob` tool.
@@ -219,7 +303,7 @@ impl Tool for Glob {
         // This walks `base` itself, pruning the shared build/VCS names and stopping at a hard
         // entry cap. `glob::glob` had no way to skip a directory, which is why it is not used
         // for the common (pattern-relative-to-base) case.
-        let (matched, capped) = collect_matches(&base, pattern);
+        let (matched, capped) = collect_matches(&base, pattern, ctx, crate::scan::GLOB_MAX_SCANNED);
 
         // #625: a **total** order, so the `MAX_RESULTS` cut below selects the same entries on every
         // machine. mtime descending stays the PRIMARY key — it is the newest-first behaviour
@@ -488,5 +572,170 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    /// #390: a pattern that climbs out of the workspace with `..` must not return outside paths.
+    ///
+    /// The base passes the scope gate above, but the pattern itself is handed to the
+    /// `is_anchored_outside` fallback, which matches the joined path with no per-match
+    /// `permits_read` check. So `../outside/*` reaches a directory that is not a read root.
+    #[tokio::test]
+    async fn an_escaping_pattern_does_not_return_paths_outside_the_workspace() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-escape");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "i").unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+
+        let out = Glob
+            .call(
+                json!({ "pattern": "../outside/*", "path": ws.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    !content.contains("secret.txt"),
+                    "a `..` pattern must not return paths outside the workspace: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390: an absolute pattern must not return paths outside the workspace either.
+    #[tokio::test]
+    async fn an_absolute_pattern_does_not_return_paths_outside_the_workspace() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-absolute");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("inside.txt"), "i").unwrap();
+        std::fs::write(outside.join("secret.txt"), "s").unwrap();
+
+        let pattern = format!("{}/**/*", outside.to_str().unwrap());
+        let out = Glob
+            .call(
+                json!({ "pattern": pattern, "path": ws.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    !content.contains("secret.txt"),
+                    "an absolute pattern must not return paths outside the workspace: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390: a `..` pattern that resolves back INSIDE the workspace still returns its match.
+    ///
+    /// The result filter is a scope rule, not a pattern ban: `path` is a subdirectory and the
+    /// climb lands on a workspace file, so the match is in scope and must survive.
+    #[tokio::test]
+    async fn a_climb_that_resolves_inside_the_workspace_still_returns_its_match() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-reenter");
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(ws.join("x.txt"), "x").unwrap();
+
+        let out = Glob
+            .call(
+                json!({ "pattern": "../x.txt", "path": sub.to_str().unwrap() }),
+                &ctx(&ws),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    content.contains("x.txt"),
+                    "a climb that stays inside the workspace must still return its match: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #390 review MEDIUM: the entry cap must count SCANNED entries, not returned results.
+    ///
+    /// The first fix capped `glob::glob(...).enumerate()`, but `glob::glob` yields only MATCHED
+    /// paths — so a pattern that matched nothing never reached the cap and walked the whole
+    /// filesystem: `{"pattern":"/**/*.nomatch"}` had no bound at all. The cap is a parameter, the
+    /// way `GREP_MAX_BYTES_READ` is for `Grep`'s byte budget, because the production 200,000 is
+    /// unreachable by a tree a test may write; this passes a small one over a tree of
+    /// NON-matching entries.
+    #[test]
+    fn the_entry_cap_counts_scanned_entries_not_matches() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-entry-cap");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        const ENTRIES: usize = 20;
+        for i in 0..ENTRIES {
+            std::fs::write(ws.join(format!("f{i}.txt")), "x").unwrap();
+        }
+
+        // An ABSOLUTE pattern, so it takes the anchored-outside fallback — the walk the review
+        // flagged. Nothing matches `*.nomatch`, so a cap over results can never fire.
+        let nothing = format!("{}/**/*.nomatch", ws.to_str().unwrap());
+        let (matched, capped) = collect_matches(&ws, &nothing, &ctx(&ws), 5);
+        assert!(
+            matched.is_empty(),
+            "nothing matches `*.nomatch`: {matched:?}"
+        );
+        assert!(
+            capped,
+            "a walk over {ENTRIES} non-matching entries must still stop at a cap of 5"
+        );
+
+        // Control: the same tree under a cap above the entry count is NOT capped, so the flag
+        // above is the entry count and not a constant. `*.txt` makes the matches come through
+        // too, so the cap is not hiding a result that should have been returned.
+        let all = format!("{}/**/*.txt", ws.to_str().unwrap());
+        let (matched, capped) = collect_matches(&ws, &all, &ctx(&ws), ENTRIES * 2);
+        assert!(
+            !capped,
+            "a tree of {ENTRIES} entries fits in a cap of {}",
+            ENTRIES * 2
+        );
+        assert_eq!(matched.len(), ENTRIES, "every file matches `**/*.txt`");
+    }
+
+    /// #390 review LOW: an out-of-scope pattern ROOT is refused before any traversal.
+    ///
+    /// The first fix walked the root and then dropped each out-of-scope match, so a pattern
+    /// rooted outside the workspace still paid for the whole walk and reported itself capped.
+    /// The root is now checked first. The proof is the cap flag: a refusal returns
+    /// `capped == false`, while a walk over the same tree (more entries than the cap) would
+    /// have returned `capped == true`.
+    #[test]
+    fn an_out_of_scope_pattern_root_is_refused_before_it_is_walked() {
+        let root = crate::scratch::ScratchDir::scratch("jack-glob-root-gate");
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for i in 0..20 {
+            std::fs::write(outside.join(format!("s{i}.txt")), "s").unwrap();
+        }
+
+        let pattern = format!("{}/**/*", outside.to_str().unwrap());
+        let (matched, capped) = collect_matches(&ws, &pattern, &ctx(&ws), 5);
+        assert!(
+            matched.is_empty(),
+            "an out-of-scope root yields nothing: {matched:?}"
+        );
+        assert!(
+            !capped,
+            "the root must be refused BEFORE the walk: walking 20 entries under a cap of 5 \
+             would have set the cap flag"
+        );
     }
 }
