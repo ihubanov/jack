@@ -16921,18 +16921,41 @@ impl Agent {
             return None;
         }
         // **#590**: whether this is a stated-but-not-done block that the turn's own final message
-        // structurally proves: axis (C) voted, and the reply ends by announcing an action the turn
-        // did not take. Read off the reply with the same detector the narration arms use
-        // (`narration::decide`), so it is a fact about THIS turn and not the judge's opinion — the
-        // same standing a failing check read off the call log has.
+        // proves: axis (C) voted, and the reply announces an action the turn ends without taking.
         //
-        // **#605**: `decide` is consulted ONLY when headless — the #596 construction the spec
-        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run
-        // has a reader who can say "you did not finish", so its (C) block keeps
-        // `cites_check: false` exactly like (A) and (B).
+        // **#605**: the reply half is consulted ONLY when headless — the #596 construction the spec
+        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run has
+        // a reader who can say "you did not finish", so its (C) block keeps `cites_check: false`
+        // exactly like (A) and (B).
+        //
+        // **#604**: the question is the SPEC's (`docs/AGENTIC_HARNESS_SPEC.md:314`) — *does the
+        // final message announce an imminent action the agent was about to take itself while the
+        // turn ends with no corresponding tool call (judged by intent, in any language — not by
+        // keywords)?* The English keyword list (`narration::decide`) was the wrong instrument for
+        // a reply half: a Spanish announcement, a rephrased English one, an announcement outside
+        // the last sentence, or a completion word anywhere all read as `End`, so the confirmed (C)
+        // block became an evidence-free judge opinion and the default-ON `refusal_evidence` waiver
+        // withdrew it as `noop` — the fail-open #593 set out to close.
+        //
+        // So the cheap list is a FAST PATH, not the verdict: when it matches, no call is spent (the
+        // common English announcement costs nothing extra); when it misses, the SAME verify judge
+        // the axes and the confirm pass just used — `judge`, the `Arc<dyn JudgeTransport>` bound
+        // above, synchronous like `confirm_block` and run on its own OS thread for the same reason
+        // — is asked the spec's question by intent (`verify::announces_unmade_action`). Every way
+        // that call can fail or hesitate lands on `false`: the old conservative `cites_check`, so
+        // an absent or broken judge degrades to the pre-#604 behaviour and never invents a
+        // citation.
         let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
             && self.config.dispatch.headless
-            && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
+            && (crate::narration::decide(&final_message) == crate::narration::Decision::Continue
+                || std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            crate::verify::announces_unmade_action(judge.as_ref(), &final_message)
+                        })
+                        .join()
+                        .unwrap_or(false)
+                }));
         // **#606**: axis (D) sat in the identical hole #590 closed
         // for (C). A judge-voted (D) block arrives here as a judge opinion too, so with
         // `cites_check` computed from (C) alone it kept `false`, the evidence-free waiver below
@@ -16956,19 +16979,17 @@ impl Agent {
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
             //
-            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605: `decide` is
-            // consulted only when headless, the #596 construction), and this turn's own final
-            // message announces an action the turn ends without taking. That is not an opinion
-            // about the work: it is read off the reply by the same structural detector the
-            // narration arms
-            // use (`narration::decide`, `narration::announces_future_work`), exactly as a failing
-            // check is read off the call log, so it is evidence ABOUT THIS TURN and the
-            // evidence-free waiver below must not withdraw it. Without this, axis (C) — a judge
-            // vote by construction — could never refuse while `refusal_evidence` is default-ON:
-            // the gate formed the block, the confirm pass upheld it (verify_confirm=1.00), and
-            // the waiver turned it into `noop` and let the turn end with the announced edit
-            // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
-            // judge's opinion is untouched.
+            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605), and this
+            // turn's own final message announces an action the turn ends without taking (#604: a
+            // reply in any language yields that from the phrase fast path, else from a judge
+            // intent call that fails toward `false`). That is not an opinion about the work: it is
+            // read off the reply, exactly as a failing check is read off the call log, so it is
+            // evidence ABOUT THIS TURN and the evidence-free waiver below must not withdraw it.
+            // Without this, axis (C) — a judge vote by construction — could never refuse while
+            // `refusal_evidence` is default-ON: the gate formed the block, the confirm pass upheld
+            // it (verify_confirm=1.00), and the waiver turned it into `noop` and let the turn end
+            // with the announced edit unmade. Axes (A) and (B) keep `cites_check: false` — the
+            // #680 evidence bar for a judge's opinion is untouched.
             //
             // **#606**: the identical argument covers axis (D). A (D)
             // block whose reply says, in its own words, that a requirement is still unmet is read
