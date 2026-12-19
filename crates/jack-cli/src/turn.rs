@@ -1408,7 +1408,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // is a no-op for a session whose handler already ran, and the whole fix for any that
             // reached this arm some other way. A `-p` run took no modes, so it writes nothing.
             #[cfg(feature = "tui")]
-            crate::interactive::restore_line_settings();
+            crate::interactive::restore_line_settings(crate::interactive::RestoreCaller::ExitPath);
             std::process::exit(code);
         });
     }
