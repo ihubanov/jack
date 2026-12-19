@@ -2526,7 +2526,16 @@ mod tests {
         let _cfgdir = EnvVar::set("JACK_CONFIG_DIR", &cfg_home);
         let _url = EnvVar::set("JACK_UPDATE_URL", &url);
 
-        let _ = check_manifest();
+        // Prove the served manifest was actually FETCHED: the fake signature cannot verify, so the
+        // ONLY way to reach a signature verdict is to have fetched and read both served files.
+        // A fetch failure would say "could not fetch"/"could not read" instead.
+        match check_manifest() {
+            ManifestCheck::Unavailable { reason } => assert!(
+                reason.contains("manifest signature did not verify"),
+                "the served manifest must have been fetched and read before verification; got: {reason}"
+            ),
+            other => panic!("a bogus served signature must be Unavailable; got: {other:?}"),
+        }
 
         assert_eq!(
             fs::read(&victim).unwrap(),
