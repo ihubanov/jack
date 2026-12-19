@@ -6649,6 +6649,13 @@ impl Agent {
         // interactive run IS one user turn — the driver appends the prompt and calls the loop for
         // it — so a fresh prompt starts at zero without any reset seam.
         let mut forward_continues: u32 = 0;
+        // #625: how many times THIS run has refused an armed lead's plain-text ending after the
+        // read-budget hand-off nudge. The operator's ruling is that a budget must never end the
+        // job: the nudge may tell the lead to stop READING, but a turn that settles with nothing
+        // spawned and nothing written is the silent drop this arm refuses. Bounded by the same
+        // `narration::MAX_CONTINUATIONS` the other continuation arms use, so a model that never
+        // hands off still ends the run instead of spinning.
+        let mut handoff_continues: u32 = 0;
         // #767: an error RESULT anywhere in this user turn is a blocking condition — the model owes
         // a reaction to it (a fix, a re-plan, or a question) and a next-step announcement beside one
         // is already explained. A refusal before execution (#378 read budget, §11.5 dispatch guard)
@@ -10114,6 +10121,55 @@ impl Agent {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
                         text: crate::narration::nudge_text(&said).to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
+            }
+            // #625: a read-budget reminder must never END the job.
+            //
+            // The armed inspection nudge (`read_budget.rs` `armed_inspection_nudge`) tells an
+            // armed lead to stop reading and hand off, and offers exactly two honest exits —
+            // spawn with the Agent tool, or say plainly the request is not work. A reply that
+            // does NEITHER and settles the turn (plain text, no tool call) drops the operator's
+            // request in silence: nothing was delegated, nothing was written, and
+            // `dispatch_state.handed_off()` stays false. That is the defect this arm refuses.
+            //
+            // Ordered after both narration arms and before the deliverable check: those two
+            // already own the "announced work and stopped" shape, and this one is disjoint from
+            // them by requiring the armed directive to still be live (`is_armed()`), which is
+            // what only an armed turn carries. A hand-off that already happened stands the
+            // directive down, so `!handed_off()` is a second, independent guard.
+            //
+            // Clauses, each the narrow direction:
+            //  (i) `is_armed()` — this is the ARMED nudge's failure, not an unarmed lead's;
+            //  (ii) `!handed_off()` — a turn that handed off has nothing to refuse;
+            //  (iii) `!declares_not_work` — the nudge's second honest exit is respected;
+            //  (iv) bounded by `narration::MAX_CONTINUATIONS`, so a model that never hands off
+            //       and never says "not work" still ends the run instead of spinning.
+            let said = turn_text(&turn.blocks);
+            if self.dispatch_state.is_armed()
+                && !self.dispatch_state.handed_off()
+                && handoff_continues < crate::narration::MAX_CONTINUATIONS
+                && !crate::read_budget::declares_not_work(&said)
+            {
+                handoff_continues += 1;
+                jack_provider::debug::log(&format!(
+                    "jack-read-budget: armed turn ended without a hand-off round={turns} \
+                     continues={handoff_continues} action=continue"
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the armed turn ended without handing the work off — continuing the run \
+                         ({handoff_continues}/{})",
+                        crate::narration::MAX_CONTINUATIONS
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: crate::read_budget::HAND_OFF_CONTINUE.to_string(),
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,

@@ -373,6 +373,40 @@ fn armed_inspection_nudge(reads: usize) -> Message {
     }
 }
 
+/// #625: the continuation handed back to an armed lead whose turn ENDED on plain text after the
+/// hand-off nudge.
+///
+/// The nudge offers two honest exits — spawn with the `Agent` tool, or say plainly the request is
+/// not work. A reply that says neither and settles the turn drops the operator's request in
+/// silence, which is what this re-prompt refuses. It names what went wrong and what to do
+/// instead, and it never claims the work happened.
+pub const HAND_OFF_CONTINUE: &str = "[read-budget] Your last reply ended the turn without \
+     handing the work off — nothing was spawned and nothing was written. A read budget may tell \
+     you to stop READING; it must never end the job. Call the Agent tool now with the brief (the \
+     goal, the paths, the check that proves it done), or state plainly that this request is not \
+     work.";
+
+/// #625: whether an armed lead's plain-text ending declares the request is not work.
+///
+/// This is the nudge's SECOND honest exit, and refusing it would trap a lead that is right — a
+/// request that genuinely needs no hand-off must be able to end the turn. Deliberately a small,
+/// literal phrase list: the arm this gates is BOUNDED, so a reply this does not recognise costs
+/// one re-prompt and then the run ends, which is the failure direction that keeps the operator's
+/// work alive rather than silently dropping it.
+#[must_use]
+pub fn declares_not_work(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const PHRASES: &[&str] = &[
+        "not work",
+        "nothing to hand off",
+        "no work to hand off",
+        "no hand-off",
+        "no handoff",
+        "no brief to write",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
 /// The tool result a refused read-only call carries *instead of running*. One sentence names the
 /// spent budget and the call that did not run; the rest is the operator's two ways out.
 /// `writer` is the **allowed alternative**, named concretely: the write tool this child actually
