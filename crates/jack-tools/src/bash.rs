@@ -200,23 +200,28 @@ impl Confinement {
 ///
 /// - **read** = `workspace_root`, `cwd`, and every `allowed_roots` entry (`--add-dir` is a
 ///   read-only widening, by its own documentation);
-/// - **write** = `workspace_root` and `cwd` only — a command runs *in* `cwd`, which may be a
-///   subdirectory of the workspace, so both are writable roots;
+/// - **write** = the list [`jack_perm::write_roots_of`] returns for the workspace and `cwd` —
+///   the same helper the write-scope gate (#381) resolves its roots with, so the confined shell
+///   and the permission gate cannot drift apart about where a write may land (`cwd` is a root
+///   because a command runs *in* `cwd`, which may be a subdirectory of the workspace);
 /// - **network** = never: this tool sets `allow_network: false`, which the kernel plane enforces by
 ///   denying `socket`/`socketpair`. The host allow-list (#355) is therefore empty here, and that is
 ///   genuinely deny-all — not the "no policy" an empty list means when `allow_network` is `true`.
 ///
-/// Roots are canonicalised where they can be and left as-is where they cannot (a root that does
-/// not exist is skipped by the backend's own `ENOENT` rule rather than silently widened).
+/// `allow_write` inherits that helper's resolution: `~` expanded, a relative root spelled against
+/// the workspace, the longest existing ancestor canonicalised, duplicates folded — so a root that
+/// does not exist yet is compared as spelled rather than silently widened, and a `..` cannot spell
+/// an outside root as if it were inside.
 pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // #381: one list, one owner. `--add-write-dir` is NOT on the context (it is a launch-level
+    // pre-approval), so the extra slice is empty here; when it becomes reachable from `ctx` it is
+    // passed to this same call and both sides widen together.
+    let allow_write =
+        jack_perm::write_roots_of(&ctx.workspace_root, std::slice::from_ref(&ctx.cwd));
     let mut allow_read: Vec<PathBuf> = Vec::new();
-    let mut allow_write: Vec<PathBuf> = Vec::new();
     for root in [&ctx.workspace_root, &ctx.cwd] {
         let root = canonical(root);
-        if !allow_write.contains(&root) {
-            allow_write.push(root.clone());
-        }
         if !allow_read.contains(&root) {
             allow_read.push(root);
         }
@@ -3610,6 +3615,119 @@ mod tests {
             shim_path: None,
         }
     }
+
+    /// #381 divergence test: the shell's `allow_write` and the write-scope gate's roots must come
+    /// from the SAME helper, so the gate that asks the human and the kernel plane that enforces
+    /// the confinement can never disagree about which directories a write may land in.
+    ///
+    /// Two assertions, because they fail differently: the two root lists must be element-for-
+    /// element equal, and for each probe path the "is it inside `allow_write`?" answer must equal
+    /// the gate's verdict (allow = in scope, ask = out of scope).
+    ///
+    /// `--add-dir` appears here on purpose: it is a READ widening and must widen `allow_read`
+    /// while leaving `allow_write` — and the gate — exactly where they were.
+    #[tokio::test]
+    async fn sandbox_allow_write_matches_the_write_scope_gate() {
+        use jack_perm::{
+            PermissionContext, PermissionEngine as _, PermissionRequest, WorkspaceTrust,
+            WriteScopeEngine,
+        };
+
+        // A real directory tree, so both sides canonicalise the same way.
+        let root = temp_dir();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let croot = root.canonicalize().unwrap();
+        let csub = sub.canonicalize().unwrap();
+
+        let ctx = ToolContext {
+            workspace_root: root.clone(),
+            cwd: sub.clone(),
+            call_id: "write-roots-divergence".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let spec = sandbox_spec(&ctx);
+
+        // The workspace plus `cwd` are the only two write roots the shell knows about, and the
+        // gate must resolve exactly that list.
+        let expected = jack_perm::write_roots_of(&root, std::slice::from_ref(&sub));
+        assert_eq!(spec.allow_write, expected, "same write roots, one helper");
+        assert_eq!(
+            spec.allow_write,
+            vec![croot.clone(), csub.clone()],
+            "the write roots are the canonical workspace and cwd"
+        );
+
+        // `--add-dir` (read-only) widens `allow_read` and leaves `allow_write` alone.
+        let read_only = temp_dir();
+        let read_only_canon = read_only.canonicalize().unwrap();
+        let mut ctx_with_add_dir = ctx.clone();
+        ctx_with_add_dir.allowed_roots = vec![read_only.clone()];
+        let spec_with_add_dir = sandbox_spec(&ctx_with_add_dir);
+        assert!(
+            spec_with_add_dir.allow_read.contains(&read_only_canon),
+            "--add-dir widens the read roots"
+        );
+        assert_eq!(
+            spec_with_add_dir.allow_write, expected,
+            "--add-dir does not widen the write roots"
+        );
+
+        // Now the gate: same workspace, `cwd` handed over as an extra write root so the two lists
+        // are the same set of directories.
+        let engine = WriteScopeEngine::new(
+            Arc::new(jack_perm::RulesEngine::allow_all()),
+            vec![sub.clone()],
+        );
+        let perm_ctx = PermissionContext {
+            workspace_root: root.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let request = |path: &Path| PermissionRequest {
+            call_id: "write-roots-divergence".into(),
+            tool: "Write".into(),
+            input: serde_json::json!({ "file_path": path, "content": "x" }),
+        };
+        let outside = croot
+            .parent()
+            .expect("the temp root has a parent")
+            .join("jack-381-outside-probe.txt");
+        let probes: [(&str, PathBuf, bool); 5] = [
+            ("workspace file", croot.join("a.txt"), true),
+            ("cwd file", csub.join("b.txt"), true),
+            ("deep in workspace", csub.join("deep/c.txt"), true),
+            // Spells its way out and back in: still inside.
+            ("detour", csub.join("../d.txt"), true),
+            ("outside every root", outside, false),
+        ];
+        for (label, path, in_scope) in probes {
+            let allowed_by_sandbox = spec.allow_write.iter().any(|r| path.starts_with(r));
+            let decision = engine.evaluate(&request(&path), &perm_ctx).await;
+            let allowed_by_gate = matches!(decision, jack_perm::Decision::Allow);
+            assert_eq!(
+                allowed_by_sandbox,
+                in_scope,
+                "{label}: sandbox allow_write containment for {}",
+                path.display()
+            );
+            assert_eq!(
+                allowed_by_gate,
+                allowed_by_sandbox,
+                "{label}: gate and sandbox must agree on {} (gate said {decision:?})",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&read_only);
+    }
+
     /// #680 fix 2: the four shell dialects' "not found" diagnostics all yield the command name.
     #[test]
     fn missing_tool_name_reads_each_shells_diagnostic() {

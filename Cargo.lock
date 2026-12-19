@@ -1289,6 +1289,7 @@ name = "jack-perm"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "jack-config",
  "serde",
  "serde_json",
  "tokio",

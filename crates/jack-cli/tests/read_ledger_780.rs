@@ -27,9 +27,31 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Run a script of calls over one tool set. Every root in `dirs` is passed as `--add-dir`, so a
-/// file under one is in scope and its read is an ordinary one.
+/// Run a script of calls over one tool set.
+///
+/// Every root in `dirs` is named on BOTH widenings, because they are two lists in the CLI and
+/// these tests need both halves:
+///
+/// - `--add-dir` puts it in the session's READABLE scope, so a `Read` of a path under it is an
+///   ordinary in-scope read — the ordinary admission `Read` records into the ledger;
+/// - `--add-write-dir` is the write pre-approval (#381). Since #574 (M3) `--invoke-tool-script`
+///   runs every call through the same permission chain a live session uses, and the write-scope
+///   gate asks about any `Edit`/`Write` landing outside the workspace root. That root is the
+///   child's cwd — this crate's directory — so a scratch file under `$TMPDIR` is ALWAYS outside
+///   it, and this surface has no approver, so the `Ask` is reported as `denied` before the
+///   read-before-edit ledger in `crates/jack-tools/src/edit.rs` is ever consulted. Pre-approving
+///   the scratch root is the setup that lets these tests reach the ledger; the gate itself is
+///   unweakened and is pinned by `tests/write_scope_381.rs`.
 fn script(calls: &str, dirs: &[&Path]) -> Vec<serde_json::Value> {
+    script_in(calls, dirs, dirs)
+}
+
+/// [`script`] with the two root lists named separately: `read_dirs` become `--add-dir` (reading
+/// only) and `write_dirs` become `--add-write-dir` (writing only).
+///
+/// The split exists for the #680 arm, whose point is that the session's CREATED-path set — and no
+/// root at all — admits the read of a file the session made through `Bash`.
+fn script_in(calls: &str, read_dirs: &[&Path], write_dirs: &[&Path]) -> Vec<serde_json::Value> {
     // A counter, not the call count: two tests in this crate run in parallel and several of their
     // scripts are the same length, so the pid alone would collide.
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -39,8 +61,11 @@ fn script(calls: &str, dirs: &[&Path]) -> Vec<serde_json::Value> {
     std::fs::write(&path, calls).expect("write script");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.arg("--invoke-tool-script").arg(&path);
-    for dir in dirs {
+    for dir in read_dirs {
         cmd.arg("--add-dir").arg(dir);
+    }
+    for dir in write_dirs {
+        cmd.arg("--add-write-dir").arg(dir);
     }
     let out = cmd.output().expect("run jack");
     let _ = std::fs::remove_file(&path);
@@ -204,7 +229,12 @@ fn an_edit_with_no_prior_read_is_still_refused() {
 /// habit. Seen live as a `Bash` heredoc into a sibling worktree (task`851a-ci-watch`).
 #[test]
 fn a_read_of_a_file_the_session_created_licenses_an_edit() {
-    // NOT passed as a root: only the created set can admit this path, which is the whole point.
+    // NOT passed as a READ root: only the created set can admit this read, which is the whole
+    // point. It IS passed as a `--add-write-dir` root, and that cannot weaken the claim: the two
+    // widenings are separate lists (`--add-write-dir` feeds the write-scope gate's `extra_roots`
+    // and never `ToolContext::allowed_roots`), so the read below is still admitted by the created
+    // set alone and the edit still needs the read the ledger recorded. Without the write root the
+    // write-scope gate would refuse the edit as `denied` before the ledger check ever ran (#574 M3).
     let dir = scratch("created");
     let file = dir.join("made-by-bash.md");
     let path = file.display().to_string();
@@ -213,7 +243,11 @@ fn a_read_of_a_file_the_session_created_licenses_an_edit() {
         r#"{{"name":"Bash","input":{{"command":{}}}}}"#,
         serde_json::to_string(&format!("printf 'present\\n' > {path}")).unwrap()
     );
-    let out = script(&format!("[{},{},{}]", bash, read(&path), edit(&path)), &[]);
+    let out = script_in(
+        &format!("[{},{},{}]", bash, read(&path), edit(&path)),
+        &[],
+        &[&dir],
+    );
 
     assert_eq!(out[1]["status"], "ok", "the created file must read back");
     assert_eq!(
