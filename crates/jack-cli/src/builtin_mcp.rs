@@ -77,7 +77,13 @@ pub(crate) const VERSION_ENV: &str = "JACK_SQUIRE_VERSION";
 /// The exact npm spec the launch hands `npx`.
 #[must_use]
 pub(crate) fn launch_spec() -> String {
-    match resolved_pin() {
+    launch_spec_in(&std::collections::BTreeMap::new())
+}
+
+/// [`launch_spec`] against a scoped session environment (#602).
+#[must_use]
+fn launch_spec_in(env: &std::collections::BTreeMap<String, String>) -> String {
+    match resolved_pin_in(env) {
         Some(version) => format!("{SQUIRE_PACKAGE}@{version}"),
         None => format!("{SQUIRE_PACKAGE}@{SQUIRE_TAG}"),
     }
@@ -85,9 +91,28 @@ pub(crate) fn launch_spec() -> String {
 
 /// The override, if it names a real `x.y.z`. Anything else is ignored with a named warning rather
 /// than handed to npm: `npx` would happily treat `../evil` or `latest` as a spec.
+///
+/// Test-only: every launch path resolves through [`resolved_pin_in`] against its own scoped env
+/// (#602), so the no-argument form is kept for the pin-parsing cases alone.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn resolved_pin() -> Option<String> {
-    let raw = std::env::var(VERSION_ENV).ok()?;
+    resolved_pin_in(&std::collections::BTreeMap::new())
+}
+
+/// [`resolved_pin`] against a scoped session environment (#602).
+///
+/// A scoped env is the WHOLE environment for that launch: when one is given, the process
+/// environment is not consulted at all. Falling back per-key to the process env would let a
+/// sibling test's `std::env::set_var` (process-global) choose the release a launch resolves —
+/// which is exactly #602: the verifier case resolved `@sniffski/squire@1.31.2` (a pin only another
+/// case ever set) while the stub npm answered `1.34.19`.
+fn resolved_pin_in(env: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let raw = if env.is_empty() {
+        std::env::var(VERSION_ENV).ok()?
+    } else {
+        env.get(VERSION_ENV).cloned()?
+    };
     let raw = raw.trim();
     if is_release_version(raw) {
         return Some(raw.to_string());
@@ -1005,10 +1030,14 @@ impl Lazy {
 
     /// Resolve the release this start should use: the explicit pin if one was given, else the
     /// floating tag. The version is split back out of the spec so it can be logged and remembered.
+    ///
+    /// The pin is read from THIS launch's scoped env (`with_env`, #842), not the process
+    /// environment: a launch handed an env must resolve from that env alone, or a process-global
+    /// pin leaks in (#602).
     fn spec_and_version(&self) -> (String, String) {
-        match resolved_pin() {
+        match resolved_pin_in(&self.env) {
             Some(pin) => (format!("{SQUIRE_PACKAGE}@{pin}"), pin),
-            None => (launch_spec(), SQUIRE_TAG.to_string()),
+            None => (launch_spec_in(&self.env), SQUIRE_TAG.to_string()),
         }
     }
 
@@ -1038,7 +1067,7 @@ impl Lazy {
                     })?;
                 }
                 let (spec, version) = self.spec_and_version();
-                let pinned = resolved_pin().is_some();
+                let pinned = resolved_pin_in(&self.env).is_some();
                 // #389: resolve the release npm would serve and verify its tarball against npm's
                 // recorded `dist.integrity` BEFORE `npx` runs anything. Only the `npx` launch has a
                 // registry release to verify — a configured server (a stub, a probe, an override)
@@ -1407,6 +1436,43 @@ mod tests {
         assert_eq!(resolved_pin(), None, "two parts is not a release");
         std::env::remove_var(VERSION_ENV);
         assert_eq!(launch_spec(), "@sniffski/squire@latest");
+    }
+
+    /// #602: a launch handed a scoped session env resolves its release from THAT env and never
+    /// from the process, where a sibling case's `std::env::set_var` lives.
+    ///
+    /// The overlap that flaked the `feature-gates` job: `the_version_override_pins_a_release` has
+    /// `VERSION_ENV=1.31.2` on the process while the verifier case launches through `with_env`, so
+    /// the verifier resolved `view @sniffski/squire@1.31.2` and then packed `1.34.19` — the answer
+    /// the stub npm gives any spec — and `:2098`'s assertion saw the mismatch.
+    #[test]
+    fn a_scoped_session_env_is_the_whole_launch_environment_602() {
+        let mut scoped = std::collections::BTreeMap::new();
+        scoped.insert("PATH".to_string(), "/usr/bin".to_string());
+        scoped.insert(VERSION_ENV.to_string(), "1.34.19".to_string());
+        assert_eq!(
+            Lazy::new(squire()).with_env(scoped).spec_and_version(),
+            (
+                "@sniffski/squire@1.34.19".to_string(),
+                "1.34.19".to_string()
+            ),
+            "a pin in the scoped env is the one the launch must resolve"
+        );
+
+        // A scoped env carrying NO pin must not inherit the process one.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var(VERSION_ENV, "1.31.2");
+        let mut path_only = std::collections::BTreeMap::new();
+        path_only.insert("PATH".to_string(), "/usr/bin".to_string());
+        let (spec, version) = Lazy::new(squire()).with_env(path_only).spec_and_version();
+        std::env::remove_var(VERSION_ENV);
+        assert_eq!(
+            (spec.as_str(), version.as_str()),
+            ("@sniffski/squire@latest", "latest"),
+            "a process pin must never reach a launch that asked for a scoped env (#602)"
+        );
     }
 
     /// The last-known-good file is what a failed `@latest` falls back to, so it must round-trip
