@@ -206,14 +206,15 @@ pub fn load(config_home: &Path) -> Result<ScheduleStore, String> {
 fn save(config_home: &Path, store: &ScheduleStore) -> Result<(), String> {
     let path = store_path(config_home);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        // #578: schedules carry `prompt` text — the parent chain and the temp file are owner-only.
+        jack_config::create_private_dir_all(parent)
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
     let rendered = serde_json::to_string_pretty(store)
         .map_err(|err| format!("could not render the schedule store: {err}"))?;
     let temp = path.with_extension("json.tmp");
     {
-        let mut file = std::fs::File::create(&temp)
+        let mut file = jack_config::open_private_truncate(&temp)
             .map_err(|err| format!("could not create {}: {err}", temp.display()))?;
         file.write_all(rendered.as_bytes())
             .map_err(|err| format!("could not write {}: {err}", temp.display()))?;

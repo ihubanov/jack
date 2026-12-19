@@ -96,14 +96,9 @@ pub(crate) fn write(config_home: &Path, name: &str) -> Result<PathBuf> {
          # a switch that differs from it is reported there (`settings-profile`).\n\
          export {PROFILE_ENV}={name}\n"
     );
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
-    // Readable by the operator only, like the `env` file the install guides create: the pairs hold
-    // no secrets today, and a profile that later gains one must not start world-readable.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    // #578: the home is created owner-only and the file written 0600 in one step. The old pair
+    // created the home at the umask (0755) and only chmodded the FILE afterwards.
+    jack_config::write_private(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
 

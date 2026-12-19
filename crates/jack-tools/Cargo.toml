@@ -79,6 +79,12 @@ reqwest = { workspace = true, optional = true }
 # #391: `net` is for `tokio::net::lookup_host` in WebFetch's SSRF guard — the destination is
 # resolved and validated at connect time, not just parsed from the URL string.
 tokio = { version = "1", features = ["time", "sync", "net"], optional = true }
+# #389: the bundled Squire release is verified against npm's recorded `dist.integrity` (sha512)
+# before `npx` runs it, so the launcher needs a real SHA-512. Held at the 0.10 line deliberately —
+# 0.11 declares `rust-version = 1.88`, which the msrv-1.86 gate would reject — and 0.10.9 is
+# already in Cargo.lock (through jack-cli's updater), so this adds no new crate version to the
+# graph. Optional and tied to `webfetch`: a build with no bundled browser has nothing to verify.
+sha2 = { version = "0.10", optional = true }
 
 # #396: `kill(-pgid, SIGKILL)` for a shell's process group, so a command a background agent
 # started cannot outlive Jack's exit or a tool timeout. Unix only — the bounded pipe drain (the
@@ -89,7 +95,7 @@ libc = "0.2"
 [features]
 default = []
 # Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.
-webfetch = ["dep:reqwest", "dep:tokio"]
+webfetch = ["dep:reqwest", "dep:tokio", "dep:sha2"]
 # Enables the `Grep` tool (and its ripgrep dependencies). See the note above.
 grep-tool = ["dep:grep", "dep:ignore", "dep:globset", "dep:encoding_rs"]
 # Forwards jack-sandbox's native Linux backend to `Bash`'s confinement path (#428). Named
