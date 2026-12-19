@@ -29589,6 +29589,120 @@ mod tests {
         );
     }
 
+        /// #625: a read-budget hand-off nudge must never END the job.
+    ///
+    /// The armed inspection nudge tells an armed lead to stop reading and hand off. A lead that
+    /// reads that as "and stop" ends the turn on plain text with no spawn: nothing was delegated,
+    /// nothing was written, and the operator's request was dropped in silence. The nudge offers
+    /// two honest exits — spawn with `Agent`, or say plainly the request is not work — and the
+    /// harness may accept only those.
+    ///
+    /// This is the failing shape on the pre-fix tree: `ARMED_INSPECTION_BUDGET` read-only calls
+    /// trip the nudge, the nudge rides the next request, the model answers plain text, and the run
+    /// settles with `dispatch_state.handed_off() == false` while the scripted hand-off below is
+    /// never requested. The assertion that fails is the one naming that silent drop.
+    #[tokio::test]
+    async fn an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge() {
+        fn tool_call(id: &str, name: &str, args: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some(name.into()),
+                    arguments_json: args.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for index in 0..crate::read_budget::ARMED_INSPECTION_BUDGET {
+            provider = provider.with_script(tool_call(
+                &format!("r{index}"),
+                "Read",
+                r#"{"file_path":"a.rs"}"#,
+            ));
+        }
+        // The plain-text ending the nudge is accused of producing: no tool call, no hand-off.
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "I have read enough to see what this touches.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        // The hand-off the harness should have given the model a chance to make.
+        provider = provider.with_script(tool_call(
+            "h1",
+            "Agent",
+            r#"{"description":"fix","prompt":"fix the failing pty test"}"#,
+        ));
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "handed off".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings::default(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![
+                ToolDefinition {
+                    name: "Read".into(),
+                    description: "Read a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+                crate::agents::agent_tool_definition(),
+            ],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "fix the failing pty test and report how you verified it".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("stub turn runs");
+
+        // The request armed the directive, so the read budget is the ARMED one (§390).
+        assert!(
+            agent.dispatch_state.is_armed() || agent.dispatch_state.handed_off(),
+            "a work request arms auto-dispatch"
+        );
+        let requests = provider.requests();
+        assert!(
+            requests.len() > crate::read_budget::ARMED_INSPECTION_BUDGET + 1,
+            "the nudge must not end the turn: the model is asked again for the hand-off \
+             (requests={})",
+            requests.len()
+        );
+        assert!(
+            agent.dispatch_state.handed_off(),
+            "the armed turn ends in the hand-off, not in a plain-text ending that drops the job"
+        );
+        assert!(
+            result.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolUse { name, .. } if name == "Agent")
+                })
+            }),
+            "the spawned hand-off is in the transcript"
+        );
+    }
+
     /// #303 S1 acceptance: a scripted provider's FIRST action is an edit. The armed gate refuses
     /// it with the harness's own reason (naming the way out), and the following delegation call
     /// stands the directive down — the gate is a counter, not a wall. (#383: a read is no longer
