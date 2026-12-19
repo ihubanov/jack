@@ -9,7 +9,13 @@ use crate::frame::Frame;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
 
 use std::io;
 
@@ -26,6 +32,88 @@ fn unsupported() -> io::Error {
 #[must_use]
 pub fn socket_path(addr: &str) -> &str {
     addr.strip_prefix("uds:").unwrap_or(addr)
+}
+
+/// Whether `meta` describes a socket node this session may send to (#587).
+///
+/// Split out as a pure function so the foreign-owner refusal is testable without root: the test
+/// perturbs the expected `uid`, as `inbox.rs`'s `parent_is_acceptable` tests do for the bind side.
+///
+/// The node must be a SOCKET (a symlink is refused — `symlink_metadata` does not follow it, so a
+/// link aimed at another user's socket is caught here rather than redirecting the send), and it
+/// must be owned by this session's uid. The owner check is what closes the `/tmp` hole the parent
+/// check alone leaves: a root-owned sticky directory is an acceptable parent, so without this a
+/// foreign socket planted in `/tmp` would pass the parent arm.
+#[cfg(unix)]
+pub fn node_is_acceptable(meta: &std::fs::Metadata, uid: u32, path: &Path) -> Result<(), String> {
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "{} is not a socket; refusing to send a peer message to it",
+            path.display()
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(format!(
+            "{} is owned by uid {}, not this session's uid {uid}",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
+/// Connect to the peer socket at `addr` after checking who owns it (#587).
+///
+/// The accept side authenticates every connecting peer by its kernel-reported uid (#340); this is
+/// the mirror for the SEND direction. An address reaches the client from the model's `ListPeers`
+/// output or a `uds:` path in a tool call, so a different local uid that can write the containing
+/// directory could bind — or replace — the socket at that path and receive the operator's text and
+/// the session's claimed `from` name. The server-side uid check does not help: it protects the
+/// receiver from a foreign sender, not the sender from a foreign receiver.
+///
+/// So before a byte is written to the peer:
+///
+/// 1. the node at the path must be a **socket owned by this uid** ([`node_is_acceptable`]);
+/// 2. its **parent directory** must be acceptable ([`crate::inbox::parent_is_acceptable`]) — owned
+///    by this uid and not group/other writable, or a sticky dir owned by root or self;
+/// 3. after connect, the **listener** must have this session's uid, as the kernel reports it for
+///    this connection (`SO_PEERCRED` on Linux, `getpeereid(2)` on macOS) — refused with
+///    [`io::ErrorKind::PermissionDenied`] otherwise.
+#[cfg(unix)]
+pub fn connect_peer(addr: &str) -> io::Result<UnixStream> {
+    use crate::inbox::{authorize_peer, current_uid, parent_is_acceptable};
+
+    let path = Path::new(socket_path(addr));
+    let uid = current_uid();
+
+    let meta = std::fs::symlink_metadata(path)?;
+    node_is_acceptable(&meta, uid, path).map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to send: {reason}"),
+        )
+    })?;
+
+    // A bare relative name has an empty parent; treat it as the current directory so the check is
+    // still made rather than skipped.
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    parent_is_acceptable(&parent_meta, uid, parent).map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to send to {}: {reason}", path.display()),
+        )
+    })?;
+
+    let stream = UnixStream::connect(path)?;
+    // Post-connect: the credential of the process listening on the other end is the one the kernel
+    // reports for this connection. A socket that changed hands between the stat and the connect is
+    // caught here.
+    authorize_peer(&stream, uid)?;
+    Ok(stream)
 }
 
 /// The default wait for a peer's receipt reply (#749).
@@ -122,7 +210,7 @@ pub fn send_message_tracked(
 ) -> io::Result<Reply> {
     #[cfg(unix)]
     {
-        let stream = UnixStream::connect(socket_path(addr))?;
+        let stream = connect_peer(addr)?;
         tracked_exchange(stream, &Frame::message(from, text, reply_to))
     }
     #[cfg(windows)]
@@ -167,7 +255,7 @@ pub fn tracked_exchange_bytes(stream: UnixStream, bytes: &[u8]) -> io::Result<Re
 pub fn send_bytes_tracked(addr: &str, bytes: &[u8]) -> io::Result<Reply> {
     #[cfg(unix)]
     {
-        let stream = UnixStream::connect(socket_path(addr))?;
+        let stream = connect_peer(addr)?;
         tracked_exchange_bytes(stream, bytes)
     }
     #[cfg(windows)]
@@ -186,7 +274,7 @@ pub fn send_message(
 ) -> io::Result<Frame> {
     #[cfg(unix)]
     {
-        let stream = UnixStream::connect(socket_path(addr))?;
+        let stream = connect_peer(addr)?;
         exchange(stream, &Frame::message(from, text, reply_to))
     }
     #[cfg(windows)]
@@ -200,7 +288,7 @@ pub fn send_message(
 pub fn send(addr: &str, frame: &Frame) -> io::Result<Frame> {
     #[cfg(unix)]
     {
-        let stream = UnixStream::connect(socket_path(addr))?;
+        let stream = connect_peer(addr)?;
         exchange(stream, frame)
     }
     #[cfg(windows)]
@@ -218,5 +306,137 @@ mod tests {
     fn uds_prefix_is_stripped() {
         assert_eq!(socket_path("uds:/tmp/x/1.sock"), "/tmp/x/1.sock");
         assert_eq!(socket_path("/tmp/x/1.sock"), "/tmp/x/1.sock");
+    }
+
+    /// A fresh private `0700` directory owned by this uid — the parent shape #384/#587 requires.
+    /// The name is kept SHORT: `sun_path` is 104 bytes and a deep `$TMPDIR` plus a long tag pushes
+    /// the socket over the limit.
+    #[cfg(unix)]
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jc{}-{n}-{tag}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// #587 RED: a socket owned by another uid must be refused by the CLIENT before a byte is
+    /// written. Fed through the pure seam (`node_is_acceptable`) with a perturbed expected uid,
+    /// the same trick `inbox.rs` uses for the bind-side owner check — the kernel always reports
+    /// this process's real uid, so the expectation is what is moved.
+    #[test]
+    #[cfg(unix)]
+    fn a_foreign_owned_socket_is_refused() {
+        let dir = private_dir("foreign");
+        let path = dir.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let other = crate::inbox::current_uid().wrapping_add(1);
+
+        let reason = node_is_acceptable(&meta, other, &path)
+            .expect_err("a socket owned by another uid must be refused");
+        assert!(
+            reason.contains("owned by uid") && reason.contains(&other.to_string()),
+            "the refusal must name the owner, got {reason:?}"
+        );
+
+        // The control arm: with this session's real uid the very same node is acceptable.
+        node_is_acceptable(&meta, crate::inbox::current_uid(), &path)
+            .expect("our own socket is acceptable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A socket bound inside a group/world-writable parent is refused before connecting: another
+    /// local user can swap the node there. The listener is bound directly (not through
+    /// `PeerInbox::bind`, which would refuse the same parent on the bind side).
+    #[test]
+    #[cfg(unix)]
+    fn connect_refuses_a_socket_in_a_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = private_dir("shared");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = parent.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        let err = connect_peer(&format!("uds:{}", path.display()))
+            .expect_err("a writable parent must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "got {err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(&parent.display().to_string()),
+            "the refusal must name the parent, got {message:?}"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// A symlink at the address is refused rather than followed: following it would silently
+    /// redirect the send to whatever socket it points at.
+    #[test]
+    #[cfg(unix)]
+    fn connect_refuses_a_symlink() {
+        let dir = private_dir("link");
+        let real = dir.join("real.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real).unwrap();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = connect_peer(&format!("uds:{}", link.display()))
+            .expect_err("a symlink must not be followed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "got {err:?}");
+        assert!(err.to_string().contains("not a socket"), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain file at the address is refused with a message naming the path.
+    #[test]
+    #[cfg(unix)]
+    fn connect_refuses_a_regular_file() {
+        let dir = private_dir("file");
+        let path = dir.join("not.sock");
+        std::fs::write(&path, b"not a socket").unwrap();
+
+        let err = connect_peer(&format!("uds:{}", path.display()))
+            .expect_err("a regular file must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "got {err:?}");
+        assert!(err.to_string().contains("not a socket"), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The control arm #587 needs: a real inbox socket owned by this uid under a `0700` parent is
+    /// still connectable, and `SO_PEERCRED`/`getpeereid` accepts the listener. A check that
+    /// refused everything would pass the four refusals above and break every send.
+    #[test]
+    #[cfg(unix)]
+    fn connect_accepts_our_own_inbox_socket() {
+        use std::sync::mpsc;
+        let dir = private_dir("ok");
+        let path = dir.join("ok.sock");
+        let inbox = crate::inbox::PeerInbox::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let stream = inbox.accept().unwrap();
+                let on_message = move |f: Frame| tx.send(f).unwrap();
+                crate::inbox::PeerInbox::handle_stream(stream, &on_message).unwrap();
+            });
+            let reply = send_message(
+                &format!("uds:{}", path.display()),
+                "peerB-zz",
+                "HELLO-587",
+                "uds:/tmp/jack-1000/9.sock",
+            )
+            .expect("our own inbox must be reachable");
+            assert!(reply.is_delivered(), "got {reply:?}");
+        });
+
+        assert_eq!(
+            rx.recv().unwrap(),
+            Frame::message("peerB-zz", "HELLO-587", "uds:/tmp/jack-1000/9.sock")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
