@@ -2489,15 +2489,20 @@ mod tests {
     /// path. Before the fix, `check_manifest` fetched with `curl --output` straight into
     /// `<temp_dir>/jack-check-<pid>.json`; curl follows whatever symlink is already there, so a
     /// local user could redirect the write onto a file they do not own.
+    ///
+    /// Isolation (#585): the symlink is planted in the process temp dir under the per-pid name the
+    /// pre-fix code used, and every assertion is scoped to THAT name. The test does not repoint
+    /// `TMPDIR` process-wide (which put every concurrently running test's `temp_dir()` inside our
+    /// scratch tree, and then deleted it when the `TempDir` dropped), and it does not assert on the
+    /// whole directory listing, where a sibling test's own `jack-...` entry would read as a failure.
     #[cfg(unix)]
     #[test]
     fn the_manifest_temp_path_is_private_and_never_follows_a_planted_symlink() {
         let _guard = env_lock();
         let root = tempdir::TempDir::new("jack-388").expect("temp root");
-        let shared_tmp = root.path().join("tmp");
         let cfg_home = root.path().join("cfg");
         let served = root.path().join("served");
-        for d in [&shared_tmp, &cfg_home, &served] {
+        for d in [&cfg_home, &served] {
             fs::create_dir_all(d).unwrap();
         }
 
@@ -2510,15 +2515,27 @@ mod tests {
         // The victim file the attacker's symlink points at.
         let victim = root.path().join("victim.txt");
         fs::write(&victim, b"SENTINEL").unwrap();
+        // The path the PRE-fix code fetched into: the process temp dir, per pid. It is planted
+        // there, and this test owns that one name and asserts only about it.
         let planted_name = format!("jack-check-{}.json", std::process::id());
-        let predictable = shared_tmp.join(&planted_name);
+        let predictable = std::env::temp_dir().join(&planted_name);
+        let _ = fs::remove_file(&predictable);
         std::os::unix::fs::symlink(&victim, &predictable).unwrap();
+        let _unplant = RemoveOnDrop(predictable.clone());
 
-        let _tmpdir = EnvVar::set("TMPDIR", &shared_tmp);
         let _cfgdir = EnvVar::set("JACK_CONFIG_DIR", &cfg_home);
         let _url = EnvVar::set("JACK_UPDATE_URL", &url);
 
-        let _ = check_manifest();
+        // Prove the served manifest was actually FETCHED: the fake signature cannot verify, so the
+        // ONLY way to reach a signature verdict is to have fetched and read both served files.
+        // A fetch failure would say "could not fetch"/"could not read" instead.
+        match check_manifest() {
+            ManifestCheck::Unavailable { reason } => assert!(
+                reason.contains("manifest signature did not verify"),
+                "the served manifest must have been fetched and read before verification; got: {reason}"
+            ),
+            other => panic!("a bogus served signature must be Unavailable; got: {other:?}"),
+        }
 
         assert_eq!(
             fs::read(&victim).unwrap(),
@@ -2529,18 +2546,26 @@ mod tests {
             cfg_home.join("tmp").is_dir(),
             "the private per-process temp dir must live under Jack's config home"
         );
-        // The shared temp dir is left exactly as it was: nothing created there, and the planted
-        // symlink is not removed (it is not ours to delete).
-        let mut left: Vec<String> = fs::read_dir(&shared_tmp)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            vec![planted_name],
-            "nothing may be created or removed in the shared temp dir"
+        // The planted symlink is exactly as this test left it: the fetch neither wrote through it
+        // nor removed it. Only this one name is inspected — the shared temp dir is nobody else's
+        // to assert on, and a sibling test's entries there are not this test's business.
+        assert!(
+            fs::symlink_metadata(&predictable)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "the planted symlink must be untouched in the shared temp dir"
         );
+    }
+
+    /// Removes the planted symlink when the test ends, whether it passed or panicked.
+    #[cfg(unix)]
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 
     fn fake_asset(bytes: &[u8]) -> Asset {
