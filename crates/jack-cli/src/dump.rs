@@ -231,7 +231,8 @@ pub(crate) fn discover_servers(
     strict: bool,
     plugin_dirs: &[PathBuf],
 ) -> Result<Vec<DiscoveredServer>, ExitCode> {
-    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
         .into_iter()
         .map(|(name, source, config, cwd_scoped)| project_server(name, source, &config, cwd_scoped))
         .collect())
@@ -255,7 +256,8 @@ pub(crate) fn discover_server_configs(
     strict: bool,
     plugin_dirs: &[PathBuf],
 ) -> Result<Vec<(String, Value)>, ExitCode> {
-    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
         .into_iter()
         .map(|(name, _source, config, _cwd_scoped)| (name, config))
         .collect())
@@ -284,7 +286,7 @@ pub(crate) fn discover_connectable_configs(
     strict: bool,
     plugin_dirs: &[PathBuf],
     trusted: bool,
-) -> Result<ConnectableConfigs, ExitCode> {
+) -> Result<ConnectableConfigs, DiscoveryFailure> {
     let mut connectable = Vec::new();
     let mut skipped = Vec::new();
     for (name, _source, config, cwd_scoped) in
@@ -299,6 +301,35 @@ pub(crate) fn discover_connectable_configs(
     Ok((connectable, skipped))
 }
 
+/// [`discover_connectable_configs`] in the flattened shape [`discover_servers`] uses.
+///
+/// The menu reconnect (#382 M1) spawns through `spawn_and_connect` and needs `command`/`args`,
+/// not the raw entry, so it reads THIS sibling and gets the identical trust-gating ruling.
+/// The `tui`-only menu reconnect is the sole caller, so a build without that feature would see a
+/// never-called function.
+#[cfg(feature = "live-transport")]
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub(crate) fn discover_connectable_servers(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+    trusted: bool,
+) -> Result<(Vec<DiscoveredServer>, Vec<String>), DiscoveryFailure> {
+    let mut connectable = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, source, config, cwd_scoped) in
+        discover_entries(ctx, mcp_config, strict, plugin_dirs)?
+    {
+        if cwd_scoped && !trusted {
+            skipped.push(name);
+        } else {
+            connectable.push(project_server(name, source, &config, cwd_scoped));
+        }
+    }
+    Ok((connectable, skipped))
+}
+
 /// The line an inspection prints for each cwd-scoped server the trust gate kept from spawning
 /// (#382). Shared so `--dump-tools`, `--dump-system-prompt` and `mcp list` say the same thing.
 #[cfg(feature = "live-transport")]
@@ -307,6 +338,23 @@ pub(crate) fn untrusted_skip_line(name: &str) -> String {
         "note: MCP server `{name}` was not started: the workspace is not trusted \
          (run `jack --trust-workspace` to trust it, or `jack --dump-trust` to inspect)"
     )
+}
+
+/// A discovery pass that failed: the diagnostic (without its `error: ` prefix) and the exit code a
+/// surface that REPORTS the failure returns. [`discover_entries`] is silent on purpose — see the
+/// comment on its callers (#382 review, L1).
+pub(crate) struct DiscoveryFailure {
+    pub(crate) message: String,
+    pub(crate) code: ExitCode,
+}
+
+impl DiscoveryFailure {
+    /// Print the diagnostic as an `error:` and hand back the exit code — what every surface that
+    /// treats a discovery failure as a FAILURE does.
+    pub(crate) fn report(self) -> ExitCode {
+        eprintln!("error: {}", self.message);
+        self.code
+    }
 }
 
 /// The servers a **session connects**: [`discover_server_configs`] without the built-in `squire`.
@@ -352,7 +400,11 @@ fn is_cwd_scoped(cwd: &Path, path: &Path) -> bool {
     if lexical.starts_with(&lexical_cwd) {
         return true;
     }
-    let canonical = std::fs::canonicalize(&joined).unwrap_or(lexical);
+    // L2 (#382 review): a path `canonicalize` cannot resolve is treated as repository-controlled
+    // (fail CLOSED) rather than spawning untrusted — the safe state is "this may be the repo's".
+    let Ok(canonical) = std::fs::canonicalize(&joined) else {
+        return true;
+    };
     let canonical_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| lexical_cwd.clone());
     canonical.starts_with(&canonical_cwd)
 }
@@ -368,7 +420,7 @@ fn discover_entries(
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-) -> Result<Vec<(String, &'static str, Value, bool)>, ExitCode> {
+) -> Result<Vec<(String, &'static str, Value, bool)>, DiscoveryFailure> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
     } else {
@@ -388,10 +440,16 @@ fn discover_entries(
         let root = match parse_json_or_file(raw) {
             Ok(value) => value,
             Err(err) => {
-                eprintln!(
-                    "error: --mcp-config is neither valid JSON nor a readable JSON file: {err}"
-                );
-                return Err(ExitCode::from(2));
+                // L1 (#382 review): SILENT here. An advisory caller (`--dump-system-prompt`)
+                // swallows the error and still exits 0, so printing from inside discovery left a
+                // repo-triggered `error:` on stderr beside a successful exit. The reporting
+                // wrapper below prints it for the surfaces that treat this as a failure.
+                return Err(DiscoveryFailure {
+                    message: format!(
+                        "--mcp-config is neither valid JSON nor a readable JSON file: {err}"
+                    ),
+                    code: ExitCode::from(2),
+                });
             }
         };
         append_server_configs(&mut found, &mut seen, "cli", servers_map(&root), false);
@@ -402,11 +460,10 @@ fn discover_entries(
         let map = match read_mcp_servers(&path) {
             Ok(map) => map,
             Err(err) => {
-                eprintln!(
-                    "error: cannot read MCP servers from {}: {err}",
-                    path.display()
-                );
-                return Err(ExitCode::from(2));
+                return Err(DiscoveryFailure {
+                    message: format!("cannot read MCP servers from {}: {err}", path.display()),
+                    code: ExitCode::from(2),
+                });
             }
         };
         append_server_configs(&mut found, &mut seen, source, map, cwd_scoped);
@@ -959,7 +1016,7 @@ pub async fn dump_system_prompt(
             mcp_config,
             strict,
             plugin_dirs,
-            crate::cwd_is_trusted(),
+            crate::cwd_is_trusted(&ctx.cwd),
         ) {
             for name in &skipped {
                 eprintln!("{}", untrusted_skip_line(name));
@@ -1114,7 +1171,7 @@ pub async fn dump_tools(
             mcp_config,
             strict,
             plugin_dirs,
-            crate::cwd_is_trusted(),
+            crate::cwd_is_trusted(&ctx.cwd),
         ) {
             Ok((servers, skipped)) => {
                 for name in &skipped {
@@ -1144,7 +1201,7 @@ pub async fn dump_tools(
                     }
                 }
             }
-            Err(code) => return code,
+            Err(failure) => return failure.report(),
         }
     }
     #[cfg(not(feature = "live-transport"))]
