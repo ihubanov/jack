@@ -53,6 +53,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -562,8 +563,7 @@ pub fn open_vector_store_with(
 ) -> VectorStore {
     let dir = dir.as_ref().to_path_buf();
     let file = dir.join("chunks.jsonl");
-    // #386: `<config-home>/dynmem` is created owner-only, config home included.
-    let _ = jack_config::create_private_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
     let mut store = VectorStore {
         dir,
         file,
@@ -1045,8 +1045,8 @@ fn rescue_index_only_rows(dir: &Path, jsonl: &Path) -> std::io::Result<usize> {
         out.push('\n');
     }
     // One append under the store's own append discipline, so a session writing at the same moment
-    // cannot interleave into the middle of a line. #386: born owner-only.
-    let mut file = jack_config::open_private_append(jsonl)?;
+    // cannot interleave into the middle of a line.
+    let mut file = OpenOptions::new().create(true).append(true).open(jsonl)?;
     file.write_all(out.as_bytes())?;
     file.sync_all()?;
     Ok(rows.len())
@@ -2346,7 +2346,10 @@ fn write_row(
         meta,
     })
     .unwrap_or_default();
-    let mut f = jack_config::open_private_append(&store.file)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&store.file)?;
     // The append position is the file's length BEFORE this write — the base for the text's absolute
     // offset. Read before the bytes go out, because after them it is the end of the row.
     let base = f.metadata()?.len();

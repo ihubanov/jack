@@ -1731,22 +1731,6 @@ async fn run(mut cli: Cli) -> ExitCode {
         println!("{}", jack_tui::build_stamp::build_stamp());
         return ExitCode::SUCCESS;
     }
-    // #386: the ONE choke point for the config home's mode. It is the parent of every transcript,
-    // trust record and ledger Jack writes, so the DIRECTORY is what keeps them private; restating
-    // `0600` at each writer is the shape that decays. An EXISTING home that is group- or
-    // world-readable is tightened here — once, on every path that can write state. A missing home
-    // is NOT created here: read-only verbs (`takeover session list`, `--dump-*`) must leave no
-    // directory behind, and creation is routed through the same helper at the site that first
-    // writes (`TrustStore::record`, the session store, the debug sink).
-    // Placed above every acting arm on purpose; `--version` returns above this and writes nothing.
-    // Best-effort: an error is logged nowhere and gates nothing — this is a permission fix, never
-    // a refusal (#386 requires no behaviour change).
-    let home = config_home();
-    if let Ok(privacy) = jack_config::tighten_existing_config_home(&home) {
-        if let Some(notice) = jack_config::privacy_notice(privacy, &home) {
-            eprintln!("{notice}");
-        }
-    }
     // #169: Jack's OWN `agents` command ACTS — and it is the ONE arm that CONSUMES `--plugin-dir`,
     // so it dispatches first; every other acting arm sits BELOW the plugin-dir guard (#280).
     if let Some(TopSubcommand::Agents {
@@ -2309,7 +2293,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             // `debug::line` write failing with a bare "No such file or directory" and no statement of
             // WHY the directory could not be made (a permission, a full disk, a file in the way). The
             // run continues — a debug sink is diagnostics, not the work — but it says so.
-            if let Err(err) = jack_config::create_private_dir_all(parent) {
+            if let Err(err) = std::fs::create_dir_all(parent) {
                 eprintln!(
                     "warning: could not create the debug-log directory {}: {err}",
                     parent.display()

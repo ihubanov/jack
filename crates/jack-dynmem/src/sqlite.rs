@@ -157,11 +157,6 @@ fn connect(path: &Path, write: bool) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let conn = Connection::open_with_flags(path, flags)?;
-    // #386: the index holds memory chunk text, so a file this call created is narrowed owner-only.
-    // The `-wal`/`-shm` siblings live in the same 0700 directory, which is the guard that covers them.
-    if write {
-        let _ = jack_config::set_mode(path, jack_config::PRIVATE_FILE_MODE);
-    }
     conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
     if write {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -549,9 +544,7 @@ pub fn open_read_only(dir: impl AsRef<Path>) -> Option<Database> {
 pub fn open(dir: impl AsRef<Path>) -> Open {
     let path = index_path(dir.as_ref());
     if let Some(parent) = path.parent() {
-        // #386: the index lives under `<config-home>/dynmem`, so the directory is created through
-        // the ONE choke point — this call may be what first creates the config home itself.
-        let _ = jack_config::create_private_dir_all(parent);
+        let _ = std::fs::create_dir_all(parent);
     }
     match prepare(&path) {
         Ok(()) => Open::Ok(Database { path }),

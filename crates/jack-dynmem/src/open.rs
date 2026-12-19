@@ -26,7 +26,7 @@
 //! reaches the turn path), **session-scoped** (another session's entries are never restored), and the
 //! text is capped verbatim at [`crate::done::DONE_TEXT_CAP`].
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
@@ -128,10 +128,11 @@ impl OpenLog {
 pub fn append_open(dir: &Path, sid: &str, pin: &Pin) -> std::io::Result<()> {
     let record = OpenRecord::from_pin(sid, pin, now_secs());
     let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
-    // #386: `<config-home>/dynmem` is created owner-only, config home included, and the open file
-    // itself is born 0600.
-    jack_config::create_private_dir_all(dir)?;
-    let mut file = jack_config::open_private_append(&dir.join(OPEN_FILE_NAME))?;
+    fs::create_dir_all(dir)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(OPEN_FILE_NAME))?;
     writeln!(file, "{line}")
 }
 
