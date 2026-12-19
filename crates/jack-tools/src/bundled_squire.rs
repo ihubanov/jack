@@ -442,7 +442,8 @@ pub fn squire_tmpdir_error(dir: &std::path::Path, reason: &str) -> String {
 /// `create_dir_all`, because the parent is Jack's home which need not exist yet on a fresh machine.
 #[cfg(feature = "webfetch")]
 fn ensure_squire_tmpdir(dir: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| squire_tmpdir_error(dir, &e.to_string()))
+    // #578: the temp dir lives under Jack's home and must be born owner-only, not at the umask.
+    jack_config::create_private_dir_all(dir).map_err(|e| squire_tmpdir_error(dir, &e.to_string()))
 }
 
 /// Point the child's `TMPDIR`/`TMP` at the server's own temp dir, before `spawn`.

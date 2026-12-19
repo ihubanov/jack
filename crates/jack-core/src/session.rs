@@ -266,6 +266,8 @@ impl SessionLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                // #386: the lock file names the session, so it is born owner-only.
+                .mode(jack_config::PRIVATE_FILE_MODE)
                 .custom_flags(libc::O_CLOEXEC)
                 .open(path)?;
             // SAFETY: `file` owns a valid fd for the duration of the call.
@@ -657,6 +659,9 @@ impl SessionStore {
                 format!("no transcript for parent session {parent_id}"),
             ));
         }
+        // #386: the fork's copy is a transcript too, so its home is created through the choke point.
+        let privacy = jack_config::ensure_private_config_home(self.home())?;
+        jack_config::report_tightened(privacy, self.home());
         fs::create_dir_all(self.project_dir())?;
         fs::copy(&parent, self.transcript_path(new_id))?;
         Session::open(self.clone(), new_id, Some(new_id))
@@ -1167,6 +1172,12 @@ impl Session {
     /// state from when it already holds records (resume/fork); pass `Some(id)` for both.
     fn open(store: SessionStore, id: &str, existing: Option<&str>) -> io::Result<Self> {
         let dir = store.project_dir();
+        // #386: the store's root is the config home; creating it through the ONE choke point makes
+        // it owner-only (0700) whatever the umask, so every directory and transcript below it is
+        // unreachable by another user. `create_dir_all(&dir)` would otherwise create the home
+        // itself at the umask's 0755.
+        let privacy = jack_config::ensure_private_config_home(store.home())?;
+        jack_config::report_tightened(privacy, store.home());
         fs::create_dir_all(&dir)?;
         // #753: take the session's EXCLUSIVE lock before a single record is read or appended. Two
         // processes appending to one jsonl interleave their lines and garble the chain; the lock
@@ -1194,7 +1205,9 @@ impl Session {
         // old session openable elsewhere (#763), and a handle that was never opened leaves nothing
         // to release (gate141).
         let file = Arc::new(Mutex::new(if path.is_file() {
-            Some(OpenOptions::new().append(true).open(&path)?)
+            // #386: defence in depth on the resumed transcript — `open_private_append` narrows an
+            // existing 0644 file as well as creating a fresh one 0600.
+            Some(jack_config::open_private_append(&path)?)
         } else {
             None
         }));
@@ -1620,10 +1633,10 @@ impl Session {
             .lock()
             .map_err(|_| io::Error::other("the session handle was poisoned"))?;
         if slot.is_none() {
-            let opened = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
+            // #386: defence in depth — the config home is already 0700, so the directory is what
+            // keeps this transcript private; restating 0600 on the FILE covers a transcript written
+            // before #386, which keeps its old bits until the next write.
+            let opened = jack_config::open_private_append(&self.path)?;
             *slot = Some(opened);
         }
         let Some(file) = slot.as_mut() else {
@@ -2076,6 +2089,52 @@ mod tests {
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
+    }
+
+    /// #386: the behavioural proof — a config home driven through the REAL write path must not
+    /// leave Jack's state readable by another user. The modes are set EXPLICITLY, never left to
+    /// the umask, so this holds under the default `022` (which would otherwise give the home 0755
+    /// and the transcript 0644). The DIRECTORY is what keeps everything below it private; the
+    /// transcript's own 0600 is the defence-in-depth half.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_config_home_is_private_through_the_real_write_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // `scratch` creates its result, so the config home is a CHILD of it: a home that does not
+        // exist yet, which is the fresh-install shape this test is about.
+        let base = scratch("private-home");
+        let home = base.join("cfg");
+        assert!(!home.exists(), "precondition: the home must not exist yet");
+        let cwd = base.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let id = new_session_id();
+
+        let mut session = store.create(&id).unwrap();
+        session
+            .record_prompt("remember: the word is plinth")
+            .unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&home),
+            jack_config::CONFIG_HOME_MODE,
+            "a fresh config home must be owner-only: {}",
+            home.display()
+        );
+        assert_eq!(
+            mode(session.path()),
+            jack_config::PRIVATE_FILE_MODE,
+            "the transcript must be 0600: {}",
+            session.path().display()
+        );
+        // The transcript is the sibling the issue named, and it lives below the 0700 home, so the
+        // directory is what makes it unreachable by another user.
+        assert!(
+            session.path().starts_with(&home),
+            "the transcript must live under the config home: {}",
+            session.path().display()
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
