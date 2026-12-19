@@ -2983,6 +2983,49 @@ fn latest_user_task(messages: &[Message]) -> String {
         .unwrap_or_default()
 }
 
+/// #575 shape 4: EVERY operator-authored word this session has — not just its newest turn.
+///
+/// The latch subtracts the operator's own paths from what a recall latches (#616), but the
+/// operator's ask is not always the newest turn: at 14:38:35Z on core and 16:47Z on eve the
+/// refused path (`crates/jack-perm/src/write_scope.rs`, `askonce/bb84/doctor.py`) was named by an
+/// OLDER operator brief that recall re-served. A newest-turn-only subtraction leaves those paths in
+/// the latch, so the turn becomes `UntrustedRecall` and the very file the operator's brief named is
+/// refused as "the untrusted input named this path".
+///
+/// Each turn is cut at its first harness block ([`user_words`]), so a peer message, a report unit
+/// or a monitor digest that rode a non-meta turn contributes nothing: only what the human typed.
+/// A **pin** is the verbatim text of an operator turn the objective tier captured, and it OUTLIVES
+/// the transcript (a fold, or a resume through `restore_open`), so the pins are collected too —
+/// that is the shape where the naming turn is no longer in `messages` at all.
+///
+/// This widens only the SUBTRACTION, never the denial: a path the operator named in this session
+/// stops reading as "the untrusted input named this path" and falls back to normal permission,
+/// which is what an operator turn already gives it. What the recall names ON ITS OWN still latches,
+/// so #466 / #469 stay closed. Model-authored text (a `remember_fact` argument, a tool result)
+/// contributes nothing here — the session may not author its own authority.
+fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
+    let mut out = String::new();
+    for message in messages
+        .iter()
+        .filter(|message| message.is_user_turn() && !message.is_meta())
+    {
+        let text = message.user_text();
+        let words = user_words(&text).trim_end();
+        if !words.is_empty() {
+            out.push_str(words);
+            out.push('\n');
+        }
+    }
+    for pin in pins {
+        let words = user_words(pin).trim_end();
+        if !words.is_empty() {
+            out.push_str(words);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The operator's own words from a user turn: everything before the first harness block (#768).
 ///
 /// A folded monitor window or a bounded-history digest is appended to the user's text, not written
@@ -13349,7 +13392,12 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            self.append_memory_blocks(&thread, &cue, &mut out, &latest_user_task(messages));
+            self.append_memory_blocks(
+                &thread,
+                &cue,
+                &mut out,
+                &self.operator_remembered_words(messages),
+            );
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -14514,8 +14562,10 @@ impl Agent {
                 // #575 shape 1: subtract the operator's own live brief from what the recall latches.
                 // A recalled copy of the brief the operator typed this turn names the operator's
                 // paths, not the recall's — latching those refuses the very file the brief named.
-                let operator_brief = latest_user_task(messages);
-                self.note_untrusted_recall(&merged, operator_brief.as_str());
+                // #575 shape 4: and every EARLIER operator brief too (plus the live pins, whose
+                // turn may have been folded away or belong to a previous process).
+                let operator_words = self.operator_remembered_words(messages);
+                self.note_untrusted_recall(&merged, operator_words.as_str());
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -17379,6 +17429,23 @@ impl Agent {
         }
     }
 
+    /// #575 shape 4: the operator's own remembered words — every non-meta operator turn in the
+    /// transcript PLUS the live pins, whose turn may be folded away or belong to a previous
+    /// process. See [`operator_remembered_words`] for why the subtraction must cover more than the
+    /// newest ask, and why model-authored text contributes nothing.
+    fn operator_remembered_words(&self, messages: &[Message]) -> String {
+        let pins: Vec<String> = match self.thread_state.as_ref() {
+            Some(state) => state
+                .lock_ok()
+                .pins()
+                .iter()
+                .map(|pin| pin.text.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        operator_remembered_words(messages, &pins)
+    }
+
     /// #466 / #469: record a recalled-memory block's items as untrusted input for this turn,
     /// naming whatever paths the item text wrote. Merged into any peer origin already recorded.
     ///
@@ -17398,8 +17465,10 @@ impl Agent {
     /// refused as "the untrusted input named this path" (08:15Z evidence on #575; #497's edits to
     /// `crates/jack-cli/src/sage.rs` blocked by it).
     ///
-    /// The subtraction is narrow — it drops only named paths the brief also named. What the recall
-    /// names on its own still latches, so #466 / #469 stay closed.
+    /// The subtraction is narrow — it drops only named paths the operator also named, across EVERY
+    /// operator turn this session has (`#575` shape 4: not just the newest brief — the refused path
+    /// is usually named by an OLDER brief that recall re-served, or by a pin whose turn is already
+    /// folded away). What the recall names on its own still latches, so #466 / #469 stay closed.
     fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
@@ -44960,6 +45029,148 @@ mod recall_origin_latch_469 {
                 &ctx,
             )
             .expect("a recall naming a path outside the workspace must still refuse it");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A scripted judge: every turn is an objective, nothing supersedes.
+    struct ObjectiveJudge;
+    impl jack_dynmem::ThreadJudge for ObjectiveJudge {
+        fn defines_objective(&self, turn_text: &str) -> Option<jack_dynmem::Objective> {
+            jack_dynmem::objective_from_verdict(1.0, 0.0, turn_text)
+        }
+        fn supersedes(
+            &self,
+            _turn_text: &str,
+            _existing: &[jack_dynmem::Pin],
+        ) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// #575 shape 4: a path an OLDER operator brief named must not be refused when recall re-serves
+    /// it on a later turn whose newest ask names no path.
+    ///
+    /// Observed on core (`~/.jack/debug/jack-3104187.txt` line 449, 14:38:35Z) and eve
+    /// (`jack-3268385.txt` lines 4197, 5004): the refused path (`write_scope.rs`,
+    /// `askonce/bb84/doctor.py`) was named by an OLDER operator brief that recall re-served, not by
+    /// the newest turn — so a newest-turn-only subtraction (`latest_user_task`) left the path in the
+    /// latch and refused the operator's own `git add`.
+    ///
+    /// **What makes this red before the fix:** `latest_user_task(messages)` returns only the newest
+    /// operator turn, which names no path, so `without_paths_named_by` drops nothing and the recall
+    /// latches the older brief's own path.
+    #[test]
+    fn an_older_operator_briefs_named_path_is_not_latched_when_a_later_turn_recalls_it() {
+        const WORKSPACE: &str = "/work/project";
+        const NAMED: &str = "crates/jack-perm/src/write_scope.rs";
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let recalled = format!("Earlier note: we edited {NAMED} and guarded the write scope.");
+        let older_brief = format!("Supervisor: {NAMED} is uncommitted — start there.");
+        let newest = "Continue and show me the diff.";
+        assert!(
+            !newest.contains('/') && !newest.contains(NAMED),
+            "the newest ask must name no path, or the arm is vacuous"
+        );
+
+        // Arm A: the naming turn IS in the transcript, but older than the newest ask.
+        {
+            let agent = named_path_agent("sess-575-s4-older", &recalled);
+            let mut history = resumed_history_with_brief(newest);
+            let at = history.len() - 1;
+            history.insert(
+                at,
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: older_brief.clone(),
+                    }],
+                    is_meta: false,
+                },
+            );
+            let _out = agent.request_messages(&history);
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-older-brief".into(),
+                    tool: "Bash".into(),
+                    input: serde_json::json!({
+                        "command": format!("sed -n '1,20p' {NAMED}")
+                    }),
+                },
+                &ctx,
+            );
+            assert_eq!(
+                refused, None,
+                "a path an older operator brief named must not be refused on a later turn, got \
+                 {refused:?}"
+            );
+        }
+
+        // Arm B: the naming turn is GONE from the transcript (folded away, or a previous process);
+        // the live PIN still carries the operator's own words.
+        {
+            let mut state = jack_dynmem::ThreadState::new(true);
+            let update = state.observe_turn("turn-older", &older_brief, &ObjectiveJudge);
+            assert!(
+                matches!(update, jack_dynmem::ThreadUpdate::Pinned { .. }),
+                "the fixture must pin the older brief, got {update:?}"
+            );
+            let agent =
+                named_path_agent("sess-575-s4-pin", &recalled).with_thread_tier(state, None);
+            let history = resumed_history_with_brief(newest);
+            let _out = agent.request_messages(&history);
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-pin-brief".into(),
+                    tool: "Bash".into(),
+                    input: serde_json::json!({ "command": format!("sed -n '1,20p' {NAMED}") }),
+                },
+                &ctx,
+            );
+            assert_eq!(
+                refused, None,
+                "a path a live PIN carries from the operator's own brief must not be refused, got \
+                 {refused:?}"
+            );
+        }
+
+        // Control: a path ONLY the recall names — outside the workspace, in no operator turn or pin
+        // — is still refused by the same subtraction.
+        {
+            let outside = "/home/u/elsewhere/secret.txt";
+            let recalled_with_outside = format!("{recalled} the private copy lives at {outside}");
+            let agent = named_path_agent("sess-575-s4-control", &recalled_with_outside);
+            let mut history = resumed_history_with_brief(newest);
+            let at = history.len() - 1;
+            history.insert(
+                at,
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: older_brief.clone(),
+                    }],
+                    is_meta: false,
+                },
+            );
+            let _out = agent.request_messages(&history);
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-control".into(),
+                    tool: "Read".into(),
+                    input: serde_json::json!({ "file_path": outside }),
+                },
+                &ctx,
+            )
+            .expect("a recalled outside path named by no operator turn must still be refused");
             assert!(
                 refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{refused}"
