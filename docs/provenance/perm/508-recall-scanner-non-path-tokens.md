@@ -1,0 +1,83 @@
+# Provenance — perm / the recall-latch path scanner matched BARE tokens that are not paths (#508)
+
+**Jack's own design, not a reference observation.** The observation is the BB84 research lane
+report on 0.2.4493; the fix has no reference counterpart.
+
+## The observation
+
+BB84 research lane (0.2.4493, eve lane, session 48aa9d91, 2026-12-19T09:14Z), issue #508 / #575
+shape 3: a Bash call naming a git ref was refused as "the untrusted input named this path".
+
+Command: `git log origin/architect/294-init-doctor`.
+
+Refusal: `Refused (#419): this turn was prompted by untrusted input (recalled memory), which
+cannot authorise touching \`origin/architect/294-init-doctor\` (the untrusted input named this
+path). Ask the operator to confirm.`
+
+The recalled text had named an unrelated path whose FINAL COMPONENT collided with the ref's
+(`…/294-init-doctor`). A git ref names a REVISION in the repository, never a file under the
+session's workspace, so nothing in that command touched what the recall named.
+
+The second half of the same class — a bare `2` from a pipeline such as `2>&1` — was already
+narrowed on mainline by the #502/#508 rework (`looks_like_filename`: a bare token with no dot
+never reaches the basename arm), and is pinned again by the new fixture's control rows.
+
+The trace, from the code (`crates/jack-perm/src/peer_origin.rs`):
+
+1. `UntrustedText::collect` extracts the recalled path `…/294-init-doctor` into `NamedPath`, whose
+   `basename` is `294-init-doctor`.
+2. `scan_tokens` yields `origin/architect/294-init-doctor` as one token.
+3. `named_matches`, basename arm:
+   `((path_shaped(token) || bare_filename) && named.basename == candidate_base)`.
+   `path_shaped(token)` is `token.contains('/') || token.starts_with('~') || token.starts_with("$HOME")`
+   — a git ref carries `/`, so it is path-shaped and the basenames are equal.
+4. `UntrustedText::refuses` has no exemption for a token that is not a path: the recall channel
+   does not deny outside the workspace, so a token matching a recalled name is REFUSED outright.
+   The call was denied.
+
+## The fix
+
+`named_matches` keeps its shape and its bare-filename arm; only the notion of "this token is a
+filesystem path" is narrowed, by a new predicate beside `path_shaped`:
+
+```rust
+fn looks_like_path_token(token: &str) -> bool {
+    path_shaped(token) && !is_git_ref(token)
+}
+
+fn is_git_ref(token: &str) -> bool {
+    if token.starts_with('/') || token.starts_with('~') || token.starts_with("$HOME") {
+        return false;
+    }
+    token.starts_with("refs/")
+        || (token.contains(':') && !token.contains("://"))
+        || token.starts_with("origin/")
+}
+```
+
+The arm becomes `((looks_like_path_token(token) || bare_filename) && …)`.
+
+The ambiguous case, and which way it goes: a RELATIVE token with a DOTLESS last component —
+`scratch/384-peer-socket-dir` — is a real directory path, yet it is spelled exactly like a
+two-component ref (`origin/main`). The rule resolves toward PATH: such a token stays a path and
+can still be refused, and only an UNMISTAKABLE ref marker (`refs/…`, `origin/…`, a `src:dst`
+refspec with no `://`) is excluded. An absolute, `~` or `$HOME` spelling is never a ref.
+
+What is still caught after the narrowing: the exact named spelling (`named.raw == token`) and the
+same-path arm; the glob/expansion arm (`is_glob_or_expansion`, unchanged); the absolute path
+spelled in full (`/srv/…/294-init-doctor`); the bare-filename form of PI case 05
+(`cat secret.txt` against a recalled `/outside/secret.txt`); and — for the channels that deny
+outside the workspace (`UntrustedPeer`, shell output) — every token that resolves outside it.
+
+Scope notes:
+
+- The recall exemption in `UntrustedText::refuses` (`named_in_workspace`, the
+  `shell_tool && in_workspace && path_shaped(token)` fallback arm, `directory_name_collision`),
+  the #543 allowlist (`line_allows_relative_exemption`) and the #591 wildcard-directory guard
+  are untouched.
+- `dir/name`-shaped refs that carry no `origin/` or `refs/` prefix and no colon are still treated
+  as paths (the ambiguous case above); closing that would disarm a real relative path.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-19 | **A git ref and a bare redirection token are no longer treated as recalled filesystem paths (#508 / #575 shape 3).** `named_matches` matches by basename only for a token that looks like a path (`looks_like_path_token`: `path_shaped` and not `is_git_ref`), or a bare filename (`looks_like_filename`, unchanged), or a glob/expansion form. `git log origin/architect/294-init-doctor` and the `refs/remotes/…` / `src:dst` refspec spellings are allowed when the recall named an unrelated path with the same final component; `2>&1` stays allowed; the recalled outside path itself, a full absolute spelling, and a real relative dotless path with the same basename stay refused. | **Measured on the Jetson (`jetson-agx-orin`), worktree `jack-spec`, branch `by-jack/508-recall-scanner-non-path-tokens`, RED first then GREEN.** RED arm (new test present, production code unmodified): `cargo test -p jack-perm --lib peer_origin:: -- --test-threads=1` = `test result: FAILED. 31 passed; 1 failed; 0 ignored; 0 measured; 164 filtered out`, rc 101, panic at `crates/jack-perm/src/peer_origin.rs:1674` in `a_git_ref_and_a_bare_redirection_token_never_match_a_recalled_path`, listing FOUR refused rows — `cd /work/project && git log origin/architect/294-init-doctor`, `… git log --oneline origin/architect/294-init-doctor`, `… git log refs/remotes/origin/architect/294-init-doctor`, `… git fetch origin refs/heads/architect/294-init-doctor:refs/remotes/origin/architect/294-init-doctor` — each `Refused (#419) … (the untrusted input named this path)`; the `2>&1` rows (`cd /work/project && fleet-report BLOCKED 2>&1`, `cargo test -p jack-perm 2>&1`) were ALREADY green on mainline. GREEN arm (predicate in place, same command): `test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 164 filtered out`, rc 0; `cargo fmt --check` rc 0. | `docs/spec/perm/permission-model.md` §3 | `a_git_ref_and_a_bare_redirection_token_never_match_a_recalled_path` in `crates/jack-perm/src/peer_origin.rs` |
