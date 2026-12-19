@@ -16884,6 +16884,18 @@ impl Agent {
         // same standing a failing check read off the call log has.
         let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
             && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
+        // **#606**: axis (D) sat in the identical hole #590 closed
+        // for (C). A judge-voted (D) block arrives here as a judge opinion too, so with
+        // `cites_check` computed from (C) alone it kept `false`, the evidence-free waiver below
+        // withdrew it as `noop`, and the
+        // caller's (D) continuation arm (`if decision.axis == crate::verify::AXIS_DECLARED_UNMET`)
+        // could never be reached in a shipped install — where `refusal_evidence` is ON by default.
+        // The fact that replaces the judge's opinion is read off THIS turn's own final message by
+        // a deterministic, judge-free detector (`narration::declares_unmet`), the same standing
+        // #590 gave (C). Axes (A) and (B) keep `cites_check: false` on both arms — the #680
+        // evidence bar for a judge's opinion is untouched.
+        let declared_unmet_stated = verdict.axis == crate::verify::AXIS_DECLARED_UNMET
+            && crate::narration::declares_unmet(&final_message);
         let decision = StopDecision {
             axis: verdict.axis,
             reason: verdict.reason,
@@ -16906,7 +16918,15 @@ impl Agent {
             // the waiver turned it into `noop` and let the turn end with the announced edit
             // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
             // judge's opinion is untouched.
-            cites_check: stated_but_not_done,
+            //
+            // **#606**: the identical argument covers axis (D). A (D)
+            // block whose reply says, in its own words, that a requirement is still unmet is read
+            // off the reply by `narration::declares_unmet` — a deterministic, judge-free detector
+            // — so it too is
+            // evidence ABOUT THIS TURN and the waiver below must not withdraw it. Without this,
+            // a judge-voted (D) block was `noop` in every shipped install and the caller's (D)
+            // continuation arm was unreachable. Axes (A) and (B) still keep `cites_check: false`.
+            cites_check: stated_but_not_done || declared_unmet_stated,
             // The judge's vote on its own; no CI row was read.
             waiting: false,
             runs: Vec::new(),
