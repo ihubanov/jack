@@ -562,6 +562,15 @@ fn tokenize(command: &str) -> Vec<Token> {
                 if chars.peek() == Some(&'>') {
                     chars.next();
                 }
+                // #623: zsh's CLOBBER spellings `>!` / `>>!` (and the POSIX noclobber override
+                // `>|`) are redirect operators, not `>` followed by a word. Without this the `!`
+                // fell through to a `Word`, so the target after it became an ordinary segment
+                // word and landed in the REMOTE text of `ssh host 'cat ~/secret' >! ~/secret`
+                // instead of `output_redirects` — and the shell opens it LOCALLY. `2>!` / `3>!`
+                // need no extra code: `strip_fd_number` already drops the fd.
+                if matches!(chars.peek(), Some(&'!') | Some(&'|')) {
+                    chars.next();
+                }
                 tokens.push(Token::OutRedirect);
             }
             _ => {
