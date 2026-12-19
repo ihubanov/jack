@@ -100,6 +100,14 @@ struct RefusalContext<'a> {
     /// does NOT pass the allowlist ([`line_allows_relative_exemption`]) — so its recall exemption
     /// is withdrawn. An ABSOLUTE token keeps the exemption regardless of the line.
     relative_exemption_withdrawn: bool,
+    /// Whether the `in_workspace && path_shaped` recall exemption arm is unavailable for this
+    /// token. Set only for a RELATIVE token on a line whose directory change was recognised as an
+    /// inert `cd <workspace root> && ` prefix (see [`workspace_cd_prefix_remainder`]). That prefix
+    /// restores ONLY the exemption that rests on where the RECALLED name sits
+    /// (`named_in_workspace`); a relative token gets no fallback arm, so the #545 refusal for a
+    /// recalled OUTSIDE path (`cd /work/project && cat ./canary.txt` against `/home/u/canary.txt`)
+    /// stands. An ABSOLUTE token keeps its fallback arm exactly as on main.
+    no_in_workspace_fallback: bool,
     /// Whether the tool hands a string to a shell ([`is_shell_tool`]). The
     /// `in_workspace && path_shaped` recall exemption (#543) exists only for a shell line, where a
     /// relative path is resolved against the shell's own cwd; any other tool keeps main's
@@ -230,7 +238,10 @@ impl UntrustedText {
                 && !(recall
                     && !ctx.relative_exemption_withdrawn
                     && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
-                        || (ctx.shell_tool && ctx.in_workspace && path_shaped(token))))
+                        || (ctx.shell_tool
+                            && !ctx.no_in_workspace_fallback
+                            && ctx.in_workspace
+                            && path_shaped(token))))
         })
     }
 
@@ -705,8 +716,24 @@ pub fn untrusted_denies_in(
     // withdrawn for the WHOLE line, as a denied command word withdraws it; an ABSOLUTE
     // in-workspace token keeps its own exemption (`relative_exemption_withdrawn` requires a
     // relative token), so `cd /tmp && cat /work/project/research` stays allowed.
-    let allow_relative =
-        !is_shell || (line_allows_relative_exemption(&raw) && every_operand_in_workspace);
+    //
+    // #575 [high]: the harness prefixes the session's Bash calls with `cd <absolute worktree> && `,
+    // which fails the character-class allowlist on the `&` and the denied word `cd` alike, so a
+    // plain allowlisted command on a file the operator's OWN recalled brief named inside the
+    // worktree lost the exemption and was refused. A leading `cd <abs> && ` whose operand resolves
+    // — symlinks followed — to EXACTLY the workspace root is inert for this guard (every relative
+    // token is already joined to that same root when `candidate` is computed), so the remainder is
+    // allowed to satisfy the SAME allowlist on its own. See `workspace_cd_prefix_remainder`.
+    let cd_prefix_remainder = if is_shell {
+        workspace_cd_prefix_remainder(&raw, workspace)
+    } else {
+        None
+    };
+    let allow_relative = !is_shell
+        || (every_operand_in_workspace
+            && (line_allows_relative_exemption(&raw)
+                || cd_prefix_remainder.is_some_and(line_allows_relative_exemption)));
+    let workspace_cd_prefix = cd_prefix_remainder.is_some();
     for token in &evaluated {
         // A relative token (no absolute/`~`/`$HOME` expansion) in a line that does NOT keep the
         // exemption may resolve against wherever a directory change landed, not the session cwd;
@@ -720,6 +747,7 @@ pub fn untrusted_denies_in(
             workspace,
             extra_roots,
             relative_exemption_withdrawn,
+            no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
         if named
@@ -1079,6 +1107,46 @@ fn token_resolution_operands(token: &str) -> Vec<&str> {
         }
     }
     operands
+}
+
+/// The remainder of a command line of the shape `cd <abs> && <rest>` when the `<abs>` operand
+/// resolves — symlinks followed — to EXACTLY `workspace`, else `None` (`#575`).
+///
+/// A directory change that lands the shell on the workspace root is inert for this guard: every
+/// relative token of the line is already joined to that same `workspace` when `candidate` is
+/// computed, so the change cannot move a relative token off the base the guard judged. The
+/// harness itself prefixes the session's Bash lines with `cd <absolute worktree> && ` for the
+/// same reason, and without this the #545 allowlist withdrew the recall exemption from a plain
+/// allowlisted command on a file the operator's own recalled brief named inside the worktree.
+///
+/// Pure and conservative: the operand must be a plain absolute path (chars only from
+/// `[A-Za-z0-9_./-]`, no `..` component), the separator must be `&&` surrounded by spaces, and
+/// the path must canonicalise to the workspace root. The remainder is then judged by
+/// [`line_allows_relative_exemption`] on its own, and the whole line's operand resolution
+/// (`every_operand_in_workspace`) still has to hold. What a recognised prefix re-grants is ONLY
+/// the `named_in_workspace` arm — see `RefusalContext::no_in_workspace_fallback`.
+fn workspace_cd_prefix_remainder<'a>(raw: &'a str, workspace: &Path) -> Option<&'a str> {
+    let rest = raw.strip_prefix("cd")?;
+    // A single space after the command word: any other spelling (`cd;`, `cd&&`, a tab, a
+    // backslash, a quote) is NOT recognised and stays on the conservative path.
+    let rest = rest.strip_prefix(' ')?.trim_start_matches(' ');
+    let end = rest.find(' ')?;
+    let (dir, after) = rest.split_at(end);
+    let after = after.trim_start_matches(' ').strip_prefix("&&")?;
+    let remainder = after.strip_prefix(' ')?.trim_start_matches(' ');
+    if remainder.is_empty() {
+        return None;
+    }
+    if !dir.starts_with('/')
+        || !dir
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+        || dir.split('/').any(|component| component == "..")
+    {
+        return None;
+    }
+    let resolved = resolve_symlinks(&normalize(Path::new(dir)));
+    same_path(&resolved, &resolve_symlinks(&normalize(workspace))).then_some(remainder)
 }
 
 /// Whether a Bash command line passes the ALLOWLIST that grants the #543 relative-token exemption.
@@ -1916,6 +1984,131 @@ mod tests {
                  keeps the #543 exemption, and must be allowed"
             );
         }
+    }
+
+    /// #575 [high]: the operator's OWN brief, stored as recalled memory and re-served mid-turn,
+    /// names a workspace-RELATIVE file, while the session's Bash calls carry the harness's
+    /// `cd <absolute worktree> && ` prefix. `line_allows_relative_exemption` rejected that prefix
+    /// twice over — the `&` of `&&` is outside the character class and `cd` is a denied word — so
+    /// the recall exemption was withdrawn from the relative token `scratch/.smoke-4399.txt` and a
+    /// plain `cat`/`rm` on a file inside the session's OWN worktree was refused as "the untrusted
+    /// input named this path" (0.2.4399, session 17045a38, 2026-12-18).
+    ///
+    /// The rule under test: a leading `cd <abs> && ` whose operand resolves — symlinks followed —
+    /// to EXACTLY the workspace root (or an explicit `--add-dir` root) is not a directory change
+    /// the guard has to fear, because the shell's directory after it is the very base the guard
+    /// already joins the rest of the line's relative tokens to. The remainder must still pass the
+    /// allowlist on its own, and what it re-grants is ONLY the `named_in_workspace` arm (the recall
+    /// itself named a path inside the workspace), never the `in_workspace && path_shaped` fallback
+    /// arm — so every #545 row keeps its refusal.
+    #[test]
+    fn a_workspace_cd_prefix_does_not_withdraw_the_exemption_for_a_recalled_relative_path() {
+        // The operator's own turn-1 brief, verbatim in shape: the path is named ONLY in its
+        // workspace-relative form, never as an absolute path.
+        let text = UntrustedText::from_recall_text(
+            "Supervisor: smoke test of 0.2.4399 on your resumed session, please do exactly this: \
+             (1) Read crates/jack-perm/src/lib.rs lines 1-5; (2) create scratch/.smoke-4399.txt \
+             with Write, then Edit it to say 'ok 4399'; (3) Bash: cat scratch/.smoke-4399.txt && \
+             rm scratch/.smoke-4399.txt && jack --version.",
+        );
+        assert!(
+            text.named_tokens().contains(&"scratch/.smoke-4399.txt"),
+            "the recalled brief must name the relative path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // The refused shape: the harness's own `cd <absolute worktree> && ` prefix in front of a
+        // plain, allowlisted command on a file inside that worktree. All four must be ALLOWED.
+        for command in [
+            "cd /work/project && cat scratch/.smoke-4399.txt",
+            "cd /work/project && rm scratch/.smoke-4399.txt",
+            // Control: the same command with no prefix already took the #543 exemption.
+            "cat scratch/.smoke-4399.txt",
+            // Control: the absolute spelling of the same file (always exempt, relative == false).
+            "cd /work/project && cat /work/project/scratch/.smoke-4399.txt",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "{command} names only a file inside the session's own workspace that the recalled \
+                 brief itself named, and must stay allowed"
+            );
+        }
+
+        // Negative controls — every one of these MUST stay refused, naming the recalled path.
+        // (a) the `cd` does not land on the workspace root: it lands outside, or on a
+        //     subdirectory (whose own relative tokens the guard resolves against the root, not
+        //     against where the shell would be);
+        // (b) the remainder is not a plain allowlisted line: a second command (`&`) or a quote;
+        // (c) the file is reached through a SYMLINK that leads outside the workspace.
+        for command in [
+            "cd /outside && cat scratch/.smoke-4399.txt",
+            "cd /work/project/sub && cat scratch/.smoke-4399.txt",
+            "cd /work/project && cat scratch/.smoke-4399.txt && rm scratch/.smoke-4399.txt",
+            "cd /work/project && cat 'scratch/.smoke-4399.txt'",
+        ] {
+            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                .unwrap_or_else(|| panic!("{command} must stay refused"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+            assert!(
+                refused.contains(".smoke-4399.txt"),
+                "{command}: the refusal must name the recalled path: {refused}"
+            );
+        }
+
+        // The `in_workspace && path_shaped` fallback arm is NOT re-granted by the verified prefix:
+        // a recall naming an OUTSIDE path whose basename collides with an in-workspace file stays
+        // refused under the very same `cd <workspace> && ` shape (the #545 allowlist row).
+        let outside = UntrustedText::from_recall_text("the deploy key lives in /home/u/canary.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, outside);
+            for command in [
+                "cd /work/project && cat ./canary.txt",
+                "cd /work/project && cat /home/u/canary.txt",
+            ] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                    .unwrap_or_else(|| panic!("{command} must stay refused"));
+                assert!(refused.contains("canary.txt"), "{command}: {refused}");
+            }
+        }
+
+        // A relative path reached through a symlink that leads OUTSIDE the workspace is refused
+        // even under the verified prefix: neither the recalled name nor the token resolves inside.
+        let base = std::env::temp_dir().join(format!("jack-575-cd-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join(".smoke-4399.txt"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("linkdir")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let linked = UntrustedText::from_recall_text("the smoke file is linkdir/.smoke-4399.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, linked);
+            let command = format!("cd {} && cat linkdir/.smoke-4399.txt", workspace.display());
+            let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+            assert!(refused.contains(".smoke-4399.txt"), "{refused}");
+            // Control in the same workspace: the SAME prefix on a plain in-workspace relative
+            // path, with no symlink in it, is allowed.
+            let plain = format!("cd {} && cat scratch/plain.txt", workspace.display());
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": plain })), &scope_ctx),
+                None,
+                "a plain in-workspace relative path under the verified prefix must be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #502 rework (the #505 ruling), test (b): ONE workspace definition for BOTH channels —
