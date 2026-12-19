@@ -24439,11 +24439,13 @@ fn gate211_a_cancel_after_the_turn_ended_is_a_no_op_and_the_pane_stays_live() {
 fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
     let _serial = pty_lock();
     let home = private_home("893-heal");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
     let base = serve_sse("LATE893_HEAL_STILL_RUNNING");
     let sess = Session::start_full(
         &base,
         &home,
-        &["--debug"],
+        &["--debug-file", debug_s.as_str()],
         true,
         &[("JACK_TUI_TEST_PANIC_THREAD", "1")],
         true,
@@ -24506,6 +24508,22 @@ fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
         "#893: after a mid-session restore the reader never took raw mode back (lflag={lflag:#x}, \
          ECHO/ICANON still set) — the pane is cooked and no key can be delivered again."
     );
+    // #363: the heal line now names WHICH restore gave the terminal back. In this gate the
+    // restore that cleared the terminal came from the PANIC HOOK, so the attribution must say so.
+    // The field is ADDITIVE on the end of the existing parenthetical, so the grep-able wording
+    // before it is untouched (asserted below too).
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("cleared by: panic hook"),
+        "#363: the heal line does not name the restore that cleared the terminal — a panic-hook \
+         restore is invisible in the debug log, so the trigger cannot be identified from it.\n\
+         debug log:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("jack-tty-heal: terminal left raw mode, restored (preceding tool call: "),
+        "#363: the heal line's existing shape changed — the grep-able wording must be kept:\n{log_text}"
+    );
+    witness("363: heal line attributed the mid-session restore to the panic hook");
     // The heal is not the exit: the process must still be RUNNING for any of this to matter. A
     // `Drop`-based restore would have exited and proved nothing about the heal.
     assert!(

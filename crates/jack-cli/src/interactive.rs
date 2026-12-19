@@ -1155,6 +1155,79 @@ static SCREEN_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// cannot pop a level twice.
 static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Who called [`restore_line_settings`] (#363).
+///
+/// The restore runs in a real signal handler and in the panic hook, so the caller CANNOT be
+/// recorded as a `String`: that would allocate and lock, neither of which is async-signal-safe.
+/// The caller arrives as this `Copy` enum, is stored as its `u8` discriminant in
+/// [`RESTORE_CALLER`] (one relaxed store, on POSIX's async-signal-safe list), and is turned into
+/// a human name LATER — by the heal's own debug line, which is not in signal context.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreCaller {
+    /// Nothing has given the terminal back since Jack last took it (see [`take_restore_caller`]).
+    Unrecorded = 0,
+    /// The panic hook ([`install_panic_restore_hook`]).
+    PanicHook = 1,
+    /// The unix signal handler ([`restore_on_signal`]); Windows has no signal context.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Signal = 2,
+    /// [`Screen::drop`], the ordinary exit path.
+    ScreenDrop = 3,
+    /// The Windows console-control handler in `sage_node`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ConsoleControl = 4,
+    /// The `process::exit` arm after an interactive turn (`turn.rs`).
+    ExitPath = 5,
+}
+
+impl RestoreCaller {
+    /// The discriminant, for the store into [`RESTORE_CALLER`].
+    fn disc(self) -> u8 {
+        self as u8
+    }
+
+    /// Read a discriminant back. An unknown value answers [`RestoreCaller::Unrecorded`] rather
+    /// than panicking: a diagnostic must never be the thing that takes the session down.
+    fn from_disc(disc: u8) -> Self {
+        match disc {
+            1 => Self::PanicHook,
+            2 => Self::Signal,
+            3 => Self::ScreenDrop,
+            4 => Self::ConsoleControl,
+            5 => Self::ExitPath,
+            _ => Self::Unrecorded,
+        }
+    }
+
+    /// The name the heal line prints for this caller.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unrecorded => "unrecorded",
+            Self::PanicHook => "panic hook",
+            Self::Signal => "signal handler",
+            Self::ScreenDrop => "screen drop",
+            Self::ConsoleControl => "console control handler",
+            Self::ExitPath => "exit path",
+        }
+    }
+}
+
+/// Who gave the terminal back last (#363) — the attribution the heal line was missing.
+///
+/// An `AtomicU8` rather than anything richer because the only writer is
+/// [`restore_line_settings`], which runs in signal context and may not allocate or lock.
+static RESTORE_CALLER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Take the recorded restore caller, leaving [`RestoreCaller::Unrecorded`] behind.
+///
+/// Taken rather than read: the attribution describes the restore that CLEARED the terminal since
+/// Jack last held it, so once the heal has reported it the slot must not be reused by the next
+/// knock-out — a later one may not have involved a restore at all (a bare `stty sane` does not).
+fn take_restore_caller() -> RestoreCaller {
+    RestoreCaller::from_disc(RESTORE_CALLER.swap(0, std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The most recent child process spawned for this session, for the tty self-heal diagnostic (#363).
 ///
 /// The terminal can be knocked out of raw mode / the alternate screen by a child that still held
@@ -1182,6 +1255,13 @@ fn last_child_spawned() -> String {
 /// Set once the panic hook is installed, so a second `Screen::enter` in the same process does not
 /// chain the restore hook onto itself and recurse.
 static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the panic hook before it writes its one `jack-tty-restore` debug line (#363).
+///
+/// The write is I/O — a lock and a file write — so a panic raised inside it would re-enter the
+/// hook without end. Claiming the line first makes a re-entry return instead of recursing, and
+/// keeps the line to one per process: a second panic needs no second notice.
+static PANIC_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this session has DECIDED to give the terminal back for good (#893).
 ///
@@ -1453,13 +1533,18 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
             Err(_) => "unknown".to_string(),
         };
         let child = last_child_spawned();
+        // #363: WHICH restore gave the terminal back. Additive on the end of the line, after the
+        // existing parenthetical, so the wording a pty gate greps for is untouched; `unrecorded`
+        // when nothing had restored since Jack last held the terminal (a bare `stty sane`).
+        let cleared_by = take_restore_caller();
         jack_provider::debug::log(&format!(
-            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call}; last child spawned: {child}{})",
+            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call}; last child spawned: {child}{}); cleared by: {}",
             if modes_were_lost {
                 "; terminal modes re-asserted"
             } else {
                 ""
-            }
+            },
+            cleared_by.label()
         ));
     } else if !*reported_failure {
         *reported_failure = true;
@@ -1526,7 +1611,17 @@ fn install_panic_restore_hook() {
     std::panic::set_hook(Box::new(move |info| {
         // #829: first, so a panic during the restore below is still recorded as the panic it was.
         jack_core::exit_reason::record(jack_core::exit_reason::Cause::Panic);
-        restore_line_settings();
+        // #363: the heal line was only ever able to name a TOOL CALL as the culprit; a panic that
+        // restored the terminal mid-session left nothing in the debug log to say so. Recorded here
+        // next to the exit-cause precedent above, and ONE-SHOT: writing a log line is I/O (the sink
+        // locks and writes), so a panic INSIDE this write would re-enter the hook and recurse. The
+        // swap claims the line before writing, so a re-entry returns from the hook instead.
+        if !PANIC_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            jack_provider::debug::log(
+                "jack-tty-restore: the panic hook is giving the terminal back (cause=panic)",
+            );
+        }
+        restore_line_settings(RestoreCaller::PanicHook);
         // #791: fd 2 goes back before the panic text is printed, so the message lands on the real
         // stderr — where a panicking process's output belongs — and not in a pipe whose drain is
         // about to be torn down with everything else.
@@ -1542,7 +1637,11 @@ fn install_panic_restore_hook() {
 /// It writes the same [`TERMINAL_MODES_OFF`] constant the `Drop` path writes (#557 §3), so the two
 /// paths cannot drift apart, and it pops the keyboard level from [`KBD_PUSHED`] — the fact a
 /// `Screen` field could not put within a signal handler's reach (#557 §4).
-pub(crate) fn restore_line_settings() {
+///
+/// `caller` is who is giving the terminal back (#363), recorded so the heal line can name it. It
+/// is a `Copy` enum rather than a string precisely so this function stays async-signal-safe: the
+/// store is one relaxed atomic write, no allocation and no lock.
+pub(crate) fn restore_line_settings(caller: RestoreCaller) {
     use std::sync::atomic::Ordering;
     // Swapped rather than merely loaded: the restore must run AT MOST ONCE. Two exit paths can
     // now reach it for one session (a panic hook, then the `Drop` of a frame that unwound), and a
@@ -1551,6 +1650,12 @@ pub(crate) fn restore_line_settings() {
     if !SCREEN_TAKEN.swap(false, Ordering::SeqCst) {
         return;
     }
+    // #363: record WHO gave the terminal back, for the heal line to name. Stored here, AFTER the
+    // `SCREEN_TAKEN` guard, and not at the top of the function: a signal-path call that found the
+    // terminal already restored returns above and would otherwise overwrite the attribution of the
+    // restore that actually ran — the heal would then blame the wrong caller. One relaxed store of
+    // a `u8`: no allocation, no lock, async-signal-safe, which is the whole constraint on this fn.
+    RESTORE_CALLER.store(caller.disc(), Ordering::Relaxed);
     // T-11: pop the keyboard-enhancement level, but only if `enter` pushed one — popping a level
     // that was never pushed would strip a flag set by the shell or a parent program. The atomic is
     // swapped first, so a second restore (a panic hook followed by `Drop`) cannot pop twice.
@@ -1660,7 +1765,7 @@ extern "C" fn restore_on_signal(sig: libc::c_int) {
     // panic hook deliberately does not set it: a panic on the reader thread leaves the process
     // RUNNING, and the terminal must be able to come back to raw mode if it does.
     SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-    restore_line_settings();
+    restore_line_settings(RestoreCaller::Signal);
     // #791: the third exit path, after the panic hook and `Drop`. `restore` is `dup2`/`close`
     // only, both on POSIX's async-signal-safe list, so it is valid in this context.
     crate::stderr_capture::restore();
@@ -1778,7 +1883,7 @@ impl Drop for Screen {
         // already restored, which is exactly the repetition this used to emit.
         // #893: the session is over, so a later heal must not take the terminal back.
         SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-        restore_line_settings();
+        restore_line_settings(RestoreCaller::ScreenDrop);
     }
 }
 

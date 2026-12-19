@@ -16890,6 +16890,18 @@ impl Agent {
         let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
             && self.config.dispatch.headless
             && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
+        // **#606**: axis (D) sat in the identical hole #590 closed
+        // for (C). A judge-voted (D) block arrives here as a judge opinion too, so with
+        // `cites_check` computed from (C) alone it kept `false`, the evidence-free waiver below
+        // withdrew it as `noop`, and the
+        // caller's (D) continuation arm (`if decision.axis == crate::verify::AXIS_DECLARED_UNMET`)
+        // could never be reached in a shipped install — where `refusal_evidence` is ON by default.
+        // The fact that replaces the judge's opinion is read off THIS turn's own final message by
+        // a deterministic, judge-free detector (`narration::declares_unmet`), the same standing
+        // #590 gave (C). Axes (A) and (B) keep `cites_check: false` on both arms — the #680
+        // evidence bar for a judge's opinion is untouched.
+        let declared_unmet_stated = verdict.axis == crate::verify::AXIS_DECLARED_UNMET
+            && crate::narration::declares_unmet(&final_message);
         let decision = StopDecision {
             axis: verdict.axis,
             reason: verdict.reason,
@@ -16914,7 +16926,15 @@ impl Agent {
             // the waiver turned it into `noop` and let the turn end with the announced edit
             // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
             // judge's opinion is untouched.
-            cites_check: stated_but_not_done,
+            //
+            // **#606**: the identical argument covers axis (D). A (D)
+            // block whose reply says, in its own words, that a requirement is still unmet is read
+            // off the reply by `narration::declares_unmet` — a deterministic, judge-free detector
+            // — so it too is
+            // evidence ABOUT THIS TURN and the waiver below must not withdraw it. Without this,
+            // a judge-voted (D) block was `noop` in every shipped install and the caller's (D)
+            // continuation arm was unreachable. Axes (A) and (B) still keep `cites_check: false`.
+            cites_check: stated_but_not_done || declared_unmet_stated,
             // The judge's vote on its own; no CI row was read.
             waiting: false,
             runs: Vec::new(),
@@ -18923,6 +18943,19 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
             "jack-fold: progress-ledger sid={sess} actions={actions}"
         ));
         out.push(progress);
+    }
+    // #407: neither ledger carries a *conclusion* — they record paths, ranges, tool names and
+    // ok|failed. The findings record carries what the turn established (the value it locked, the
+    // line it cited) rebuilt from the live transcript, so a fold that evicted the round it was
+    // stated in cannot make the model re-read the repo to rediscover it.
+    if let Some(findings) = crate::findings_ledger::findings_message(transcript) {
+        let text = message_text(&findings);
+        let count = text.lines().filter(|line| line.starts_with("- ")).count();
+        jack_provider::debug::log(&format!(
+            "jack-fold: findings-record sid={sess} findings={count} chars={}",
+            text.len()
+        ));
+        out.push(findings);
     }
 }
 
@@ -37397,6 +37430,403 @@ mod tests {
             !body_text(last).contains("REPORT-1 "),
             "the first report's body must be folded — otherwise the ledger is not what preserves \
              the read"
+        );
+    }
+
+    /// #407 — THE FINDINGS GATE. The measured lane (a local debug log, ~17 MB / 148k lines)
+    /// folded mid-task three times and then went back over the repo: 153
+    /// `Read` against 1 `Write`. The post-fold request carried the bounded tail plus the read and
+    /// progress ledgers, and neither one carries a **conclusion** — paths, ranges, tool names and
+    /// `→ ok`, never the value the turn had locked or the line it had cited. So the model went
+    /// looking for its own conclusion and re-read the files it had already read.
+    ///
+    /// This drives the real loop over twelve chunked reads of one file at a window small enough that
+    /// the fold engages and evicts the round that stated the finding, then asserts on the assembled
+    /// request that the pre-fold finding — its **value** and its **`file:line`** ref — arrives in the
+    /// `<findings>` record. The negative controls are what stop it passing by dumping the folded
+    /// transcript back in: the stating round is absent, the folded chunk body is not re-introduced,
+    /// and the value appears exactly once request-wide.
+    ///
+    /// **What makes this red before the fix:** nothing else in the request carries the conclusion —
+    /// the read ledger has the path and the progress ledger has the tool name, neither has the
+    /// value — so the `<findings>` record is absent and its assertions redden while the fold and
+    /// eviction assertions still hold.
+    #[tokio::test]
+    async fn a_folded_request_carries_the_turns_finding_after_the_round_that_stated_it_is_evicted()
+    {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        /// The value the turn locks and the line it cites — the two halves a finding is made of.
+        const FINDING_VALUE: &str = "138 findings rows";
+        const FINDING_REF: &str = "crates/jack-core/src/read_ledger.rs:74";
+        /// The turn's own sentence, as its assistant text states it in the round a later fold
+        /// evicts. Written on one line so the folded rendering cannot differ by whitespace.
+        const FINDING_LINE: &str =
+            "Locked: the ledger records 138 findings rows and the seam that \
+                                    renders them is crates/jack-core/src/read_ledger.rs:74.";
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        /// Serves the file in 350-line chunks, numbered exactly as the `Read` tool numbers them.
+        /// The marker on each chunk's first line is unique per chunk, so a body-absence claim is
+        /// measured on the transcript alone (the read ledger quotes the folded range's first line).
+        struct ReportRunner;
+        #[async_trait]
+        impl ToolRunner for ReportRunner {
+            async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+                if tool == "write_file" {
+                    return ToolOutput {
+                        content: "wrote".into(),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                        outcome: None,
+                    };
+                }
+                let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(350) as usize;
+                let body = (0..limit)
+                    .map(|i| {
+                        let n = offset + i;
+                        if i == 0 {
+                            format!("{n}\tCHUNK-{offset} {}", "x".repeat(90))
+                        } else {
+                            format!("{n}\t{}", "x".repeat(90))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ToolOutput {
+                    content: body,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        // A completed earlier turn, so the first fold has history in `older` to release.
+        let mut history = Vec::new();
+        for i in 0..14 {
+            history.push(Message {
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text {
+                    text: format!("earlier turn {i}"),
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "read wire.rs in chunks and write the map once".into(),
+            }],
+            is_meta: false,
+        });
+
+        // Twelve chunked reads of one file, then a write, then the answer. Round 1 is the round
+        // that states the finding; the rounds that follow push it (and chunk 1's own body) out of
+        // the 16-message verbatim tail, which is the shape the measured #407 lane ran. Twelve is
+        // what makes the eviction real: `DEFAULT_TAIL` is a 16-message floor, so a shorter turn
+        // keeps the stating round whatever the fold does.
+        let read_call = |offset: usize, limit: usize| {
+            vec![
+                Event::ToolCallDelta {
+                    id: format!("read-{offset}"),
+                    name: Some("read_file".into()),
+                    arguments_json: format!(
+                        "{{\"file_path\":\"/w/wire.rs\",\"offset\":{offset},\"limit\":{limit}}}"
+                    ),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let chunks: [(usize, usize); 12] = [
+            (1, 350),
+            (351, 350),
+            (701, 350),
+            (1051, 350),
+            (1401, 350),
+            (1751, 350),
+            (2101, 350),
+            (2451, 350),
+            (2801, 350),
+            (3151, 350),
+            (3501, 350),
+            (3851, 343),
+        ];
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for (n, (offset, limit)) in chunks.into_iter().enumerate() {
+            let mut round = read_call(offset, limit);
+            // Round 3, not round 1: `assemble_folded` hoists the assistant reply IMMEDIATELY
+            // after the live ask beside the pinned ask (#458/#490, text blocks only), so a
+            // finding stated in the ack round is copied above the fold on every request and
+            // can never be evicted. A mid-turn round is the shape the measured lane ran.
+            if n == 2 {
+                round.insert(
+                    0,
+                    Event::TextDelta {
+                        text: FINDING_LINE.into(),
+                    },
+                );
+            }
+            provider = provider.with_script(round);
+        }
+        provider = provider.with_script(vec![
+            Event::ToolCallDelta {
+                id: "write-0".into(),
+                name: Some("write_file".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "wrote the map".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(25),
+                session_id: Some("sess-407-findings".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![
+                ToolDefinition {
+                    name: "read_file".into(),
+                    description: "Read a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+                ToolDefinition {
+                    name: "write_file".into(),
+                    description: "Write a file".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+            ],
+            Box::new(ReportRunner),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        let result = agent.run(history).await.expect("stub turn runs");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 14, "12 reads + 1 write + the answer");
+        let last = requests
+            .last()
+            .expect("the turn issued at least one request");
+
+        let text_of = |m: &Message| -> String {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let all_text = last
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.clone(),
+                ContentBlock::ToolResult { content, .. } => content.to_string(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Anti-vacuity: the fold must actually have engaged. A request assembled WITHOUT a fold
+        // carries the whole verbatim transcript, so every assertion below would be true for the
+        // wrong reason and the test would prove nothing about #407.
+        let shape: Vec<String> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                format!(
+                    "#{i} msgs={} tokens={} recalled={}",
+                    r.messages.len(),
+                    history_tokens(&r.messages),
+                    r.messages
+                        .iter()
+                        .any(|m| text_of(m).contains("<recalled-memory>"))
+                )
+            })
+            .collect();
+        assert!(
+            all_text.contains("<recalled-memory>"),
+            "the fold must engage on this history — a run without it is not the measured shape; \
+             transcript_tokens={} budget={} requests={shape:?}",
+            history_tokens(&result.messages),
+            jack_dynmem::FoldLimits::for_window(32_000).budget
+        );
+
+        // (1) THE MEASUREMENT: the pre-fold finding — the value AND the line ref — arrives in the
+        // `<findings>` record of the post-fold request, in harness memory rather than as a turn.
+        let records: Vec<&Message> = last
+            .messages
+            .iter()
+            .filter(|m| text_of(m).contains("<findings>"))
+            .collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "exactly one <findings> record in the request, got {}",
+            records.len()
+        );
+        let record = records[0];
+        assert!(
+            record.is_meta(),
+            "the findings record is harness memory (#419/#337), never a user turn"
+        );
+        let record_text = text_of(record);
+        assert!(
+            record_text.starts_with("<findings>") && record_text.ends_with("</findings>"),
+            "the record is a fenced block, got:\n{record_text}"
+        );
+        assert!(
+            record_text.contains(FINDING_VALUE),
+            "a folded request must still carry the value the turn established, got:\n{record_text}"
+        );
+        assert!(
+            record_text.contains(FINDING_REF),
+            "a folded request must still carry the line ref the turn cited, got:\n{record_text}"
+        );
+
+        // (2) NEGATIVE CONTROL — the round that stated it is folded OUT. The value may not arrive
+        // as a plain transcript row: that would be the folded transcript put back verbatim, which
+        // passes (1) while preserving nothing bounded.
+        let spoken_hits: Vec<String> = last
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.is_meta())
+            .filter(|(_, m)| text_of(m).contains(FINDING_VALUE))
+            .map(|(i, m)| {
+                format!(
+                    "#{i} role={:?} text={:?}",
+                    m.role,
+                    text_of(m).chars().take(240).collect::<String>()
+                )
+            })
+            .collect();
+        let spoken_rows = spoken_hits.len();
+        let dump: Vec<String> = last
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    "#{i} {:?} meta={} blocks={} {:?}",
+                    m.role,
+                    m.is_meta,
+                    m.content.len(),
+                    text_of(m).chars().take(70).collect::<String>()
+                )
+            })
+            .collect();
+        assert_eq!(
+            spoken_rows, 0,
+            "the round that stated the finding is evicted; the record is its only copy in the \
+             request. Still present: {spoken_hits:#?}\nlast-request={dump:#?}\nshape={shape:#?}"
+        );
+        // ...and exactly one copy request-wide: a record that restated the same finding twice
+        // would read as two conclusions to the model.
+        let copies: usize = last
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.matches(FINDING_VALUE).count(),
+                ContentBlock::ToolResult { content, .. } => {
+                    content.to_string().matches(FINDING_VALUE).count()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            copies, 1,
+            "the finding is stated exactly once in the request, got {copies}"
+        );
+
+        // (3) NEGATIVE CONTROL — the folded-away report body is not re-introduced either, so the
+        // record cannot be passing by carrying the transcript. Measured on the transcript alone:
+        // the ledger's own account of a read it legitimately names is excluded, exactly as the
+        // read-ledger test above measures it.
+        let body_marks = |needle: &str| -> usize {
+            last.messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .map(|b| match b {
+                    ContentBlock::Text { text }
+                        if text.contains("<read-ledger>")
+                            || text.contains("<progress-ledger>")
+                            || text.contains("<findings>") =>
+                    {
+                        0
+                    }
+                    ContentBlock::Text { text } => text.matches(needle).count(),
+                    ContentBlock::ToolResult { content, .. } => {
+                        content.to_string().matches(needle).count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+        assert_eq!(
+            body_marks("CHUNK-1 "),
+            0,
+            "the first chunk's body must be folded — otherwise the round that stated the finding \
+             was never evicted and this test proves nothing"
+        );
+
+        witness(
+            "WITNESS #407 fold=engaged finding_record=one value=kept ref=kept stated_round=evicted \
+             copies=1 folded_body=absent",
         );
     }
 
