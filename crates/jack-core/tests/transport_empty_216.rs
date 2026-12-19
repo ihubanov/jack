@@ -93,6 +93,11 @@ impl Transport for ReplayTransport {
 /// Build an agent with the verify gate ARMED — the reported configuration — whose transport replays
 /// `bodies`, returning the shared call counter.
 fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsize>) {
+    // #621: the empty-transport ladder now spans 110 s (5/15/30/60 s) and these rows walk it to
+    // its end. `JACK_RETRY_WAIT_CAP_MS` caps each `retry_sleep_default` wait (#297), so the rows
+    // stay millisecond-scale; the schedule itself is pinned by the unit test
+    // `the_empty_transport_retry_schedule_spans_about_two_minutes` in `jack-core`.
+    std::env::set_var("JACK_RETRY_WAIT_CAP_MS", "1");
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = ReplayTransport {
         bodies: Mutex::new(bodies.into_iter().map(String::into_bytes).collect()),

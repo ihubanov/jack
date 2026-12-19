@@ -2216,17 +2216,30 @@ cannot answer, say why.";
 /// purpose: an empty reply is cheap to re-ask but a model that answers nothing ten times running is
 /// a different fault ([`EmptyStreamCounters`] counts it) and should end quickly.
 ///
+/// #621: now derived from [`EMPTY_REPLY_RETRY_WAITS_MS`] (four rungs: 5 s, 15 s, 30 s, 60 s) so the
+/// count and the schedule cannot drift apart — a schedule edit is the only place the number lives.
+///
 /// `pub` so the integration rows that assert the ladder is walked ONCE (rather than per refusal,
 /// which #821's larger allowance would otherwise allow) bound themselves by the real number instead
 /// of a copied literal.
-pub const EMPTY_REPLY_RETRY_MAX: u32 = 3;
+pub const EMPTY_REPLY_RETRY_MAX: u32 = EMPTY_REPLY_RETRY_WAITS_MS.len() as u32;
 
-/// The wait before an empty-completion retry. Doubles per try.
+/// #621: the wait before each EMPTY-completion retry, in order — 5 s, 15 s, 30 s, 60 s, so the
+/// ladder spans 110 s.
 ///
-/// A first immediate re-ask is wrong for this fault: the reply was empty in ~6 s with ZERO input
-/// tokens, so nothing was even sent — a gateway/pool hiccup, not a model that declined. Waiting
-/// lets the pool recover instead of spending two more tries inside the same blip (#813).
-const EMPTY_REPLY_RETRY_BASE_MS: u64 = 500;
+/// #813 shipped 500/1000/2000 ms (3.5 s total) and #621's measurement says that is far too short:
+/// across 213 `action=end-transport` episodes the gap from the ending to the next successful main
+/// model call has a median of 45.1 s and a p75 of 526 s, and the outage from the first failed
+/// attempt to the next success has a median of 127.3 s and a p75 of 640.7 s. A budget of 3.5 s
+/// therefore ends the turn inside the blip it is meant to ride out — the ladder never outlives a
+/// routine gateway restart. Five seconds as the first rung, growing 3x/2x/2x, spans "at least about
+/// two minutes" (110 s) while a permanently-empty model still terminates quickly.
+///
+/// A table rather than a `base << attempt` shift because the growth is not uniform: the short first
+/// rung recovers a brief hiccup cheaply, and the later, longer rungs are what actually out-wait an
+/// outage. [`EMPTY_REPLY_RETRY_MAX`] is derived from its length, so the count and the schedule
+/// cannot disagree.
+pub const EMPTY_REPLY_RETRY_WAITS_MS: [u64; 4] = [5_000, 15_000, 30_000, 60_000];
 
 /// #169: the instruction a headless run re-fires with once the fast ladder above is spent.
 ///
@@ -2583,9 +2596,9 @@ pub const REFUSAL_REGRANTS_UNDECLARED: u32 = 3;
 /// The wait before re-asking after a silent reply, while the gate is still in play. Doubles per
 /// empty.
 ///
-/// Same reasoning as [`EMPTY_REPLY_RETRY_BASE_MS`] and the same fault, but the #813 latch's 500 ms
-/// ladder has to reach the third empty (4 s total) and it is spent by the time the interesting
-/// case is live. The reported turns re-fired about every 3 s for the whole 16 minutes, so the
+/// Same reasoning as [`EMPTY_REPLY_RETRY_WAITS_MS`] and the same fault, but the #813 latch's ladder
+/// (500 ms at #813, 5 s–60 s since #621) has to reach the third empty before it is spent. The
+/// reported turns re-fired about every 3 s for the whole 16 minutes, so the
 /// gateway never got a quiet interval in which to recover — which is exactly why the burst came
 /// back empty instead of self-healing as the issue notes it does when left alone.
 const EMPTY_REPLY_SILENCE_BASE_MS: u64 = 2_000;
@@ -8130,8 +8143,9 @@ impl Agent {
                     // the transport writes for the same call — it never carries a header, so it is
                     // not copied here.
                     let request_tokens = crate::token_ledger::messages_tokens(&messages);
-                    let wait = (EMPTY_REPLY_RETRY_BASE_MS << empty_retries.min(4))
-                        .saturating_add(jitter_ms());
+                    let wait = EMPTY_REPLY_RETRY_WAITS_MS
+                        [(empty_retries as usize).min(EMPTY_REPLY_RETRY_WAITS_MS.len() - 1)]
+                    .saturating_add(jitter_ms());
                     empty_retries += 1;
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} thinking_chars={} \
@@ -30951,6 +30965,158 @@ mod tests {
             long.requests(),
             TRANSIENT_RETRY_BUDGET_MS
         ));
+    }
+
+    // #621: the empty-transport backoff must outlast a real gateway blip. The measured gap from
+    // `action=end-transport` to the next healthy main-thread call has a median of 45.1 s and a p75
+    // of 526 s, so the #813 ladder (500/1000/2000 ms, 3.5 s in total) ended the turn inside the
+    // blip it exists to ride out. This is the regression: a transport that is EMPTY for 40 s and
+    // then answers must NOT end the turn.
+    //
+    // The waits are the SHIPPED schedule — the ladder is driven through the injected sleeper
+    // (`retry_sleep`), the same seam the #297 row above uses. No scaling and no shortened table:
+    // the logical clock accumulates exactly the `wait` values the loop would have slept, so the
+    // assertion is about the production backoff and not a test-only variant of it.
+    //
+    // Its own statics, because cargo runs this module's tests as threads of ONE process and the
+    // #297 row above owns `OUTAGE_CLOCK_MS` / `OUTAGE_SLEEPS_MS`.
+    static EMPTY_OUTAGE_CLOCK_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static EMPTY_OUTAGE_SLEEPS_MS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+    fn empty_outage_sleep(ms: u64) {
+        EMPTY_OUTAGE_CLOCK_MS.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        EMPTY_OUTAGE_SLEEPS_MS.lock().unwrap().push(ms);
+    }
+
+    /// A gateway that ACCEPTS each request and answers an EMPTY stream (no frames → no stop
+    /// reason, the #216/#430 transport-failure shape) while the logical clock is under `up_at_ms`,
+    /// and a healthy text turn once it has reached it.
+    #[derive(Clone)]
+    struct EmptyUntilGateway {
+        up_at_ms: u64,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EmptyUntilGateway {
+        fn new(up_at_ms: u64) -> Self {
+            Self {
+                up_at_ms,
+                requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Provider for EmptyUntilGateway {
+        fn name(&self) -> &str {
+            "empty-until-gateway"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let up =
+                EMPTY_OUTAGE_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst) >= self.up_at_ms;
+            let frames: Vec<Result<Event, ProviderError>> = if up {
+                end_turn_script("answered after the empty burst")
+                    .into_iter()
+                    .map(Ok)
+                    .collect()
+            } else {
+                // No frames at all: the stream ends before any stop reason, which is exactly the
+                // wire shape #216/#430 route down the transport retry ladder.
+                Vec::new()
+            };
+            Ok(Box::pin(futures_util::stream::iter(frames)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_empty_for_forty_seconds_does_not_end_the_turn() {
+        EMPTY_OUTAGE_CLOCK_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        EMPTY_OUTAGE_SLEEPS_MS.lock().unwrap().clear();
+        let gateway = EmptyUntilGateway::new(40_000);
+        let mut agent = Agent::new(
+            Box::new(gateway.clone()),
+            AgentConfig {
+                model: "empty-until-model".into(),
+                ..Default::default()
+            },
+        );
+        agent.retry_sleep = empty_outage_sleep;
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "say something".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("a 40 s empty burst is ridden out — the turn must not end on it");
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the retry answered, so the turn ends cleanly instead of on the empty burst"
+        );
+        assert_eq!(
+            result.verdict("empty-until-model"),
+            TurnVerdict::Success,
+            "the answering call is the turn's real answer"
+        );
+        let slept: u64 = EMPTY_OUTAGE_SLEEPS_MS.lock().unwrap().iter().copied().sum();
+        assert!(
+            slept >= 40_000,
+            "the backoff ladder must still be alive when the transport comes back at 40 s: it \
+             waited {slept} ms over {} attempt(s)",
+            gateway.requests()
+        );
+        assert_eq!(
+            gateway.requests(),
+            4,
+            "three empty calls land inside the 40 s outage and the fourth answers after it: \
+             slept={slept} ms"
+        );
+        witness(&format!(
+            "WITNESS #621: a 40 s empty transport burst is ridden out — attempts={} slept={slept}ms \
+             outcome={:?}",
+            gateway.requests(),
+            result.outcome
+        ));
+    }
+
+    /// #621: the schedule itself. The sum of the rungs is the span the ladder can ride out, so a
+    /// retune that shortens it below "about two minutes" has to come here and say so.
+    #[test]
+    fn the_empty_transport_retry_schedule_spans_about_two_minutes() {
+        let total: u64 = EMPTY_REPLY_RETRY_WAITS_MS.iter().sum();
+        assert!(
+            total >= 105_000,
+            "the empty-transport ladder must span at least about two minutes: {total} ms over {:?}",
+            EMPTY_REPLY_RETRY_WAITS_MS
+        );
+        assert_eq!(
+            EMPTY_REPLY_RETRY_MAX as usize,
+            EMPTY_REPLY_RETRY_WAITS_MS.len(),
+            "the retry count and the wait schedule are one table"
+        );
+        assert!(
+            EMPTY_REPLY_RETRY_WAITS_MS
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+            "the waits must not shrink: {:?}",
+            EMPTY_REPLY_RETRY_WAITS_MS
+        );
     }
 
     #[tokio::test]
