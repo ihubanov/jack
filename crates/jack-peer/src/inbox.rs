@@ -493,7 +493,7 @@ impl Drop for PeerInbox {
 /// `geteuid(2)` is the portable spelling (#357 S3): the `/proc/self` read this used to do is
 /// Linux-only, and its `u32::MAX` fallback made every uid comparison fail closed on macOS.
 #[cfg(unix)]
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -528,7 +528,7 @@ fn is_live(path: &Path) -> bool {
 /// check, it is not a no-op. On any other target the transport is unauthenticated by
 /// construction (the peer gate is Linux-only until that platform is ported, `m6-peer-gate.md` §6).
 #[cfg(unix)]
-fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
+pub(crate) fn authorize_peer(stream: &UnixStream, expected_uid: u32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let mut cred = libc::ucred {
