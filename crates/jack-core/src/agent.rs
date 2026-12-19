@@ -20447,10 +20447,25 @@ mod tests {
     /// depth as a branch.
     fn journal_with_ready(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
         let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
+        // #581: the arrival is journalled BEFORE the rows, and the rows are touched AFTER it.
+        //
+        // `quarantine_superseded` records the brief at the session's arrival — the journal's own
+        // stamp when it has one, wall clock when it has none — and `Frontier::of` now drops every
+        // row untouched since it. A fixture stamped `ts: 1` / `ts: 2` therefore described rows from
+        // an *earlier* brief, which is exactly the graph #581 makes the frontier report as empty:
+        // the branching test was asserting a planner turn on a frontier the filter rightly read as
+        // nobody's work. Recording the brief first and stamping the rows past it is what this
+        // helper always meant — these are the CURRENT brief's rows, in flight.
+        const ARRIVAL: u64 = 10;
+        const CREATED: u64 = 15;
+        const TOUCHED: u64 = 20;
+        journal
+            .append(&jack_graph::GraphEvent::Brief { ts: ARRIVAL })
+            .expect("arrival");
         let node = |id: &str, kind: jack_graph::NodeKind| jack_graph::GraphEvent::Node {
             id: id.to_string(),
             kind,
-            ts: 1,
+            ts: CREATED,
             fields: serde_json::json!({ "summary": id }),
         };
         journal
@@ -20472,7 +20487,7 @@ mod tests {
                 .append(&jack_graph::GraphEvent::State {
                     id,
                     state: jack_graph::NodeState::Running,
-                    ts: 2,
+                    ts: TOUCHED,
                 })
                 .expect("state");
         }
