@@ -2212,6 +2212,96 @@ fn gate157_a_peer_inbox_path_fits_the_sun_path_budget() {
     }
 }
 
+/// The paragraph #550 is about: ONE long prose line made of ordinary words, so every break the
+/// renderer takes lands on a word boundary — the case the operator hit. Long enough to fold across
+/// several pane rows at `COLS` whichever fold budget is in force.
+fn issue550_paragraph() -> String {
+    (1..=48)
+        .map(|n| format!("word{n:02}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// GATE 550 — a mouse drag of a wrapped answer paragraph pastes THE PARAGRAPH, not one indented
+/// fragment per screen row, because the drag is taken by Jack's own copy path (`TuiUi::on_mouse` ->
+/// `join_rows`, which rejoins the fold rows by `FoldKind`) and lands on the clipboard as OSC 52.
+///
+/// #550's operator report named the terminal-side selection, and that path is NOT fixable in the
+/// painted bytes: a terminal cannot soft-join rows it did not wrap itself, and `#319` pins the `│ `
+/// gutter into every answer row so a terminal drag copies it once per row. #559 shipped the two
+/// remedies the issue preferred — a source-copy key (`Ctrl+Shift+C` / `y`) and this Jack-side mouse
+/// copy — so what this gate pins is that a plain drag over a wrapped paragraph yields ONE line with
+/// the paragraph's own text, and the gutter at most once at its head.
+#[test]
+fn gate550_mouse_drag_taken_by_jack_pastes_the_paragraph() {
+    let _serial = pty_lock();
+    let reply = issue550_paragraph();
+    let sess = boot_reply(&reply);
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("word48")),
+        "the reply never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let rows = sess.grid_rows();
+    let first = rows
+        .iter()
+        .position(|r| r.contains("word01"))
+        .unwrap_or_else(|| panic!("word01 missing:\n{}", sess.grid_text()));
+    let last = rows
+        .iter()
+        .rposition(|r| r.contains("word48"))
+        .unwrap_or_else(|| panic!("word48 missing:\n{}", sess.grid_text()));
+    assert!(
+        last > first,
+        "the paragraph must fold across rows at {COLS} columns; first={first} last={last}"
+    );
+    // Drag from the first row's left edge to the last row's last character.
+    send_mouse(&sess, 0, 0, first as u16, true);
+    tick(60);
+    let end_col = rows[last].trim_end().chars().count().saturating_sub(1) as u16;
+    send_mouse(&sess, 32, end_col, last as u16, true);
+    tick(60);
+    let copies_before = copy_count(&sess);
+    send_mouse(&sess, 0, end_col, last as u16, false);
+
+    await_or_block!(
+        sess.wait_until(|s| copy_count(s) > copies_before),
+        "the drag released without a copy; grid:\n{}",
+        sess.grid_text()
+    );
+    let copied = last_copy(&sess).expect("a copy was just observed");
+    assert_eq!(
+        copied.lines().count(),
+        1,
+        "Jack's own drag-copy of a wrapped paragraph pasted {} lines, not one:\n{copied}",
+        copied.lines().count()
+    );
+    // #319 pins the answer's gutter as a mark a drag-select DOES copy, and the in-crate unit
+    // `join_rows_joins_a_soft_wrap_and_trims_padding` asserts the leading `│ ` survives — so the
+    // copy may carry it ONCE, at the paragraph's head. What it must never do is repeat it per
+    // screen row, which is the shape a terminal-side selection over hard-wrapped rows produces.
+    assert_eq!(
+        copied.matches('\u{2502}').count(),
+        1,
+        "the gutter bar must appear once at the paragraph's head (#319), not once per row:\n{copied}"
+    );
+    // The operator's own acceptance wording on #550: the copied text IS the paragraph — no
+    // newlines and no runs of spaces. Strip the one `│ ` mark #319 pins and compare to the source.
+    let body = copied.trim_start_matches('\u{2502}').trim_start();
+    assert_eq!(
+        body,
+        issue550_paragraph(),
+        "the copy is not the original paragraph text:\n{copied}"
+    );
+}
+
 /// A scratch config home for ONE gate — unique **per call**, and removed when it is dropped
 /// (#900; `JACK_KEEP_SCRATCH=1` keeps it).
 ///
