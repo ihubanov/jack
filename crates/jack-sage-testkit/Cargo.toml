@@ -20,11 +20,11 @@ publish.workspace = true
 description = "Test-only support for Jack's #691 remote SAGE node: a throwaway TLS identity and loopback stubs. Never a release dependency."
 
 [dependencies]
-# `default-features = false` for the same reason jack-sage names it that way: rustls's default set
-# pulls `aws-lc-rs`, which needs a C toolchain and a newer rustc than this workspace's MSRV pin.
-# `ring` is already the provider resolved in the lockfile, so this adds no new compiled dependency.
+# Same rustls feature set as jack-sage, and for the same reason: rustls 0.23.48 deprecated
+# `ring::default_provider()` ("no support for post-quantum algorithms") with no non-deprecated
+# ring-backed constructor left, so the provider is named `aws-lc-rs` — rustls's own default.
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
     "tls12",
     "logging",

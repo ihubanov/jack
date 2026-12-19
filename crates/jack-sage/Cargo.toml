@@ -39,11 +39,13 @@ ring = "0.17"
 # attach and then hands a plaintext socket to an `https://` node would prove nothing about the
 # traffic that follows.
 #
-# `default-features = false` is deliberate: rustls's default set pulls `aws-lc-rs`, which needs a C
-# toolchain and a newer rustc than this workspace's MSRV pin. The `ring` provider is already the one
-# resolved in the lockfile (via reqwest), so naming it here adds no new compiled dependency.
+# `default-features = false` keeps the named set minimal; the provider is named explicitly as
+# `aws-lc-rs` because rustls 0.23.48 deprecated `ring::default_provider()` ("no support for
+# post-quantum algorithms") and exposes no non-deprecated constructor for a ring-backed provider.
+# `aws-lc-rs` is also rustls's own default provider, and the trust decision still lives in
+# `PinCheck` (the provider supplies cipher suites and signature algorithms, not the trust anchor).
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws-lc-rs",
     "std",
     "tls12",
     "logging",
