@@ -35514,11 +35514,18 @@ mod tests {
                 stop_reason: StopReason::EndTurn,
             }]
         };
-        let provider = StubProvider::new(Quirks::VANILLA)
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block());
+        // #621: script the whole ladder (the first ask plus every retry), derived from the
+        // constant — a literal sized for the old three-rung schedule left the last call dry, and
+        // the turn then ended as a transport empty instead of the zero-block reply this case is
+        // about.
+        let ladder = || {
+            let mut provider = StubProvider::new(Quirks::VANILLA);
+            for _ in 0..=EMPTY_REPLY_RETRY_MAX {
+                provider = provider.with_script(zero_block());
+            }
+            provider
+        };
+        let provider = ladder();
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         assert_eq!(
             result.messages.last().unwrap().content,
@@ -35540,11 +35547,7 @@ mod tests {
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
-        let provider = StubProvider::new(Quirks::VANILLA)
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block())
-            .with_script(zero_block());
+        let provider = ladder();
         let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
         let verdict = result.verdict("");
         assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));
