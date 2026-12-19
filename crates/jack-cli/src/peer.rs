@@ -571,23 +571,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// A private `0700` scratch socket path (#384).
-    ///
-    /// The parent must be `0700` owned by this uid: `/tmp` is `0o1777`. The name is kept SHORT
-    /// because `sun_path` is 104 bytes and this host's `$TMPDIR` is deep — a long nano-stamped
-    /// name pushed the socket over the limit (`path must be shorter than SUN_LEN`).
     fn scratch_socket(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("jc{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(
-            &dir,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-        )
-        .unwrap();
-        dir.join(format!("{tag}.sock"))
+        std::env::temp_dir().join(format!("jack-cli-peer-{tag}-{}.sock", std::process::id()))
     }
 
     /// #340: the signal path holds a CLONE armed before `bind`, and `cleanup` is called on that

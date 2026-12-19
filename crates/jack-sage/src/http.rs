@@ -110,29 +110,6 @@ pub(crate) fn request(
     request_timeout(url, method, extra_headers, body, Duration::from_secs(60))
 }
 
-/// #556: whether a transport error says the node was **slow**, not gone.
-///
-/// The distinction is the whole issue: a slow node took the connection and holds the write, so a
-/// deadline must DELAY it, never drop it. A node that refused the connection or has no such host
-/// is genuinely unreachable. The wording is matched here, at the one module that produces it
-/// (`read_response`'s two deadline errors and the `connect`/`write` formatting above), so the
-/// classification cannot drift from the text a caller would see.
-#[must_use]
-pub(crate) fn is_timeout(detail: &str) -> bool {
-    let detail = detail.to_ascii_lowercase();
-    // `connect host:port: Connection refused` is the node being absent — the one case that must
-    // NOT be called slow, so it is rejected before any timeout word is looked for.
-    if detail.contains("connection refused") || detail.contains("no such host") {
-        return false;
-    }
-    detail.contains("read timeout")
-        || detail.contains("timed out")
-        || detail.contains("timeout")
-        || detail.contains("would block")
-        || detail.contains("resource temporarily unavailable")
-        || detail.contains("deadline elapsed")
-}
-
 /// The same round-trip with an explicit deadline. The review surface (#436 S2) is typed into a
 /// live TUI, so its calls must not hang the composer on a wedged node; recall and the write path
 /// keep the 60 s budget of [`request`]. The reranker readiness poll (#436 S1) uses it too, so a

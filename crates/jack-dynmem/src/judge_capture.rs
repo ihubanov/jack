@@ -214,13 +214,15 @@ pub(crate) fn append_capped(path: &Path, record: &Value, cap: u64) {
         return;
     }
     if let Some(parent) = path.parent() {
-        // #386: the capture lives under `<config-home>/debug`, so the directory is created through
-        // the ONE choke point — this call may be what first creates the config home itself.
-        let _ = jack_config::create_private_dir_all(parent);
+        let _ = std::fs::create_dir_all(parent);
     }
     // `open` is the call that can BLOCK — a FIFO with no reader parks here indefinitely, and so
     // does a hung network mount. It is safe to block here only because this is the writer thread.
-    let Ok(mut file) = jack_config::open_private_append(path) else {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
         return;
     };
     // In production only the writer thread reaches this, so the lock is not load-bearing for the

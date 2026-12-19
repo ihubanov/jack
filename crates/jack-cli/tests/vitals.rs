@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 29] = [
+const CHECK_IDS: [&str; 28] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -71,9 +71,6 @@ const CHECK_IDS: [&str; 29] = [
     // #125: the outbox is what a held write becomes, so it sits directly beside the backlog that
     // feeds it — `run_all` places it here too, and the two are read together.
     "held-write-outbox",
-    // #561: beside the retry count it complements — `held-write-outbox` counts what the drain is
-    // still retrying; this row counts what it has STOPPED retrying.
-    "outbox-dead-letter",
     // #831: the two rows that explain the backlog above — WHO settled the verdict, and HOW OFTEN
     // it held. They sit beside it because they are the same subject at two distances.
     "gate-verdict-source",

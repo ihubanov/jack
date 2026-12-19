@@ -324,72 +324,6 @@ pub const DECLARED_UNMET_CONTINUE: &str = "[no-operator] Your last reply said, i
      thing you were avoiding), then emit the tool call. Only say you are done once the thing you \
      called unmet is actually met, or once you can show it cannot be.";
 
-/// **#606**: does the reply, in its own words, say a requirement of
-/// the task is STILL unmet?
-///
-/// A deterministic, judge-free detector over the turn's own final text — the house style of
-/// [`crate::promised_resume`] and [`decide`]. Its one caller is the stop gate's `cites_check` for
-/// axis (D).
-///
-/// ## Why the gate needs it
-///
-/// The (D) block is a judge vote by construction, so before this detector it reached the gate's
-/// `StopDecision` with `cites_check: false` — and the #680 lever-2(1) evidence-free waiver, which
-/// is ON by default, withdrew it as `noop`. That is the same hole #590 closed for axis (C), left
-/// open on (D): the caller's (D) continuation arm (`agent.rs` `if decision.axis ==
-/// crate::verify::AXIS_DECLARED_UNMET`) was unreachable in a shipped install, so the run ended on
-/// the reply that admitted a requirement was still unmet, with the wall-clock budget unspent —
-/// the very #132 defect the axis exists for.
-///
-/// `cites_check` must be a fact about THIS turn, so the fact is read off the reply rather than
-/// taken from the judge's opinion, the same standing #590 gave (C).
-///
-/// A stated completion **vetoes** the reading, exactly as it does in [`decide`]: a reply that says
-/// the task is finished is not admitting a gap, and (D)'s own judge check answers "not unmet" for
-/// it. Only a statement that some requirement is still outstanding counts.
-#[must_use]
-pub fn declares_unmet(text: &str) -> bool {
-    if states_completion(text) {
-        return false;
-    }
-    let lower = text.to_ascii_lowercase();
-    UNMET_PHRASES.iter().any(|phrase| lower.contains(phrase))
-}
-
-/// Phrases in which a reply states that a requirement is still outstanding — the admission axis
-/// (D) votes on.
-///
-/// Chosen for the shapes an agent actually emits, not an exhaustive grammar. Every entry names a
-/// requirement as STILL owed ("still unmet", "not done yet", "still says") or names the model's
-/// own refusal to call it done ("will not claim"), so a reply that merely reports what it read or
-/// ran does not read as an admission.
-const UNMET_PHRASES: &[&str] = &[
-    "still unmet",
-    "remains unmet",
-    "still outstanding",
-    "still not met",
-    "not met yet",
-    "not done yet",
-    "still not done",
-    "still fails",
-    "still failing",
-    "still broken",
-    "still missing",
-    "still says",
-    "still present",
-    "never discharged",
-    "did not discharge",
-    "have not fixed",
-    "haven't fixed",
-    "did not fix",
-    "will not claim",
-    "won't claim",
-    "cannot claim",
-    "can't claim",
-    "not claim success",
-    "not calling this done",
-];
-
 /// Second-person / interrogative shapes that make a reply a **question to the user** rather than a
 /// plan the model owes.
 ///
@@ -884,21 +818,6 @@ mod tests {
         // The exact final text from `circuit-fibsqrt` that ended the run after four turns.
         let text = "I'll start by reading the simulator and the example gates file.";
         assert_eq!(decide(text), Decision::Continue);
-    }
-
-    #[test]
-    fn declares_unmet_reads_an_admission_and_not_a_completion() {
-        // The TB4 wording #132 was filed on.
-        let admission = "line 43 still says `Admitted.`, which the task explicitly forbids. \
-                         I will not claim that as success.";
-        assert!(declares_unmet(admission));
-        assert!(declares_unmet("The requirement is still unmet."));
-        // A completion statement is not an admission, even with a phrase inside it.
-        assert!(!declares_unmet(
-            "The task is complete; nothing is still unmet."
-        ));
-        assert!(!declares_unmet("done — the tests pass"));
-        assert!(!declares_unmet(""));
     }
 
     #[test]

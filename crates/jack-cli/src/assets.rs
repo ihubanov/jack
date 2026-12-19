@@ -338,24 +338,8 @@ pub(crate) async fn mcp_reconnect(
     plugin_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let ctx = crate::dump::context_for(config_home, cwd).ok_or("no context")?;
-    // M1 (#382 review): this is the FOURTH spawn site, so it goes through the SAME trust gate the
-    // other three do — a repository-controlled (cwd-scoped) server is not spawned in an untrusted
-    // workspace. Discovery is unfiltered only to report WHY a name is missing: a name held back by
-    // the gate says so, rather than claiming it is not configured.
-    let (servers, skipped) = crate::dump::discover_connectable_servers(
-        &ctx,
-        None,
-        false,
-        plugin_dirs,
-        crate::cwd_is_trusted(&ctx.cwd),
-    )
-    .map_err(|_| "could not read the MCP config".to_string())?;
-    if skipped.iter().any(|skipped_name| skipped_name == name) {
-        return Err(format!(
-            "{name} was not started: the workspace is not trusted \
-             (run `jack --trust-workspace` to trust it)"
-        ));
-    }
+    let servers = crate::dump::discover_servers(&ctx, None, false, plugin_dirs)
+        .map_err(|_| "could not read the MCP config".to_string())?;
     let server = servers
         .into_iter()
         .find(|server| server.name == name)

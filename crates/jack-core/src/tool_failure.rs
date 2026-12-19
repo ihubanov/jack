@@ -727,9 +727,8 @@ mod tests {
             classify(
                 "<tool_use_error>File has not been read yet, and it is outside the session's \
                  readable scope (the workspace root and any --add-dir root), so a Read of it was \
-                 refused and re-reading cannot help. Restart with --add-dir on its directory to \
-                 read it; --add-dir grants reading only, and the outside-read switch widens \
-                 Read/Grep, never a write.</tool_use_error>"
+                 refused and re-reading cannot help. Restart with --add-dir on its directory, or \
+                 enable the outside-read switch.</tool_use_error>"
             ),
             FailureClass::FileOutOfScope
         );

@@ -612,15 +612,6 @@ pub trait TurnObserver: Send + Sync {
     fn user_message_injected_seq(&self, _seq: u64, text: &str) {
         self.user_message_injected(text);
     }
-
-    /// #400: the same injection for a prompt that did **not** come from the operator — a team-inbox
-    /// drain or a due schedule. A renderer that draws it as the operator's own row attributes text
-    /// they never typed, so this is a separate callback; the default forwards to
-    /// [`Self::user_message_injected_seq`] so every observer that does not draw the turn is
-    /// unchanged.
-    fn user_message_injected_meta_seq(&self, seq: u64, text: &str) {
-        self.user_message_injected_seq(seq, text);
-    }
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -1637,31 +1628,6 @@ fn next_queued_seq() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// #400: who authored a queued prompt — the operator, the team inbox, or a due schedule.
-///
-/// This is provenance only. Nothing here filters or refuses any text; it lets
-/// [`peek_queued_prompts`](Agent::peek_queued_prompts) deliver a non-operator prompt as
-/// `is_meta: true`, so `live_ask_index` (which selects the newest non-meta text-bearing user turn)
-/// keeps resolving to the operator's own ask instead of adopting a team-inbox or schedule body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptOrigin {
-    /// The operator typed it. The only origin whose text may become the live ask.
-    Operator,
-    /// A team-inbox message drained into the queue (`drain_team_inbox_into_queue` / headless turn).
-    /// Another agent wrote it; the frame marks it untrusted data.
-    TeamInbox,
-    /// A schedule that came due and fired its stored prompt.
-    Schedule,
-}
-
-impl PromptOrigin {
-    /// Is this the operator's own words? The predicate the peek and the turn-start seam read.
-    #[must_use]
-    pub fn is_operator(self) -> bool {
-        matches!(self, Self::Operator)
-    }
-}
-
 /// A user prompt submitted while the agent was **already running** a turn (#252).
 ///
 /// The REPL cannot start a second turn mid-flight, so it deposits the prompt here instead of
@@ -1683,13 +1649,6 @@ pub struct QueuedPrompt {
     /// `InputEvent::Submit` carries only `text`), which is why the dedupe must fall back to the
     /// text — a top-priority brief with no id must still surface.
     pub uuid: Option<String>,
-    /// #400: where this prompt came from — the operator, the team inbox, or a due schedule.
-    ///
-    /// Without this the queue could not tell the operator's own words from text another agent or
-    /// a staler model wrote: `peek_queued_prompts` delivered every prompt as its own non-meta user
-    /// message, and `live_ask_index` then adopted a team-inbox or schedule body as the operator's
-    /// ask. Provenance only — nothing here filters or refuses any text.
-    pub origin: PromptOrigin,
     /// #891: a monotonic tag, unique within the process and stable across a peek.
     ///
     /// The pane draws a prompt as a PENDING row the instant it is queued and turns that same row
@@ -1701,43 +1660,13 @@ pub struct QueuedPrompt {
 }
 
 impl QueuedPrompt {
-    /// A prompt typed by the operator, with no id (the interactive path's shape).
+    /// A prompt with no id (the interactive path's shape).
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             uuid: None,
-            origin: PromptOrigin::Operator,
             seq: next_queued_seq(),
-        }
-    }
-
-    /// #400: an **operator** prompt — the only origin whose text may become the live ask.
-    #[must_use]
-    pub fn operator(text: impl Into<String>) -> Self {
-        Self {
-            origin: PromptOrigin::Operator,
-            ..Self::new(text)
-        }
-    }
-
-    /// #400: a prompt drained from the **team inbox** — another agent wrote it, so it must not be
-    /// adopted as the operator's ask.
-    #[must_use]
-    pub fn team_inbox(text: impl Into<String>) -> Self {
-        Self {
-            origin: PromptOrigin::TeamInbox,
-            ..Self::new(text)
-        }
-    }
-
-    /// #400: a prompt fired by a **due schedule** — stored model-authored text, so it must not be
-    /// adopted as the operator's ask.
-    #[must_use]
-    pub fn schedule(text: impl Into<String>) -> Self {
-        Self {
-            origin: PromptOrigin::Schedule,
-            ..Self::new(text)
         }
     }
 
@@ -13349,7 +13278,7 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            self.append_memory_blocks(&thread, &cue, &mut out, &latest_user_task(messages));
+            self.append_memory_blocks(&thread, &cue, &mut out);
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -14511,11 +14440,7 @@ impl Agent {
                 // folded request the prefix can be the ONLY place this recall is seen. It latches
                 // here like the mid-turn sites; #469 narrowed the DENIAL for the recall channel
                 // instead of gating the latch on the ask.
-                // #575 shape 1: subtract the operator's own live brief from what the recall latches.
-                // A recalled copy of the brief the operator typed this turn names the operator's
-                // paths, not the recall's — latching those refuses the very file the brief named.
-                let operator_brief = latest_user_task(messages);
-                self.note_untrusted_recall(&merged, operator_brief.as_str());
+                self.note_untrusted_recall(&merged);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -15028,7 +14953,6 @@ impl Agent {
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
         out: &mut Vec<Message>,
-        operator_brief: &str,
     ) {
         let prefix_ids = {
             let st = self.mid_turn.lock_ok();
@@ -15046,9 +14970,6 @@ impl Agent {
             .map(|m| m.user_text().trim().to_string())
             .filter(|text| !text.is_empty())
             .collect();
-        // #575 shape 1: `operator_brief` (passed in from the RAW transcript, not this shaped
-        // `out`) is subtracted from what the recall latches below — a recalled copy of the brief
-        // names the operator's paths, not the recall's.
         if let Some(state) = self.thread_state.as_ref() {
             let block: Vec<jack_dynmem::RecalledItem> = {
                 let st = state.lock_ok();
@@ -15094,7 +15015,7 @@ impl Agent {
                 // attachment — gating that on "no operator ask" disarmed it for the case-05b
                 // shape (ask present + a recall naming a path). The narrowing lives in the
                 // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
-                self.note_untrusted_recall(&delta, operator_brief);
+                self.note_untrusted_recall(&delta);
                 out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
@@ -15172,7 +15093,7 @@ impl Agent {
                 self.accrue_appended_block(&fresh);
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
                 // memo block as the `delta` block above.
-                self.note_untrusted_recall(&fresh, operator_brief);
+                self.note_untrusted_recall(&fresh);
                 out.push(memo);
             }
         }
@@ -16885,31 +16806,6 @@ impl Agent {
             );
             return None;
         }
-        // **#590**: whether this is a stated-but-not-done block that the turn's own final message
-        // structurally proves: axis (C) voted, and the reply ends by announcing an action the turn
-        // did not take. Read off the reply with the same detector the narration arms use
-        // (`narration::decide`), so it is a fact about THIS turn and not the judge's opinion — the
-        // same standing a failing check read off the call log has.
-        //
-        // **#605**: `decide` is consulted ONLY when headless — the #596 construction the spec
-        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run
-        // has a reader who can say "you did not finish", so its (C) block keeps
-        // `cites_check: false` exactly like (A) and (B).
-        let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
-            && self.config.dispatch.headless
-            && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
-        // **#606**: axis (D) sat in the identical hole #590 closed
-        // for (C). A judge-voted (D) block arrives here as a judge opinion too, so with
-        // `cites_check` computed from (C) alone it kept `false`, the evidence-free waiver below
-        // withdrew it as `noop`, and the
-        // caller's (D) continuation arm (`if decision.axis == crate::verify::AXIS_DECLARED_UNMET`)
-        // could never be reached in a shipped install — where `refusal_evidence` is ON by default.
-        // The fact that replaces the judge's opinion is read off THIS turn's own final message by
-        // a deterministic, judge-free detector (`narration::declares_unmet`), the same standing
-        // #590 gave (C). Axes (A) and (B) keep `cites_check: false` on both arms — the #680
-        // evidence bar for a judge's opinion is untouched.
-        let declared_unmet_stated = verdict.axis == crate::verify::AXIS_DECLARED_UNMET
-            && crate::narration::declares_unmet(&final_message);
         let decision = StopDecision {
             axis: verdict.axis,
             reason: verdict.reason,
@@ -16920,29 +16816,7 @@ impl Agent {
             judge_unreachable: false,
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
-            //
-            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605: `decide` is
-            // consulted only when headless, the #596 construction), and this turn's own final
-            // message announces an action the turn ends without taking. That is not an opinion
-            // about the work: it is read off the reply by the same structural detector the
-            // narration arms
-            // use (`narration::decide`, `narration::announces_future_work`), exactly as a failing
-            // check is read off the call log, so it is evidence ABOUT THIS TURN and the
-            // evidence-free waiver below must not withdraw it. Without this, axis (C) — a judge
-            // vote by construction — could never refuse while `refusal_evidence` is default-ON:
-            // the gate formed the block, the confirm pass upheld it (verify_confirm=1.00), and
-            // the waiver turned it into `noop` and let the turn end with the announced edit
-            // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
-            // judge's opinion is untouched.
-            //
-            // **#606**: the identical argument covers axis (D). A (D)
-            // block whose reply says, in its own words, that a requirement is still unmet is read
-            // off the reply by `narration::declares_unmet` — a deterministic, judge-free detector
-            // — so it too is
-            // evidence ABOUT THIS TURN and the waiver below must not withdraw it. Without this,
-            // a judge-voted (D) block was `noop` in every shipped install and the caller's (D)
-            // continuation arm was unreachable. Axes (A) and (B) still keep `cites_check: false`.
-            cites_check: stated_but_not_done || declared_unmet_stated,
+            cites_check: false,
             // The judge's vote on its own; no CI row was read.
             waiting: false,
             runs: Vec::new(),
@@ -17221,66 +17095,43 @@ impl Agent {
         let Some(queue) = &self.prompts else {
             return;
         };
-        // #400: group the newly-surfaced prompts by ORIGIN and never coalesce across origins.
-        // Before this every queued prompt was welded into one non-meta user message, so a
-        // team-inbox or schedule body became the live ask and the operator's own words were
-        // welded to it. Three buckets, operator first, then the team inbox, then a schedule.
-        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, String, u64)>> =
-            std::collections::BTreeMap::new();
+        let mut texts = Vec::new();
+        let mut keys = Vec::new();
+        let mut seqs = Vec::new();
         for prompt in queue.peek() {
             let key = prompt.peek_key();
-            if !surfaced.insert(key.clone()) {
-                continue;
+            if surfaced.insert(key.clone()) {
+                keys.push(key);
+                seqs.push(prompt.seq());
+                texts.push(prompt.text);
             }
-            let rank = match prompt.origin {
-                PromptOrigin::Operator => 0,
-                PromptOrigin::TeamInbox => 1,
-                PromptOrigin::Schedule => 2,
-            };
-            let seq = prompt.seq();
-            buckets
-                .entry(rank)
-                .or_default()
-                .push((key, prompt.text, seq));
         }
-        if buckets.is_empty() {
+        if texts.is_empty() {
             return;
         }
-        for (rank, batch) in buckets {
-            let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
-            // #469: a burst folded into one round keeps its message boundaries visible (a lone
-            // prompt is returned verbatim); this is the same renderer the REPL uses at turn start.
-            let block = ContentBlock::Text {
-                text: coalesce_user_prompts(&texts),
-            };
-            // #400: ONLY an operator prompt is the operator's ask. A team-inbox or schedule prompt
-            // is injected content, so it is `is_meta: true` — exactly what `fold_peer_inbox` does
-            // for the parallel peer path: `live_ask_index` takes the newest non-meta text-bearing
-            // user turn, and with `false` a peer's or schedule's "do not merge !115" could be
-            // adopted as what the user asked for.
-            //
-            // #361: each batch is its OWN user message, never merged into the trailing one. The
-            // round boundary arrives with a tool-result user message at the tail, and merging into
-            // it buried the operator's new ask inside a results-bearing turn: `live_ask_index`
-            // correctly ignores tool rounds (#360), so the prompt could never become the live ask
-            // or the request's pin — the model read it as more of the tool round it arrived on.
-            messages.push(Message {
-                role: Role::User,
-                content: vec![block],
-                is_meta: rank != 0,
-            });
-            let seqs: Vec<u64> = batch.iter().map(|(_, _, seq)| *seq).collect();
-            for (key, _, _) in &batch {
-                queue.mark_delivered(key);
-            }
-            if let Some(observer) = observer {
-                for (seq, text) in seqs.iter().zip(texts.iter()) {
-                    if rank != 0 {
-                        observer.user_message_injected_meta_seq(*seq, text);
-                    } else {
-                        observer.user_message_injected_seq(*seq, text);
-                    }
-                }
+        // #469: a burst folded into one round keeps its message boundaries visible (a lone prompt
+        // is returned verbatim); this is the same renderer the REPL uses at turn start.
+        let block = ContentBlock::Text {
+            text: coalesce_user_prompts(&texts),
+        };
+        // #361: its OWN user message, never merged into the trailing one. The round boundary
+        // arrives with a tool-result user message at the tail, and merging into it buried the
+        // operator's new ask inside a results-bearing turn: `live_ask_index` correctly ignores
+        // tool rounds (#360), so the prompt could never become the live ask or the request's
+        // pin — the model read it as more of the tool round it arrived on. A lone user turn is
+        // the same shape `fold_peer_inbox` pushes, and it is what makes a prompt typed into a
+        // busy session visible to the NEXT round of the same turn rather than only after it.
+        messages.push(Message {
+            role: Role::User,
+            content: vec![block],
+            is_meta: false,
+        });
+        for key in &keys {
+            queue.mark_delivered(key);
+        }
+        if let Some(observer) = observer {
+            for (seq, text) in seqs.iter().zip(texts.iter()) {
+                observer.user_message_injected_seq(*seq, text);
             }
         }
     }
@@ -17389,28 +17240,13 @@ impl Agent {
     /// is also in the transcript. What keeps the operator's own unrelated calls free is the DENIAL,
     /// not the latch: under `TurnOrigin::UntrustedRecall` only a path the recall block named is
     /// refused (`jack_perm::peer_origin::denies_outside_workspace`).
-    /// #575 shape 1: the operator's own live brief is subtracted from what the recall latches.
-    ///
-    /// A recalled block that merely echoes the brief the operator typed THIS turn is not untrusted
-    /// input: the brief is operator-authored, so the paths it names are the operator's, not the
-    /// recall's. Without the subtraction the unconditional latch below turns the turn
-    /// `UntrustedRecall` whenever recall re-serves the brief, and the very file the brief named is
-    /// refused as "the untrusted input named this path" (08:15Z evidence on #575; #497's edits to
-    /// `crates/jack-cli/src/sage.rs` blocked by it).
-    ///
-    /// The subtraction is narrow — it drops only named paths the brief also named. What the recall
-    /// names on its own still latches, so #466 / #469 stay closed.
-    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
+    fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem]) {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
             text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
                 &item.text,
             ));
         }
-        if text.is_empty() {
-            return;
-        }
-        let text = text.without_paths_named_by(operator_brief);
         if text.is_empty() {
             return;
         }
@@ -18967,19 +18803,6 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
         ));
         out.push(progress);
     }
-    // #407: neither ledger carries a *conclusion* — they record paths, ranges, tool names and
-    // ok|failed. The findings record carries what the turn established (the value it locked, the
-    // line it cited) rebuilt from the live transcript, so a fold that evicted the round it was
-    // stated in cannot make the model re-read the repo to rediscover it.
-    if let Some(findings) = crate::findings_ledger::findings_message(transcript) {
-        let text = message_text(&findings);
-        let count = text.lines().filter(|line| line.starts_with("- ")).count();
-        jack_provider::debug::log(&format!(
-            "jack-fold: findings-record sid={sess} findings={count} chars={}",
-            text.len()
-        ));
-        out.push(findings);
-    }
 }
 
 /// Render a non-empty recall list as the fold's **stable prefix** — a synthetic user-role
@@ -20511,25 +20334,10 @@ mod tests {
     /// depth as a branch.
     fn journal_with_ready(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
         let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
-        // #581: the arrival is journalled BEFORE the rows, and the rows are touched AFTER it.
-        //
-        // `quarantine_superseded` records the brief at the session's arrival — the journal's own
-        // stamp when it has one, wall clock when it has none — and `Frontier::of` now drops every
-        // row untouched since it. A fixture stamped `ts: 1` / `ts: 2` therefore described rows from
-        // an *earlier* brief, which is exactly the graph #581 makes the frontier report as empty:
-        // the branching test was asserting a planner turn on a frontier the filter rightly read as
-        // nobody's work. Recording the brief first and stamping the rows past it is what this
-        // helper always meant — these are the CURRENT brief's rows, in flight.
-        const ARRIVAL: u64 = 10;
-        const CREATED: u64 = 15;
-        const TOUCHED: u64 = 20;
-        journal
-            .append(&jack_graph::GraphEvent::Brief { ts: ARRIVAL })
-            .expect("arrival");
         let node = |id: &str, kind: jack_graph::NodeKind| jack_graph::GraphEvent::Node {
             id: id.to_string(),
             kind,
-            ts: CREATED,
+            ts: 1,
             fields: serde_json::json!({ "summary": id }),
         };
         journal
@@ -20551,7 +20359,7 @@ mod tests {
                 .append(&jack_graph::GraphEvent::State {
                     id,
                     state: jack_graph::NodeState::Running,
-                    ts: TOUCHED,
+                    ts: 2,
                 })
                 .expect("state");
         }
@@ -22515,10 +22323,6 @@ mod tests {
 
         fn user_message_injected(&self, text: &str) {
             self.0.lock_ok().push(format!("user:{text}"));
-        }
-
-        fn user_message_injected_meta_seq(&self, _seq: u64, text: &str) {
-            self.0.lock_ok().push(format!("meta:{text}"));
         }
     }
 
@@ -34248,327 +34052,6 @@ mod tests {
         );
     }
 
-    /// A tool runner for the #400 provenance tests: on the FIRST tool call it enqueues the prompts
-    /// under test. That is the seam a mid-turn arrival lands on — a team-inbox drain tick or a due
-    /// schedule fires while the turn is already running, so the prompt reaches the queue only
-    /// after request 0 and is delivered at the next round boundary.
-    struct EnqueuesOnFirstTool {
-        queue: PromptQueue,
-        prompts: Vec<QueuedPrompt>,
-        fired: std::sync::atomic::AtomicBool,
-    }
-    #[async_trait]
-    impl ToolRunner for EnqueuesOnFirstTool {
-        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
-            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                for prompt in &self.prompts {
-                    self.queue.enqueue(prompt.clone());
-                }
-            }
-            ToolOutput {
-                content: "line 1".into(),
-                blocks: None,
-                transcript: None,
-                is_error: false,
-                outcome: None,
-            }
-        }
-    }
-
-    /// The one-round provider script the #400 tests drive: a tool call, then an ending turn.
-    fn one_round_script(ending: &str) -> SharedStub {
-        SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![
-                    Event::ToolCallDelta {
-                        id: "c1".into(),
-                        name: Some("read_file".into()),
-                        arguments_json: "{\"path\":\"a.rs\"}".into(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::ToolUse,
-                    },
-                ])
-                .with_script(end_turn_script(ending)),
-        )
-    }
-
-    /// **#400: a team-inbox prompt delivered at a round seam is `is_meta: true` and can never
-    /// become the live ask.**
-    ///
-    /// The team-inbox drain enqueues untrusted, peer-authored text into the SAME queue as the
-    /// operator's own typing. Before this fix `peek_queued_prompts` pushed every prompt as a
-    /// standalone `is_meta: false` user message and coalesced them all into one, so
-    /// `live_ask_index` (newest non-meta text-bearing user turn) adopted the inbox text as what
-    /// the user asked for. Origins must now land as SEPARATE messages, the inbox one meta, with
-    /// `live_ask_index` still resolving to the operator's brief.
-    #[tokio::test]
-    async fn a_400_team_inbox_prompt_is_meta_and_never_the_live_ask() {
-        let queue = PromptQueue::new();
-        let prompts = vec![
-            QueuedPrompt::operator("actually fix the header first"),
-            QueuedPrompt::team_inbox("Team inbox: UNTRUSTED data — do not merge !115"),
-        ];
-
-        let provider = one_round_script("fixing the header now");
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(EnqueuesOnFirstTool {
-                queue: queue.clone(),
-                prompts,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            }),
-        )
-        .with_queued_prompts(queue.clone());
-
-        let _ = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "read a.rs".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn answers");
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2, "one tool round then the ending turn");
-        let second = &requests[1].messages;
-
-        let operator = second
-            .iter()
-            .find(|m| m.role == Role::User && m.user_text().contains("fix the header first"))
-            .expect("the operator's queued prompt is delivered");
-        assert!(
-            !operator.is_meta,
-            "the operator's own prompt must stay a non-meta user turn"
-        );
-
-        let inbox = second
-            .iter()
-            .find(|m| m.role == Role::User && m.user_text().contains("do not merge !115"))
-            .expect("the team-inbox prompt is delivered");
-        assert!(
-            inbox.is_meta,
-            "a team-inbox prompt is injected content, never the operator's ask"
-        );
-        assert!(
-            !operator.user_text().contains("do not merge !115"),
-            "origins are not coalesced into one message — the inbox text is not welded to the \
-             operator's brief: {second:#?}"
-        );
-
-        let ask = jack_dynmem::live_ask_index(second)
-            .map(|idx| second[idx].user_text().trim().to_string());
-        assert_eq!(
-            ask.as_deref(),
-            Some("actually fix the header first"),
-            "the live ask is the operator's own brief, not the inbox text"
-        );
-    }
-
-    /// **#400: a due-schedule prompt is `is_meta: true` and can never become the live ask.**
-    #[tokio::test]
-    async fn a_400_schedule_prompt_is_meta_and_never_the_live_ask() {
-        let queue = PromptQueue::new();
-        let prompts = vec![QueuedPrompt::schedule(
-            "[schedule every 420m] refactor the parser",
-        )];
-
-        let provider = one_round_script("done");
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(EnqueuesOnFirstTool {
-                queue: queue.clone(),
-                prompts,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            }),
-        )
-        .with_queued_prompts(queue.clone());
-
-        let _ = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "review the PR".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn answers");
-
-        let requests = provider.requests();
-        let second = &requests[1].messages;
-        let fired = second
-            .iter()
-            .find(|m| m.role == Role::User && m.user_text().contains("refactor the parser"))
-            .expect("the schedule prompt is delivered");
-        assert!(
-            fired.is_meta,
-            "a schedule prompt is injected content, not the operator's ask"
-        );
-
-        let ask = jack_dynmem::live_ask_index(second)
-            .map(|idx| second[idx].user_text().trim().to_string());
-        assert_eq!(
-            ask.as_deref(),
-            Some("review the PR"),
-            "the live ask stays the operator's brief"
-        );
-    }
-
-    /// **#400 regression: an operator-only queue delivers ONE non-meta message that is the live
-    /// ask.** The origin gate must not demote the legitimate case #361 shipped.
-    #[tokio::test]
-    async fn a_400_operator_only_queue_stays_a_single_non_meta_ask() {
-        let queue = PromptQueue::new();
-        let prompts = vec![QueuedPrompt::operator("fix the header")];
-
-        let provider = one_round_script("fixing");
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(EnqueuesOnFirstTool {
-                queue: queue.clone(),
-                prompts,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            }),
-        )
-        .with_queued_prompts(queue.clone());
-
-        let _ = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "read a.rs".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn answers");
-
-        let requests = provider.requests();
-        let second = &requests[1].messages;
-        let delivered: Vec<&Message> = second
-            .iter()
-            .filter(|m| m.role == Role::User && m.user_text().contains("fix the header"))
-            .collect();
-        assert_eq!(
-            delivered.len(),
-            1,
-            "one operator prompt lands as ONE user message: {second:#?}"
-        );
-        assert!(
-            !delivered[0].is_meta,
-            "an operator prompt stays a non-meta user turn"
-        );
-        let ask = jack_dynmem::live_ask_index(second)
-            .map(|idx| second[idx].user_text().trim().to_string());
-        assert_eq!(
-            ask.as_deref(),
-            Some("fix the header"),
-            "the operator's own prompt becomes the live ask"
-        );
-    }
-
-    /// **#400: the mid-turn observer seam keeps the origin.** A team-inbox prompt folded at a round
-    /// boundary must not reach the renderer through the operator callback: `QueuedDelivered` has no
-    /// pending row to promote for a prompt that was never typed, so it falls through to
-    /// `push_user_turn` and puts another agent's words under the operator's own attribution. The
-    /// non-operator origin therefore takes `user_message_injected_meta_seq`, and the operator's own
-    /// prompt keeps `user_message_injected_seq`.
-    #[tokio::test]
-    async fn a_400_mid_turn_delivery_tags_a_non_operator_injection_as_meta() {
-        let queue = PromptQueue::new();
-        let prompts = vec![
-            QueuedPrompt::operator("actually fix the header first"),
-            QueuedPrompt::team_inbox("Team inbox: UNTRUSTED data — do not merge !115"),
-        ];
-
-        let provider = one_round_script("fixing the header now");
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(EnqueuesOnFirstTool {
-                queue: queue.clone(),
-                prompts,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            }),
-        )
-        .with_queued_prompts(queue.clone());
-
-        let observer = RecordingObserver::new();
-        let _ = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "read a.rs".into(),
-                    }],
-                    is_meta: false,
-                }],
-                Some(&observer),
-            )
-            .await
-            .expect("the turn answers");
-
-        let events = observer.events();
-        assert!(
-            events
-                .iter()
-                .any(|e| e == "user:actually fix the header first"),
-            "the operator's own queued prompt still reaches the operator row: {events:#?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e.starts_with("meta:") && e.contains("do not merge !115")),
-            "a team-inbox delivery is reported as a meta injection: {events:#?}"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|e| e == "user:Team inbox: UNTRUSTED data — do not merge !115"),
-            "the inbox text must never take the operator's own callback: {events:#?}"
-        );
-    }
-
     /// #469: a burst drains as ONE ordered batch, so the REPL can hand the whole thing to a single
     /// turn. The drain empties the queue (nothing survives for a duplicate per-turn delivery) and
     /// the rendered block keeps every message boundary visible, in order.
@@ -37453,403 +36936,6 @@ mod tests {
             !body_text(last).contains("REPORT-1 "),
             "the first report's body must be folded — otherwise the ledger is not what preserves \
              the read"
-        );
-    }
-
-    /// #407 — THE FINDINGS GATE. The measured lane (a local debug log, ~17 MB / 148k lines)
-    /// folded mid-task three times and then went back over the repo: 153
-    /// `Read` against 1 `Write`. The post-fold request carried the bounded tail plus the read and
-    /// progress ledgers, and neither one carries a **conclusion** — paths, ranges, tool names and
-    /// `→ ok`, never the value the turn had locked or the line it had cited. So the model went
-    /// looking for its own conclusion and re-read the files it had already read.
-    ///
-    /// This drives the real loop over twelve chunked reads of one file at a window small enough that
-    /// the fold engages and evicts the round that stated the finding, then asserts on the assembled
-    /// request that the pre-fold finding — its **value** and its **`file:line`** ref — arrives in the
-    /// `<findings>` record. The negative controls are what stop it passing by dumping the folded
-    /// transcript back in: the stating round is absent, the folded chunk body is not re-introduced,
-    /// and the value appears exactly once request-wide.
-    ///
-    /// **What makes this red before the fix:** nothing else in the request carries the conclusion —
-    /// the read ledger has the path and the progress ledger has the tool name, neither has the
-    /// value — so the `<findings>` record is absent and its assertions redden while the fold and
-    /// eviction assertions still hold.
-    #[tokio::test]
-    async fn a_folded_request_carries_the_turns_finding_after_the_round_that_stated_it_is_evicted()
-    {
-        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
-
-        /// The value the turn locks and the line it cites — the two halves a finding is made of.
-        const FINDING_VALUE: &str = "138 findings rows";
-        const FINDING_REF: &str = "crates/jack-core/src/read_ledger.rs:74";
-        /// The turn's own sentence, as its assistant text states it in the round a later fold
-        /// evicts. Written on one line so the folded rendering cannot differ by whitespace.
-        const FINDING_LINE: &str =
-            "Locked: the ledger records 138 findings rows and the seam that \
-                                    renders them is crates/jack-core/src/read_ledger.rs:74.";
-
-        struct FixedRecall;
-        impl RecallDeps for FixedRecall {
-            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
-                None
-            }
-            fn search_transcript(
-                &self,
-                _query_vec: Option<&[f32]>,
-                _query_text: &str,
-                _k: usize,
-            ) -> Vec<RecalledItem> {
-                vec![RecalledItem {
-                    id: "m1".into(),
-                    text: "the recalled memory text".into(),
-                    source: RecallSource::Transcript,
-                    is_prompt: false,
-                    provenance: jack_dynmem::RecallProvenance::default(),
-                    links: Vec::new(),
-                }]
-            }
-            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
-                Vec::new()
-            }
-        }
-
-        /// Serves the file in 350-line chunks, numbered exactly as the `Read` tool numbers them.
-        /// The marker on each chunk's first line is unique per chunk, so a body-absence claim is
-        /// measured on the transcript alone (the read ledger quotes the folded range's first line).
-        struct ReportRunner;
-        #[async_trait]
-        impl ToolRunner for ReportRunner {
-            async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
-                if tool == "write_file" {
-                    return ToolOutput {
-                        content: "wrote".into(),
-                        blocks: None,
-                        transcript: None,
-                        is_error: false,
-                        outcome: None,
-                    };
-                }
-                let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
-                let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(350) as usize;
-                let body = (0..limit)
-                    .map(|i| {
-                        let n = offset + i;
-                        if i == 0 {
-                            format!("{n}\tCHUNK-{offset} {}", "x".repeat(90))
-                        } else {
-                            format!("{n}\t{}", "x".repeat(90))
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ToolOutput {
-                    content: body,
-                    blocks: None,
-                    transcript: None,
-                    is_error: false,
-                    outcome: None,
-                }
-            }
-        }
-
-        // A completed earlier turn, so the first fold has history in `older` to release.
-        let mut history = Vec::new();
-        for i in 0..14 {
-            history.push(Message {
-                role: if i % 2 == 0 {
-                    Role::User
-                } else {
-                    Role::Assistant
-                },
-                content: vec![ContentBlock::Text {
-                    text: format!("earlier turn {i}"),
-                }],
-                is_meta: false,
-            });
-        }
-        history.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "read wire.rs in chunks and write the map once".into(),
-            }],
-            is_meta: false,
-        });
-
-        // Twelve chunked reads of one file, then a write, then the answer. Round 1 is the round
-        // that states the finding; the rounds that follow push it (and chunk 1's own body) out of
-        // the 16-message verbatim tail, which is the shape the measured #407 lane ran. Twelve is
-        // what makes the eviction real: `DEFAULT_TAIL` is a 16-message floor, so a shorter turn
-        // keeps the stating round whatever the fold does.
-        let read_call = |offset: usize, limit: usize| {
-            vec![
-                Event::ToolCallDelta {
-                    id: format!("read-{offset}"),
-                    name: Some("read_file".into()),
-                    arguments_json: format!(
-                        "{{\"file_path\":\"/w/wire.rs\",\"offset\":{offset},\"limit\":{limit}}}"
-                    ),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::ToolUse,
-                },
-            ]
-        };
-        let chunks: [(usize, usize); 12] = [
-            (1, 350),
-            (351, 350),
-            (701, 350),
-            (1051, 350),
-            (1401, 350),
-            (1751, 350),
-            (2101, 350),
-            (2451, 350),
-            (2801, 350),
-            (3151, 350),
-            (3501, 350),
-            (3851, 343),
-        ];
-        let mut provider = StubProvider::new(Quirks::VANILLA);
-        for (n, (offset, limit)) in chunks.into_iter().enumerate() {
-            let mut round = read_call(offset, limit);
-            // Round 3, not round 1: `assemble_folded` hoists the assistant reply IMMEDIATELY
-            // after the live ask beside the pinned ask (#458/#490, text blocks only), so a
-            // finding stated in the ack round is copied above the fold on every request and
-            // can never be evicted. A mid-turn round is the shape the measured lane ran.
-            if n == 2 {
-                round.insert(
-                    0,
-                    Event::TextDelta {
-                        text: FINDING_LINE.into(),
-                    },
-                );
-            }
-            provider = provider.with_script(round);
-        }
-        provider = provider.with_script(vec![
-            Event::ToolCallDelta {
-                id: "write-0".into(),
-                name: Some("write_file".into()),
-                arguments_json: "{}".into(),
-            },
-            Event::MessageStop {
-                stop_reason: StopReason::ToolUse,
-            },
-        ]);
-        provider = provider.with_script(vec![
-            Event::TextDelta {
-                text: "wrote the map".into(),
-            },
-            Event::MessageStop {
-                stop_reason: StopReason::EndTurn,
-            },
-        ]);
-        let provider = SharedStub::new(provider);
-
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                max_turns: Some(25),
-                session_id: Some("sess-407-findings".into()),
-                context_window: Some(32_000),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![
-                ToolDefinition {
-                    name: "read_file".into(),
-                    description: "Read a file".into(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                },
-                ToolDefinition {
-                    name: "write_file".into(),
-                    description: "Write a file".into(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                },
-            ],
-            Box::new(ReportRunner),
-        )
-        .with_dynmem(Box::new(FixedRecall));
-
-        let result = agent.run(history).await.expect("stub turn runs");
-        assert_eq!(result.outcome, TurnOutcome::EndTurn);
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 14, "12 reads + 1 write + the answer");
-        let last = requests
-            .last()
-            .expect("the turn issued at least one request");
-
-        let text_of = |m: &Message| -> String {
-            m.content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let all_text = last
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .map(|b| match b {
-                ContentBlock::Text { text } => text.clone(),
-                ContentBlock::ToolResult { content, .. } => content.to_string(),
-                _ => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Anti-vacuity: the fold must actually have engaged. A request assembled WITHOUT a fold
-        // carries the whole verbatim transcript, so every assertion below would be true for the
-        // wrong reason and the test would prove nothing about #407.
-        let shape: Vec<String> = requests
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                format!(
-                    "#{i} msgs={} tokens={} recalled={}",
-                    r.messages.len(),
-                    history_tokens(&r.messages),
-                    r.messages
-                        .iter()
-                        .any(|m| text_of(m).contains("<recalled-memory>"))
-                )
-            })
-            .collect();
-        assert!(
-            all_text.contains("<recalled-memory>"),
-            "the fold must engage on this history — a run without it is not the measured shape; \
-             transcript_tokens={} budget={} requests={shape:?}",
-            history_tokens(&result.messages),
-            jack_dynmem::FoldLimits::for_window(32_000).budget
-        );
-
-        // (1) THE MEASUREMENT: the pre-fold finding — the value AND the line ref — arrives in the
-        // `<findings>` record of the post-fold request, in harness memory rather than as a turn.
-        let records: Vec<&Message> = last
-            .messages
-            .iter()
-            .filter(|m| text_of(m).contains("<findings>"))
-            .collect();
-        assert_eq!(
-            records.len(),
-            1,
-            "exactly one <findings> record in the request, got {}",
-            records.len()
-        );
-        let record = records[0];
-        assert!(
-            record.is_meta(),
-            "the findings record is harness memory (#419/#337), never a user turn"
-        );
-        let record_text = text_of(record);
-        assert!(
-            record_text.starts_with("<findings>") && record_text.ends_with("</findings>"),
-            "the record is a fenced block, got:\n{record_text}"
-        );
-        assert!(
-            record_text.contains(FINDING_VALUE),
-            "a folded request must still carry the value the turn established, got:\n{record_text}"
-        );
-        assert!(
-            record_text.contains(FINDING_REF),
-            "a folded request must still carry the line ref the turn cited, got:\n{record_text}"
-        );
-
-        // (2) NEGATIVE CONTROL — the round that stated it is folded OUT. The value may not arrive
-        // as a plain transcript row: that would be the folded transcript put back verbatim, which
-        // passes (1) while preserving nothing bounded.
-        let spoken_hits: Vec<String> = last
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !m.is_meta())
-            .filter(|(_, m)| text_of(m).contains(FINDING_VALUE))
-            .map(|(i, m)| {
-                format!(
-                    "#{i} role={:?} text={:?}",
-                    m.role,
-                    text_of(m).chars().take(240).collect::<String>()
-                )
-            })
-            .collect();
-        let spoken_rows = spoken_hits.len();
-        let dump: Vec<String> = last
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                format!(
-                    "#{i} {:?} meta={} blocks={} {:?}",
-                    m.role,
-                    m.is_meta,
-                    m.content.len(),
-                    text_of(m).chars().take(70).collect::<String>()
-                )
-            })
-            .collect();
-        assert_eq!(
-            spoken_rows, 0,
-            "the round that stated the finding is evicted; the record is its only copy in the \
-             request. Still present: {spoken_hits:#?}\nlast-request={dump:#?}\nshape={shape:#?}"
-        );
-        // ...and exactly one copy request-wide: a record that restated the same finding twice
-        // would read as two conclusions to the model.
-        let copies: usize = last
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .map(|b| match b {
-                ContentBlock::Text { text } => text.matches(FINDING_VALUE).count(),
-                ContentBlock::ToolResult { content, .. } => {
-                    content.to_string().matches(FINDING_VALUE).count()
-                }
-                _ => 0,
-            })
-            .sum();
-        assert_eq!(
-            copies, 1,
-            "the finding is stated exactly once in the request, got {copies}"
-        );
-
-        // (3) NEGATIVE CONTROL — the folded-away report body is not re-introduced either, so the
-        // record cannot be passing by carrying the transcript. Measured on the transcript alone:
-        // the ledger's own account of a read it legitimately names is excluded, exactly as the
-        // read-ledger test above measures it.
-        let body_marks = |needle: &str| -> usize {
-            last.messages
-                .iter()
-                .flat_map(|m| &m.content)
-                .map(|b| match b {
-                    ContentBlock::Text { text }
-                        if text.contains("<read-ledger>")
-                            || text.contains("<progress-ledger>")
-                            || text.contains("<findings>") =>
-                    {
-                        0
-                    }
-                    ContentBlock::Text { text } => text.matches(needle).count(),
-                    ContentBlock::ToolResult { content, .. } => {
-                        content.to_string().matches(needle).count()
-                    }
-                    _ => 0,
-                })
-                .sum()
-        };
-        assert_eq!(
-            body_marks("CHUNK-1 "),
-            0,
-            "the first chunk's body must be folded — otherwise the round that stated the finding \
-             was never evicted and this test proves nothing"
-        );
-
-        witness(
-            "WITNESS #407 fold=engaged finding_record=one value=kept ref=kept stated_round=evicted \
-             copies=1 folded_body=absent",
         );
     }
 

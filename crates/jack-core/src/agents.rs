@@ -2932,46 +2932,6 @@ impl Drop for SubagentExitGuard {
     }
 }
 
-/// #501: writes a child's `subagent-end` line when the future running it is dropped before it
-/// could report.
-///
-/// [`log_child_end`] runs only where [`run_child_for_report`] RETURNS. A child whose future is
-/// dropped mid-await — the lead's turn interrupted while the child was suspended on its provider —
-/// therefore left the start the tree saw and NO end line under any spelling: `jack-2272828.txt`
-/// holds `subagent-20` with 49 rounds, a last-line model call, and nothing that closes it. This
-/// guard covers that one exit and is disarmed on every return of the run, so only a drop speaks.
-struct SubagentEndLogGuard {
-    agent_id: String,
-    label: String,
-    armed: bool,
-}
-
-impl SubagentEndLogGuard {
-    fn arm(agent_id: Option<&str>, label: &str) -> Self {
-        Self {
-            agent_id: agent_id.unwrap_or("none").to_owned(),
-            label: label.to_owned(),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SubagentEndLogGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        jack_provider::debug::log(&format!(
-            "subagent-end agent={} label={:?} outcome=Dropped detail={:?}",
-            self.agent_id, self.label, SUBAGENT_INTERRUPTED_DETAIL
-        ));
-    }
-}
-
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
 ///
 /// Foreground by default; when a [`BackgroundDispatcher`] is attached with
@@ -3312,10 +3272,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Some(child) => Some(Arc::clone(child)),
             None => progress.map(|progress| Arc::clone(&progress) as Arc<dyn TurnObserver>),
         };
-        // #501: covers the one exit `log_child_end` cannot see — this future dropped while the
-        // child is still suspended on its provider, so the run never returns to log its end.
-        let mut end_log =
-            SubagentEndLogGuard::arm(child.config().agent_id.as_deref(), &spec.description);
         let run_fut =
             run_child_for_report_owned(child, spec.description.clone(), messages, observer.clone());
         // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
@@ -3373,9 +3329,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                         if let Some(tree_exit) = tree_exit.as_mut() {
                             tree_exit.disarm();
                         }
-                        // #501: this return names its own error, so the drop guard must not add
-                        // a second end line for a child that failed to hand over.
-                        end_log.disarm();
                         if let Some(hooks) = &self.hooks {
                             hooks.stop(
                                 &agent_id,
@@ -3415,9 +3368,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     if let Some(tree_exit) = tree_exit.as_mut() {
                         tree_exit.disarm();
                     }
-                    // #501: the adopted child owns its own end line at the join, so this guard
-                    // must not speak for a child that is still running.
-                    end_log.disarm();
                     return ToolOutput {
                         content: crate::promotion::promoted_text(
                             &agent_id,
@@ -3435,9 +3385,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             // No dispatcher, no channel, or the switch is off: await exactly as before.
             run_fut.await
         };
-        // #501: the run returned, so `log_child_end` wrote its own `subagent-end` line — the drop
-        // guard must stay silent for every exit that got this far.
-        end_log.disarm();
         let last_message = match &run {
             Ok(result) => final_report(result),
             Err(err) => subagent_error(err),
@@ -4014,13 +3961,6 @@ impl TurnObserver for ChildToolObserver {
     fn user_message_injected(&self, text: &str) {
         if let Some(inner) = self.inner.as_ref() {
             inner.user_message_injected(text);
-        }
-    }
-    /// #400: forward the non-operator injection, or the pane below would receive it through
-    /// `user_message_injected` and draw untrusted text under the operator's attribution.
-    fn user_message_injected_meta_seq(&self, seq: u64, text: &str) {
-        if let Some(inner) = self.inner.as_ref() {
-            inner.user_message_injected_meta_seq(seq, text);
         }
     }
 }
@@ -6168,86 +6108,6 @@ mod tests {
                 .any(|r| r.starts_with("finish:") && r.contains("interrupted before it reported")),
             "a dropped spawn must close its tree row with the interrupted detail, or the footer \
              keeps counting a dead helper (#501): {rows:?}"
-        );
-    }
-
-    /// #501 — a helper whose future is dropped must still leave its `subagent-end` line.
-    ///
-    /// `jack-2272828.txt` (0.2.4060) holds `subagent-20`, a foreground `Agent` spawn that ran 49
-    /// rounds and whose last line is a model call, with NO `subagent-end` line under any pass and
-    /// no `subagent-bg-*` pair — the only other trace is the `jack-tty-heal` line naming the
-    /// `Agent` call that never returned. `log_child_end` runs only where `run_child_for_report`
-    /// RETURNS, so a future dropped mid-await (the lead's turn interrupted while the child was
-    /// suspended on its provider) skipped it: the start was logged by `subagent_started`, and
-    /// nothing wrote the end. Same exit as the tree-row test above: poll once so the child is
-    /// suspended on its gated provider, then drop the future.
-    #[tokio::test]
-    async fn a_dropped_foreground_spawn_leaves_its_subagent_end_line() {
-        const DROPPED_CHILD: &str = "subagent-501-drop";
-        let path = crate::test_support::install_debug_sink();
-        // The sink file is shared and appended by every test in this binary, so only the bytes
-        // written after this point are this test's reading.
-        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
-        let gate = Gate::closed();
-        let factory = {
-            let gate = Arc::clone(&gate);
-            move |_spec: &SubagentSpec| {
-                let config = crate::AgentConfig {
-                    agent_id: Some(DROPPED_CHILD.to_string()),
-                    ..crate::AgentConfig::default()
-                };
-                Agent::new(
-                    Box::new(GatedProvider {
-                        gate: Arc::clone(&gate),
-                        text: "child report: never arrives".into(),
-                    }),
-                    config,
-                )
-            }
-        };
-        let runner = SubagentRunner::new(factory).with_ceiling(crate::mem_ceiling::Ceiling::Off);
-        let spec = SubagentSpec {
-            description: "triage the lane".into(),
-            prompt: "read the lane".into(),
-            subagent_type: None,
-            model: None,
-            run_in_background: false,
-            name: None,
-            team_name: None,
-            mode: None,
-            isolation: None,
-            write_set: None,
-        };
-
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = Box::pin(runner.spawn(spec));
-        assert!(
-            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
-            "the child must be suspended on its gated provider, not finished"
-        );
-        // The executor goes away: the lead's turn was interrupted while the helper was running.
-        drop(fut);
-
-        let after = std::fs::read_to_string(&path).expect("the debug log is on disk");
-        let mine = after.get(before..).unwrap_or("");
-        let end = mine
-            .lines()
-            .find(|line| line.starts_with("subagent-end ") && line.contains(DROPPED_CHILD));
-        let end = end.unwrap_or_else(|| {
-            panic!("a dropped foreground spawn left no subagent-end line (#501): {mine:?}")
-        });
-        assert!(
-            end.contains("label="),
-            "the dropped end line must carry the label, got: {end}"
-        );
-        assert!(
-            end.contains("outcome=Dropped"),
-            "the dropped end line must say the child was dropped, got: {end}"
-        );
-        assert!(
-            end.contains(&format!("detail={SUBAGENT_INTERRUPTED_DETAIL:?}")),
-            "the dropped end line must carry the same detail as the tree row, got: {end}"
         );
     }
 

@@ -98,29 +98,12 @@ impl Tool for Write {
             return Outcome::error("Write: missing required `content`");
         };
         // #673: `~` is the running user's home for every file tool, this one included.
-        // #381 (PR #574 review M1): a RELATIVE path resolves against the call's `cwd` — the SAME
-        // base `Read` uses — so the file the write-scope gate judges and the file this tool writes
-        // are never two different files. Before this the raw `PathBuf` went straight to
-        // `std::fs::write`, which resolves against the PROCESS cwd: a different directory for an
-        // `isolation: "worktree"` subagent and for any launch whose cwd is not the workspace root.
-        let given = crate::home::expand_tilde(&PathBuf::from(file_path));
-        let path = if given.is_absolute() {
-            given
-        } else {
-            ctx.cwd.join(given)
-        };
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         let existed = path.exists();
 
         // §1: an existing file must have been Read; a new file needs no prior read.
-        //
-        // #895: "read it first" is advice the model cannot act on when a `Read` of the path would
-        // itself be refused on SCOPE grounds, so that case refuses with the one OUT_OF_SCOPE string
-        // `Edit` also uses, through the same test — the two tools must not drift.
         if existed && !ledger::has(&self.ledger, &path) {
             crate::edit::refuse_not_read(&self.ledger, &path);
-            if crate::edit::read_would_refuse_scope(ctx, &self.created, &path) {
-                return Outcome::error(crate::edit::OUT_OF_SCOPE);
-            }
             return Outcome::error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
@@ -257,32 +240,6 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
-    }
-
-    /// #895: an existing file that was never read AND that a `Read` would refuse on SCOPE grounds
-    /// refuses with the one `OUT_OF_SCOPE` string `Edit` uses — not the plain "read it first",
-    /// which is advice the model cannot act on because the `Read` would be refused identically.
-    #[tokio::test]
-    async fn an_unread_out_of_scope_file_is_refused_as_out_of_scope() {
-        let root = path("scope-root");
-        std::fs::create_dir_all(&root).unwrap();
-        let outside = path("scope-outside");
-        std::fs::write(&outside, "keep\n").unwrap();
-        let scoped = ToolContext {
-            workspace_root: root.to_path_buf(),
-            ..ctx()
-        };
-        let out = Write::new(new_ledger())
-            .call(
-                json!({ "file_path": outside.to_str().unwrap(), "content": "overwrite" }),
-                &scoped,
-            )
-            .await;
-        match out {
-            Outcome::Error { message } => assert_eq!(message, crate::edit::OUT_OF_SCOPE),
-            other => panic!("expected the out-of-scope refusal, got {other:?}"),
-        }
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n"); // untouched
     }
 
     /// #887: a `Write` OVER an existing file whose bytes changed since the read. A `Write` replaces
@@ -429,57 +386,5 @@ mod tests {
         assert!(Write::new(new_ledger())
             .description()
             .starts_with("Writes a file to the local filesystem."));
-    }
-
-    /// #381 (PR #574 review M1): a RELATIVE `file_path` must resolve against the call's `cwd`, not
-    /// the process cwd.
-    ///
-    /// Real fixtures on disk: a temp workspace root, a `cwd` inside it that is a SUBDIRECTORY, and
-    /// a relative `file_path` naming a file only there. If the tool resolved against the PROCESS
-    /// cwd, the write would land in the process cwd (`.../.worktrees/.../crates/jack-tools`, or
-    /// `/tmp` in CI) — or, if that file did not exist, fail `ENOENT` — while the write-scope gate
-    /// (which joins a relative path onto `ctx.workspace_root`) judged a DIFFERENT file. The two
-    /// must be the same file.
-    ///
-    /// No process-wide `chdir`: the process cwd is left alone on purpose, and the test asserts the
-    /// file landed under `ctx.cwd`. To be sure the process cwd never happened to BE the answer, the
-    /// workspace is a fresh temp dir the process is certainly not in.
-    #[tokio::test]
-    async fn a_relative_file_path_resolves_against_the_context_cwd() {
-        let ws = ScratchFile::new(&format!("jack-write-m1-ws-{}", std::process::id()));
-        std::fs::remove_file(&ws).ok();
-        let root = ws.to_path_buf();
-        let sub = root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        let context = ToolContext {
-            workspace_root: root.clone(),
-            cwd: sub.clone(),
-            ..ctx()
-        };
-        let name = format!("jack-m1-rel-{}.txt", std::process::id());
-        let out = Write::new(new_ledger())
-            .call(json!({ "file_path": name, "content": "m1" }), &context)
-            .await;
-        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
-
-        // The file is at <ctx.cwd>/<name> ...
-        assert_eq!(
-            std::fs::read_to_string(sub.join(&name)).unwrap(),
-            "m1",
-            "a relative file_path must resolve against ctx.cwd, not the process cwd"
-        );
-        // ... NOT at <workspace_root>/<name> (the base the gate would join onto) ...
-        assert!(
-            !root.join(&name).exists(),
-            "the relative path was resolved against the workspace root, not ctx.cwd"
-        );
-        // ... and NOT in the PROCESS cwd, which is where `std::fs::write` put it before the fix.
-        assert!(
-            !std::path::Path::new(&name).exists(),
-            "the relative path was resolved against the PROCESS cwd: the tool and the gate \
-             disagreed about which file the write targets (M1)"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

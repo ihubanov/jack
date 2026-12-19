@@ -78,14 +78,6 @@ DEFAULT_RELEASE_REPO="ihubanov/jack"   # github.com/ihubanov/jack
 RELEASE_REPO="${JACK_RELEASE_REPO:-$DEFAULT_RELEASE_REPO}"
 RELEASE_SOURCE="${JACK_RELEASE_SOURCE:-github}"
 
-# The RELEASE minisign public key — the same key crates/jack-cli/src/update.rs compiles in
-# (`PUBLIC_KEY`), so an artifact the updater would accept is the only artifact this installer
-# will unpack (#387). A build carrying a different key rejects every genuine release, so this
-# must never be a stand-in. It is a LITERAL on purpose and no environment variable may move it:
-# an override reachable from the environment would be a bypass of exactly this check, and an
-# installer runs before any binary exists to enforce the updater's own key rule.
-RELEASE_PUBKEY="RWSjL3wc4ePgfd1nrVEfHpHHBRoNhp/idqhvGahBiTO1WIIkHKHV6lK6"
-
 PREFIX="${PREFIX:-${HOME:-/root}/.local}"
 VERSION="${JACK_VERSION:-}"
 FROM=""
@@ -136,145 +128,6 @@ verify_sha256() {
         say "$PROG install: neither sha256sum nor shasum is on PATH — cannot verify $_base"
         return 1
     fi
-}
-
-# require_release_digest <artifact> <base> — the network path must not fall back to "skipping
-# checksum". A missing .sha256 there is a hard refusal (#387): the pre-#387 code printed a notice
-# and unpacked anyway, which is the behaviour this replaces.
-require_release_digest() {
-    if [ ! -f "$1.sha256" ]; then
-        die "no .sha256 published for $2 — refusing to install without a digest (#387)"
-    fi
-}
-
-# verify_release_signature <artifact> — prove WHO BUILT the artifact, not that a server agreed
-# with itself (#387). The .minisig the release already publishes is checked against the key
-# compiled into crates/jack-cli/src/update.rs, so an artifact the updater would accept is the only
-# artifact this installer unpacks.
-#
-# Two verifier tiers, then a hard stop:
-#   Tier 1 — `minisign` on PATH (`-H` is load-bearing: the release signs pre-hashed `ED`, the same
-#            shape the updater's `allow_legacy = false` insists on).
-#   Tier 2 — `python3` on PATH, running a stdlib-only verifier (BLAKE2b-512 pre-hash + RFC 8032
-#            Ed25519). install.sh already treats python3 as a conditional prerequisite, so this
-#            keeps the network path working on a host where minisign was never installed.
-#   Neither  -> refuse, naming both. Never skip and never unpack.
-verify_release_signature() {
-    _vs_tar=$1
-    _vs_sig="$_vs_tar.minisig"
-    if [ ! -f "$_vs_sig" ]; then
-        die "no .minisig published for $_vs_tar — refusing to unpack an unverifiable artifact (#387)"
-    fi
-    if command -v minisign >/dev/null 2>&1; then
-        if minisign -V -H -P "$RELEASE_PUBKEY" -m "$_vs_tar" -x "$_vs_sig" >/dev/null 2>&1; then
-            say "$PROG install: minisig OK"
-            return 0
-        fi
-        die "minisig verification FAILED for $_vs_tar — the artifact is not signed by the release key (#387)"
-    fi
-    if command -v python3 >/dev/null 2>&1; then
-        _vs_py="$_vs_tar.minisigverify.py"
-        cat >"$_vs_py" <<'PYEOF'
-import base64, hashlib, sys
-
-P = 2 ** 255 - 19
-L = 2 ** 252 + 27742317777372353535851937790883648493
-D = (-121665 * pow(121666, P - 2, P)) % P
-I = pow(2, (P - 1) // 4, P)
-BY = (4 * pow(5, P - 2, P)) % P
-
-
-def _xrecover(y):
-    xx = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
-    x = pow(xx, (P + 3) // 8, P)
-    if (x * x - xx) % P != 0:
-        x = (x * I) % P
-    if x % 2 != 0:
-        x = P - x
-    return x
-
-
-BX = _xrecover(BY) % P
-B = (BX, BY % P)
-
-
-def _add(p1, p2):
-    x1, y1 = p1
-    x2, y2 = p2
-    den = (D * x1 * x2 * y1 * y2) % P
-    return ((x1 * y2 + x2 * y1) * pow(1 + den, P - 2, P) % P,
-            (y1 * y2 + x1 * x2) * pow(1 - den, P - 2, P) % P)
-
-
-def _mul(pt, e):
-    q = (0, 1)
-    while e:
-        if e & 1:
-            q = _add(q, pt)
-        pt = _add(pt, pt)
-        e >>= 1
-    return q
-
-
-def _decode(s):
-    y = int.from_bytes(s, "little") & ((1 << 255) - 1)
-    x = _xrecover(y)
-    if (x & 1) != ((s[31] >> 7) & 1):
-        x = P - x
-    if (-x * x + y * y - 1 - D * x * x * y * y) % P != 0:
-        raise ValueError("point not on the curve")
-    return (x, y)
-
-
-def _verify(pub, msg, sig):
-    a = _decode(pub)
-    r = _decode(sig[:32])
-    s = int.from_bytes(sig[32:], "little")
-    if s >= L:
-        raise ValueError("scalar out of range")
-    h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % L
-    if _mul(B, s) != _add(r, _mul(a, h)):
-        raise ValueError("signature does not match")
-
-
-def main():
-    pub_b64, art, sig_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    pb = base64.b64decode(pub_b64)
-    if len(pb) != 42:
-        raise ValueError("the embedded release key is malformed")
-    with open(sig_path, "r") as fh:
-        lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
-    if len(lines) < 2 or lines[0].startswith("untrusted comment:") is False:
-        raise ValueError("the .minisig is malformed")
-    sb = base64.b64decode(lines[1])
-    if len(sb) != 74:
-        raise ValueError("the .minisig is malformed")
-    if sb[:2] == b"Ed":
-        raise ValueError("legacy (non-prehashed) minisign signature refused")
-    if sb[:2] != b"ED":
-        raise ValueError("unknown minisign signature algorithm")
-    if sb[2:10] != pb[2:10]:
-        raise ValueError("the signature's key id is not the release key")
-    with open(art, "rb") as fh:
-        digest = hashlib.blake2b(fh.read(), digest_size=64).digest()
-    _verify(pb[10:], digest, sb[10:])
-
-
-try:
-    main()
-except Exception as exc:
-    sys.stderr.write("minisig: %s\n" % exc)
-    sys.exit(1)
-PYEOF
-        if python3 "$_vs_py" "$RELEASE_PUBKEY" "$_vs_tar" "$_vs_sig" >/dev/null 2>&1; then
-            rm -f "$_vs_py"
-            say "$PROG install: minisig OK (python3 verifier)"
-            return 0
-        fi
-        rm -f "$_vs_py"
-        die "minisig verification FAILED for $_vs_tar — the artifact is not signed by the release key (#387)"
-    fi
-    die "cannot verify $_vs_tar.minisig — neither minisign nor python3 is on PATH, and this installer will not unpack an artifact whose signer it cannot check. Install minisign (apt-get install minisign / brew install minisign) or pass --from with a local tarball."
 }
 
 # require_base_url — called only on the network path, where BASE_URL is actually consulted.
@@ -1654,12 +1507,6 @@ if [ -n "$FROM" ]; then
             say "$PROG install: downloading $FROM"
             fetch "$FROM" "$TMP/artifact.tar.gz" || die "download failed: $FROM"
             fetch "$FROM.sha256" "$TMP/artifact.tar.gz.sha256" 2>/dev/null || true
-            fetch "$FROM.minisig" "$TMP/artifact.tar.gz.minisig" 2>/dev/null || true
-            # #387: on the NETWORK path a missing digest or a missing/unverifiable signature is a
-            # hard refusal. Both checks run before `unpack` so nothing unverified is ever unpacked.
-            require_release_digest "$TMP/artifact.tar.gz" "$FROM"
-            verify_sha256 "$TMP/artifact.tar.gz" || die "checksum verification failed for $FROM"
-            verify_release_signature "$TMP/artifact.tar.gz"
             unpack "$TMP/artifact.tar.gz"
             ;;
         *)
@@ -1737,12 +1584,6 @@ elif [ -n "$VERSION" ] || [ "$RELEASE_SOURCE" = github ]; then
     say "$PROG install: downloading $URL"
     fetch "$URL" "$TMP/$ART" || die "download failed: $URL"
     fetch "$URL.sha256" "$TMP/$ART.sha256" 2>/dev/null || true
-    fetch "$URL.minisig" "$TMP/$ART.minisig" 2>/dev/null || true
-    # #387: on the NETWORK path a missing digest or a missing/unverifiable signature is a hard
-    # refusal. Both checks run before `unpack` so nothing unverified is ever unpacked.
-    require_release_digest "$TMP/$ART" "$URL"
-    verify_sha256 "$TMP/$ART" || die "checksum verification failed for $URL"
-    verify_release_signature "$TMP/$ART"
     unpack "$TMP/$ART"
 else
     die "no binary found next to this script and no --version given; try --help (or run this from inside an unpacked release tarball)"

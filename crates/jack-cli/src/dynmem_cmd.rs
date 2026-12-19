@@ -185,7 +185,7 @@ fn reindex_cmd(args: &DynmemReindexArgs) -> ExitCode {
              keep this quiet)"
         );
     }
-    match jack_dynmem::vector::reindex_safely(&dir, &jsonl) {
+    match sqlite::reindex_from_jsonl(&dir, &jsonl) {
         Ok(report) => {
             if let Some(aside) = &report.quarantined {
                 eprintln!(

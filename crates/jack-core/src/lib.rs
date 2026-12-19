@@ -249,11 +249,6 @@ mod read_ledger;
 // surviving the same fold. #606's stagnation detector folds the same `ActionEvidence` the ledger
 // renders, so the detector and the ledger can never disagree about what "the same action" means.
 mod progress_ledger;
-// #407: the per-turn findings ledger — the conclusions, values and line refs the turn established,
-// surviving the same fold. The read and progress ledgers record WHICH file was read and WHICH
-// command ran, never what was concluded from them, so the fold left the model with no way to
-// recall its own findings and it re-read the same files over and over.
-mod findings_ledger;
 // #774: the per-USER-TASK re-plan budget, the refusal to re-plan over an unfinished step, and the
 // stall latch. The planner's two injection sites both spend from it; before this the only bound was
 // `agent`'s per-RUN `PLANNER_TURNS_MAX`, which is about model calls and not about interruptions.
@@ -315,12 +310,12 @@ pub use agent::coalesce_user_prompts;
 pub use agent::is_harness_block;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
-    EmptyTurn, NotificationChannel, PromptOrigin, PromptQueue, QueuedPrompt, ReportFold,
-    RunCounters, RunResult, SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput,
-    ToolRunner, TurnObserver, TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS,
-    EMPTY_EXHAUSTED_BUDGET, EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX,
-    EMPTY_REPLY_RETRY_MAX, EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET, FOLD_MARKER,
-    JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
+    EmptyTurn, NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunCounters, RunResult,
+    SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput, ToolRunner, TurnObserver,
+    TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS, EMPTY_EXHAUSTED_BUDGET,
+    EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX, EMPTY_REPLY_RETRY_MAX,
+    EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET, FOLD_MARKER, JACK_SYSTEM_PROMPT,
+    SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,

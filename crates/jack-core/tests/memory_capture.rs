@@ -92,7 +92,6 @@ impl MemorySink for StagingSink {
             held_verdicts: Vec::new(),
             unjudged: 0,
             unverified: 0,
-            queued: 0,
         })
     }
 }
@@ -532,7 +531,6 @@ async fn a_verified_commit_receipt_says_the_facts_are_stored() {
         held_verdicts: Vec::new(),
         unjudged: 0,
         unverified: 0,
-        queued: 0,
     }));
     let agent = agent_with(MemoryCapture::new(sink, "project.test"), stub);
 
@@ -588,7 +586,6 @@ async fn an_unverified_turn_receipt_says_what_was_dropped() {
         held_verdicts: Vec::new(),
         unjudged: 0,
         unverified: 0,
-        queued: 0,
     }));
     let agent = Agent::new(
         Box::new(stub),
