@@ -2724,14 +2724,24 @@ pub async fn run_interactive(
     ));
     // #381: the write-scope gate sits INSIDE `UiEngine` so its Ask reaches the TUI permission
     // dialog the operator answers, and OUTSIDE `policy` so a `Deny` from the policy under it still
-    // wins (the gate checks its inner verdict first). `ModeGatedEngine` wraps the whole thing, so a
-    // live `shift+tab` bypass still short-circuits to allow-all before the ask. `--add-dir` roots
-    // are NOT consulted here — reading is not writing; `--add-write-dir` is the write grant.
+    // wins (the gate checks its inner verdict first). The gate DENIES a write into a protected root
+    // (Jack's config home, the running binary, a foreign source tree) outright — the one refusal it
+    // mints — and ASKS about an out-of-scope write. `ModeGatedEngine` wraps the whole thing, so a
+    // live `shift+tab` bypass still short-circuits to allow-all before the ask — and, by the same
+    // `ModeGatedEngine` path, before the protected-root Deny, which is the declared limit the
+    // operator's no-refusal ruling keeps (PR #574 review M5). `--add-dir` roots are NOT consulted
+    // here — reading is not writing; `--add-write-dir` is the write grant.
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
-        inner: Arc::new(jack_perm::WriteScopeEngine::new(
-            policy,
-            add_write_dir.to_vec(),
-        )),
+        inner: Arc::new(jack_perm::WriteScopeEngine::new(policy, {
+            // #381 (PR #574 review M4): the gate's root list carries `cwd` as well, matching
+            // `Bash`'s `allow_write` (`write_roots_of(workspace_root, &[cwd])`); here `cwd` is
+            // the runtime's workspace root too, so the duplicate is folded by
+            // `write_roots_of`, and the two lists cannot drift if the two ever diverge.
+            let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+            roots.push(cwd.clone());
+            roots.extend(add_write_dir.iter().cloned());
+            roots
+        })),
         asks: ask_tx,
     });
     let gated: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(

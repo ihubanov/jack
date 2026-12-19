@@ -4289,15 +4289,29 @@ async fn prepare(
     let policy: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
             // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
-            // credential floor. It asks (never allows silently, never refuses) about a Write/Edit
-            // whose target is outside the workspace and outside any `--add-write-dir` root; a
-            // `Deny` from anything under it still wins (the gate checks its inner verdict first).
-            // Disarmed only under `bypassPermissions`, where the operator turned every prompt off
-            // and an `Ask` would fail closed instead of bypassing.
+            // credential floor. It DENIES a write into a protected root (Jack's config home, the
+            // running binary, a foreign source tree — the hard floor the PR review added) and ASKS
+            // about a Write/Edit whose target is outside the workspace and outside any
+            // `--add-write-dir` root; a `Deny` from anything under it still wins (the gate checks
+            // its inner verdict first). Disarmed only under `bypassPermissions`, where the operator
+            // turned every prompt off and an `Ask` would fail closed instead of bypassing — which
+            // also disarms the protected-root Deny, a declared limit (PR #574 review M5, kept by
+            // the operator's no-refusal ruling). `--add-dir` is NOT passed: it is read-only.
             Arc::new(
                 jack_perm::WriteScopeEngine::new(
                     Arc::new(CredentialStoreEngine::new(builtin_redirect)),
-                    add_write_dir.to_vec(),
+                    {
+                        // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
+                        // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
+                        // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
+                        // workspace root, so the two lists coincide today; spelling it here keeps
+                        // them equal by construction if a launch ever separates the two, and
+                        // `write_roots_of` folds the duplicate away.
+                        let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+                        roots.push(cwd.clone());
+                        roots.extend(add_write_dir.iter().cloned());
+                        roots
+                    },
                 )
                 .enabled(mode != PermissionMode::BypassPermissions),
             ),

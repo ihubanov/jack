@@ -139,3 +139,103 @@ fn a_read_outside_the_workspace_is_not_this_gate() {
     );
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
+
+// --- M3 (#574 review): `--invoke-tool` EXECUTES the call, so it must be on the same gate ------
+//
+// `--check-permission` above proves what the policy ANSWERS without running anything.
+// `--invoke-tool` is the other half: it builds the tool set and calls `tool.call`. Before this,
+// that path built NO permission engine at all — `add_write_dir` was not even a parameter — so
+// `jack --invoke-tool Write --input '{"file_path":"/elsewhere/x","content":"y"}'` wrote outside
+// the workspace with nothing asked. These arms assert the FILESYSTEM, not the engine's report: a
+// denied arm must leave its target absent.
+
+/// Run one `--invoke-tool` call with `ws` as the process cwd; return the exit code and the
+/// printed outcome object.
+fn invoke(
+    ws: &Path,
+    extra: &[&str],
+    tool: &str,
+    input: &serde_json::Value,
+) -> (Option<i32>, serde_json::Value) {
+    let raw = input.to_string();
+    let mut args = vec!["--invoke-tool", tool, "--input", raw.as_str()];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = jack_in(ws, &args);
+    let parsed = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("outcome JSON ({err}): stdout={stdout:?} stderr={stderr:?}"));
+    (code, parsed)
+}
+
+#[test]
+fn invoke_tool_write_outside_the_workspace_is_denied_and_writes_nothing() {
+    let (ws, outside) = roots("invoke-denied");
+    let target = outside.join("note.md");
+    let input = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "y",
+    });
+    let (code, out) = invoke(&ws, &[], "Write", &input);
+    assert_eq!(
+        code,
+        Some(0),
+        "a denied call is still a completed call: {out}"
+    );
+    assert_eq!(
+        out["status"], "denied",
+        "an out-of-root --invoke-tool Write must be refused by the gate: {out}"
+    );
+    let reason = out["content"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("write-scope"),
+        "the refusal must name this gate so a lane can tell it from any other: {reason}"
+    );
+    assert!(
+        !target.exists(),
+        "--invoke-tool wrote outside the workspace: {out}"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn invoke_tool_write_inside_the_workspace_still_writes() {
+    // The positive control: wiring the gate must not turn the single-tool surface read-only.
+    let (ws, _outside) = roots("invoke-inside");
+    let target = ws.join("note.md");
+    let input = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "inside",
+    });
+    let (code, out) = invoke(&ws, &[], "Write", &input);
+    assert_eq!(code, Some(0), "harness error on an ordinary call: {out}");
+    assert_eq!(
+        out["status"], "ok",
+        "an in-workspace write needs no boundary question: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the file was written"),
+        "inside"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn invoke_tool_write_is_pre_approved_by_add_write_dir() {
+    let (ws, outside) = roots("invoke-add-write-dir");
+    let target = outside.join("note.md");
+    let root = outside.display().to_string();
+    let input = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "granted",
+    });
+    let (code, out) = invoke(&ws, &["--add-write-dir", &root], "Write", &input);
+    assert_eq!(code, Some(0), "harness error on an ordinary call: {out}");
+    assert_eq!(
+        out["status"], "ok",
+        "--add-write-dir is the explicit write pre-approval: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the file was written"),
+        "granted"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
