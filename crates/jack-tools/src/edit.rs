@@ -299,7 +299,18 @@ impl Tool for Edit {
             .unwrap_or(false);
 
         // #673: `~` is the running user's home for every file tool, this one included.
-        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
+        // #381 (PR #574 review M1): a RELATIVE path resolves against the call's `cwd` — the SAME
+        // base `Read` uses — so the file the write-scope gate judges and the file this tool edits
+        // are never two different files. Before this the raw `PathBuf` went straight to
+        // `std::fs::read_to_string`/`std::fs::write`, which resolve against the PROCESS cwd: a
+        // different directory for an `isolation: "worktree"` subagent and for any launch whose cwd
+        // is not the workspace root.
+        let given = crate::home::expand_tilde(&PathBuf::from(file_path));
+        let path = if given.is_absolute() {
+            given
+        } else {
+            ctx.cwd.join(given)
+        };
         if !ledger::has(&self.ledger, &path) {
             // #895: name the gate that actually refused. Out of scope, the `Read` itself was
             // refused and "read it first" is advice that cannot work — the old single message sent

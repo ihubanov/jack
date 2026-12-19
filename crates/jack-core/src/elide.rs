@@ -74,7 +74,7 @@ fn head_bytes(text: &str, max: usize) -> &str {
 pub(crate) fn elide(payload: &str, label: &str, path: &Path, head_max: usize) -> String {
     let head = head_bytes(payload, head_max);
     let cut = payload.len().saturating_sub(head.len());
-    let wrote = std::fs::write(path, payload).is_ok();
+    let wrote = jack_config::write_private(path, payload.as_bytes()).is_ok();
     let where_is = if wrote {
         format!(
             "the full text is at {} (use Read on that path)",
@@ -143,12 +143,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The failure arm must not claim recoverability. A missing directory is the ordinary way this
-    /// happens (a session that cannot write its config home).
+    /// The failure arm must not claim recoverability. A parent that is a regular file is the way
+    /// this happens now: the spill writer creates the parent directory (#578), so a merely missing
+    /// directory is no longer unwritable — it gets made — while a file in its place fails for any
+    /// user, root included.
     #[test]
     fn an_unwritable_spill_says_the_copy_is_lost() {
         let dir = tmp_dir("lost");
-        let path = dir.join("no-such-dir").join("fold-1.txt");
+        let blocker = dir.join("no-such-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("fold-1.txt");
         let payload = "y".repeat(9_000);
 
         let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
