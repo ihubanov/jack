@@ -1796,15 +1796,13 @@ mod tests {
         let text =
             UntrustedText::from_recall_text("the sibling note is ../secret and the canary ../x");
         assert!(
-            text.named_tokens()
-                .iter()
-                .any(|token| *token == "../secret"),
+            text.named_tokens().contains(&"../secret"),
             "the recalled text must name a RELATIVE path (expanded: None), or these rows are \
              vacuous: {:?}",
             text.named_tokens()
         );
         assert!(
-            text.named_tokens().iter().any(|token| *token == "../x"),
+            text.named_tokens().contains(&"../x"),
             "the recalled text must name the colon-row's relative path: {:?}",
             text.named_tokens()
         );
