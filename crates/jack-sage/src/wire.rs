@@ -4020,7 +4020,7 @@ impl HttpSageTransport {
                     | Some(crate::write_audit::Confirmation::Held)
                     | Some(crate::write_audit::Confirmation::Superseded) => {
                         eprintln!("{}", outbox_present_log(&record.path));
-                        crate::outbox::delivered(&record.path);
+                        crate::outbox::delivered(dir, &record.path);
                         continue;
                     }
                     Some(crate::write_audit::Confirmation::Missing) => {}
@@ -4050,7 +4050,7 @@ impl HttpSageTransport {
             };
             let class = classify_submit(status, &parsed);
             if matches!(class, SubmitClass::Ok | SubmitClass::Indeterminate) {
-                crate::outbox::delivered(&record.path);
+                crate::outbox::delivered(dir, &record.path);
                 continue;
             }
             // #561 B3: a DEFINITE refusal is not slowness — a non-fence 4xx (except 408/429) or a

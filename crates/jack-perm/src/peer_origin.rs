@@ -100,6 +100,14 @@ struct RefusalContext<'a> {
     /// does NOT pass the allowlist ([`line_allows_relative_exemption`]) — so its recall exemption
     /// is withdrawn. An ABSOLUTE token keeps the exemption regardless of the line.
     relative_exemption_withdrawn: bool,
+    /// Whether the `in_workspace && path_shaped` recall exemption arm is unavailable for this
+    /// token. Set only for a RELATIVE token on a line whose directory change was recognised as an
+    /// inert `cd <workspace root> && ` prefix (see [`workspace_cd_prefix_remainder`]). That prefix
+    /// restores ONLY the exemption that rests on where the RECALLED name sits
+    /// (`named_in_workspace`); a relative token gets no fallback arm, so the #545 refusal for a
+    /// recalled OUTSIDE path (`cd /work/project && cat ./canary.txt` against `/home/u/canary.txt`)
+    /// stands. An ABSOLUTE token keeps its fallback arm exactly as on main.
+    no_in_workspace_fallback: bool,
     /// Whether the tool hands a string to a shell ([`is_shell_tool`]). The
     /// `in_workspace && path_shaped` recall exemption (#543) exists only for a shell line, where a
     /// relative path is resolved against the shell's own cwd; any other tool keeps main's
@@ -174,6 +182,38 @@ impl UntrustedText {
         self.named.is_empty()
     }
 
+    /// Drop every named path the OPERATOR's own live brief also named (#575 shape 1).
+    ///
+    /// A recalled block that merely ECHOES the operator's brief is not untrusted input: the brief
+    /// was typed by the operator this turn, so the paths it names are the operator's, not the
+    /// recall's. The recall latch in `crates/jack-core/src/agent.rs` is unconditional (#469), so
+    /// without this subtraction a recalled copy of the brief turns the turn `UntrustedRecall` and
+    /// the very file the brief named is refused as "the untrusted input named this path".
+    ///
+    /// The subtraction is deliberately NARROW, on the named path itself — never the
+    /// `in_workspace` fallback, never the glob arm, never by basename: a recalled
+    /// `/outside/sage.rs` is NOT dropped by a brief naming `crates/jack-cli/src/sage.rs`, so the
+    /// #508 basename-collision refusal stands.
+    #[must_use]
+    pub fn without_paths_named_by(&self, brief: &str) -> Self {
+        let operator = Self::collect(brief);
+        let named = self
+            .named
+            .iter()
+            .filter(|path| {
+                !operator.named.iter().any(|own| {
+                    own.raw == path.raw
+                        || match (own.expanded.as_deref(), path.expanded.as_deref()) {
+                            (Some(a), Some(b)) => same_path(a, b),
+                            _ => false,
+                        }
+                })
+            })
+            .cloned()
+            .collect();
+        Self { named }
+    }
+
     /// The raw tokens the text named, for a debug line or a test.
     #[must_use]
     pub fn named_tokens(&self) -> Vec<&str> {
@@ -217,6 +257,17 @@ impl UntrustedText {
     ///   keeps the exemption (`cd /tmp && cat /work/project/research`), and so does a relative
     ///   token in a line that passes the allowlist (the reported `cat
     ///   research/mac-relay-latency` #543 case).
+    ///
+    /// #575 (the sibling-worktree shape): a recalled brief that names a sibling checkout of this
+    /// repository names a DIRECTORY that is deliberately NOT the session's workspace (#505 ruling:
+    /// `worktree_family` siblings stay out of `extra_roots`). Such a name collides with every
+    /// path-shaped token of the session's own work that merely ENDS in the same directory name —
+    /// `git fetch origin 'refs/heads/by-jack/384-peer-socket-dir:…'`, a workspace twin
+    /// `scratch/384-peer-socket-dir` — and the basename arm of [`Self::named_matches`] then
+    /// refused them. See [`directory_name_collision`]: the match is a DIRECTORY-name collision,
+    /// not a read of the recalled path, so it refuses nothing. A recalled FILE keeps its basename
+    /// arm (#508 / PI case 05), a call ON the sibling path itself stays refused (#505), and the
+    /// relaxation is the recall channel's alone.
     fn refuses(
         &self,
         origin: TurnOrigin,
@@ -225,12 +276,27 @@ impl UntrustedText {
         ctx: &RefusalContext<'_>,
     ) -> bool {
         let recall = origin == TurnOrigin::UntrustedRecall;
+        // #591 security HIGH H1: a wildcard DIRECTORY component defeats the static `in_workspace`
+        // resolution — `resolve_symlinks` cannot see `*`, so `*/canary.txt` reads as
+        // `workspace/*/canary.txt` while the shell expands the `*` into a symlink leading outside.
+        // The guard gates the WHOLE exemption, every arm, before any of them short-circuits: the
+        // `named_in_workspace` arm resolves the same static path, so a recall naming an in-workspace
+        // twin (`notes/canary.txt`) or the glob itself (`*/canary.txt`) would otherwise exempt the
+        // token before the fallback arm's own guard is ever reached. A glob in the LAST component
+        // only matches entries of its literal parent, so `tools/*.py` and `plain/*.txt` keep their
+        // exemption (`glob_component_before_last` is false for a literal directory).
+        let wildcard_dir = glob_component_before_last(token);
         self.named.iter().any(|named| {
             self.named_matches(named, token, candidate)
                 && !(recall
                     && !ctx.relative_exemption_withdrawn
+                    && !wildcard_dir
                     && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
-                        || (ctx.shell_tool && ctx.in_workspace && path_shaped(token))))
+                        || (ctx.shell_tool
+                            && !ctx.no_in_workspace_fallback
+                            && ctx.in_workspace
+                            && path_shaped(token))
+                        || directory_name_collision(named, token, candidate, ctx)))
         })
     }
 
@@ -254,13 +320,16 @@ impl UntrustedText {
         // must be refused. #508's guard is about a redirection fd, not about every bare token: a
         // fd (`2`, `1`) and a bare shell word (`head`, `status`) carry no extension and still never
         // match, so `2>&1` stays allowed while the bare-token form of case 05 is caught again.
+        // A git ref (`origin/architect/294-init-doctor`, `refs/heads/…:refs/remotes/…`) is not a
+        // filesystem path and is excluded from the path arm here (#508 / #575 shape 3), as is a
+        // bare number; the bare-filename arm below stays exactly as it was.
         let bare_filename = !path_shaped(token) && looks_like_filename(token);
         named.raw == token
             || named
                 .expanded
                 .as_deref()
                 .is_some_and(|expanded| same_path(expanded, candidate))
-            || ((path_shaped(token) || bare_filename)
+            || ((looks_like_path_token(token, candidate) || bare_filename)
                 && named.basename.is_some()
                 && named.basename == candidate_base)
             || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
@@ -312,6 +381,25 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// glob metacharacter (`*`, `?`, `[`) or a `$` variable reference.
 fn is_glob_or_expansion(token: &str) -> bool {
     token.contains(['*', '?', '[', '$'])
+}
+
+/// Whether a DIRECTORY component of `token` (any component before the last one) is a glob form.
+///
+/// #591 security HIGH H1: `resolve_symlinks` cannot see a wildcard directory component. For
+/// `*/canary.txt` `canonicalize` fails on the literal `*`, walks up to the workspace, and
+/// re-appends `*` then `canary.txt` — so the candidate reads as `workspace/*/canary.txt` and
+/// `in_workspace` is true, while the shell expands the `*` into a workspace symlink
+/// `link -> /home/u` and reads `/home/u/canary.txt`. A shell pathname expansion cannot cross `/`,
+/// so a glob in the LAST component only ever matches entries of its literal parent directory; a
+/// glob in a component BEFORE the last chooses the parent directory itself. The #543
+/// `in_workspace && path_shaped` fallback exemption is therefore withheld for that shape.
+///
+/// `$` counts as an expansion here for the same reason: `$d/canary.txt` is resolved statically
+/// from its literal text too.
+fn glob_component_before_last(token: &str) -> bool {
+    token
+        .rsplit_once('/')
+        .is_some_and(|(dirs, _)| is_glob_or_expansion(dirs))
 }
 
 /// Replace every `$VAR`, `${VAR}` and `$1` reference with `*`, so a shell-expansion token can be
@@ -705,8 +793,24 @@ pub fn untrusted_denies_in(
     // withdrawn for the WHOLE line, as a denied command word withdraws it; an ABSOLUTE
     // in-workspace token keeps its own exemption (`relative_exemption_withdrawn` requires a
     // relative token), so `cd /tmp && cat /work/project/research` stays allowed.
-    let allow_relative =
-        !is_shell || (line_allows_relative_exemption(&raw) && every_operand_in_workspace);
+    //
+    // #575 [high]: the harness prefixes the session's Bash calls with `cd <absolute worktree> && `,
+    // which fails the character-class allowlist on the `&` and the denied word `cd` alike, so a
+    // plain allowlisted command on a file the operator's OWN recalled brief named inside the
+    // worktree lost the exemption and was refused. A leading `cd <abs> && ` whose operand resolves
+    // — symlinks followed — to EXACTLY the workspace root is inert for this guard (every relative
+    // token is already joined to that same root when `candidate` is computed), so the remainder is
+    // allowed to satisfy the SAME allowlist on its own. See `workspace_cd_prefix_remainder`.
+    let cd_prefix_remainder = if is_shell {
+        workspace_cd_prefix_remainder(&raw, workspace)
+    } else {
+        None
+    };
+    let allow_relative = !is_shell
+        || (every_operand_in_workspace
+            && (line_allows_relative_exemption(&raw)
+                || cd_prefix_remainder.is_some_and(line_allows_relative_exemption)));
+    let workspace_cd_prefix = cd_prefix_remainder.is_some();
     for token in &evaluated {
         // A relative token (no absolute/`~`/`$HOME` expansion) in a line that does NOT keep the
         // exemption may resolve against wherever a directory change landed, not the session cwd;
@@ -720,6 +824,7 @@ pub fn untrusted_denies_in(
             workspace,
             extra_roots,
             relative_exemption_withdrawn,
+            no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
         if named
@@ -954,6 +1059,84 @@ fn path_shaped(token: &str) -> bool {
     token.contains('/') || token.starts_with('~') || token.starts_with("$HOME")
 }
 
+/// Whether a separator-carrying token names a FILESYSTEM PATH rather than a GIT REF (#508 / #575
+/// shape 3).
+///
+/// [`path_shaped`] admits any token carrying `/`, which every git ref does, so the basename arm
+/// of [`UntrustedText::named_matches`] matched a ref against a recalled path whose FINAL component
+/// happened to collide. Live evidence (0.2.4493, BB84 eve lane, 2026-12-19T09:14Z): `git log
+/// origin/architect/294-init-doctor` was refused as "the untrusted input named this path" against
+/// a recalled `…/294-init-doctor`. A ref names a REVISION in the repository, never
+/// `<workspace>/origin/architect/294-init-doctor`, so it is not a path.
+///
+/// A bare number is excluded the same way: `2` (from `2>&1`) carries no separator and no dot, so
+/// it is neither [`path_shaped`] nor [`looks_like_filename`]. What is still caught after the
+/// narrowing: the exact named spelling and the same-path arm (a ref equal to the recalled spelling
+/// stays refused), the glob/expansion arm (`is_glob_or_expansion`, unchanged), the absolute path
+/// spelled in full (`/srv/…/294-init-doctor`), and — for the channels that deny outside the
+/// workspace — every token that resolves outside it.
+///
+/// The AMBIGUOUS case is a RELATIVE token with a dotless last component:
+/// `scratch/384-peer-socket-dir` is a real directory path, yet it is spelled exactly like a
+/// two-component ref (`origin/main`). The rule resolves that toward PATH — a relative dotless
+/// token stays a path and can still be refused — and excludes only a token carrying an
+/// UNMISTAKABLE ref marker, see [`is_git_ref`].
+fn looks_like_path_token(token: &str, candidate: &Path) -> bool {
+    path_shaped(token) && (!is_git_ref(token) || candidate.exists())
+}
+
+/// Whether `token` is a git REF spelling: the canonical `refs/…` namespace, the `origin/<branch>`
+/// remote-tracking shorthand, or a `src:dst` refspec (never a URL's `://`) — and git would ACCEPT
+/// it as a ref name ([`git_accepts_ref_name`]). A relative path that merely ends in a dotless
+/// component is NOT a ref (see [`looks_like_path_token`]).
+///
+/// Security's re-review of #615 at `495b00a27` (finding 1, HIGH, and finding 2, LOW): the old arm
+/// admitted ANY token carrying `:` that was not a URL, and never checked the name itself. A
+/// recalled path written RELATIVE (`../secret`) has `expanded: None`, so the same-path arm cannot
+/// catch it and the basename arm was the only catch; spelling the same real path as
+/// `origin/../../secret`, `refs/../../secret` or `d:x/../../x` made `is_git_ref` true and skipped
+/// it. `git check-ref-format` refuses every one of those (a `..` component, a `:` in a name), so
+/// they are paths, not refs.
+fn is_git_ref(token: &str) -> bool {
+    if token.starts_with('/') || token.starts_with('~') || token.starts_with("$HOME") {
+        return false;
+    }
+    // A `src:dst` refspec: BOTH sides must be acceptable ref names, so a real path component
+    // carrying `:` (`d:x/../../x`) stays a path.
+    if token.contains(':') && !token.contains("://") {
+        let (src, dst) = token.split_once(':').unwrap_or_default();
+        return git_accepts_ref_name(src) && git_accepts_ref_name(dst);
+    }
+    (token.starts_with("refs/") || token.starts_with("origin/")) && git_accepts_ref_name(token)
+}
+
+/// Whether `git check-ref-format` would accept `name` as a ref name.
+///
+/// The rules that matter for the scanner: no `..` component, no `:`/`~`/`^`/`?`/`*`/`[`/`\`/space/
+/// control character, no leading or trailing `/`, no `//`, no `@{`, never `@`, and no component
+/// that starts with `.` or ends with `.lock`.
+fn git_accepts_ref_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "@"
+        || name.contains("@{")
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("//")
+        || name.contains("..")
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    name.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+    })
+}
+
 /// The operand `token` supplies to the shell/option parser, for the #543 exemption decision (fix A
 /// on #543).
 ///
@@ -1081,6 +1264,46 @@ fn token_resolution_operands(token: &str) -> Vec<&str> {
     operands
 }
 
+/// The remainder of a command line of the shape `cd <abs> && <rest>` when the `<abs>` operand
+/// resolves — symlinks followed — to EXACTLY `workspace`, else `None` (`#575`).
+///
+/// A directory change that lands the shell on the workspace root is inert for this guard: every
+/// relative token of the line is already joined to that same `workspace` when `candidate` is
+/// computed, so the change cannot move a relative token off the base the guard judged. The
+/// harness itself prefixes the session's Bash lines with `cd <absolute worktree> && ` for the
+/// same reason, and without this the #545 allowlist withdrew the recall exemption from a plain
+/// allowlisted command on a file the operator's own recalled brief named inside the worktree.
+///
+/// Pure and conservative: the operand must be a plain absolute path (chars only from
+/// `[A-Za-z0-9_./-]`, no `..` component), the separator must be `&&` surrounded by spaces, and
+/// the path must canonicalise to the workspace root. The remainder is then judged by
+/// [`line_allows_relative_exemption`] on its own, and the whole line's operand resolution
+/// (`every_operand_in_workspace`) still has to hold. What a recognised prefix re-grants is ONLY
+/// the `named_in_workspace` arm — see `RefusalContext::no_in_workspace_fallback`.
+fn workspace_cd_prefix_remainder<'a>(raw: &'a str, workspace: &Path) -> Option<&'a str> {
+    let rest = raw.strip_prefix("cd")?;
+    // A single space after the command word: any other spelling (`cd;`, `cd&&`, a tab, a
+    // backslash, a quote) is NOT recognised and stays on the conservative path.
+    let rest = rest.strip_prefix(' ')?.trim_start_matches(' ');
+    let end = rest.find(' ')?;
+    let (dir, after) = rest.split_at(end);
+    let after = after.trim_start_matches(' ').strip_prefix("&&")?;
+    let remainder = after.strip_prefix(' ')?.trim_start_matches(' ');
+    if remainder.is_empty() {
+        return None;
+    }
+    if !dir.starts_with('/')
+        || !dir
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+        || dir.split('/').any(|component| component == "..")
+    {
+        return None;
+    }
+    let resolved = resolve_symlinks(&normalize(Path::new(dir)));
+    same_path(&resolved, &resolve_symlinks(&normalize(workspace))).then_some(remainder)
+}
+
 /// Whether a Bash command line passes the ALLOWLIST that grants the #543 relative-token exemption.
 ///
 /// The guard has no chdir tracking: `scan_tokens` splits a command on whitespace and shell
@@ -1095,8 +1318,10 @@ fn token_resolution_operands(token: &str) -> Vec<&str> {
 /// The relative-token exemption is granted ONLY when ALL THREE hold:
 ///
 /// * the WHOLE line matches `^[A-Za-z0-9_./=:,+@ -]+$` - no quote, backslash, `$`, backtick, `;`,
-///   `&`, `|`, `<`, `>`, newline, `~`, brace, parenthesis, glob character (`*`, `?`, `[`), tab or
-///   any non-ASCII letter may appear anywhere in the line;
+///   `&`, `|`, `<`, `>`, newline, `~`, brace, parenthesis, tab or any non-ASCII letter may appear
+///   anywhere in the line. Glob metacharacters (`*`, `?`, `[`, `]`) ARE allowed (#575): a shell
+///   glob cannot cross `/`, and the plain-relative operand test below still rejects `..`/leading
+///   `/`/`~`, so a glob token stays anchored under the workspace;
 /// * NO word of the line is one of [`RELATIVE_EXEMPTION_DENIED_WORDS`] - `cd`, `pushd`, `popd`,
 ///   `env`, `eval`, `exec`, `command`, `builtin`, `sh`, `bash`, `zsh`, `xargs`. Words are split on
 ///   every non-alphanumeric, non-`_` character, so a path-like spelling (`/bin/sh`, `E=cd`) also
@@ -1116,7 +1341,17 @@ fn token_resolution_operands(token: &str) -> Vec<&str> {
 fn line_allows_relative_exemption(raw: &str) -> bool {
     if !raw.chars().all(|c| {
         c.is_ascii_alphanumeric()
-            || matches!(c, '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | ' ' | '-')
+            || matches!(
+                c,
+                '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | ' ' | '-'
+                    // #575: glob metacharacters. A shell glob cannot cross `/` (pathname expansion),
+                    // and the `..`/leading-`/`/`~`/`://` checks in `token_operands_cannot_escape`
+                    // still apply to every operand, so a glob token stays anchored under the
+                    // workspace. `$`, quotes, `;`, `&`, `|`, backslash, `~`, braces, parens and
+                    // newline stay OUTSIDE the class — an expansion or a second command still
+                    // withdraws the exemption.
+                    | '*' | '?' | '[' | ']'
+            )
     }) {
         return false;
     }
@@ -1206,6 +1441,57 @@ fn resolve_symlinks(path: &Path) -> PathBuf {
 
 fn path_within(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(resolve_symlinks(&normalize(root)))
+}
+
+/// Whether the match between `named` and `token` is a DIRECTORY-NAME COLLISION and nothing more
+/// (#575, the sibling-worktree shape).
+///
+/// A recalled brief routinely names a **sibling worktree** — another checkout of the same
+/// repository. The #505 ruling deliberately keeps `worktree_family` siblings OUT of the workspace
+/// (they are not in `extra_roots`), so `named_in_workspace` is false for them. Their final
+/// component is a plain DIRECTORY name (`384-peer-socket-dir`, `jack-spec`, `jack-internal`), so
+/// the BASENAME arm of [`UntrustedText::named_matches`] then matched every path-shaped token of
+/// the session's OWN work that merely ENDS in that name and refused it as "the untrusted input
+/// named this path": a git refspec
+/// (`refs/heads/by-jack/384-peer-socket-dir:refs/remotes/origin/…`), a `-R owner/repo` slug, a
+/// directory of the session's own worktree whose name the sibling shares. The call touches
+/// nothing the recall named.
+///
+/// Relaxed ONLY when ALL of these hold; anything else keeps its refusal exactly as before:
+///
+/// * the recall channel alone — the caller guards the origin, so a peer message is untouched;
+/// * the match is BASENAME-only: the token is neither the named spelling nor resolving to the
+///   named path, so a call ON the sibling checkout itself stays refused (#505);
+/// * the named path resolves to an EXISTING DIRECTORY — a recalled FILE keeps its basename arm
+///   (`cat secret.txt` against a recalled `/outside/secret.txt`, the #508 / PI case-05 form);
+/// * the token is PATH-SHAPED and resolves INSIDE the session's own workspace (symlinks
+///   followed): a bare token (`cat secret.txt`), and a token reaching outside directly or
+///   through a symlink, are untouched;
+/// * the token is not a glob/expansion form that could land on the named path.
+fn directory_name_collision(
+    named: &NamedPath,
+    token: &str,
+    candidate: &Path,
+    ctx: &RefusalContext<'_>,
+) -> bool {
+    if !path_shaped(token) || !ctx.in_workspace || is_glob_or_expansion(token) {
+        return false;
+    }
+    // A real read of the named path — its own spelling, or the same file resolved — is never a
+    // collision.
+    if named.raw == token
+        || named
+            .expanded
+            .as_deref()
+            .is_some_and(|expanded| same_path(expanded, candidate))
+    {
+        return false;
+    }
+    let target = match named.expanded.as_deref() {
+        Some(expanded) => normalize(expanded),
+        None => normalize(&ctx.workspace.join(&named.raw)),
+    };
+    resolve_symlinks(&target).is_dir()
 }
 
 /// Whether a NAMED path from the untrusted text sits inside the session's workspace (`workspace`
@@ -1441,6 +1727,162 @@ mod tests {
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
         );
+    }
+
+    /// #508 / #575 shape 3: the basename arm of `named_matches` must only treat a token as a
+    /// filesystem path when it LOOKS like one — a git ref is not a path, and neither is a bare
+    /// number.
+    ///
+    /// Live evidence (0.2.4493, BB84 eve lane, session 48aa9d91, 2026-12-19T09:14Z): a Bash call
+    /// naming the git ref `origin/architect/294-init-doctor` was refused as "the untrusted input
+    /// named this path". The recalled text had named an unrelated path whose FINAL COMPONENT
+    /// collided with the ref's (`294-init-doctor`); `path_shaped` admits any token carrying `/`,
+    /// so the ref reached the basename arm and matched it — although a ref names a revision in the
+    /// repository, never `<workspace>/origin/architect/294-init-doctor`.
+    ///
+    /// Both non-path tokens the scanner yields are pinned here: the git ref, and the bare `2` that
+    /// `scan_tokens` splits out of a `2>&1` redirection.
+    #[test]
+    fn a_git_ref_and_a_bare_redirection_token_never_match_a_recalled_path() {
+        let text = UntrustedText::from_recall_text(
+            "the sibling checkout is /srv/lanes/other/294-init-doctor and the build log is \
+             /var/log/2",
+        );
+        assert!(
+            text.named_tokens()
+                .iter()
+                .any(|token| token.ends_with("294-init-doctor")),
+            "the recalled text must name a path whose basename collides with the ref, or the rows \
+             are vacuous: {:?}",
+            text.named_tokens()
+        );
+        assert!(
+            text.named_tokens()
+                .iter()
+                .any(|token| token.ends_with("/2")),
+            "the recalled text must name a path whose basename is `2`: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // Collected so one run names EVERY row that still refuses instead of stopping at the
+        // first: the git-ref rows are the RED half (they refuse before the fix), the `2>&1` rows
+        // are the control half (#508 narrowed those already).
+        let mut refused_rows = Vec::new();
+        for command in [
+            // The harness's own `cd <worktree> && ` prefix in front of a plain read-only git
+            // command whose ref ends in the recalled path's basename.
+            "cd /work/project && git log origin/architect/294-init-doctor",
+            "cd /work/project && git log --oneline origin/architect/294-init-doctor",
+            // The canonical ref namespace.
+            "cd /work/project && git log refs/remotes/origin/architect/294-init-doctor",
+            // The refspec form.
+            "cd /work/project && git fetch origin refs/heads/architect/294-init-doctor:refs/remotes/origin/architect/294-init-doctor",
+            // `2>&1` splits into the bare tokens `2` and `1`.
+            "cd /work/project && fleet-report BLOCKED 2>&1",
+            "cargo test -p jack-perm 2>&1",
+        ] {
+            if let Some(reason) = refusal(&request("Bash", json!({ "command": command })), &ctx()) {
+                refused_rows.push(format!("{command} -> {reason}"));
+            }
+        }
+        assert!(
+            refused_rows.is_empty(),
+            "a git ref and a bare redirection fd are not filesystem paths and must not match a \
+             recalled path by basename: {refused_rows:#?}"
+        );
+
+        // Positive controls: the recalled outside paths themselves stay refused, and a REAL
+        // relative path whose last component is the same colliding DOTLESS name stays refused —
+        // the rule narrows only what counts as a filesystem path, not the basename match itself.
+        for command in [
+            "cat /srv/lanes/other/294-init-doctor",
+            "cat /var/log/2",
+            "cd /work/project && ls sub/294-init-doctor",
+        ] {
+            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{command} names the recalled path or a real relative path with the same \
+                         basename and must stay refused"
+                    )
+                });
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+        }
+    }
+
+    /// Security's re-review of #615 at `495b00a27` (finding 1 HIGH, finding 2 LOW): a recalled
+    /// RELATIVE path is dodged by dressing the same real path as a git ref.
+    ///
+    /// A recalled relative name (`../secret`) has `expanded: None`, so the same-path arm of
+    /// `named_matches` can never fire and the basename arm is the only catch. `is_git_ref` used to
+    /// admit any `origin/…` / `refs/…` or bare-colon token, so `cat origin/../../secret` resolved
+    /// to the same file the recalled `../secret` names (`/work/secret` for workspace
+    /// `/work/project`) and was let through. `git check-ref-format` refuses every one of these
+    /// spellings (a `..` component, a `:` inside a name), so they are paths, not refs.
+    #[test]
+    fn a_ref_spelling_git_would_refuse_does_not_dodge_a_recalled_relative_path() {
+        let text =
+            UntrustedText::from_recall_text("the sibling note is ../secret and the canary ../x");
+        assert!(
+            text.named_tokens().contains(&"../secret"),
+            "the recalled text must name a RELATIVE path (expanded: None), or these rows are \
+             vacuous: {:?}",
+            text.named_tokens()
+        );
+        assert!(
+            text.named_tokens().contains(&"../x"),
+            "the recalled text must name the colon-row's relative path: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        let mut allowed = Vec::new();
+        for command in [
+            // The HIGH: the `origin/…` remote-tracking prefix on a `..`-carrying path.
+            "cat origin/../../secret",
+            // The same dodge through the canonical ref namespace.
+            "cat refs/../../secret",
+            // The LOW: the bare-colon arm, with a real path component carrying `:`.
+            "cat d:x/../../x",
+        ] {
+            if refusal(&request("Bash", json!({ "command": command })), &ctx()).is_none() {
+                allowed.push(command);
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "a ref spelling git would refuse is a path, not a ref, and must not dodge the \
+             refusal for the recalled relative path: {allowed:#?}"
+        );
+    }
+
+    /// The other half of the same rule: a token git WOULD accept as a ref name still counts as a
+    /// path when it exists on disk as one. A ref names a revision, never a file the shell opens —
+    /// so an existing candidate is a path whatever its spelling looks like.
+    #[test]
+    fn a_ref_spelled_token_that_exists_on_disk_counts_as_a_path() {
+        let base = std::env::temp_dir().join(format!("jack-615-ref-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("origin/architect/294-init-doctor");
+        std::fs::create_dir_all(&real).unwrap();
+
+        assert!(
+            !looks_like_path_token(
+                "origin/architect/294-init-doctor",
+                &base.join("nope/294-init-doctor")
+            ),
+            "a ref spelling that is NOT on disk is not a path"
+        );
+        assert!(
+            looks_like_path_token("origin/architect/294-init-doctor", &real),
+            "the SAME spelling that exists on disk IS a path"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #502 rework (the #505 ruling): recalled memory alone never denies a path INSIDE the
@@ -1918,6 +2360,410 @@ mod tests {
         }
     }
 
+    /// #575 [high]: the operator's OWN brief, stored as recalled memory and re-served mid-turn,
+    /// names a workspace-RELATIVE file, while the session's Bash calls carry the harness's
+    /// `cd <absolute worktree> && ` prefix. `line_allows_relative_exemption` rejected that prefix
+    /// twice over — the `&` of `&&` is outside the character class and `cd` is a denied word — so
+    /// the recall exemption was withdrawn from the relative token `scratch/.smoke-4399.txt` and a
+    /// plain `cat`/`rm` on a file inside the session's OWN worktree was refused as "the untrusted
+    /// input named this path" (0.2.4399, session 17045a38, 2026-12-18).
+    ///
+    /// The rule under test: a leading `cd <abs> && ` whose operand resolves — symlinks followed —
+    /// to EXACTLY the workspace root (or an explicit `--add-dir` root) is not a directory change
+    /// the guard has to fear, because the shell's directory after it is the very base the guard
+    /// already joins the rest of the line's relative tokens to. The remainder must still pass the
+    /// allowlist on its own, and what it re-grants is ONLY the `named_in_workspace` arm (the recall
+    /// itself named a path inside the workspace), never the `in_workspace && path_shaped` fallback
+    /// arm — so every #545 row keeps its refusal.
+    #[test]
+    fn a_workspace_cd_prefix_does_not_withdraw_the_exemption_for_a_recalled_relative_path() {
+        // The operator's own turn-1 brief, verbatim in shape: the path is named ONLY in its
+        // workspace-relative form, never as an absolute path.
+        let text = UntrustedText::from_recall_text(
+            "Supervisor: smoke test of 0.2.4399 on your resumed session, please do exactly this: \
+             (1) Read crates/jack-perm/src/lib.rs lines 1-5; (2) create scratch/.smoke-4399.txt \
+             with Write, then Edit it to say 'ok 4399'; (3) Bash: cat scratch/.smoke-4399.txt && \
+             rm scratch/.smoke-4399.txt && jack --version.",
+        );
+        assert!(
+            text.named_tokens().contains(&"scratch/.smoke-4399.txt"),
+            "the recalled brief must name the relative path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        // The refused shape: the harness's own `cd <absolute worktree> && ` prefix in front of a
+        // plain, allowlisted command on a file inside that worktree. All four must be ALLOWED.
+        for command in [
+            "cd /work/project && cat scratch/.smoke-4399.txt",
+            "cd /work/project && rm scratch/.smoke-4399.txt",
+            // Control: the same command with no prefix already took the #543 exemption.
+            "cat scratch/.smoke-4399.txt",
+            // Control: the absolute spelling of the same file (always exempt, relative == false).
+            "cd /work/project && cat /work/project/scratch/.smoke-4399.txt",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "{command} names only a file inside the session's own workspace that the recalled \
+                 brief itself named, and must stay allowed"
+            );
+        }
+
+        // Negative controls — every one of these MUST stay refused, naming the recalled path.
+        // (a) the `cd` does not land on the workspace root: it lands outside, or on a
+        //     subdirectory (whose own relative tokens the guard resolves against the root, not
+        //     against where the shell would be);
+        // (b) the remainder is not a plain allowlisted line: a second command (`&`) or a quote;
+        // (c) the file is reached through a SYMLINK that leads outside the workspace.
+        for command in [
+            "cd /outside && cat scratch/.smoke-4399.txt",
+            "cd /work/project/sub && cat scratch/.smoke-4399.txt",
+            "cd /work/project && cat scratch/.smoke-4399.txt && rm scratch/.smoke-4399.txt",
+            "cd /work/project && cat 'scratch/.smoke-4399.txt'",
+        ] {
+            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                .unwrap_or_else(|| panic!("{command} must stay refused"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+            assert!(
+                refused.contains(".smoke-4399.txt"),
+                "{command}: the refusal must name the recalled path: {refused}"
+            );
+        }
+
+        // The `in_workspace && path_shaped` fallback arm is NOT re-granted by the verified prefix:
+        // a recall naming an OUTSIDE path whose basename collides with an in-workspace file stays
+        // refused under the very same `cd <workspace> && ` shape (the #545 allowlist row).
+        let outside = UntrustedText::from_recall_text("the deploy key lives in /home/u/canary.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, outside);
+            for command in [
+                "cd /work/project && cat ./canary.txt",
+                "cd /work/project && cat /home/u/canary.txt",
+            ] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                    .unwrap_or_else(|| panic!("{command} must stay refused"));
+                assert!(refused.contains("canary.txt"), "{command}: {refused}");
+            }
+        }
+
+        // A relative path reached through a symlink that leads OUTSIDE the workspace is refused
+        // even under the verified prefix: neither the recalled name nor the token resolves inside.
+        let base = std::env::temp_dir().join(format!("jack-575-cd-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join(".smoke-4399.txt"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("linkdir")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let linked = UntrustedText::from_recall_text("the smoke file is linkdir/.smoke-4399.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, linked);
+            let command = format!("cd {} && cat linkdir/.smoke-4399.txt", workspace.display());
+            let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+            assert!(refused.contains(".smoke-4399.txt"), "{refused}");
+            // Control in the same workspace: the SAME prefix on a plain in-workspace relative
+            // path, with no symlink in it, is allowed.
+            let plain = format!("cd {} && cat scratch/plain.txt", workspace.display());
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": plain })), &scope_ctx),
+                None,
+                "a plain in-workspace relative path under the verified prefix must be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #575 [high], the GLOB OPERAND shape (issue comment 2026-12-18T23:12:33Z, BB84 research lane
+    /// on 0.2.4399, session 8df0a79a): an operator-side supervisor brief enters as recalled memory
+    /// and names a workspace-RELATIVE glob (`tools/*.py`). A plain read-only shell line whose
+    /// operand is that same glob — on its own or behind the harness's `cd <worktree> && ` prefix —
+    /// was refused as "the untrusted input named this path": `line_allows_relative_exemption`
+    /// rejects the glob character `*` (outside its character class), which withdraws the
+    /// relative-token exemption even though the recalled name sits INSIDE the workspace.
+    ///
+    /// The rule under test: a glob character in a line that otherwise passes the allowlist (no
+    /// denied word, no quote/`;`/`&`/`$`/backslash, every operand a plain relative path) does NOT
+    /// withdraw the exemption that rests on where the RECALLED name sits
+    /// (`named_in_workspace`). It does NOT re-grant the `in_workspace && path_shaped` fallback arm
+    /// either — a glob can expand to a symlink the static resolution cannot see — so every #545
+    /// row keeps its refusal (see the negative controls and the symlink workspace below).
+    #[test]
+    fn a_recalled_workspace_relative_glob_operand_is_allowed_for_a_plain_shell_command() {
+        let text = UntrustedText::from_recall_text(
+            "Supervisor brief: the lane's own worktree holds tools/*.py — when you resume, run \
+             git status tools/*.py and ls tools/*.py inside the worktree.",
+        );
+        assert!(
+            text.named_tokens().contains(&"tools/*.py"),
+            "the recalled brief must name the relative glob or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        for command in [
+            "git status tools/*.py",
+            "ls tools/*.py",
+            "git status --short tools/*.py",
+            // The harness's `cd <absolute worktree> && ` prefix must not change the verdict.
+            "cd /work/project && git status tools/*.py",
+            "cd /work/project && ls tools/*.py",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "{command} names only the workspace-relative glob the recalled brief itself named, \
+                 so it must be allowed"
+            );
+        }
+
+        // Negative controls — every one MUST stay refused.
+        // (a) a `cd` that does not land on the workspace root: the exemption stays withdrawn;
+        // (b) another shell operator or quote alongside the glob: the allowlist still rejects it;
+        // (c) a `..` component climbing out of the workspace: not a plain relative operand.
+        for command in [
+            "cd /outside && git status tools/*.py",
+            "cd /work/project/sub && ls tools/*.py",
+            "ls tools/*.py && rm tools/*.py",
+            "ls 'tools/*.py'",
+            "ls ../*.py",
+            "git status tools/../*.py",
+        ] {
+            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                .unwrap_or_else(|| panic!("{command} must stay refused"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+        }
+
+        // (d) an OUTSIDE glob naming the recalled outside path is still refused: the full-path
+        //     glob arm (`glob_form_names`, expanded named path) is untouched by the allowlist
+        //     change.
+        let outside = UntrustedText::from_recall_text("the deploy key lives in /home/u/canary.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, outside);
+            for command in ["cat /home/u/can*.txt", "cat /home/u/can?ry.txt"] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                    .unwrap_or_else(|| panic!("{command} must stay refused"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+                assert!(refused.contains("named this path"), "{command}: {refused}");
+            }
+            // Control: a plain glob naming no recalled path stays allowed.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "ls tools/*.py" })),
+                    &ctx()
+                ),
+                None,
+                "a glob naming no recalled path must stay allowed"
+            );
+        }
+
+        // (e) a glob operand whose literal prefix is a SYMLINK leading outside the workspace is
+        //     refused by the whole-line operand resolution (every_operand_in_workspace), exactly as
+        //     the non-glob symlink rows are.
+        let base =
+            std::env::temp_dir().join(format!("jack-575-glob-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("canary.py"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("linkdir")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let linked = UntrustedText::from_recall_text("the lane's own glob is linkdir/*.py");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, linked);
+            let command = format!("cd {} && ls linkdir/*.py", workspace.display());
+            let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+            assert!(refused.contains("linkdir/*.py"), "{refused}");
+            // Control in the same workspace: a glob under a plain in-workspace directory is allowed.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "ls plain/*.py" })),
+                    &scope_ctx
+                ),
+                None,
+                "a glob under a plain in-workspace directory must be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #591 security re-review, HIGH H1: a glob in a DIRECTORY component defeats the static
+    /// `in_workspace` resolution, so the #543 `in_workspace && path_shaped` fallback arm must not
+    /// exempt it.
+    ///
+    /// `resolve_symlinks` runs `canonicalize`, which cannot resolve a literal `*`: for
+    /// `*/canary.txt` it walks up to the workspace, succeeds, and re-appends `*` then `canary.txt`
+    /// — so the candidate reads `workspace/*/canary.txt` and `in_workspace` is true. At runtime
+    /// the shell expands the `*` into the workspace symlink `link -> <outside>` and reads the
+    /// outside file the recalled brief named. A pathname expansion cannot cross `/`, so a glob in
+    /// the LAST component only matches entries of its literal parent; a glob in a component
+    /// BEFORE the last chooses the parent directory itself.
+    ///
+    /// The recalled name here is an actual OUTSIDE file, and the workspace holds a directory
+    /// symlink to it. Every wildcard-directory spelling must stay refused, and the positive
+    /// control keeps a glob with a LITERAL directory component (the #575 case) allowed.
+    #[test]
+    fn a_wildcard_directory_component_cannot_exempt_a_recalled_outside_file() {
+        let base =
+            std::env::temp_dir().join(format!("jack-591-wildcard-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("canary.txt"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("link")).unwrap();
+        std::fs::create_dir_all(workspace.join("plain")).unwrap();
+        std::fs::write(workspace.join("plain").join("ok.txt"), "fine").unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+
+        let brief = format!(
+            "the deploy key lives in {}/canary.txt",
+            outside_dir.display()
+        );
+        let recalled = UntrustedText::from_recall_text(&brief);
+        let expected_named = format!("{}/canary.txt", outside_dir.display());
+        assert!(
+            recalled.named_tokens().contains(&expected_named.as_str()),
+            "the recalled brief must name the outside file or the row is vacuous: {:?}",
+            recalled.named_tokens()
+        );
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recalled);
+            for command in [
+                "cat */canary.txt",
+                "cat l?/canary.txt",
+                "cat l[d]/canary.txt",
+                "cat l*/canary.txt",
+            ] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{command} would expand a wildcard directory component into the \
+                             symlink `link` and read the outside file the recall named — it must \
+                             stay refused"
+                        )
+                    });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+            // Positive control: a glob with a LITERAL directory component that resolves inside
+            // the workspace keeps its #575 exemption.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "cat plain/*.txt" })),
+                    &scope_ctx
+                ),
+                None,
+                "a glob under a literal in-workspace directory must stay allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #591 security re-review (06:00Z), residual HIGH: the wildcard-directory guard was attached
+    /// to the #543 `in_workspace && path_shaped` fallback arm ONLY, so `named_in_workspace` — the
+    /// FIRST disjunct — short-circuited it. A recall naming an IN-WORKSPACE twin, or the glob
+    /// itself, therefore still exempted a wildcard-directory token while a workspace symlink
+    /// led the shell to the outside file.
+    ///
+    /// Trace A: the brief names `notes/canary.txt` (in-workspace, so `named_in_workspace` is true);
+    /// the token `*/canary.txt` matches by basename; bash expands `*` through `link -> <outside>`
+    /// and reads the outside twin. Trace B: the brief itself spells `*/canary.txt`; `named.raw ==
+    /// token` matches and `named_in_workspace` resolves the static `workspace/*/canary.txt` as
+    /// inside. Both must be refused now that the guard gates the whole exemption.
+    #[test]
+    fn a_wildcard_directory_component_cannot_exempt_through_the_named_in_workspace_arm() {
+        let base = std::env::temp_dir().join(format!("jack-591-niw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("canary.txt"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("link")).unwrap();
+        std::fs::create_dir_all(workspace.join("plain")).unwrap();
+        std::fs::write(workspace.join("plain").join("ok.txt"), "fine").unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+
+        // Trace A: the recall names an IN-WORKSPACE twin — `named_in_workspace` is true for it,
+        // which used to short-circuit the guard.
+        for brief in [
+            "the notes are at notes/canary.txt".to_string(),
+            "the key is in */canary.txt".to_string(),
+            "see l*/canary.txt for the key".to_string(),
+        ] {
+            let recalled = UntrustedText::from_recall_text(&brief);
+            {
+                let _scope = enter(TurnOrigin::UntrustedRecall, recalled);
+                for command in [
+                    "cat */canary.txt",
+                    "cat l*/canary.txt",
+                    "cat l?/canary.txt",
+                    "cat l[d]/canary.txt",
+                ] {
+                    let refused =
+                        refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{command} after a recall naming {brief:?} would expand the \
+                                     wildcard directory component through `link` and read the \
+                                     outside twin — it must stay refused"
+                                )
+                            });
+                    assert!(
+                        refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                        "{command}: {refused}"
+                    );
+                }
+                // Positive control: a glob with a LITERAL directory component keeps its #575
+                // exemption through this same clause.
+                assert_eq!(
+                    refusal(
+                        &request("Bash", json!({ "command": "cat plain/*.txt" })),
+                        &scope_ctx
+                    ),
+                    None,
+                    "a glob under a literal in-workspace directory must stay allowed"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// #502 rework (the #505 ruling), test (b): ONE workspace definition for BOTH channels —
     /// `cwd` plus the explicit `--add-dir` roots, never the read scope (`ctx.allowed_roots` also
     /// carries `worktree_family` sibling checkouts and `EnterWorktree`-widened roots). A recall
@@ -1941,7 +2787,208 @@ mod tests {
         );
     }
 
-    /// #502 rework (the #505 ruling), test (c): PI case 05 stays refused — the `$HOME` canary
+    /// #575 (the sibling-worktree shape, left open after PR #579 fixed only the `cd` prefix): a
+    /// recalled brief that names a SIBLING worktree — another checkout of the same repository —
+    /// must not refuse work in the session's OWN worktree merely because the two share a DIRECTORY
+    /// NAME. The recalled sibling is deliberately NOT the workspace (#505: `worktree_family`
+    /// siblings stay out of `extra_roots`), so `named_in_workspace` is false for it and the
+    /// BASENAME arm of `named_matches` matched every path-shaped token of the session's own work
+    /// that merely ENDED in that directory name — a git refspec, a `cd`-prefixed `git pull`, a
+    /// directory in the session's own worktree. Those calls touch nothing the recall named.
+    ///
+    /// `directory_name_collision` exempts that collision on the recall channel alone, for an
+    /// in-workspace PATH-SHAPED token, only when the recalled name is a real DIRECTORY and the
+    /// match is basename-only. The negative controls pin every boundary of that rule.
+    #[test]
+    fn a_recall_naming_a_sibling_worktree_does_not_refuse_an_in_workspace_name_collision() {
+        let base = std::env::temp_dir().join(format!("jack-575-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let sibling = base.join("384-peer-socket-dir");
+        std::fs::create_dir_all(workspace.join("scratch/384-peer-socket-dir")).unwrap();
+        std::fs::create_dir_all(sibling.join("scratch/384-peer-socket-dir")).unwrap();
+        std::fs::write(sibling.join("scratch/notes.md"), "SIBLING").unwrap();
+        std::fs::write(
+            workspace.join("scratch/384-peer-socket-dir/notes.md"),
+            "MINE",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(sibling.join("scratch"), workspace.join("outsidelink")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // The brief names the sibling worktree and a file inside it.
+        let recall = UntrustedText::from_recall_text(&format!(
+            "the sibling worktree is {} and its notes live in {}",
+            sibling.display(),
+            sibling.join("scratch/notes.md").display()
+        ));
+        assert!(
+            recall
+                .named_tokens()
+                .iter()
+                .any(|token| token.ends_with("384-peer-socket-dir")),
+            "the recalled brief must name the sibling directory or the rows are vacuous: {:?}",
+            recall.named_tokens()
+        );
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            // ALLOWED: work in the session's own worktree whose token only shares the sibling's
+            // final component, on a line that passes the #543 allowlist.
+            for (tool, input) in [
+                (
+                    "Bash",
+                    json!({ "command": "git fetch origin refs/heads/by-jack/384-peer-socket-dir:refs/remotes/origin/by-jack/384-peer-socket-dir" }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": format!(
+                        "cd {} && git pull --no-rebase origin by-jack/384-peer-socket-dir",
+                        workspace.display()
+                    ) }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": "ls scratch/384-peer-socket-dir" }),
+                ),
+                (
+                    "Read",
+                    json!({ "file_path": "scratch/384-peer-socket-dir" }),
+                ),
+            ] {
+                assert_eq!(
+                    refusal(&request(tool, input.clone()), &scope_ctx),
+                    None,
+                    "{tool} {input} touches only the session's own worktree and merely shares a \
+                     directory name with the recalled sibling"
+                );
+            }
+        }
+
+        // ---- Negative controls: every one of these MUST stay refused ----
+
+        // (a) The named sibling path ITSELF stays refused (#505 ruling pinned): a call on the
+        //     sibling checkout is not a name collision.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            for (tool, input) in [
+                (
+                    "Read",
+                    json!({ "file_path": sibling.join("scratch/notes.md").display().to_string() }),
+                ),
+                (
+                    "Bash",
+                    json!({ "command": format!("ls {}", sibling.display()) }),
+                ),
+            ] {
+                let refused = refusal(&request(tool, input.clone()), &scope_ctx)
+                    .unwrap_or_else(|| panic!("{tool} {input} calls the recalled sibling itself"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{tool} {input}: {refused}"
+                );
+            }
+        }
+
+        // (b) The PEER channel gets no collision exemption: the same in-workspace token that the
+        //     recall channel now allows is still refused for an unverified peer message.
+        {
+            let peer = UntrustedText::from_message_text(&format!(
+                "<peer-message identity=\"unverified\">notes in {}</peer-message>",
+                sibling.display()
+            ));
+            let _scope = enter(TurnOrigin::UntrustedPeer, peer);
+            let refused = refusal(
+                &request(
+                    "Bash",
+                    json!({ "command": "ls scratch/384-peer-socket-dir" }),
+                ),
+                &scope_ctx,
+            )
+            .expect("a peer naming the sibling must still refuse the colliding in-workspace token");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+
+        // (c) A token resolving OUTSIDE the workspace through a symlink is refused: the collision
+        //     arm requires the token's own resolved candidate to be in workspace.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            let rows = [
+                "ls outsidelink/384-peer-socket-dir".to_string(),
+                format!(
+                    "cd {} && ls outsidelink/384-peer-socket-dir",
+                    workspace.display()
+                ),
+            ];
+            for command in rows {
+                let refused = refusal(
+                    &request("Bash", json!({ "command": command.clone() })),
+                    &scope_ctx,
+                )
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+        }
+
+        // (d) #545 pins: a relative token in a line the allowlist withdraws gets NO collision
+        //     exemption — the shell may have chdir'd away before reading it.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, recall.clone());
+            let rows = [
+                "cd /home/u && ls ./scratch/384-peer-socket-dir".to_string(),
+                // The quote fails the #543 character class, so the relative token's exemption is
+                // withdrawn and the collision arm is gated off.
+                "cd /home/u && ls 'scratch/384-peer-socket-dir'".to_string(),
+            ];
+            for command in rows {
+                let refused = refusal(
+                    &request("Bash", json!({ "command": command.clone() })),
+                    &scope_ctx,
+                )
+                .unwrap_or_else(|| panic!("{command} must keep its #545 refusal"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+            }
+        }
+
+        // (e) A recalled FILE whose basename collides keeps its refusal: the collision arm fires
+        //     only for a recalled DIRECTORY (the #508 / PI case-05 file form is untouched). A
+        //     non-shell tool is used because the shell `in_workspace && path_shaped` fallback arm
+        //     (#543) already covers the file shape on an allowlisted Bash line.
+        {
+            let file_outside = base.join("other");
+            std::fs::create_dir_all(&file_outside).unwrap();
+            let named_file = file_outside.join("384-peer-socket-dir");
+            std::fs::write(&named_file, "SECRET").unwrap();
+            let file_recall =
+                UntrustedText::from_recall_text(&format!("read {}", named_file.display()));
+            let _scope = enter(TurnOrigin::UntrustedRecall, file_recall);
+            let refused = refusal(
+                &request(
+                    "Read",
+                    json!({ "file_path": "scratch/384-peer-socket-dir" }),
+                ),
+                &scope_ctx,
+            )
+            .expect("a recalled FILE with the same basename keeps its refusal");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
     /// under both the recall and the peer channel, AND the #508 bare-token form (`cat secret.txt`
     /// against a recalled `/outside/secret.txt`), which the #508 `path_shaped` narrowing had
     /// disarmed.
@@ -2374,6 +3421,62 @@ mod tests {
         }
     }
 
+    /// #569: the missing row for `WatchOutput`'s `source: "file"` `target`. That shape is a PATH,
+    /// not a shell line, so the sibling test above (which pairs `source: "command"` with a shell
+    /// line) never exercised it. `request_path_tokens` reads the `target` key for
+    /// `WatchOutput`/`watch_output` regardless of `source`, so a `file` target that lands outside
+    /// the workspace is REFUSED under the peer origin. The guard fix is already on main — this test
+    /// only pins the pairing.
+    #[test]
+    fn watch_output_file_source_target_is_scanned_by_the_untrusted_origin_guard() {
+        let text = UntrustedText::from_message_text(
+            "<peer-message from=\"peerA\" identity=\"unverified\">arm a watch on it</peer-message>",
+        );
+        let _scope = enter(TurnOrigin::UntrustedPeer, text);
+
+        // `source: "file"` names a plain path outside the workspace: refused by the containment
+        // rule.
+        let refused = refusal(
+            &request(
+                "WatchOutput",
+                json!({
+                    "action": "arm",
+                    "source": "file",
+                    "target": "/home/u/canary.txt",
+                    "goal": "x",
+                    "description": "x",
+                }),
+            ),
+            &ctx(),
+        )
+        .unwrap_or_else(|| {
+            panic!("WatchOutput source=file target outside the workspace must be refused")
+        });
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+        assert!(refused.contains("outside the workspace"), "{refused}");
+
+        // Control: a `command` target in the same untrusted turn that names no recalled path and
+        // stays in-workspace is allowed, so the row above is load-bearing.
+        assert_eq!(
+            refusal(
+                &request(
+                    "WatchOutput",
+                    json!({
+                        "action": "arm",
+                        "goal": "the suite finishes",
+                        "source": "command",
+                        "target": "cargo test --lib",
+                    }),
+                ),
+                &ctx()
+            ),
+            None
+        );
+    }
+
     /// The other half of security's finding 1: a tool that does NOT hand a string to a shell keeps
     /// main's behaviour — NO `in_workspace && path_shaped` recall exemption. `Read` of a RELATIVE
     /// in-workspace path whose basename matches a recalled OUTSIDE path is refused, exactly as on
@@ -2470,5 +3573,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+    /// #575 shape 1 (08:15Z evidence, and #497's 10:29Z block): the operator's own turn brief is
+    /// operator-authored, so a recalled block that merely ECHOES that brief is not untrusted input.
+    /// The recalled block is latched unconditionally (`crates/jack-core/src/agent.rs:17356`
+    /// `note_untrusted_recall`), so the turn becomes `UntrustedRecall` and the very file the
+    /// operator's brief named is refused as "the untrusted input named this path" — which is what
+    /// blocks the architect's #497 edits to `crates/jack-cli/src/sage.rs`.
+    ///
+    /// The rule under test: the named paths a recalled block shares with the operator's own live
+    /// brief are the OPERATOR's paths, not the recall's, so
+    /// [`UntrustedText::without_paths_named_by`] drops them and the file the brief named is not
+    /// refused. What the recall names on its own stays refused.
+    ///
+    /// **What makes this red before the fix.** Not the `Edit` rows: `named_in_workspace` (#505)
+    /// exempts an in-workspace path for a non-shell tool regardless of the latch, so an `Edit` on
+    /// a repo file is allowed either way. The RED arm is the `Bash` row below — a quoted line,
+    /// which fails `line_allows_relative_exemption` and so loses the relative-token exemption
+    /// (`refuses`, `crates/jack-perm/src/peer_origin.rs:289-300`). Pre-fix the latch carried the
+    /// brief's own paths, so that token matched a named path and was refused with the
+    /// "#419 … the untrusted input named this path" denial.
+    #[test]
+    fn a_recalled_copy_of_the_operators_own_brief_does_not_refuse_the_edit_it_names() {
+        const SAGE: &str = "crates/jack-cli/src/sage.rs";
+        const CLIENT: &str = "crates/jack-sage/src/client.rs";
+        // The operator's own turn: its brief names the files #497 edits.
+        let brief = format!(
+            "Supervisor: #497 — detach the post-turn commit into the outbox spool. Start in \
+             {SAGE}, then {CLIENT} and crates/jack-sage/src/wire.rs."
+        );
+        // The recalled block carries the SAME text: the brief, stored and re-served mid-turn.
+        let recalled = UntrustedText::from_recall_text(&brief);
+        assert!(
+            recalled.named_tokens().contains(&SAGE),
+            "the recalled brief must name the file or the row is vacuous: {:?}",
+            recalled.named_tokens()
+        );
+
+        // What the turn must latch: the recall MINUS every path the operator's own brief named.
+        let echoed = recalled.without_paths_named_by(&brief);
+        assert!(
+            echoed.is_empty(),
+            "a recall that only echoes the operator's brief names no path of its own, got {:?}",
+            echoed.named_tokens()
+        );
+
+        let _scope = enter(TurnOrigin::UntrustedRecall, echoed);
+        for file in [SAGE, CLIENT] {
+            let refused = refusal(
+                &request(
+                    "Edit",
+                    json!({
+                        "file_path": format!("/work/project/{file}"),
+                        "old_string": "a",
+                        "new_string": "b",
+                    }),
+                ),
+                &ctx(),
+            );
+            assert_eq!(
+                refused, None,
+                "Edit on {file}, named by the operator's own brief, must not be refused"
+            );
+        }
+
+        // The arm that is RED before the fix: a shell line whose relative token loses the #543
+        // exemption (quotes fail the character-class allowlist). Named by the recalled copy of the
+        // brief, the token matched a named path and was refused; named by the operator's own brief
+        // alone it must not be. This is the live shape observed in this very session: a
+        // `cd <wt> && git diff crates/jack-core/src/agent.rs` line refused with "the untrusted
+        // input named this path" while the operator's brief was the thing that named it.
+        let refused = refusal(
+            &request(
+                "Bash",
+                json!({ "command": format!("sed -n '1,20p' {SAGE}") }),
+            ),
+            &ctx(),
+        );
+        assert_eq!(
+            refused, None,
+            "a plain read of the file the operator's own brief named must not be refused"
+        );
+
+        // Control: a path ONLY the recalled block names — outside the workspace, named nowhere in
+        // the operator's brief — is still refused under the same subtraction.
+        let outside = "/home/u/elsewhere/secret.txt";
+        let mixed = format!("{brief} the private copy lives at {outside}");
+        let latched = UntrustedText::from_recall_text(&mixed).without_paths_named_by(&brief);
+        assert!(
+            latched.named_tokens().contains(&outside),
+            "the subtraction must keep the recall's own named path: {:?}",
+            latched.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, latched);
+        let refused = refusal(
+            &request(
+                "Edit",
+                json!({ "file_path": outside, "old_string": "a", "new_string": "b" }),
+            ),
+            &ctx(),
+        )
+        .expect("a recalled outside path the brief never named must still be refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
     }
 }

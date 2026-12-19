@@ -255,14 +255,37 @@ const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(5
 /// message reaches the idle lead promptly, long enough that an idle REPL is not busy-looping.
 const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// #555: the rate the LIVE tick repaints at — the one number that bounds main-thread repaint cost
+/// for the whole duration of a model wait.
+///
+/// The symbolized capture of a live session put 53.2% of the main `jack` thread's stacks under
+/// `ratatui::…::Terminal::draw`/`flush` and 57.6% under the interactive loop, i.e. the cost is the
+/// FRAME — not the async runtime (tokio-rt-worker 98.6% parked) and not a busy loop. Every wake
+/// buys a full-screen `Buffer::diff`, a full-screen pane-cache blit and the terminal write, so the
+/// wake rate is the lever. The 60 Hz ticker (`16_667us`) that #766 added for the spinner's colour
+/// fade drove it at 60 fps for a model wait that moves only three cells.
+///
+/// A ticker fire is only an *animation* frame between events, and the motion it carries is:
+///   * the spinner's glyph step, which is 120 ms (`status.rs::Spinner::frame`) — sampled here at
+///     ~30 fps, still about 3.6 frames per step, so the step is never missed; and
+///   * the footer marquee, whose hold and pace are ALREADY calibrated in frames of the 30 fps
+///     animation (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`).
+///
+/// So 30 fps is the rate this codebase already refers its motion to, and #555 puts the ticker on
+/// it. The measured ceiling an identical-frame skip could reach was ~35% (the shade eases on the
+/// fractional remainder, so the spinner changes its `(glyph, shade)` triple on 65% of 16 ms ticks) —
+/// cutting the PAINT RATE is the lever that actually halves the work. A held streamed frame
+/// (`stream_pending`) is still flushed by its own `ui.tick()`.
+const LIVE_TICK: std::time::Duration = std::time::Duration::from_micros(33_333);
+
 /// #133: how often the idle loop repaints while the footer chip has background dots to animate.
 ///
 /// The idle poll is 500 ms, which is four glyph steps of the 120 ms spinner — dots repainted only
-/// there would visibly stutter. This is the same cadence the in-turn ticker runs at (#766), so the
-/// chip's dots and the main spinner step together rather than against each other. It is ARMED only
-/// while a shell or sub-agent runs, so an idle session with nothing in the background still wakes
-/// on the 500 ms poll alone.
-const CHIP_ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(16_667);
+/// there would visibly stutter. This is the same cadence the in-turn ticker runs at (#766, #555),
+/// so the chip's dots and the main spinner step together rather than against each other. It is
+/// ARMED only while a shell or sub-agent runs, so an idle session with nothing in the background
+/// still wakes on the 500 ms poll alone.
+const CHIP_ANIM_TICK: std::time::Duration = LIVE_TICK;
 
 /// #551: how long a question dialog may sit unanswered in an UNATTENDED session before it is
 /// resolved as declined. This is defence in depth, not the fix — the fix is that an unattended
@@ -1132,6 +1155,79 @@ static SCREEN_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// cannot pop a level twice.
 static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Who called [`restore_line_settings`] (#363).
+///
+/// The restore runs in a real signal handler and in the panic hook, so the caller CANNOT be
+/// recorded as a `String`: that would allocate and lock, neither of which is async-signal-safe.
+/// The caller arrives as this `Copy` enum, is stored as its `u8` discriminant in
+/// [`RESTORE_CALLER`] (one relaxed store, on POSIX's async-signal-safe list), and is turned into
+/// a human name LATER — by the heal's own debug line, which is not in signal context.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreCaller {
+    /// Nothing has given the terminal back since Jack last took it (see [`take_restore_caller`]).
+    Unrecorded = 0,
+    /// The panic hook ([`install_panic_restore_hook`]).
+    PanicHook = 1,
+    /// The unix signal handler ([`restore_on_signal`]); Windows has no signal context.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Signal = 2,
+    /// [`Screen::drop`], the ordinary exit path.
+    ScreenDrop = 3,
+    /// The Windows console-control handler in `sage_node`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ConsoleControl = 4,
+    /// The `process::exit` arm after an interactive turn (`turn.rs`).
+    ExitPath = 5,
+}
+
+impl RestoreCaller {
+    /// The discriminant, for the store into [`RESTORE_CALLER`].
+    fn disc(self) -> u8 {
+        self as u8
+    }
+
+    /// Read a discriminant back. An unknown value answers [`RestoreCaller::Unrecorded`] rather
+    /// than panicking: a diagnostic must never be the thing that takes the session down.
+    fn from_disc(disc: u8) -> Self {
+        match disc {
+            1 => Self::PanicHook,
+            2 => Self::Signal,
+            3 => Self::ScreenDrop,
+            4 => Self::ConsoleControl,
+            5 => Self::ExitPath,
+            _ => Self::Unrecorded,
+        }
+    }
+
+    /// The name the heal line prints for this caller.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unrecorded => "unrecorded",
+            Self::PanicHook => "panic hook",
+            Self::Signal => "signal handler",
+            Self::ScreenDrop => "screen drop",
+            Self::ConsoleControl => "console control handler",
+            Self::ExitPath => "exit path",
+        }
+    }
+}
+
+/// Who gave the terminal back last (#363) — the attribution the heal line was missing.
+///
+/// An `AtomicU8` rather than anything richer because the only writer is
+/// [`restore_line_settings`], which runs in signal context and may not allocate or lock.
+static RESTORE_CALLER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Take the recorded restore caller, leaving [`RestoreCaller::Unrecorded`] behind.
+///
+/// Taken rather than read: the attribution describes the restore that CLEARED the terminal since
+/// Jack last held it, so once the heal has reported it the slot must not be reused by the next
+/// knock-out — a later one may not have involved a restore at all (a bare `stty sane` does not).
+fn take_restore_caller() -> RestoreCaller {
+    RestoreCaller::from_disc(RESTORE_CALLER.swap(0, std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The most recent child process spawned for this session, for the tty self-heal diagnostic (#363).
 ///
 /// The terminal can be knocked out of raw mode / the alternate screen by a child that still held
@@ -1159,6 +1255,13 @@ fn last_child_spawned() -> String {
 /// Set once the panic hook is installed, so a second `Screen::enter` in the same process does not
 /// chain the restore hook onto itself and recurse.
 static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the panic hook before it writes its one `jack-tty-restore` debug line (#363).
+///
+/// The write is I/O — a lock and a file write — so a panic raised inside it would re-enter the
+/// hook without end. Claiming the line first makes a re-entry return instead of recursing, and
+/// keeps the line to one per process: a second panic needs no second notice.
+static PANIC_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this session has DECIDED to give the terminal back for good (#893).
 ///
@@ -1430,13 +1533,18 @@ fn ensure_raw_mode(reported_failure: &mut bool) {
             Err(_) => "unknown".to_string(),
         };
         let child = last_child_spawned();
+        // #363: WHICH restore gave the terminal back. Additive on the end of the line, after the
+        // existing parenthetical, so the wording a pty gate greps for is untouched; `unrecorded`
+        // when nothing had restored since Jack last held the terminal (a bare `stty sane`).
+        let cleared_by = take_restore_caller();
         jack_provider::debug::log(&format!(
-            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call}; last child spawned: {child}{})",
+            "jack-tty-heal: terminal left raw mode, restored (preceding tool call: {call}; last child spawned: {child}{}); cleared by: {}",
             if modes_were_lost {
                 "; terminal modes re-asserted"
             } else {
                 ""
-            }
+            },
+            cleared_by.label()
         ));
     } else if !*reported_failure {
         *reported_failure = true;
@@ -1503,7 +1611,17 @@ fn install_panic_restore_hook() {
     std::panic::set_hook(Box::new(move |info| {
         // #829: first, so a panic during the restore below is still recorded as the panic it was.
         jack_core::exit_reason::record(jack_core::exit_reason::Cause::Panic);
-        restore_line_settings();
+        // #363: the heal line was only ever able to name a TOOL CALL as the culprit; a panic that
+        // restored the terminal mid-session left nothing in the debug log to say so. Recorded here
+        // next to the exit-cause precedent above, and ONE-SHOT: writing a log line is I/O (the sink
+        // locks and writes), so a panic INSIDE this write would re-enter the hook and recurse. The
+        // swap claims the line before writing, so a re-entry returns from the hook instead.
+        if !PANIC_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            jack_provider::debug::log(
+                "jack-tty-restore: the panic hook is giving the terminal back (cause=panic)",
+            );
+        }
+        restore_line_settings(RestoreCaller::PanicHook);
         // #791: fd 2 goes back before the panic text is printed, so the message lands on the real
         // stderr — where a panicking process's output belongs — and not in a pipe whose drain is
         // about to be torn down with everything else.
@@ -1519,7 +1637,11 @@ fn install_panic_restore_hook() {
 /// It writes the same [`TERMINAL_MODES_OFF`] constant the `Drop` path writes (#557 §3), so the two
 /// paths cannot drift apart, and it pops the keyboard level from [`KBD_PUSHED`] — the fact a
 /// `Screen` field could not put within a signal handler's reach (#557 §4).
-pub(crate) fn restore_line_settings() {
+///
+/// `caller` is who is giving the terminal back (#363), recorded so the heal line can name it. It
+/// is a `Copy` enum rather than a string precisely so this function stays async-signal-safe: the
+/// store is one relaxed atomic write, no allocation and no lock.
+pub(crate) fn restore_line_settings(caller: RestoreCaller) {
     use std::sync::atomic::Ordering;
     // Swapped rather than merely loaded: the restore must run AT MOST ONCE. Two exit paths can
     // now reach it for one session (a panic hook, then the `Drop` of a frame that unwound), and a
@@ -1528,6 +1650,12 @@ pub(crate) fn restore_line_settings() {
     if !SCREEN_TAKEN.swap(false, Ordering::SeqCst) {
         return;
     }
+    // #363: record WHO gave the terminal back, for the heal line to name. Stored here, AFTER the
+    // `SCREEN_TAKEN` guard, and not at the top of the function: a signal-path call that found the
+    // terminal already restored returns above and would otherwise overwrite the attribution of the
+    // restore that actually ran — the heal would then blame the wrong caller. One relaxed store of
+    // a `u8`: no allocation, no lock, async-signal-safe, which is the whole constraint on this fn.
+    RESTORE_CALLER.store(caller.disc(), Ordering::Relaxed);
     // T-11: pop the keyboard-enhancement level, but only if `enter` pushed one — popping a level
     // that was never pushed would strip a flag set by the shell or a parent program. The atomic is
     // swapped first, so a second restore (a panic hook followed by `Drop`) cannot pop twice.
@@ -1637,7 +1765,7 @@ extern "C" fn restore_on_signal(sig: libc::c_int) {
     // panic hook deliberately does not set it: a panic on the reader thread leaves the process
     // RUNNING, and the terminal must be able to come back to raw mode if it does.
     SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-    restore_line_settings();
+    restore_line_settings(RestoreCaller::Signal);
     // #791: the third exit path, after the panic hook and `Drop`. `restore` is `dup2`/`close`
     // only, both on POSIX's async-signal-safe list, so it is valid in this context.
     crate::stderr_capture::restore();
@@ -1755,7 +1883,7 @@ impl Drop for Screen {
         // already restored, which is exactly the repetition this used to emit.
         // #893: the session is over, so a later heal must not take the terminal back.
         SESSION_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-        restore_line_settings();
+        restore_line_settings(RestoreCaller::ScreenDrop);
     }
 }
 
@@ -1865,6 +1993,9 @@ pub async fn run_interactive(
     messaging_socket_path: Option<&Path>,
     skip_permissions: bool,
     add_dir: &[PathBuf],
+    // #381: `--add-write-dir` roots — pre-approving a Write/Edit outside the workspace. Separate
+    // from `add_dir` on purpose: an `--add-dir` root is readable only, never a write grant.
+    add_write_dir: &[PathBuf],
     system: Option<&str>,
     system_append: Option<&str>,
     allowed_tools: &[String],
@@ -2727,8 +2858,27 @@ pub async fn run_interactive(
     let mode_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(
         permission_mode == Some("bypassPermissions"),
     ));
+    // #381: the write-scope gate sits INSIDE `UiEngine` so its Ask reaches the TUI permission
+    // dialog the operator answers, and OUTSIDE `policy` so a `Deny` from the policy under it still
+    // wins (the gate checks its inner verdict first). For a write into a protected root (Jack's
+    // config home, the running binary, a foreign source tree) the gate DENIES an untrusted-origin
+    // turn and ASKS an operator-origin turn (`--add-write-dir` cannot pre-approve it); it also ASKS
+    // about an out-of-scope write. `ModeGatedEngine` wraps the whole thing, so a live `shift+tab`
+    // bypass still short-circuits to allow-all before the ask — and, by the same `ModeGatedEngine`
+    // path, before the protected-root verdict, which is the declared limit the operator's
+    // no-refusal ruling keeps (PR #574 review M5). `--add-dir` roots are NOT consulted here —
+    // reading is not writing; `--add-write-dir` is the write grant.
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
-        inner: policy,
+        inner: Arc::new(jack_perm::WriteScopeEngine::new(policy, {
+            // #381 (PR #574 review M4): the gate's root list carries `cwd` as well, matching
+            // `Bash`'s `allow_write` (`write_roots_of(workspace_root, &[cwd])`); here `cwd` is
+            // the runtime's workspace root too, so the duplicate is folded by
+            // `write_roots_of`, and the two lists cannot drift if the two ever diverge.
+            let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+            roots.push(cwd.clone());
+            roots.extend(add_write_dir.iter().cloned());
+            roots
+        })),
         asks: ask_tx,
     });
     let gated: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
@@ -6505,16 +6655,10 @@ pub async fn run_interactive(
                 // the turn's own clock rather than counted from frames, so backpressure can only
                 // drop ease frames — a coalesced tick lands further along the fade, never behind a
                 // glyph step it would have drawn. The row diffs, so only the changed cells repaint.
-                let mut ticker = tokio::time::interval(std::time::Duration::from_micros(16_667));
+                let mut ticker = tokio::time::interval(LIVE_TICK);
                 // The first tick of a fresh interval is immediate; consume it so the loop's first
                 // pass does not paint an extra frame the turn's own `TurnStarted` already drew.
                 ticker.tick().await;
-                // #835: the marquee's hold and pace are calibrated in frames of the load
-                // animation's 30 fps (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`), while
-                // this ticker runs at 60 Hz for the spinner's colour fade. Stepping on every pass
-                // would scroll and expire both holds at twice the rate the issue asks for, so the
-                // marquee advances on every OTHER pass and keeps its ~9 cols/s.
-                let mut marquee_divider = 0u8;
                 // #91: how many of `reports_inbox`'s oldest entries this turn has already
                 // forwarded to the fold. The turn PEEKS rather than drains, because two other
                 // readers own what the queue itself decides: the idle relay branch keys its
@@ -6551,11 +6695,13 @@ pub async fn run_interactive(
                             // a fitting notice, a half-typed composer, an open panel or reduced
                             // motion leaves the frame byte-identical and costs no motion — the
                             // ticker itself is the turn's, so nothing needs its own timer.
+                            //
+                            // #555: the ticker is NOW the 30 fps the marquee's hold and pace are
+                            // calibrated in (`MARQUEE_HOLD_FRAMES`, `MARQUEE_FRAMES_PER_COLUMN`), so
+                            // it advances on every pass; the old every-OTHER divider existed only to
+                            // undo the 60 Hz ticker and would now halve the scroll to ~4.5 cols/s.
                             if ui.marquee_scrolls() {
-                                marquee_divider = marquee_divider.wrapping_add(1);
-                                if marquee_divider % 2 == 0 {
-                                    ui.marquee_advance();
-                                }
+                                ui.marquee_advance();
                             }
                             ui.tick();
                             // #685: a report that lands while this turn is still running is
@@ -10664,6 +10810,40 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #555 RED: the in-turn ticker must not wake the renderer at 60 Hz for a model wait.
+    ///
+    /// The symbolized profile of a live session put 53.2% of the main `jack` thread's stacks under
+    /// `ratatui::…::Terminal::draw`/`flush`, and the residual after the pane cache was merged was
+    /// `Buffer::diff` 49% — the cost is the FRAME. The in-turn ticker at 60 Hz (`16_667us`, added
+    /// by #766 for the spinner's colour fade) drove that frame rate for the whole length of a
+    /// model wait, and the only thing moving was three cells of a spinner plus the footer marquee.
+    ///
+    /// Driven against a REAL `tokio::time::interval(LIVE_TICK)` (the same constructor the loop
+    /// uses), so this fails on the 60 Hz ticker by counting wakes, not by re-reading a constant:
+    /// 300 ms of wait is ~9 wakes at 30 fps and ~18 at 60 Hz, and the bound is 12. The tick also
+    /// has to stay inside the 120 ms spinner glyph step so no step is ever dropped.
+    #[tokio::test]
+    async fn a_model_wait_does_not_wake_the_renderer_at_sixty_hertz() {
+        let mut iv = tokio::time::interval(LIVE_TICK);
+        // The first tick of a fresh interval is immediate, as the turn loop consumes it.
+        iv.tick().await;
+        let start = std::time::Instant::now();
+        let mut wakes = 0u32;
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            iv.tick().await;
+            wakes += 1;
+        }
+        assert!(
+            wakes <= 12,
+            "a 300 ms model wait woke the renderer {wakes} times at LIVE_TICK={LIVE_TICK:?}; a \
+             60 Hz ticker gives ~18 and burns the main thread on frames that only move a spinner"
+        );
+        assert!(
+            LIVE_TICK * 3 < std::time::Duration::from_millis(120),
+            "LIVE_TICK={LIVE_TICK:?} leaves fewer than two frames per 120 ms spinner glyph step"
+        );
+    }
 
     /// #547 F1 RED: a DETACHED review must not draw into a terminal the session has given back.
     ///

@@ -77,7 +77,13 @@ pub(crate) const VERSION_ENV: &str = "JACK_SQUIRE_VERSION";
 /// The exact npm spec the launch hands `npx`.
 #[must_use]
 pub(crate) fn launch_spec() -> String {
-    match resolved_pin() {
+    launch_spec_in(&std::collections::BTreeMap::new())
+}
+
+/// [`launch_spec`] against a scoped session environment (#602).
+#[must_use]
+fn launch_spec_in(env: &std::collections::BTreeMap<String, String>) -> String {
+    match resolved_pin_in(env) {
         Some(version) => format!("{SQUIRE_PACKAGE}@{version}"),
         None => format!("{SQUIRE_PACKAGE}@{SQUIRE_TAG}"),
     }
@@ -85,9 +91,28 @@ pub(crate) fn launch_spec() -> String {
 
 /// The override, if it names a real `x.y.z`. Anything else is ignored with a named warning rather
 /// than handed to npm: `npx` would happily treat `../evil` or `latest` as a spec.
+///
+/// Test-only: every launch path resolves through [`resolved_pin_in`] against its own scoped env
+/// (#602), so the no-argument form is kept for the pin-parsing cases alone.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn resolved_pin() -> Option<String> {
-    let raw = std::env::var(VERSION_ENV).ok()?;
+    resolved_pin_in(&std::collections::BTreeMap::new())
+}
+
+/// [`resolved_pin`] against a scoped session environment (#602).
+///
+/// A scoped env is the WHOLE environment for that launch: when one is given, the process
+/// environment is not consulted at all. Falling back per-key to the process env would let a
+/// sibling test's `std::env::set_var` (process-global) choose the release a launch resolves —
+/// which is exactly #602: the verifier case resolved `@sniffski/squire@1.31.2` (a pin only another
+/// case ever set) while the stub npm answered `1.34.19`.
+fn resolved_pin_in(env: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let raw = if env.is_empty() {
+        std::env::var(VERSION_ENV).ok()?
+    } else {
+        env.get(VERSION_ENV).cloned()?
+    };
     let raw = raw.trim();
     if is_release_version(raw) {
         return Some(raw.to_string());
@@ -266,22 +291,413 @@ fn install_notice(spec: &str) -> String {
     )
 }
 
-/// What `@latest` currently points at, asked of npm once a start has proved the network works.
+// ---- #389: the release is resolved and its tarball verified against npm's recorded
+// ---- `dist.integrity` BEFORE `npx` runs it. Everything below is jack-cli-local: the shared
+// ---- verifier in `jack_tools::bundled_squire` sits behind the `webfetch` feature, which jack-cli
+// ---- does not enable, so it cannot name it here. Fail-open is not an option — an unverified copy
+// ---- is never launched.
+
+/// A Squire release as npm describes it, resolved before anything runs (#389).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SquireRelease {
+    pub(crate) version: String,
+    pub(crate) integrity: String,
+    pub(crate) tarball: String,
+}
+
+/// Parse `npm view @sniffski/squire@<spec> version dist.integrity dist.tarball --json` (#389).
 ///
-/// Needed because the server's own `serverInfo.version` is hardcoded (`1.0.0` in 1.31.x), so the
-/// handshake cannot say which release was launched — and a last-known-good fallback with no
-/// version to name is not a fallback at all.
-fn resolve_latest_version() -> Option<String> {
-    let mut probe = std::process::Command::new("npm");
-    probe.args(["view", &format!("{SQUIRE_PACKAGE}@latest"), "version"]);
-    // #385: the npm version probe is a tool child like the node floor probe above.
-    jack_tools::child_env::apply_child_env_scrub(&mut probe);
-    let output = probe.output().ok()?;
-    if !output.status.success() {
+/// Both shapes npm's `--json` output takes are accepted: flat dotted keys
+/// (`{"version":…,"dist.integrity":…,"dist.tarball":…}`) and a nested `dist` object. A reply
+/// missing any of the three, or carrying an integrity that is not a `sha512-` SRI, is a named
+/// refusal — never a launch of an unverified copy.
+fn parse_view_json(raw: &str) -> Result<SquireRelease, String> {
+    let value: Value = serde_json::from_str(raw.trim()).map_err(|err| {
+        format!(
+            "Jack could not read the Squire release metadata npm returned ({err}); refusing to \
+             run an unverified copy. Check your network/proxy or npm config, then retry."
+        )
+    })?;
+    let str_at = |path: &[&str]| -> Option<String> {
+        let mut cursor = &value;
+        for key in path {
+            cursor = cursor.get(*key)?;
+        }
+        cursor
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let version = str_at(&["version"]);
+    let integrity = str_at(&["dist.integrity"]).or_else(|| str_at(&["dist", "integrity"]));
+    let tarball = str_at(&["dist.tarball"]).or_else(|| str_at(&["dist", "tarball"]));
+    let (Some(version), Some(integrity), Some(tarball)) = (version, integrity, tarball) else {
+        return Err(
+            "Jack could not find the Squire release's version, dist.integrity and dist.tarball in \
+             npm's reply, so it will not run an unverified copy. Check your network/proxy or npm \
+             config, then retry."
+                .to_string(),
+        );
+    };
+    if !integrity.starts_with("sha512-") {
+        return Err(format!(
+            "npm recorded a Squire integrity that is not a sha512- SRI ({integrity}); refusing to \
+             run a release Jack cannot verify. Check your network/proxy or npm config, then retry."
+        ));
+    }
+    if !is_release_version(&version) {
+        return Err(format!(
+            "npm named Squire release `{version}`, which is not an x.y.z release; refusing to run \
+             it. Check your network/proxy or npm config, then retry."
+        ));
+    }
+    Ok(SquireRelease {
+        version,
+        integrity,
+        tarball,
+    })
+}
+
+/// Standard base64 with padding. `clipboard.rs` keeps its own copy but that module is `tui`-gated,
+/// so the verifier carries the one function it needs rather than a cross-feature dependency.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// The SRI string (`sha512-<base64>`) for a tarball's bytes (#389).
+///
+/// Computed over the **tarball bytes**, never an unpacked directory tree: npm's `dist.integrity` is
+/// defined over the packed `.tgz`, so hashing anything else would compare two different things.
+fn sha512_integrity(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha512};
+    let digest = Sha512::digest(bytes);
+    format!("sha512-{}", base64_encode(&digest[..]))
+}
+
+/// Whether `tarball`'s bytes match npm's recorded `integrity` (#389).
+///
+/// SRI allows several space-separated entries and an optional `?options` suffix; each `sha512-`
+/// entry is compared, and a record with no `sha512-` entry does not match (a weaker algorithm is
+/// not a pass for a sha512 expectation).
+fn integrity_matches(recorded: &str, tarball: &[u8]) -> bool {
+    let actual = sha512_integrity(tarball);
+    recorded.split_whitespace().any(|entry| {
+        let bare = entry.split('?').next().unwrap_or(entry);
+        bare.eq_ignore_ascii_case(&actual)
+    })
+}
+
+/// The named refusal when the npm-packed tarball does not match npm's recorded integrity (#389).
+///
+/// Security's approved wording, verbatim: it names the release, an integrity prefix, that it is
+/// refusing to run, and the likely causes to check. There is deliberately no fallback path.
+fn integrity_mismatch_error(version: &str, recorded_integrity: &str) -> String {
+    let prefix: String = recorded_integrity.chars().take(24).collect();
+    format!(
+        "the Squire release npm served ({version}) does not match the integrity npm recorded for \
+         it ({prefix}…); refusing to run it. Check your network/proxy or npm config, then retry."
+    )
+}
+
+/// Whether `url` is npm's tarball URL for the Squire package at `version` (#389).
+///
+/// npm's tarball URL for `@sniffski/squire@<version>` always ends
+/// `/@sniffski/squire/-/squire-<version>.tgz`, so a URL naming any other scope, package or version
+/// is refused rather than handed to the cache.
+fn is_expected_tarball(url: &str, version: &str) -> bool {
+    url.ends_with(&format!("/{SQUIRE_PACKAGE}/-/squire-{version}.tgz"))
+}
+
+/// The notice when the resolved Squire is a different release from the remembered last-good one
+/// (#389). `None` when it is unchanged or there is no remembered one yet.
+fn version_change_notice(previous: Option<&str>, current: &str) -> Option<String> {
+    let previous = previous?.trim();
+    if previous.is_empty() || previous == current {
         return None;
     }
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    is_release_version(&version).then_some(version)
+    Some(format!(
+        "Squire changed from {previous} to {current} since the last run; its tarball was verified \
+         against npm's recorded integrity before launch"
+    ))
+}
+
+/// A private temp directory for the packed tarball, removed on drop (#389).
+///
+/// Mode `0700` where the platform supports it, because the tarball is the thing being verified and
+/// no other user should be able to swap it between the hash and the cache add.
+struct VerifyDir {
+    path: std::path::PathBuf,
+}
+
+impl VerifyDir {
+    fn new() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("jack-squire-verify-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&path);
+        created.map_err(|err| {
+            format!(
+                "Jack could not create a private temp directory at {} to verify the Squire \
+                 tarball ({err}).",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for VerifyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The `npm` program to spawn, resolved on the session `PATH` when one is given (#389).
+///
+/// Resolved to an absolute path, so the verifier runs the same npm the launch's `PATH` names rather
+/// than whatever a stray lookup might find. When the session `PATH` is given and names no npm, the
+/// answer is `None` — "npm could not be asked" — rather than falling back to a bare `npm` lookup on
+/// the process `PATH`, which would be a different environment than the one the launch runs in.
+fn npm_program(env: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    match env.get("PATH") {
+        Some(path) => {
+            for dir in std::env::split_paths(path) {
+                for name in ["npm", "npm.cmd", "npm.exe"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            None
+        }
+        None => Some("npm".to_string()),
+    }
+}
+
+/// Run `npm` on the session `PATH` with the child-env scrub applied (#385, #389). `None` when the
+/// session `PATH` names no npm at all.
+fn npm_command(
+    env: &std::collections::BTreeMap<String, String>,
+    args: &[String],
+) -> Option<std::process::Command> {
+    let mut command = std::process::Command::new(npm_program(env)?);
+    command.args(args);
+    jack_tools::child_env::apply_child_env_scrub(&mut command);
+    if let Some(path) = env.get("PATH") {
+        command.env("PATH", path);
+    }
+    Some(command)
+}
+
+/// Resolve the Squire release npm would serve for `spec`, or say npm could not be asked (#389).
+///
+/// `Ok(None)` means npm itself could not answer (absent, offline, registry down) — the caller
+/// decides whether that is an offline fallback (a floating tag) or a warning (an explicit pin).
+/// `Err` means npm DID answer and the answer is unacceptable (unparseable, no sha512 integrity) —
+/// a hard refusal.
+fn resolve_release(
+    spec: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<SquireRelease>, String> {
+    let args = vec![
+        "view".to_string(),
+        spec.to_string(),
+        "version".to_string(),
+        "dist.integrity".to_string(),
+        "dist.tarball".to_string(),
+        "--json".to_string(),
+    ];
+    let Some(mut command) = npm_command(env, &args) else {
+        // No npm on the session PATH: npm cannot be asked, not a refusal.
+        return Ok(None);
+    };
+    let Ok(output) = command.output() else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    parse_view_json(&String::from_utf8_lossy(&output.stdout)).map(Some)
+}
+
+/// Download the release tarball without running it, and return its path (#389).
+fn pack_release(
+    release: &SquireRelease,
+    dest: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<std::path::PathBuf, String> {
+    let spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
+    let args = vec![
+        "pack".to_string(),
+        spec.clone(),
+        "--pack-destination".to_string(),
+    ];
+    let mut command = npm_command(env, &args).ok_or_else(|| {
+        format!(
+            "Jack resolved Squire {spec} but no `npm` was found on PATH to download its tarball. \
+             Refusing to run an unverified copy."
+        )
+    })?;
+    command.arg(dest);
+    let output = command.output().map_err(|err| {
+        format!(
+            "Jack resolved Squire {spec} but `npm pack` could not run to download its tarball \
+             ({err}). Refusing to run an unverified copy; check your network/proxy or npm config, \
+             then retry."
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "Jack resolved Squire {spec} but `npm pack` could not download its tarball to verify \
+             it ({}). Refusing to run an unverified copy; check your network/proxy or npm config, \
+             then retry.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let expected = format!("sniffski-squire-{}.tgz", release.version);
+    let found = std::fs::read_dir(dest)
+        .map_err(|err| {
+            format!(
+                "Jack could not list the Squire tarball directory at {} ({err}).",
+                dest.display()
+            )
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|entry| entry.file_name().and_then(|n| n.to_str()) == Some(expected.as_str()));
+    found.ok_or_else(|| {
+        format!(
+            "`npm pack` for {spec} did not produce the expected tarball {expected}; refusing to \
+             run an unexpected package."
+        )
+    })
+}
+
+/// Verify the npm-packed tarball against npm's recorded `dist.integrity`, then add it to the cache
+/// (#389).
+///
+/// The route-A sequence security approved: pack without running code, sha512 the `.tgz`, compare
+/// against `dist.integrity`; on match `npm cache add <tarball>`, on mismatch REFUSE with the named
+/// error. There is no branch that continues after a mismatch.
+fn verify_release(
+    release: &SquireRelease,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let dir = VerifyDir::new()?;
+    let tarball = pack_release(release, dir.path(), env)?;
+    let bytes = std::fs::read(&tarball).map_err(|err| {
+        format!(
+            "Jack could not read the packed Squire tarball at {} to verify it ({err}).",
+            tarball.display()
+        )
+    })?;
+    if !integrity_matches(&release.integrity, &bytes) {
+        return Err(integrity_mismatch_error(
+            &release.version,
+            &release.integrity,
+        ));
+    }
+    let args = vec!["cache".to_string(), "add".to_string()];
+    let mut command = npm_command(env, &args).ok_or_else(|| {
+        "no `npm` was found on PATH to add the verified Squire tarball to the cache.".to_string()
+    })?;
+    command.arg(&tarball);
+    let output = command.output().map_err(|err| {
+        format!("Jack could not add the verified Squire tarball to the npm cache ({err}).")
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "Jack verified Squire {} but `npm cache add` failed ({}). Refusing to launch without \
+             the verified tarball cached.",
+            release.version,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The outcome of asking npm about the release a launch is about to run (#389).
+enum ReleaseCheck {
+    /// npm answered and the tarball matched npm's recorded integrity.
+    Verified(SquireRelease),
+    /// npm could not be asked at all (absent, offline, or no entry). The caller decides: a pin
+    /// warns and launches; a floating tag may fall back to the operator's cached copy.
+    Unreachable(String),
+}
+
+/// Resolve `spec` and verify its tarball, or refuse (#389).
+///
+/// `Err` is a hard refusal: an integrity mismatch, an unexpected package, a below-floor release, or
+/// npm answering with something Jack cannot verify. `Ok(Unreachable)` is npm being unreachable.
+fn check_release(
+    spec: &str,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<ReleaseCheck, String> {
+    let Some(release) = resolve_release(spec, env)? else {
+        return Ok(ReleaseCheck::Unreachable(format!(
+            "`npm view {spec}` could not resolve the Squire release"
+        )));
+    };
+    if !is_expected_tarball(&release.tarball, &release.version) {
+        return Err(format!(
+            "npm resolved Squire {spec} to a tarball Jack does not recognise as the Squire package \
+             ({}); refusing to run an unexpected package. Check your network/proxy or npm config, \
+             then retry.",
+            release.tarball
+        ));
+    }
+    if !meets_solver_floor(&release.version) {
+        return Err(format!(
+            "Squire {} is below the {}.{}.{} release that carries the reCAPTCHA solver; refusing \
+             to run it. Unset {VERSION_ENV} to use the bundled latest release, or pin {}.{}.{} or \
+             newer.",
+            release.version,
+            SOLVER_FLOOR.0,
+            SOLVER_FLOOR.1,
+            SOLVER_FLOOR.2,
+            SOLVER_FLOOR.0,
+            SOLVER_FLOOR.1,
+            SOLVER_FLOOR.2
+        ));
+    }
+    verify_release(&release, env)?;
+    Ok(ReleaseCheck::Verified(release))
 }
 
 /// The requirement as it appears in every floor error, so a named error always says what to
@@ -614,10 +1030,14 @@ impl Lazy {
 
     /// Resolve the release this start should use: the explicit pin if one was given, else the
     /// floating tag. The version is split back out of the spec so it can be logged and remembered.
+    ///
+    /// The pin is read from THIS launch's scoped env (`with_env`, #842), not the process
+    /// environment: a launch handed an env must resolve from that env alone, or a process-global
+    /// pin leaks in (#602).
     fn spec_and_version(&self) -> (String, String) {
-        match resolved_pin() {
+        match resolved_pin_in(&self.env) {
             Some(pin) => (format!("{SQUIRE_PACKAGE}@{pin}"), pin),
-            None => (launch_spec(), SQUIRE_TAG.to_string()),
+            None => (launch_spec_in(&self.env), SQUIRE_TAG.to_string()),
         }
     }
 
@@ -647,26 +1067,62 @@ impl Lazy {
                     })?;
                 }
                 let (spec, version) = self.spec_and_version();
-                let pinned = resolved_pin().is_some();
-                // #842: the operator's own cache already holds a Squire, so first use after an
-                // upgrade launches that instead of waiting minutes for npm. Only for the floating
-                // tag — an explicit pin names the release the operator wants, cache or not.
-                let cached = if floats && !pinned {
-                    cached_copy_with_env(&self.env)
+                let pinned = resolved_pin_in(&self.env).is_some();
+                // #389: resolve the release npm would serve and verify its tarball against npm's
+                // recorded `dist.integrity` BEFORE `npx` runs anything. Only the `npx` launch has a
+                // registry release to verify — a configured server (a stub, a probe, an override)
+                // runs whatever binary it was given.
+                let mut launch_spec = spec.clone();
+                // #315: which release actually came up. A pin names itself; a floating tag does
+                // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
+                // to come from npm, which is exactly what the #389 check just asked it for.
+                let mut resolved: Option<String> = if floats && pinned {
+                    Some(version.clone())
                 } else {
                     None
                 };
-                // #315: which release actually came up. A pin names itself; a floating tag does
-                // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
-                // to come from npm. Remembering the FAILED `latest` here would poison the fallback
-                // and lose the server for good on the next start.
-                //
-                // Gated on `floats`: only the `npx` launch has a release to name. A configured
-                // server (a stub, a probe, an override) runs whatever binary it was given, so an
-                // exported `JACK_SQUIRE_VERSION` names a version THAT child never ran — recording
-                // it would put a release in `squire-last-good.txt` that no Squire start proved.
-                let mut resolved = if floats && pinned {
-                    Some(version)
+                // Whether npm could not be asked at all (absent, offline). Only then may the #842
+                // cached copy stand in; a reachable npm whose answer is WRONG is a hard refusal
+                // below, never a fallback to the cache.
+                let mut npm_unreachable = false;
+                if floats {
+                    match check_release(&spec, &self.env)? {
+                        ReleaseCheck::Verified(release) => {
+                            if !pinned {
+                                if let Some(notice) =
+                                    version_change_notice(last_good().as_deref(), &release.version)
+                                {
+                                    emit_notice(&notice);
+                                }
+                            }
+                            // Launch the EXACT release that was verified, not the floating tag:
+                            // `npx -y @latest` would re-resolve the tag and could install a
+                            // different version than the one whose bytes Jack just checked.
+                            launch_spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
+                            resolved = Some(release.version);
+                        }
+                        ReleaseCheck::Unreachable(detail) => {
+                            if pinned {
+                                // Ruling 6: a pin is the operator's explicit escape hatch. If the
+                                // registry cannot be reached to verify it, warn and launch it —
+                                // a missing entry must not block an explicitly pinned release.
+                                emit_notice(&format!(
+                                    "warning: could not verify Squire {spec} against npm ({detail}); \
+                                     launching the pinned release unverified"
+                                ));
+                            } else {
+                                npm_unreachable = true;
+                            }
+                        }
+                    }
+                }
+                // #842: the operator's own cache already holds a Squire, so a cold start with npm
+                // unreachable launches that instead of waiting minutes for npm. Only for the
+                // floating tag, and only when npm could NOT be asked — when npm answers, the #389
+                // check above already ran (and refused a mismatch), so the cache is never a way
+                // around it.
+                let cached = if floats && !pinned && npm_unreachable {
+                    cached_copy_with_env(&self.env)
                 } else {
                     None
                 };
@@ -692,43 +1148,41 @@ impl Lazy {
                         // `emit_notice` hands the line to the renderer as a transcript note whenever
                         // one is installed, and keeps the stderr write for headless runs.
                         if floats {
-                            emit_notice(&install_notice(&spec));
+                            emit_notice(&install_notice(&launch_spec));
                         }
-                        self.connect_with(spec.clone(), &name).await
+                        self.connect_with(launch_spec.clone(), &name).await
                     }
                 };
                 if floats && session.is_err() && !pinned {
                     if let Some(fallback) = last_good() {
                         let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
-                        // #746: mid-turn, like the install notice above — same surface.
-                        emit_notice(&format!(
-                            "warning: Squire {SQUIRE_TAG} did not start; retrying the last \
-                             version that worked ({fallback})"
-                        ));
-                        session = self.connect_with(fallback_spec, &name).await;
-                        if session.is_ok() {
-                            // The last-good file already names `fallback`, so it is left alone.
-                            resolved = Some(fallback.clone());
-                            jack_provider::debug::log(&format!(
-                                "jack-squire: {SQUIRE_TAG} failed to start; fell back to \
-                                 last-known-good {fallback}"
+                        // #389: the last-known-good fallback is a release too, so it is verified
+                        // before it runs — an unverified copy is never launched, on any path. A
+                        // registry that cannot be asked keeps the offline fallback working.
+                        let permitted = matches!(
+                            check_release(&fallback_spec, &self.env),
+                            Ok(ReleaseCheck::Verified(_) | ReleaseCheck::Unreachable(_))
+                        );
+                        if permitted {
+                            // #746: mid-turn, like the install notice above — same surface.
+                            emit_notice(&format!(
+                                "warning: Squire {SQUIRE_TAG} did not start; retrying the last \
+                                 version that worked ({fallback})"
                             ));
+                            session = self.connect_with(fallback_spec, &name).await;
+                            if session.is_ok() {
+                                resolved = Some(fallback.clone());
+                                jack_provider::debug::log(&format!(
+                                    "jack-squire: {SQUIRE_TAG} failed to start; fell back to \
+                                     last-known-good {fallback}"
+                                ));
+                            }
                         }
                     }
                 }
                 let session = session?;
                 if let Some(version) = resolved.clone() {
                     remember_last_good(&version);
-                } else if floats {
-                    // Floating, no fallback: ask npm in the BACKGROUND. A cold or blackholed
-                    // registry must not hold the first call open — the server is already up, and
-                    // the answer only decides what to retry on some later start.
-                    let home = config_home_from_env();
-                    std::mem::drop(tokio::task::spawn_blocking(move || {
-                        if let Some(version) = resolve_latest_version() {
-                            remember_last_good_at(&home, &version);
-                        }
-                    }));
                 }
                 // Requirement 3: the connected server's roster wins over the checked-in manifest,
                 // so a release newer than the manifest still offers its new tools. An empty
@@ -749,15 +1203,15 @@ impl Lazy {
                 // #315: the resolved release is what the operator asked to see under `--debug`.
                 // `spec` alone says `@latest`, which names the TAG and not the version in use.
                 //
-                // Three absent cases are named apart, because "unresolved" alone would claim a
-                // queued npm lookup on a launch that never asked npm anything.
+                // #389: the version is now resolved UP FRONT (the integrity check asked npm), so
+                // "unresolved" means npm could not be asked — not a queued lookup.
                 let unresolved = if floats {
-                    "unresolved (floating, npm lookup queued)"
+                    "unresolved (npm could not be asked)"
                 } else {
                     "n/a (not an npx launch: no upstream release)"
                 };
                 jack_provider::debug::log(&format!(
-                    "jack-squire: launched spec={spec} version={} pinned={pinned} \
+                    "jack-squire: launched spec={launch_spec} version={} pinned={pinned} \
                      tools_advertised={} fallback_roster={}",
                     resolved.as_deref().unwrap_or(unresolved),
                     session.tools.len(),
@@ -982,6 +1436,43 @@ mod tests {
         assert_eq!(resolved_pin(), None, "two parts is not a release");
         std::env::remove_var(VERSION_ENV);
         assert_eq!(launch_spec(), "@sniffski/squire@latest");
+    }
+
+    /// #602: a launch handed a scoped session env resolves its release from THAT env and never
+    /// from the process, where a sibling case's `std::env::set_var` lives.
+    ///
+    /// The overlap that flaked the `feature-gates` job: `the_version_override_pins_a_release` has
+    /// `VERSION_ENV=1.31.2` on the process while the verifier case launches through `with_env`, so
+    /// the verifier resolved `view @sniffski/squire@1.31.2` and then packed `1.34.19` — the answer
+    /// the stub npm gives any spec — and `:2098`'s assertion saw the mismatch.
+    #[test]
+    fn a_scoped_session_env_is_the_whole_launch_environment_602() {
+        let mut scoped = std::collections::BTreeMap::new();
+        scoped.insert("PATH".to_string(), "/usr/bin".to_string());
+        scoped.insert(VERSION_ENV.to_string(), "1.34.19".to_string());
+        assert_eq!(
+            Lazy::new(squire()).with_env(scoped).spec_and_version(),
+            (
+                "@sniffski/squire@1.34.19".to_string(),
+                "1.34.19".to_string()
+            ),
+            "a pin in the scoped env is the one the launch must resolve"
+        );
+
+        // A scoped env carrying NO pin must not inherit the process one.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var(VERSION_ENV, "1.31.2");
+        let mut path_only = std::collections::BTreeMap::new();
+        path_only.insert("PATH".to_string(), "/usr/bin".to_string());
+        let (spec, version) = Lazy::new(squire()).with_env(path_only).spec_and_version();
+        std::env::remove_var(VERSION_ENV);
+        assert_eq!(
+            (spec.as_str(), version.as_str()),
+            ("@sniffski/squire@latest", "latest"),
+            "a process pin must never reach a launch that asked for a scoped env (#602)"
+        );
     }
 
     /// The last-known-good file is what a failed `@latest` falls back to, so it must round-trip
@@ -1436,6 +1927,340 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             .expect("a launch command that cannot run must be a named error");
         assert!(err.contains("could not start"), "{err}");
         assert!(err.contains("/nonexistent-jack-315-binary"), "{err}");
+    }
+
+    // ---- #389: the bundled Squire release is verified against npm's recorded `dist.integrity`
+    // ---- BEFORE `npx` runs it. These cases drive the REAL launch path with a stub `npm` on the
+    // ---- session PATH, so they observe the argv the verifier actually used.
+
+    /// The fixture tarball bytes npm's `pack` stub writes, and the SRI an INDEPENDENT tool records
+    /// for them — `python3 -c 'hashlib.sha512(...)'` + `base64`, so the expected value is not
+    /// Jack's own output agreeing with itself.
+    const TARBALL_PAYLOAD: &str = "squire-fixture-1.34.19";
+    /// A one-byte different payload (`1.34.19` → `1.34.18`): the tampered release.
+    const TAMPERED_PAYLOAD: &str = "squire-fixture-1.34.18";
+    const TARBALL_SRI: &str = "sha512-8Op4uQlvBJsM14sYhLH8OSVnwaGZ8+hXuHj0REDssgUpQiYxGuW8VlGbJcrtwkXvwAVK9c0fydWS9aNgF86KtQ==";
+    const TARBALL_URL: &str = "https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz";
+
+    /// A stdio MCP server standing in for the launched Squire, so the positive control can get all
+    /// the way through the handshake and prove the verified launch still works end to end.
+    const STUB_SQUIRE_JS: &str = r#"
+const tools = [{ name: "probe_echo", description: "Echo the text back.",
+  inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }];
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  const send = (result) => process.stdout.write(JSON.stringify(
+    { jsonrpc: "2.0", id: msg.id, result }) + "\n");
+  if (msg.method === "initialize") {
+    send({ protocolVersion: "2024-11-05", capabilities: { tools: {} },
+           serverInfo: { name: "squire", version: "1.34.19" } });
+  } else if (msg.method === "tools/list") {
+    send({ tools });
+  } else if (msg.method === "tools/call") {
+    send({ content: [{ type: "text", text: "ok" }] });
+  } else if (msg.id !== undefined) {
+    send({});
+  }
+});
+"#;
+
+    /// Write an executable stub at `path`.
+    fn write_exec(path: &std::path::Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    /// A `node` that clears the floor on `--version` and is the runner's real `node` for anything
+    /// else, so both the floor probe and a launched JS server work.
+    fn real_node() -> Option<String> {
+        [
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .map(str::to_string)
+    }
+
+    /// A sandbox whose PATH holds only stubs: `node` (real, with a floor-clearing `--version`),
+    /// `npm` (records every argv and answers `view`/`pack`), and `npx` (records its argv and then
+    /// runs the stub Squire so a permitted launch still completes the MCP handshake).
+    ///
+    /// `payload` is what the `pack` stub writes as the tarball, so the caller decides whether the
+    /// bytes npm serves match the integrity npm recorded.
+    fn integrity_sandbox(
+        tag: &str,
+        payload: &str,
+    ) -> Option<(
+        std::path::PathBuf,
+        std::collections::BTreeMap<String, String>,
+    )> {
+        let node = real_node()?;
+        let scratch = std::env::temp_dir().join(format!(
+            "jack-389-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = scratch.join("bin");
+        let npm_log = scratch.join("npm-argv.log");
+        let npx_log = scratch.join("npx-argv.log");
+        let fake = scratch.join("stub-squire.js");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&fake, STUB_SQUIRE_JS).unwrap();
+
+        write_exec(
+            &bin.join("node"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v22.12.0; exit 0; fi\nexec {node} \"$@\"\n"
+            ),
+        );
+        // `npm view` answers with npm's real JSON shape (flat dotted keys, as the registry probe
+        // returned); `npm pack` writes the tarball npm would have served; `npm cache add` is
+        // recorded and succeeds. Every argv is appended to a log the test asserts on.
+        write_exec(
+            &bin.join("npm"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$1\" in\n  view) printf '%s' '{{\"version\":\"1.34.19\",\"dist.integrity\":\"{sri}\",\"dist.tarball\":\"{url}\"}}' ;;\n  pack) printf '%s\\n' '{payload}' > \"$4/sniffski-squire-1.34.19.tgz\" ;;\nesac\nexit 0\n",
+                log = npm_log.display(),
+                sri = TARBALL_SRI,
+                url = TARBALL_URL,
+                payload = payload,
+            ),
+        );
+        write_exec(
+            &bin.join("npx"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexec {node} '{fake}'\n",
+                log = npx_log.display(),
+                fake = fake.display(),
+            ),
+        );
+
+        let env: std::collections::BTreeMap<String, String> = [
+            ("PATH".to_string(), bin.to_string_lossy().into_owned()),
+            ("HOME".to_string(), scratch.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect();
+        Some((scratch, env))
+    }
+
+    fn read_log(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// #389: fixture-based parse of npm's `view … --json` reply, with NO live npm. Both shapes npm
+    /// emits are accepted, and the registry probe's real answer (`1.34.19`) is the fixture.
+    #[test]
+    fn the_npm_view_json_parses_into_version_integrity_and_tarball() {
+        let flat = r#"{"version":"1.34.19","dist.integrity":"sha512-fV/wIafYIPFNosM1ZNM+hnhpb9rSHiAIO8gISP8MmsNBBB190rlDHwGFUXeKj/5P+d/679oA+Dd/Gy//WvogkA==","dist.tarball":"https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz"}"#;
+        let release = parse_view_json(flat).expect("flat dotted keys must parse");
+        assert_eq!(release.version, "1.34.19");
+        assert_eq!(
+            release.integrity,
+            "sha512-fV/wIafYIPFNosM1ZNM+hnhpb9rSHiAIO8gISP8MmsNBBB190rlDHwGFUXeKj/5P+d/679oA+Dd/Gy//WvogkA=="
+        );
+        assert_eq!(
+            release.tarball,
+            "https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz"
+        );
+
+        let nested = r#"{"version":"1.34.19","dist":{"integrity":"sha512-fV/wIafYIPFNosM1ZNM+hnhpb9rSHiAIO8gISP8MmsNBBB190rlDHwGFUXeKj/5P+d/679oA+Dd/Gy//WvogkA==","tarball":"https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz"}}"#;
+        assert_eq!(parse_view_json(nested).unwrap(), release);
+    }
+
+    /// #389: a reply missing any of the three, a non-`sha512-` integrity, a non-`x.y.z` version, or
+    /// non-JSON is a named refusal — never a launch of an unverified copy.
+    #[test]
+    fn an_unusable_npm_view_reply_is_refused() {
+        let missing = r#"{"version":"1.34.19","dist.integrity":"sha512-AAAA"}"#;
+        assert!(parse_view_json(missing).is_err(), "{missing}");
+
+        let weak = r#"{"version":"1.34.19","dist.integrity":"sha1-AAAA","dist.tarball":"https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz"}"#;
+        assert!(parse_view_json(weak).is_err(), "{weak}");
+
+        let bad_ver = r#"{"version":"1.34.19-beta.1","dist.integrity":"sha512-AAAA","dist.tarball":"https://registry.npmjs.org/@sniffski/squire/-/squire-1.34.19.tgz"}"#;
+        assert!(parse_view_json(bad_ver).is_err(), "{bad_ver}");
+
+        assert!(parse_view_json("not json").is_err());
+    }
+
+    /// #389: the sha512 of a tarball matches npm's recorded SRI exactly (positive control), and a
+    /// ONE-BYTE-FLIPPED tarball does NOT match — the tampered-release refusal.
+    ///
+    /// The fixture bytes carry the trailing newline the `npm pack` stub writes (`printf '%s\n'`),
+    /// and `TARBALL_SRI` is that exact byte string hashed by an independent tool (python3
+    /// `hashlib.sha512` + base64), not by Jack's own encoder.
+    #[test]
+    fn a_matching_sha512_passes_and_a_one_byte_flip_is_refused() {
+        let good = format!("{TARBALL_PAYLOAD}\n").into_bytes();
+        assert!(
+            integrity_matches(TARBALL_SRI, &good),
+            "a matching sha512 must pass"
+        );
+        assert_eq!(sha512_integrity(&good), TARBALL_SRI);
+
+        let mut flipped = good.to_vec();
+        flipped[0] ^= 0x01;
+        assert!(
+            !integrity_matches(TARBALL_SRI, &flipped),
+            "a one-byte-flipped tarball must be refused"
+        );
+
+        let err = integrity_mismatch_error("1.34.19", TARBALL_SRI);
+        assert!(
+            err.contains("does not match the integrity npm recorded for it"),
+            "{err}"
+        );
+        assert!(err.contains("refusing to run it"), "{err}");
+        assert!(err.contains("1.34.19"), "{err}");
+    }
+
+    /// #389: a version change from the remembered last-good is noticed; no change is silent; and an
+    /// unexpected package name is not a Squire tarball.
+    #[test]
+    fn a_version_change_is_noticed_and_an_unexpected_package_is_refused() {
+        assert!(version_change_notice(None, "1.34.19").is_none());
+        assert!(version_change_notice(Some("1.34.19"), "1.34.19").is_none());
+        let notice =
+            version_change_notice(Some("1.34.18"), "1.34.19").expect("a change must notice");
+        assert!(
+            notice.contains("1.34.18") && notice.contains("1.34.19"),
+            "{notice}"
+        );
+
+        assert!(is_expected_tarball(TARBALL_URL, "1.34.19"));
+        assert!(!is_expected_tarball(
+            "https://registry.npmjs.org/@evil/squire/-/squire-1.34.19.tgz",
+            "1.34.19"
+        ));
+        assert!(!is_expected_tarball(TARBALL_URL, "1.34.18"));
+    }
+
+    /// #389 RED: npm's recorded `dist.integrity` must be consulted BEFORE the launch. On unmodified
+    /// main nothing asks npm about the release at all — the `npx -y @sniffski/squire@latest` spawn
+    /// is the first thing that happens — so the argv log is empty and this fails.
+    ///
+    /// RED on main. GREEN once the verifier lands.
+    #[tokio::test]
+    async fn the_release_is_resolved_and_its_tarball_verified_before_npx_spawns() {
+        let Some((scratch, env)) = integrity_sandbox("verified", TARBALL_PAYLOAD) else {
+            eprintln!("SKIP (#389): no node on this runner");
+            return;
+        };
+        let lazy = Lazy::new(squire()).with_env(env);
+        let out = lazy.tool("mcp__squire__probe_echo").await;
+        let argv = read_log(&scratch.join("npm-argv.log"));
+
+        assert!(
+            argv.contains("view @sniffski/squire@latest version dist.integrity dist.tarball --json"),
+            "the launch must resolve the release's integrity from npm before spawning; npm saw: {argv:?}"
+        );
+        assert!(
+            argv.contains("pack @sniffski/squire@1.34.19 --pack-destination"),
+            "the tarball must be packed (without running it) to be verified; npm saw: {argv:?}"
+        );
+        assert!(
+            argv.contains("cache add"),
+            "the VERIFIED tarball must be handed to the cache so the launch installs those exact \
+             bytes; npm saw: {argv:?}"
+        );
+        assert!(
+            out.is_ok(),
+            "a matching sha512 must still launch the server: {:?}",
+            out.map(|tool| tool.name().to_string())
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// #389 RED: a tarball whose bytes do not match npm's recorded integrity is REFUSED with the
+    /// named error, and neither `npx` nor the cache add is ever reached.
+    ///
+    /// RED on main. GREEN once the verifier lands.
+    #[tokio::test]
+    async fn a_tampered_release_is_refused_and_never_spawns_npx() {
+        let Some((scratch, env)) = integrity_sandbox("tampered", TAMPERED_PAYLOAD) else {
+            eprintln!("SKIP (#389): no node on this runner");
+            return;
+        };
+        let lazy = Lazy::new(squire()).with_env(env);
+        let err = lazy
+            .tool("mcp__squire__probe_echo")
+            .await
+            .err()
+            .expect("a tarball that does not match npm's recorded integrity must be refused");
+        let argv = read_log(&scratch.join("npm-argv.log"));
+        let npx_argv = read_log(&scratch.join("npx-argv.log"));
+
+        assert!(
+            err.contains("does not match the integrity npm recorded for it"),
+            "the refusal must be the named integrity error, got: {err}"
+        );
+        assert!(
+            err.contains("refusing to run it"),
+            "the refusal must say it is refusing to run it, got: {err}"
+        );
+        assert!(
+            argv.contains("pack @sniffski/squire@1.34.19 --pack-destination"),
+            "the verifier must have packed the release to compare its bytes: {argv:?}"
+        );
+        assert!(
+            !argv.contains("cache add"),
+            "a tampered tarball must never be added to the cache: {argv:?}"
+        );
+        assert!(
+            npx_argv.is_empty(),
+            "a tampered release must never spawn `npx`: {npx_argv:?}"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// #389 RED: the #842 cached-copy fast path must not be a way around the check. An unpacked
+    /// copy in the npm cache with no verified record for it is not proof of anything, so an
+    /// unverified cache entry must not launch on its own — the launch has to go through the
+    /// integrity check first.
+    ///
+    /// RED on main. GREEN once the verifier lands.
+    #[tokio::test]
+    async fn an_unverified_cached_copy_cannot_bypass_the_integrity_check() {
+        let Some((scratch, env)) = integrity_sandbox("cached-unverified", TAMPERED_PAYLOAD) else {
+            eprintln!("SKIP (#389): no node on this runner");
+            return;
+        };
+        // A cache entry exactly like the one #842's own test builds, and NO verified record.
+        let root = scratch.join(".npm/_npx/aaa/node_modules/@sniffski/squire");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"@sniffski/squire","version":"1.34.19"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("dist/index.js"), STUB_SQUIRE_JS).unwrap();
+
+        let lazy = Lazy::new(squire()).with_env(env);
+        let out = lazy.tool("mcp__squire__probe_echo").await;
+        let err = out
+            .err()
+            .expect("an unverified cached copy must not launch past the integrity check");
+        let argv = read_log(&scratch.join("npm-argv.log"));
+        assert!(
+            argv.contains("view"),
+            "the cached arm must still resolve the release's integrity from npm: {argv:?}"
+        );
+        assert!(
+            err.contains("does not match the integrity npm recorded for it"),
+            "the unverified cached copy must end in the named integrity refusal, got: {err}"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
     }
 }
 

@@ -2212,6 +2212,96 @@ fn gate157_a_peer_inbox_path_fits_the_sun_path_budget() {
     }
 }
 
+/// The paragraph #550 is about: ONE long prose line made of ordinary words, so every break the
+/// renderer takes lands on a word boundary — the case the operator hit. Long enough to fold across
+/// several pane rows at `COLS` whichever fold budget is in force.
+fn issue550_paragraph() -> String {
+    (1..=48)
+        .map(|n| format!("word{n:02}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// GATE 550 — a mouse drag of a wrapped answer paragraph pastes THE PARAGRAPH, not one indented
+/// fragment per screen row, because the drag is taken by Jack's own copy path (`TuiUi::on_mouse` ->
+/// `join_rows`, which rejoins the fold rows by `FoldKind`) and lands on the clipboard as OSC 52.
+///
+/// #550's operator report named the terminal-side selection, and that path is NOT fixable in the
+/// painted bytes: a terminal cannot soft-join rows it did not wrap itself, and `#319` pins the `│ `
+/// gutter into every answer row so a terminal drag copies it once per row. #559 shipped the two
+/// remedies the issue preferred — a source-copy key (`Ctrl+Shift+C` / `y`) and this Jack-side mouse
+/// copy — so what this gate pins is that a plain drag over a wrapped paragraph yields ONE line with
+/// the paragraph's own text, and the gutter at most once at its head.
+#[test]
+fn gate550_mouse_drag_taken_by_jack_pastes_the_paragraph() {
+    let _serial = pty_lock();
+    let reply = issue550_paragraph();
+    let sess = boot_reply(&reply);
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("word48")),
+        "the reply never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let rows = sess.grid_rows();
+    let first = rows
+        .iter()
+        .position(|r| r.contains("word01"))
+        .unwrap_or_else(|| panic!("word01 missing:\n{}", sess.grid_text()));
+    let last = rows
+        .iter()
+        .rposition(|r| r.contains("word48"))
+        .unwrap_or_else(|| panic!("word48 missing:\n{}", sess.grid_text()));
+    assert!(
+        last > first,
+        "the paragraph must fold across rows at {COLS} columns; first={first} last={last}"
+    );
+    // Drag from the first row's left edge to the last row's last character.
+    send_mouse(&sess, 0, 0, first as u16, true);
+    tick(60);
+    let end_col = rows[last].trim_end().chars().count().saturating_sub(1) as u16;
+    send_mouse(&sess, 32, end_col, last as u16, true);
+    tick(60);
+    let copies_before = copy_count(&sess);
+    send_mouse(&sess, 0, end_col, last as u16, false);
+
+    await_or_block!(
+        sess.wait_until(|s| copy_count(s) > copies_before),
+        "the drag released without a copy; grid:\n{}",
+        sess.grid_text()
+    );
+    let copied = last_copy(&sess).expect("a copy was just observed");
+    assert_eq!(
+        copied.lines().count(),
+        1,
+        "Jack's own drag-copy of a wrapped paragraph pasted {} lines, not one:\n{copied}",
+        copied.lines().count()
+    );
+    // #319 pins the answer's gutter as a mark a drag-select DOES copy, and the in-crate unit
+    // `join_rows_joins_a_soft_wrap_and_trims_padding` asserts the leading `│ ` survives — so the
+    // copy may carry it ONCE, at the paragraph's head. What it must never do is repeat it per
+    // screen row, which is the shape a terminal-side selection over hard-wrapped rows produces.
+    assert_eq!(
+        copied.matches('\u{2502}').count(),
+        1,
+        "the gutter bar must appear once at the paragraph's head (#319), not once per row:\n{copied}"
+    );
+    // The operator's own acceptance wording on #550: the copied text IS the paragraph — no
+    // newlines and no runs of spaces. Strip the one `│ ` mark #319 pins and compare to the source.
+    let body = copied.trim_start_matches('\u{2502}').trim_start();
+    assert_eq!(
+        body,
+        issue550_paragraph(),
+        "the copy is not the original paragraph text:\n{copied}"
+    );
+}
+
 /// A scratch config home for ONE gate — unique **per call**, and removed when it is dropped
 /// (#900; `JACK_KEEP_SCRATCH=1` keeps it).
 ///
@@ -7049,7 +7139,16 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
 fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
     let _serial = pty_lock();
     let home = temp_home();
-    let target = home.join("planprobe.txt");
+    // #381 CONFORMANCE: the write-scope gate asks before any `Write` landing OUTSIDE the session's
+    // workspace. This gate measures PLAN approval, so its target must sit INSIDE the workspace the
+    // child's cwd defines; a target under `home` (the scratch CONFIG dir) is out-of-root and was
+    // therefore (correctly) escalated by the write-scope gate to a second dialog the gate never
+    // answers — the turn hung to the 60 s deadline instead of proving plan-unlock. Root the session
+    // at `work` and write inside it: the plan gate is then the only variable under test. The
+    // assertions are unchanged: the pre-approval Write is refused at the filesystem, and the SAME
+    // Write after approval lands the exact content.
+    let work = scratch_home("gate49-work");
+    let target = work.join("planprobe.txt");
     let write = serde_json::json!({
         "file_path": target.display().to_string(),
         "content": "PLANPROBE_WRITE_OK",
@@ -7072,7 +7171,7 @@ fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
         false,
         &[],
         true,
-        None,
+        Some(&work),
     );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -13765,8 +13864,14 @@ fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
 fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
     let _serial = pty_lock();
     let home = temp_home();
-    let locked = home.join("enterplan-locked.txt");
-    let unlocked = home.join("enterplan-unlocked.txt");
+    // #381 CONFORMANCE: same confound as gate49 — the write-scope gate asks before a `Write` whose
+    // target is outside the session's workspace, and `home` is the scratch CONFIG dir, not the
+    // child's cwd. Root the session at `work` and write inside it so plan entry/exit is the only
+    // variable under test. Assertions unchanged: the locked Write never appears, and the
+    // post-approval Write lands the exact content.
+    let work = scratch_home("gate81-work");
+    let locked = work.join("enterplan-locked.txt");
+    let unlocked = work.join("enterplan-unlocked.txt");
     let write_locked = serde_json::json!({
         "file_path": locked.display().to_string(),
         "content": "ENTERPLAN_MUST_NOT_BE_WRITTEN",
@@ -13790,7 +13895,7 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
         text_turn_body("ENTERPLAN_TURN_DONE"),
     ]);
     // NOTE: no `--permission-mode` — the launch is permissive, exactly like a real session.
-    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, Some(&work));
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -19513,9 +19618,10 @@ fn write_executable(path: &std::path::Path, body: &str) {
 /// repaints only cells whose buffer value changed and the buffer never held those bytes.
 ///
 /// The launch is made to run through `npx` without touching the network: a fake `npx` that exits
-/// immediately sits first on `PATH`, and a fake `node` answers the version floor. So the install
-/// notice is raised (it is emitted BEFORE the connect) and the connect then fails fast — the gate
-/// never installs anything.
+/// immediately sits first on `PATH`, a fake `node` answers the version floor, and a fake `npm`
+/// answers the #389 release verification offline (view/pack/cache against a fixture whose sha512
+/// matches the packed bytes). So the install notice is raised (it is emitted BEFORE the connect)
+/// and the connect then fails fast — the gate never installs anything.
 ///
 /// Two assertions, and BOTH are needed:
 ///   (a) the notice was NOT dropped — it reached the transcript. A sink that silently swallowed it
@@ -19532,6 +19638,23 @@ fn gate128_the_first_squire_call_leaves_the_composer_row_clean() {
     std::fs::create_dir_all(&bin).expect("fake bin dir");
     write_executable(&bin.join("node"), "#!/bin/sh\necho v22.12.0\n");
     write_executable(&bin.join("npx"), "#!/bin/sh\nexit 1\n");
+    // #389: the launcher resolves and integrity-verifies the Squire release BEFORE it spawns
+    // `npx` (`npm view` → `npm pack` → sha512 vs `dist.integrity` → `npm cache add`). Without a
+    // stub here the real `npm` on PATH answers offline/unparseably and the launch is refused
+    // before the install notice is ever raised. This stub always answers 9.9.9 (the gate pins
+    // `JACK_SQUIRE_VERSION=9.9.9`) and packs bytes whose sha512 is the recorded integrity, so the
+    // verification passes offline. The integrity below is the sha512 of the exact payload the
+    // `pack` branch writes, computed independently (`python3 hashlib.sha512`).
+    write_executable(
+        &bin.join("npm"),
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           view) printf '%s' '{\"version\":\"9.9.9\",\"dist.integrity\":\"sha512-6NA7pkE5Hes67FqR/NhOm60MihsSLl8PZeTpO9/AVBtZDpkGhX9Xa9Frs62lyQnmNLNdMrvhKbYFKpSgfzv0IQ==\",\"dist.tarball\":\"https://registry.npmjs.org/@sniffski/squire/-/squire-9.9.9.tgz\"}' ;;\n\
+           pack) for last; do :; done; printf '%s' 'VERIFIED TARBALL BYTES 9.9.9' > \"$last/sniffski-squire-9.9.9.tgz\" ;;\n\
+           cache) exit 0 ;;\n\
+         esac\n\
+         exit 0\n",
+    );
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -24316,11 +24439,13 @@ fn gate211_a_cancel_after_the_turn_ended_is_a_no_op_and_the_pane_stays_live() {
 fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
     let _serial = pty_lock();
     let home = private_home("893-heal");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
     let base = serve_sse("LATE893_HEAL_STILL_RUNNING");
     let sess = Session::start_full(
         &base,
         &home,
-        &["--debug"],
+        &["--debug-file", debug_s.as_str()],
         true,
         &[("JACK_TUI_TEST_PANIC_THREAD", "1")],
         true,
@@ -24383,6 +24508,22 @@ fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
         "#893: after a mid-session restore the reader never took raw mode back (lflag={lflag:#x}, \
          ECHO/ICANON still set) — the pane is cooked and no key can be delivered again."
     );
+    // #363: the heal line now names WHICH restore gave the terminal back. In this gate the
+    // restore that cleared the terminal came from the PANIC HOOK, so the attribution must say so.
+    // The field is ADDITIVE on the end of the existing parenthetical, so the grep-able wording
+    // before it is untouched (asserted below too).
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("cleared by: panic hook"),
+        "#363: the heal line does not name the restore that cleared the terminal — a panic-hook \
+         restore is invisible in the debug log, so the trigger cannot be identified from it.\n\
+         debug log:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("jack-tty-heal: terminal left raw mode, restored (preceding tool call: "),
+        "#363: the heal line's existing shape changed — the grep-able wording must be kept:\n{log_text}"
+    );
+    witness("363: heal line attributed the mid-session restore to the panic hook");
     // The heal is not the exit: the process must still be RUNNING for any of this to matter. A
     // `Drop`-based restore would have exited and proved nothing about the heal.
     assert!(

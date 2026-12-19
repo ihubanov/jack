@@ -34,6 +34,15 @@ fn scratch(name: &str) -> std::path::PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // #578: a scratch dir doubles as a config home (`run_isolated` sets JACK_CONFIG_DIR to it).
+    // `create_dir_all` applies the umask (0755), so every isolated run would find a group-readable
+    // home and print the #386 tighten notice, breaking the exact-stderr assertions of unrelated
+    // tests. A real Jack home is born 0700; the harness makes one the same way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     dir
 }
 

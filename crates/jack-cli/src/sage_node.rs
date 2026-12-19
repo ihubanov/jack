@@ -1069,7 +1069,7 @@ unsafe extern "system" fn record_console_control(ctrl_type: u32) -> i32 {
     // destructors, so this handler is the only point where the alternate screen and raw mode are
     // undone (the unix arm does it from the signal handler itself).
     #[cfg(feature = "tui")]
-    crate::interactive::restore_line_settings();
+    crate::interactive::restore_line_settings(crate::interactive::RestoreCaller::ConsoleControl);
     let sig = match ctrl_type {
         0 => libc::SIGINT,  // CTRL_C_EVENT
         1 => libc::SIGINT,  // CTRL_BREAK_EVENT
@@ -3297,7 +3297,7 @@ pub(crate) fn claim_attached() {
     let Some(home) = sage_home() else {
         return;
     };
-    if std::fs::create_dir_all(&home).is_err() {
+    if jack_config::create_private_dir_all(&home).is_err() {
         return;
     }
     let lock = home.join("start.lock");
@@ -8233,7 +8233,8 @@ pub(crate) fn wipe() -> Result<String, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
-    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    jack_config::create_private_dir_all(&home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
 
@@ -8601,7 +8602,8 @@ fn start_locked(
             home.join("bin").join("sage-gui").display()
         )
     })?;
-    std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    jack_config::create_private_dir_all(home)
+        .map_err(|e| format!("create {}: {e}", home.display()))?;
 
     // #695: THE MANDATORY PRE-UPGRADE SNAPSHOT, before the child ever opens the database.
     //

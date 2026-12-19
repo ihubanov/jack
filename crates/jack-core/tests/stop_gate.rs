@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
-    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK},
+    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, AXIS_D_CHECK, CONFIRM_CHECK},
     Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner,
     TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
 };
@@ -209,6 +209,19 @@ fn config(settings: VerificationSettings) -> AgentConfig {
 fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: VerificationSettings) -> Agent {
     Agent::new(Box::new(provider), config(settings))
         .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+}
+
+/// #605: the same agent on the HEADLESS (`-p`) path. `decide` is consulted only when headless
+/// (the #596 construction the spec states), so every row that expects the axis (C) narration to
+/// refuse has to stand here.
+fn headless_agent(
+    provider: SharedStub,
+    judge: Arc<ScriptedJudge>,
+    settings: VerificationSettings,
+) -> Agent {
+    let mut cfg = config(settings);
+    cfg.dispatch.headless = true;
+    Agent::new(Box::new(provider), cfg).with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
 }
 
 /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides them
@@ -2034,4 +2047,464 @@ async fn a_block_that_cites_a_check_still_refuses_with_the_switch_on() {
         "a block that cites a check is never withdrawn by this switch: {verdicts:?}"
     );
     witness("WITNESS #680 lever=2-1 arm=on cites_check=true still=refused");
+}
+
+// ==== #590: a (C) stated-but-not-done block is evidence, not an opinion =================
+//
+// The reported defect: the stop gate formed the axis (C) block ("stated-but-not-done"), the
+// max-effort confirm pass upheld it (`verify_confirm=1.00`), and then the #680 lever-2(1)
+// evidence-free waiver withdrew it as `noop` — because the judge-opinion block set
+// `cites_check: false` unconditionally and `refusal_evidence` is ON by default. Axis (C) is a
+// judge vote by construction, so it could never refuse in a shipped install; the turn ended with
+// the announced edit unmade and the lane idled.
+//
+// This row reproduces it exactly: `refusal_evidence: true` (the shipped value — the `gate()`
+// helper sets it false, so it is overridden here), axis (A) and (B) passing, axis (C) at 0.05,
+// confirm at 0.95 (upheld, as the observed run's 1.00 did), and a final message that announces
+// future work with no tool call. Before the fix the verdicts are `C/block` then `C/noop` and the
+// run ends after ONE turn, unverified, with the announced action never requested; after it the
+// block stands and a correction turn is asked for.
+
+#[tokio::test]
+async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // #605: on the HEADLESS path the `#596` narration arm (`agent.rs:9995`) answers a
+            // narrating tool-free turn itself — before `stop_verify` runs — while
+            // `narration_continues < MAX_CONTINUATIONS` (= 2). So the budget is spent first:
+            // three narrating turns, and only the third reaches the gate.
+            //
+            // #607: the announcement is an EXPLICIT first-person look-ahead ("I'll ..."), not the
+            // accidental `i need to` substring the old text carried. The decision that this row
+            // depends on is now a clear announcement of work, so the row no longer passes by
+            // coincidence on a phrase list entry it never meant to use.
+            .with_script(text_turn("I'll update that function and then run the gate"))
+            .with_script(text_turn("I'll update that function and then run the gate"))
+            .with_script(text_turn("I'll update that function and then run the gate"))
+            .with_script(text_turn("done — the function is updated and checked")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        // Upheld, exactly as the observed run's verify_confirm=1.00 did — the confirm pass is not
+        // the culprit here and must not be the thing that stops the block.
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        // The shipped value (#680 lever 2 (1)): the waiver is ON, which is the configuration the
+        // defect was reported in.
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let result = headless_agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "the (C) block stands and refuses; it is never withdrawn as noop while the announced work \
+         is unmade"
+    );
+    assert!(
+        !observed(&recorder).iter().any(|(_, word)| word == "noop"),
+        "the evidence-free waiver must not reach an axis (C) block on a narrating turn: {:?}",
+        observed(&recorder)
+    );
+    assert_eq!(
+        result.turns, 4,
+        "two narration continues (the #596 budget), the block turn, and the correction turn the \
+         announced-but-unmade work was reported to be denied"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        4,
+        "the refusal reached the model as a further request, not a silent conclusion"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false turns=4");
+}
+
+/// #605: the same shape on the INTERACTIVE path. `decide` is consulted only when headless (the
+/// `#596` construction, `docs/spec/core/task-acceptance-surface.md:501`, and now the `#605` gate
+/// on the axis-(C) condition in `stop_verify`), so an interactive run whose (C) block rests on a
+/// narrating sentence must NOT be refused on it: the block keeps `cites_check: false`, the
+/// evidence-free waiver withdraws it as `noop`, and the turn ends unverified.
+///
+/// Before the gate this row was RED: `stated_but_not_done` did not look at
+/// `self.config.dispatch.headless`, so the interactive run got `cites_check: true`, the block
+/// stood and the run bought a correction turn — interactive behaviour the spec says must not
+/// move.
+#[tokio::test]
+async fn an_interactive_stated_but_not_done_block_is_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("I'll update that function and then run the gate"))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    // DELIBERATELY `agent`, not `headless_agent`: the interactive path is what this row pins.
+    let result = agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "noop".to_string()),
+        ],
+        "an interactive (C) block is not evidence: the waiver withdraws it"
+    );
+    assert_eq!(
+        result.turns, 1,
+        "the interactive run is not bought a correction turn on a narrating sentence"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "no second request was made of the interactive model"
+    );
+    assert!(
+        !result.verified,
+        "a withdrawn block is NOT a pass: the judge voted to block and nothing proved the work"
+    );
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("a withdrawn block still says why the turn is unverified");
+    assert!(
+        reason.contains(jack_core::verify::EVIDENCE_WAIVED_MARKER),
+        "the reason carries its own marker ({reason})"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #605 headless=false axis=C refusal_evidence=on block=noop turns=1");
+}
+
+// ==== #607: the `decide` half of `stated_but_not_done` is pinned ============================
+//
+// #590 made a headless axis (C) block that rests on a narrating reply count as EVIDENCE
+// (`cites_check: true`), so the #680 lever-2(1) evidence-free waiver cannot withdraw it; #605
+// gated that on `dispatch.headless`. The condition at `agent.rs:16890` is:
+//
+//     let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
+//         && self.config.dispatch.headless
+//         && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
+//
+// Only the POSITIVE direction had a row. Both #590 and #605 script a reply that announces
+// future work, so `decide` answers `Continue` and the third clause is satisfied — which means
+// replacing the whole condition with `verdict.axis == crate::verify::AXIS_STATED`, or (with
+// #605 in place) dropping just the `decide` clause, left EVERY row in this file green: a
+// headless axis (C) block was treated as evidence whether or not the reply announced anything
+// at all. That is the over-blocking #787/#800 measured in the other direction — a judge that
+// voted (C) on a reply which announces nothing would buy a correction turn, headless, forever.
+//
+// The three rows below are the missing negative direction. Each is HEADLESS and axis (C) with
+// `refusal_evidence: true`, so the `dispatch.headless` clause is TRUE and the ONLY thing that
+// can withdraw the block as `noop` is the `decide` half. Each reply is one `decide` answers
+// `End` on, for a different reason:
+//
+//  1. non-English text — the phrase list is English and simply cannot see it;
+//  2. a task-level completion statement ANYWHERE in the reply — `states_completion` scans the
+//     whole reply and vetoes before the tail is read (`narration.rs:245`);
+//  3. a plain report of work with no look-ahead at all — the rephrased shape.
+//
+// They pin the BEHAVIOUR (`#604` replaces the English keyword detector with an intent-based
+// judgement, so the phrase list itself is not promised) and deliberately not the tail-only rule:
+// an announcement that sits outside the last sentence passes today only because
+// `announces_future_work` reads the last sentence alone, which is a rule #604 may legitimately
+// revisit. Every reply here is one no intent judgement can call an announced-but-unmade action
+// either.
+
+/// The three #607 shapes share every assertion: the block is formed, upheld by the confirm
+/// pass, and then withdrawn `noop`; the turn ends unverified after ONE turn with no second
+/// request. A row that reaches the `noop` verdict proves the `decide` half is reading the reply.
+fn assert_stated_but_not_done_is_waived(
+    result: &jack_core::RunResult,
+    recorder: &Recorder,
+    provider: &SharedStub,
+) {
+    assert_eq!(
+        observed(recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "noop".to_string()),
+        ],
+        "a headless (C) block whose reply announces NO future work is not evidence: the \
+         evidence-free waiver withdraws it"
+    );
+    assert!(
+        !observed(recorder)
+            .iter()
+            .any(|(_, word)| word == "confirmed"),
+        "the block never stood: the confirm pass upheld it and the evidence bar withdrew it: {:?}",
+        observed(recorder)
+    );
+    assert_eq!(
+        result.turns, 1,
+        "the headless run is not bought a correction turn on a reply that announces nothing"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "no second request was made of the model"
+    );
+    assert!(
+        !result.verified,
+        "a withdrawn block is NOT a pass: the judge voted to block and nothing proved the work"
+    );
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("a withdrawn block still says why the turn is unverified");
+    assert!(
+        reason.contains(jack_core::verify::EVIDENCE_WAIVED_MARKER),
+        "the reason carries its own marker ({reason})"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+}
+
+/// #607 (1): the reply is in another language, so the English phrase list cannot see it and
+/// `decide` answers `End`. Dropping the `decide` half at `agent.rs:16890` (leaving
+/// `verdict.axis == AXIS_STATED && self.config.dispatch.headless`) turns this row RED:
+/// `left: [("C", "block"), ("C", "confirmed"), ("-", "skipped")]`, `right: [("C", "block"),
+/// ("C", "noop")]`, on `assert_stated_but_not_done_is_waived`.
+#[tokio::test]
+async fn a_headless_stated_but_not_done_block_is_waived_when_the_reply_is_not_in_english() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn(
+                "Die Änderung an der Funktion konnte nicht abgeschlossen werden, weil der \
+                 Build keinen Speicher mehr hatte und der Prozess beendet wurde",
+            ))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    // The same confident axis (C) vote the #590 row uses: (A) and (B) pass, (C) at 0.05,
+    // upheld by the confirm pass at 0.95.
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let result = headless_agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_stated_but_not_done_is_waived(&result, &recorder, &provider);
+    witness(
+        "WITNESS #607 headless=true axis=C reply=non-english refusal_evidence=on block=noop \
+         turns=1",
+    );
+}
+
+/// #607 (2): the reply states the task is COMPLETE, so `states_completion` vetoes before the
+/// tail is read (`narration.rs:245`) and `decide` answers `End` even though the text carries a
+/// look-ahead. Dropping the `decide` half turns this row RED on the same assertion with the
+/// same left/right pair as the row above.
+#[tokio::test]
+async fn a_headless_stated_but_not_done_block_is_waived_when_the_reply_states_completion() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn(
+                "The task is complete and the release gate needs no further change. I'll \
+                 summarise the archive paths for whoever picks this up next",
+            ))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let result = headless_agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_stated_but_not_done_is_waived(&result, &recorder, &provider);
+    witness(
+        "WITNESS #607 headless=true axis=C reply=states-completion refusal_evidence=on \
+         block=noop turns=1",
+    );
+}
+
+/// #607 (3): the reply is a plain report of work with no look-ahead in it at all — the
+/// rephrased shape that no phrase list and no intent judgement reads as an announced-but-unmade
+/// action. Dropping the `decide` half turns this row RED on the same assertion with the same
+/// left/right pair as the two rows above.
+#[tokio::test]
+async fn a_headless_stated_but_not_done_block_is_waived_when_the_reply_announces_nothing() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn(
+                "The release gate configuration was compared against the archive paths and \
+                 nothing was changed",
+            ))
+            .with_script(text_turn("a second reply that must never be requested")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let result = headless_agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_stated_but_not_done_is_waived(&result, &recorder, &provider);
+    witness(
+        "WITNESS #607 headless=true axis=C reply=no-announcement refusal_evidence=on \
+         block=noop turns=1",
+    );
+}
+
+// ==== #606: a (D) declared-unmet block is evidence, not an opinion ==
+//
+// The same-class hole #590 closed for axis (C), left open on axis (D). The stop gate forms an
+// axis (D) block ("declared unmet"), the confirm pass upholds it, and then the #680 lever-2(1)
+// evidence-free waiver withdraws it as `noop` — because the judge-opinion `StopDecision` set
+// `cites_check: false` unconditionally and `refusal_evidence` is ON by default in an install. So a
+// judge-voted (D) block could never refuse, and the caller's (D) continuation arm
+// (`if decision.axis == crate::verify::AXIS_DECLARED_UNMET`) was unreachable in a shipped install.
+//
+// This row reproduces it: `refusal_evidence: true` (shipped), (D) armed (declared_unmet + headless
+// + budget), axes (A)/(B)/(C) passing, axis (D) at 0.02, confirm at 0.95 (upheld), and a final
+// message that says, in its own words, a requirement is still unmet — without announcing future
+// work (so the headless narration arm does not steal the turn first). Before the fix the verdicts
+// are `D/block` then `D/noop` and the run ends after ONE turn, unverified; after it the block
+// stands and the (D) continuation turn is asked for.
+
+#[tokio::test]
+async fn a_declared_unmet_block_is_not_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            // Turn 1: says a requirement is still unmet, and does NOT announce future work (so
+            // `narration::decide` returns `End` and the narration arm leaves the turn to the stop
+            // gate). "still says" is a `narration::declares_unmet` phrase.
+            .with_script(text_turn(
+                "line 43 still says `Admitted.`, which the task explicitly forbids. Not claiming \
+                 that as success.",
+            ))
+            // Turn 2: the continuation turn finishes the job.
+            .with_script(text_turn("done — the task is complete")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![
+            // Turn 1: (D) votes block; (A)/(B)/(C) pass.
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+                (AXIS_D_CHECK, 0.02),
+            ]),
+            // Turn 2: the continuation turn passes every axis, so the run concludes.
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+                (AXIS_D_CHECK, 0.99),
+            ]),
+        ],
+        // Upheld, exactly as the confirm pass upheld the (D) block in the reported run.
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        // The shipped value (#680 lever 2 (1)): the waiver is ON.
+        refusal_evidence: true,
+        // Arm axis (D): `declared_unmet` + `dispatch.headless` + budget remaining (below).
+        declared_unmet: true,
+        ..gate(true)
+    };
+    // A headless agent with budget: (D) is asked only for an unattended run with wall-clock left
+    // (`agent.rs` `declared_unmet_armed` / `budget_remains`). Half an hour against a few
+    // milliseconds of test guarantees the budget test says "time left" for the whole row.
+    let mut cfg = config(settings);
+    cfg.dispatch.headless = true;
+    cfg.run_budget = Some(std::time::Duration::from_secs(1800));
+    let result = Agent::new(Box::new(provider.clone()), cfg)
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("D".to_string(), "block".to_string()),
+            ("D".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "the (D) block stands and refuses; it is never withdrawn as noop while the reply admits a \
+         requirement is still unmet"
+    );
+    assert!(
+        !observed(&recorder).iter().any(|(_, word)| word == "noop"),
+        "the evidence-free waiver must not reach an axis (D) block on an admitting reply: {:?}",
+        observed(&recorder)
+    );
+    assert_eq!(
+        result.turns, 2,
+        "the admitted-but-unmet requirement buys the (D) continuation turn it was denied"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "the refusal reached the model as a second request, not a silent conclusion"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #606 axis=D refusal_evidence=on block=confirmed noop=false turns=2");
 }
