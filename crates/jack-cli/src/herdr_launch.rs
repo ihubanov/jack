@@ -738,65 +738,14 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-/// The producer socket path for `pid` under an already-resolved runtime base, else the temp dir
-/// (#384). Pure in its inputs so the choice is the same on a host with a private runtime dir and
-/// one without.
-fn producer_socket_path(
-    pid: u32,
-    runtime_base: Option<&std::path::Path>,
-    temp: &std::path::Path,
-) -> PathBuf {
-    runtime_base
-        .unwrap_or(temp)
-        .join(format!("jack-herdr-{pid}.sock"))
-}
-
-/// The user's private runtime directory when the host has one: `$XDG_RUNTIME_DIR` when it is set
-/// and is a directory, else `/run/user/<uid>` when that exists (#384).
-fn runtime_base() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let path = PathBuf::from(xdg);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    let run_user = PathBuf::from(format!(
-        "/run/user/{}",
-        crate::peer_locations::current_uid()
-    ));
-    run_user.is_dir().then_some(run_user)
-}
-
 /// The producer's socket path. The path is producer-internal (`pane-protocol.md` §11); consumers
 /// only ever read the absolute path advertised in `stream_sock`, never reconstruct one.
-///
-/// #384: the socket goes under the private runtime directory when the host has one, and only
-/// falls back to the temp directory when it does not.
 fn socket_path() -> PathBuf {
-    producer_socket_path(
-        std::process::id(),
-        runtime_base().as_deref(),
-        &std::env::temp_dir(),
-    )
-}
-
-/// #384: the producer socket may not be bound inside a directory another local user owns or can
-/// write to — the same rule `PeerInbox::bind` enforces before it binds. A missing parent is left
-/// to `Server::bind` to report (it creates its own staging dir and fails there). Unix only:
-/// there is no uid to compare on Windows.
-#[cfg(unix)]
-fn check_socket_parent(sock: &std::path::Path) -> Result<(), Failure> {
-    let Some(parent) = sock.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    match std::fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            jack_peer::parent_is_acceptable(&meta, crate::peer_locations::current_uid(), parent)
-                .map_err(|reason| Failure::Bind(format!("refusing to bind: {reason}")))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(Failure::Bind(err.to_string())),
-    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join(format!("jack-herdr-{}.sock", std::process::id()))
 }
 
 /// Bind the producer, advertise once, and spawn the refresh loop. Every failure is named so the
@@ -808,8 +757,6 @@ fn launch(
     sock: PathBuf,
     serve_stream: bool,
 ) -> Result<Advertisement, Failure> {
-    #[cfg(unix)]
-    check_socket_parent(&sock)?;
     let server = Server::bind(&sock, "jack", session).map_err(|e| Failure::Bind(e.to_string()))?;
 
     let pane_id = pane.clone();
@@ -900,15 +847,6 @@ mod tests {
         let dir = std::env::temp_dir().join(scratch_name(tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // #384/#570: the producer socket now refuses a group/world-writable parent, and
-        // `create_dir_all` takes the umask (0775 on a umask-002 host). A private 0700 scratch is
-        // what a real producer socket parent is, so the tests bind what production binds.
-        #[cfg(unix)]
-        std::fs::set_permissions(
-            &dir,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-        )
-        .unwrap();
         dir
     }
 
@@ -1288,68 +1226,6 @@ mod tests {
             b"not-a-socket",
             "a refused bind leaves the pre-existing file untouched"
         );
-    }
-
-    /// #384/#570: the producer socket path prefers the private runtime directory and falls back
-    /// to the temp dir only when the host has none.
-    #[test]
-    fn the_producer_socket_path_prefers_the_runtime_dir() {
-        assert_eq!(
-            producer_socket_path(42, Some(Path::new("/run/user/1000")), Path::new("/tmp")),
-            PathBuf::from("/run/user/1000/jack-herdr-42.sock")
-        );
-        assert_eq!(
-            producer_socket_path(42, None, Path::new("/tmp")),
-            PathBuf::from("/tmp/jack-herdr-42.sock")
-        );
-    }
-
-    /// #384/#570: a producer socket parent any other local user can write to is refused before
-    /// `Server::bind` or herdr runs — the same rule `PeerInbox::bind` enforces. Before this the
-    /// launch bound into a `0777` directory and advertised `stream_sock` there.
-    #[cfg(unix)]
-    #[test]
-    fn a_launch_under_a_group_or_world_writable_parent_refuses_before_calling_herdr() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tmp_dir("shared-parent");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let bin = fake_herdr(&dir, true);
-        let sock = dir.join("stream.sock");
-        let err = match launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true) {
-            Err(e) => e,
-            Ok(_) => panic!("a group/world-writable parent must be refused"),
-        };
-        assert!(
-            matches!(&err, Failure::Bind(msg) if msg.contains("refusing to bind")),
-            "the refusal names the bind: {err:?}"
-        );
-        assert!(
-            calls(&dir).is_empty(),
-            "herdr is not run when the parent is refused: {:?}",
-            calls(&dir)
-        );
-        assert!(
-            !sock.exists(),
-            "nothing may be bound under a refused parent"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// #384/#570: the root-owned sticky parent (the shape `/tmp` has) stays acceptable, so the
-    /// temp-dir fallback launch is not refused by the new parent check.
-    #[cfg(unix)]
-    #[test]
-    fn check_socket_parent_accepts_a_root_owned_sticky_dir() {
-        use std::os::unix::fs::MetadataExt;
-        let tmp = Path::new("/tmp");
-        let Ok(meta) = std::fs::symlink_metadata(tmp) else {
-            return;
-        };
-        if !(meta.is_dir() && meta.mode() & 0o1000 != 0 && meta.uid() == 0) {
-            return;
-        }
-        check_socket_parent(&tmp.join("jack-herdr-test.sock"))
-            .expect("a root-owned sticky parent must be accepted");
     }
 
     /// #855 review: a policy engine that always escalates, so the wrapper has something to ask

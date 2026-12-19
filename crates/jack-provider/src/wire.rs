@@ -259,13 +259,6 @@ fn encode_request_with_knobs(
             None,
         ));
     }
-    // #401: two adjacent `role: "user"` entries are the shape the Messages adapters reject. Jack's
-    // agent loop can produce them: a mid-turn queued operator prompt is pushed as its own user
-    // message right after the trailing tool-result user message (`peek_queued_prompts`). The
-    // in-memory split must stay — `live_ask_index` skips results-bearing turns and `is_meta` marks
-    // injected content — so the WIRE, and only the wire, folds adjacent same-role messages into
-    // one turn, concatenating their content blocks in order.
-    let messages = coalesce_adjacent_roles(messages);
     body.insert("messages".into(), Value::Array(messages));
     body.insert(
         "tools".into(),
@@ -354,34 +347,6 @@ fn role_str(role: Role) -> &'static str {
         Role::User => "user",
         Role::Assistant => "assistant",
     }
-}
-
-/// #401: fold each run of adjacent same-role Messages-wire turns into ONE turn, concatenating
-/// their content blocks in order.
-///
-/// The Messages API requires alternating roles; two consecutive `role: "user"` entries are what
-/// the adapters reject. Jack's agent loop legitimately produces that in memory — a mid-turn
-/// queued operator prompt is its own user message right after the trailing tool-result user
-/// message (`jack-core`'s `peek_queued_prompts`), and the split is load-bearing there
-/// (`live_ask_index` skips results-bearing turns; `is_meta` marks injected content). So the fold
-/// belongs on the wire, and only on the wire: the blocks keep their order and their bytes, only
-/// the message boundary between same-role neighbours is dropped.
-fn coalesce_adjacent_roles(messages: Vec<Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-    for message in messages {
-        let same_role = out
-            .last()
-            .is_some_and(|prev| prev["role"] == message["role"]);
-        if same_role {
-            let prev = out.last_mut().expect("checked by `same_role`");
-            let mut merged = prev["content"].as_array().cloned().unwrap_or_default();
-            merged.extend(message["content"].as_array().cloned().unwrap_or_default());
-            prev["content"] = Value::Array(merged);
-        } else {
-            out.push(message);
-        }
-    }
-    out
 }
 
 fn message_json(message: &Message, prefix: Option<&str>) -> Value {
@@ -1935,29 +1900,31 @@ mod tests {
             "type": "image",
             "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
         });
-        // #401: the two results ride ONE user turn — two adjacent `role: "user"` entries are
-        // folded by `coalesce_adjacent_roles` and are the shape the adapters reject.
         let request = Request {
             model: "m".into(),
             system: None,
-            messages: vec![Message {
-                role: Role::User,
-                content: vec![
-                    ContentBlock::ToolResult {
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
                         tool_use_id: "t1".into(),
                         content: json!("plain text"),
                         tool_use_result: None,
                         is_error: false,
-                    },
-                    ContentBlock::ToolResult {
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
                         tool_use_id: "t2".into(),
                         content: json!([image.clone()]),
                         tool_use_result: None,
                         is_error: false,
-                    },
-                ],
-                is_meta: false,
-            }],
+                    }],
+                    is_meta: false,
+                },
+            ],
             tools: vec![],
             max_tokens: 16,
             stream: true,
@@ -1974,7 +1941,7 @@ mod tests {
             "a string tool_result must stay a string"
         );
         assert_eq!(
-            body["messages"][0]["content"][1]["content"],
+            body["messages"][1]["content"][0]["content"],
             json!([image]),
             "an image tool_result must serialize as a content-block array"
         );
@@ -2440,62 +2407,6 @@ mod tests {
             sent.body,
             encode_request("http://127.0.0.1:8789", &request).body,
             "an unpinned run must encode exactly the pre-existing env-resolved body"
-        );
-    }
-
-    /// #401: a mid-turn queued operator prompt is pushed as its OWN `Role::User` message right after
-    /// the trailing tool-result user message (`jack-core`'s `peek_queued_prompts`), so
-    /// `request.messages` carries two adjacent `Role::User` entries. The Messages wire must never
-    /// emit two consecutive `role: "user"` entries — that is the shape the adapters reject.
-    #[test]
-    fn adjacent_user_messages_encode_as_one_user_turn_on_the_messages_wire() {
-        let mut request = probe_request();
-        request.messages = vec![
-            // the tool round: the tool-result user message at the tail
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "c1".into(),
-                    content: json!("line 1"),
-                    tool_use_result: None,
-                    is_error: false,
-                }],
-                is_meta: false,
-            },
-            // the mid-turn queued prompt, pushed as its own user message right after it
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "actually fix the header first".into(),
-                }],
-                is_meta: false,
-            },
-        ];
-        let body: Value =
-            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
-        let messages = body["messages"]
-            .as_array()
-            .expect("`messages` is always an array");
-        let roles: Vec<&str> = messages
-            .iter()
-            .map(|m| m["role"].as_str().expect("every message carries a role"))
-            .collect();
-        assert!(
-            !roles.windows(2).any(|w| w == ["user", "user"]),
-            "two consecutive `role: user` entries are what the adapters reject, got \
-             {roles:?}: {body}"
-        );
-        // The queued text still reaches the model — merged into the SAME user turn as the tool
-        // results, not dropped.
-        let texts: Vec<&str> = messages
-            .iter()
-            .filter(|m| m["role"] == "user")
-            .flat_map(|m| m["content"].as_array().into_iter().flatten())
-            .filter_map(|b| b["text"].as_str())
-            .collect();
-        assert!(
-            texts.contains(&"actually fix the header first"),
-            "the queued prompt text must survive the merge: {body}"
         );
     }
 }

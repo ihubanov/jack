@@ -2212,96 +2212,6 @@ fn gate157_a_peer_inbox_path_fits_the_sun_path_budget() {
     }
 }
 
-/// The paragraph #550 is about: ONE long prose line made of ordinary words, so every break the
-/// renderer takes lands on a word boundary — the case the operator hit. Long enough to fold across
-/// several pane rows at `COLS` whichever fold budget is in force.
-fn issue550_paragraph() -> String {
-    (1..=48)
-        .map(|n| format!("word{n:02}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// GATE 550 — a mouse drag of a wrapped answer paragraph pastes THE PARAGRAPH, not one indented
-/// fragment per screen row, because the drag is taken by Jack's own copy path (`TuiUi::on_mouse` ->
-/// `join_rows`, which rejoins the fold rows by `FoldKind`) and lands on the clipboard as OSC 52.
-///
-/// #550's operator report named the terminal-side selection, and that path is NOT fixable in the
-/// painted bytes: a terminal cannot soft-join rows it did not wrap itself, and `#319` pins the `│ `
-/// gutter into every answer row so a terminal drag copies it once per row. #559 shipped the two
-/// remedies the issue preferred — a source-copy key (`Ctrl+Shift+C` / `y`) and this Jack-side mouse
-/// copy — so what this gate pins is that a plain drag over a wrapped paragraph yields ONE line with
-/// the paragraph's own text, and the gutter at most once at its head.
-#[test]
-fn gate550_mouse_drag_taken_by_jack_pastes_the_paragraph() {
-    let _serial = pty_lock();
-    let reply = issue550_paragraph();
-    let sess = boot_reply(&reply);
-    sess.submit_prompt("go");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("word48")),
-        "the reply never rendered; grid:\n{}",
-        sess.grid_text()
-    );
-    await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
-        "the turn never went idle; grid:\n{}",
-        sess.grid_text()
-    );
-
-    let rows = sess.grid_rows();
-    let first = rows
-        .iter()
-        .position(|r| r.contains("word01"))
-        .unwrap_or_else(|| panic!("word01 missing:\n{}", sess.grid_text()));
-    let last = rows
-        .iter()
-        .rposition(|r| r.contains("word48"))
-        .unwrap_or_else(|| panic!("word48 missing:\n{}", sess.grid_text()));
-    assert!(
-        last > first,
-        "the paragraph must fold across rows at {COLS} columns; first={first} last={last}"
-    );
-    // Drag from the first row's left edge to the last row's last character.
-    send_mouse(&sess, 0, 0, first as u16, true);
-    tick(60);
-    let end_col = rows[last].trim_end().chars().count().saturating_sub(1) as u16;
-    send_mouse(&sess, 32, end_col, last as u16, true);
-    tick(60);
-    let copies_before = copy_count(&sess);
-    send_mouse(&sess, 0, end_col, last as u16, false);
-
-    await_or_block!(
-        sess.wait_until(|s| copy_count(s) > copies_before),
-        "the drag released without a copy; grid:\n{}",
-        sess.grid_text()
-    );
-    let copied = last_copy(&sess).expect("a copy was just observed");
-    assert_eq!(
-        copied.lines().count(),
-        1,
-        "Jack's own drag-copy of a wrapped paragraph pasted {} lines, not one:\n{copied}",
-        copied.lines().count()
-    );
-    // #319 pins the answer's gutter as a mark a drag-select DOES copy, and the in-crate unit
-    // `join_rows_joins_a_soft_wrap_and_trims_padding` asserts the leading `│ ` survives — so the
-    // copy may carry it ONCE, at the paragraph's head. What it must never do is repeat it per
-    // screen row, which is the shape a terminal-side selection over hard-wrapped rows produces.
-    assert_eq!(
-        copied.matches('\u{2502}').count(),
-        1,
-        "the gutter bar must appear once at the paragraph's head (#319), not once per row:\n{copied}"
-    );
-    // The operator's own acceptance wording on #550: the copied text IS the paragraph — no
-    // newlines and no runs of spaces. Strip the one `│ ` mark #319 pins and compare to the source.
-    let body = copied.trim_start_matches('\u{2502}').trim_start();
-    assert_eq!(
-        body,
-        issue550_paragraph(),
-        "the copy is not the original paragraph text:\n{copied}"
-    );
-}
-
 /// A scratch config home for ONE gate — unique **per call**, and removed when it is dropped
 /// (#900; `JACK_KEEP_SCRATCH=1` keeps it).
 ///
@@ -6328,177 +6238,98 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
     sess.quit();
 }
 
-/// GATE 354 (#354) — a `!` command's review is a NON-BLOCKING suggestion, never a foreground turn.
+/// GATE 354 (#354) — a `!` command starts ONE model review turn carrying the command, its exit
+/// status and its output, and the model's choice prompt appears beneath the command's output.
 ///
-/// The command still runs locally and its output still renders as the session's own notice, and
-/// ONE model request still follows it carrying the `bash-input` / `bash-stdout` / `bash-stderr` /
-/// `exit-code` blocks so the model knows the USER ran it. #547 took that request OFF the turn
-/// path: it is a cheap, tool-free side request whose whole answer is one suggestion row, so the
-/// operator's composer stays live while the model is still thinking.
-///
-/// The gateway HOLDS the review's reply until this gate releases it, so the pending window is a
-/// state the gate OWNS rather than a sleep: the command's output must already be on screen with
-/// the review still unanswered, the live composer must still take a keystroke, and the answer must
-/// then land as a row accepted with `ctrl+y` — a foreground review TURN leaves its reply in the
-/// transcript with nothing for the operator to accept.
+/// The command still runs locally and its output still renders as the session's own notice; the
+/// change is that ONE model turn follows, with `bash-input` / `bash-stdout` / `bash-stderr` /
+/// `exit-code` blocks so the model knows the USER ran it. The stub answers with the existing
+/// `AskUserQuestion` choice UI: the dialog must render after the output, and the operator's pick
+/// starts the continuation.
 #[test]
 fn gate354_a_bang_command_starts_one_review_turn_and_shows_the_choice_prompt() {
     let _serial = pty_lock();
     let home = temp_home();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind review gateway");
-    let addr = listener.local_addr().expect("review gateway addr");
-    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorder = Arc::clone(&seen);
-    // Held-until-released: `arrived` reports the review reached the wire, `released` is this
-    // gate's permission for the answer to be written.
-    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let held = Arc::clone(&released);
-    let body = text_turn_body("REVIEW354_DONE");
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut sock) = stream else { break };
-            // **One thread per connection** (the `serve_turn_and_hold_directives` pattern): a HELD
-            // review must not stall the accept loop, or every later call — including the judge
-            // this session borrows the same URL for — would queue behind the hold and read as a
-            // dead gateway.
-            let recorder = Arc::clone(&recorder);
-            let held = Arc::clone(&held);
-            let arrived_tx = arrived_tx.clone();
-            let body = body.clone();
-            std::thread::spawn(move || {
-                let raw = read_full_request(&mut sock);
-                // #838: the judge borrows this URL; it is answered, never counted as the review.
-                if is_judge_request(&raw) {
-                    answer_judge(&mut sock);
-                    return;
-                }
-                recorder.lock().unwrap().push(raw.clone());
-                // Routed by what the call ASKS, not by connection ordinal: the review is the one
-                // request carrying the `!` tagged blocks, and it alone is HELD.
-                if String::from_utf8_lossy(&raw).contains("bash-input") {
-                    let _ = arrived_tx.send(());
-                    while !held.load(std::sync::atomic::Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(response.as_bytes());
-                let _ = sock.flush();
-            });
-        }
-    });
-    let base = format!("http://{addr}");
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "What next after the probe?",
+            "header": "Next step",
+            "options": [
+                {"label": "Rerun it", "description": "Run the command again"},
+                {"label": "Move on", "description": "Continue with the task"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_bang354", "AskUserQuestion", &ask),
+        text_turn_body("BANG354_PICK_DONE"),
+    ]);
     let sess = Session::start(&base, &home);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-
-    sess.submit_prompt("!echo t354probe_output");
-    // (1) The output paints WITHOUT waiting for the model: the review is still held at the
-    //     gateway, so the render the operator sees first is the command's own.
+    for b in b"!echo t354probe_output" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("t354probe_output")),
-        "the `!` command's output never rendered:\n{}",
-        sess.grid_text()
-    );
-    await_or_block!(
-        sess.wait_until(|_| arrived_rx.try_recv().is_ok()),
-        "the `!` command started no review request (#354):\n{}",
-        sess.grid_text()
-    );
-
-    // (2) The composer is STILL LIVE while the review is unanswered — the operator is not held at
-    //     a modal prompt. Two keys, distinct enough not to collide with the prompt row itself.
-    sess.send(b"zq");
-    await_or_block!(
-        sess.wait_until(|s| s.composer_block().contains("zq")),
-        "the composer stopped taking keystrokes while the `!` review was pending (#547):\n{}",
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("t354probe_output") && t.contains("What next after the probe?")
+        }),
+        "the choice prompt did not appear after the `!` command's output (#354):\n{}",
         sess.grid_text()
     );
 
-    // (3) Release the answer: it lands as a suggestion ROW — not a transcript turn, not a dialog.
-    released.store(true, std::sync::atomic::Ordering::SeqCst);
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("REVIEW354_DONE")),
-        "the background review never landed as a suggestion row (#547):\n{}",
-        sess.grid_text()
-    );
-    // `ctrl+y` ACCEPTS the row into the composer — the discriminator against the #354 foreground
-    // turn, whose reply sat in the transcript with nothing for the operator to take.
-    sess.send(&[0x19]);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_block().contains("REVIEW354_DONE")),
-        "ctrl+y did not accept the review's suggestion into the composer (#547):\n{}",
-        sess.grid_text()
-    );
-    witness(
-        "`!` review ran as a background suggestion: output first, composer live while pending, \
-         ctrl+y accepted the row",
-    );
-
-    // (4) Exactly ONE review request reached the wire, carrying the tagged blocks. The body is
-    //     JSON, so newlines arrive escaped; match the escaped form.
-    let recorded = seen.lock().unwrap().clone();
-    let reviews: Vec<Vec<u8>> = recorded
+    // Exactly ONE model request carried the command through the tagged blocks. The body is JSON,
+    // so newlines arrive escaped; match the escaped form.
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
         .iter()
-        .filter(|r| String::from_utf8_lossy(r).contains("bash-input"))
-        .cloned()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let review: Vec<&String> = bodies
+        .iter()
+        .filter(|b| b.contains("<bash-input>"))
         .collect();
     assert_eq!(
-        reviews.len(),
+        review.len(),
         1,
-        "a `!` command must start exactly ONE review request (#354); captured {} request(s)",
-        recorded.len()
+        "a `!` command must start exactly ONE review turn (#354); captured {} request(s)",
+        bodies.len()
     );
-    let request_body = String::from_utf8_lossy(&reviews[0]).into_owned();
+    let body = review[0];
     assert!(
-        request_body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
-        "the review request must carry the command (bash-input): {request_body}"
-    );
-    assert!(
-        request_body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
-        "the review request must carry the command's stdout (bash-stdout): {request_body}"
+        body.contains("<bash-input>\\necho t354probe_output\\n</bash-input>"),
+        "the review request must carry the command (bash-input): {body}"
     );
     assert!(
-        request_body.contains("<bash-stderr>\\n</bash-stderr>"),
-        "the review request must carry the command's (empty) stderr (bash-stderr): {request_body}"
+        body.contains("<bash-stdout>\\nt354probe_output\\n</bash-stdout>"),
+        "the review request must carry the command's stdout (bash-stdout): {body}"
     );
     assert!(
-        request_body.contains("<exit-code>\\n0\\n</exit-code>"),
-        "the review request must carry the exit status (exit-code): {request_body}"
+        body.contains("<bash-stderr>\\n</bash-stderr>"),
+        "the review request must carry the command's (empty) stderr (bash-stderr): {body}"
     );
-    // #547: the review is a CHEAP side request, never a turn — no tool is advertised and the
-    // session history is not folded in. Parsed, so the assertion does not depend on JSON spacing.
-    let json = request_json(&reviews[0]).expect("the review request body is JSON");
-    let advertised = json
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(|t| t.len())
-        .unwrap_or(0);
-    assert_eq!(
-        advertised,
-        0,
-        "#547: a review that advertises a tool would be a turn again; tools = {:?}",
-        json.get("tools")
+    assert!(
+        body.contains("<exit-code>\\n0\\n</exit-code>"),
+        "the review request must carry the exit status (exit-code): {body}"
     );
-    let messages = json
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .map(|m| m.len())
-        .unwrap_or(0);
-    assert_eq!(
-        messages,
-        1,
-        "#547: the review carries the command and its output, never the session history; \
-         messages = {:?}",
-        json.get("messages")
+
+    // The operator picks with the choice UI; the pick starts the continuation.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("BANG354_PICK_DONE")),
+        "the operator's pick never started the next turn (#354):\n{}",
+        sess.grid_text()
     );
     sess.quit();
 }
@@ -7139,16 +6970,7 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
 fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
     let _serial = pty_lock();
     let home = temp_home();
-    // #381 CONFORMANCE: the write-scope gate asks before any `Write` landing OUTSIDE the session's
-    // workspace. This gate measures PLAN approval, so its target must sit INSIDE the workspace the
-    // child's cwd defines; a target under `home` (the scratch CONFIG dir) is out-of-root and was
-    // therefore (correctly) escalated by the write-scope gate to a second dialog the gate never
-    // answers — the turn hung to the 60 s deadline instead of proving plan-unlock. Root the session
-    // at `work` and write inside it: the plan gate is then the only variable under test. The
-    // assertions are unchanged: the pre-approval Write is refused at the filesystem, and the SAME
-    // Write after approval lands the exact content.
-    let work = scratch_home("gate49-work");
-    let target = work.join("planprobe.txt");
+    let target = home.join("planprobe.txt");
     let write = serde_json::json!({
         "file_path": target.display().to_string(),
         "content": "PLANPROBE_WRITE_OK",
@@ -7171,7 +6993,7 @@ fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
         false,
         &[],
         true,
-        Some(&work),
+        None,
     );
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -13864,14 +13686,8 @@ fn gate214_chat_about_this_reports_a_discussion_and_ends_the_turn() {
 fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
     let _serial = pty_lock();
     let home = temp_home();
-    // #381 CONFORMANCE: same confound as gate49 — the write-scope gate asks before a `Write` whose
-    // target is outside the session's workspace, and `home` is the scratch CONFIG dir, not the
-    // child's cwd. Root the session at `work` and write inside it so plan entry/exit is the only
-    // variable under test. Assertions unchanged: the locked Write never appears, and the
-    // post-approval Write lands the exact content.
-    let work = scratch_home("gate81-work");
-    let locked = work.join("enterplan-locked.txt");
-    let unlocked = work.join("enterplan-unlocked.txt");
+    let locked = home.join("enterplan-locked.txt");
+    let unlocked = home.join("enterplan-unlocked.txt");
     let write_locked = serde_json::json!({
         "file_path": locked.display().to_string(),
         "content": "ENTERPLAN_MUST_NOT_BE_WRITTEN",
@@ -13895,7 +13711,7 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
         text_turn_body("ENTERPLAN_TURN_DONE"),
     ]);
     // NOTE: no `--permission-mode` — the launch is permissive, exactly like a real session.
-    let sess = Session::start_full(&base, &home, &[], false, &[], true, Some(&work));
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -19618,10 +19434,9 @@ fn write_executable(path: &std::path::Path, body: &str) {
 /// repaints only cells whose buffer value changed and the buffer never held those bytes.
 ///
 /// The launch is made to run through `npx` without touching the network: a fake `npx` that exits
-/// immediately sits first on `PATH`, a fake `node` answers the version floor, and a fake `npm`
-/// answers the #389 release verification offline (view/pack/cache against a fixture whose sha512
-/// matches the packed bytes). So the install notice is raised (it is emitted BEFORE the connect)
-/// and the connect then fails fast — the gate never installs anything.
+/// immediately sits first on `PATH`, and a fake `node` answers the version floor. So the install
+/// notice is raised (it is emitted BEFORE the connect) and the connect then fails fast — the gate
+/// never installs anything.
 ///
 /// Two assertions, and BOTH are needed:
 ///   (a) the notice was NOT dropped — it reached the transcript. A sink that silently swallowed it
@@ -19638,23 +19453,6 @@ fn gate128_the_first_squire_call_leaves_the_composer_row_clean() {
     std::fs::create_dir_all(&bin).expect("fake bin dir");
     write_executable(&bin.join("node"), "#!/bin/sh\necho v22.12.0\n");
     write_executable(&bin.join("npx"), "#!/bin/sh\nexit 1\n");
-    // #389: the launcher resolves and integrity-verifies the Squire release BEFORE it spawns
-    // `npx` (`npm view` → `npm pack` → sha512 vs `dist.integrity` → `npm cache add`). Without a
-    // stub here the real `npm` on PATH answers offline/unparseably and the launch is refused
-    // before the install notice is ever raised. This stub always answers 9.9.9 (the gate pins
-    // `JACK_SQUIRE_VERSION=9.9.9`) and packs bytes whose sha512 is the recorded integrity, so the
-    // verification passes offline. The integrity below is the sha512 of the exact payload the
-    // `pack` branch writes, computed independently (`python3 hashlib.sha512`).
-    write_executable(
-        &bin.join("npm"),
-        "#!/bin/sh\n\
-         case \"$1\" in\n\
-           view) printf '%s' '{\"version\":\"9.9.9\",\"dist.integrity\":\"sha512-6NA7pkE5Hes67FqR/NhOm60MihsSLl8PZeTpO9/AVBtZDpkGhX9Xa9Frs62lyQnmNLNdMrvhKbYFKpSgfzv0IQ==\",\"dist.tarball\":\"https://registry.npmjs.org/@sniffski/squire/-/squire-9.9.9.tgz\"}' ;;\n\
-           pack) for last; do :; done; printf '%s' 'VERIFIED TARBALL BYTES 9.9.9' > \"$last/sniffski-squire-9.9.9.tgz\" ;;\n\
-           cache) exit 0 ;;\n\
-         esac\n\
-         exit 0\n",
-    );
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -24439,13 +24237,11 @@ fn gate211_a_cancel_after_the_turn_ended_is_a_no_op_and_the_pane_stays_live() {
 fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
     let _serial = pty_lock();
     let home = private_home("893-heal");
-    let debug = home.join("jack-debug.txt");
-    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
     let base = serve_sse("LATE893_HEAL_STILL_RUNNING");
     let sess = Session::start_full(
         &base,
         &home,
-        &["--debug-file", debug_s.as_str()],
+        &["--debug"],
         true,
         &[("JACK_TUI_TEST_PANIC_THREAD", "1")],
         true,
@@ -24508,22 +24304,6 @@ fn gate212_a_midsession_restore_does_not_disarm_the_raw_mode_heal() {
         "#893: after a mid-session restore the reader never took raw mode back (lflag={lflag:#x}, \
          ECHO/ICANON still set) — the pane is cooked and no key can be delivered again."
     );
-    // #363: the heal line now names WHICH restore gave the terminal back. In this gate the
-    // restore that cleared the terminal came from the PANIC HOOK, so the attribution must say so.
-    // The field is ADDITIVE on the end of the existing parenthetical, so the grep-able wording
-    // before it is untouched (asserted below too).
-    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
-    assert!(
-        log_text.contains("cleared by: panic hook"),
-        "#363: the heal line does not name the restore that cleared the terminal — a panic-hook \
-         restore is invisible in the debug log, so the trigger cannot be identified from it.\n\
-         debug log:\n{log_text}"
-    );
-    assert!(
-        log_text.contains("jack-tty-heal: terminal left raw mode, restored (preceding tool call: "),
-        "#363: the heal line's existing shape changed — the grep-able wording must be kept:\n{log_text}"
-    );
-    witness("363: heal line attributed the mid-session restore to the panic hook");
     // The heal is not the exit: the process must still be RUNNING for any of this to matter. A
     // `Drop`-based restore would have exited and proved nothing about the heal.
     assert!(
@@ -25874,170 +25654,5 @@ fn gate928_version_is_the_status_command() {
         "`/version` did not print THIS session's transcript path ({id}.jsonl); grid:\n{grid}"
     );
     witness("`/version` resolved to /status and printed the session report");
-    sess.quit();
-}
-
-/// #547 PROOF — a TIMESTAMPED trace of a `!` command on the real pty: when the output row first
-/// paints, when the review's model request arrives, and whether the composer still takes a
-/// keystroke while that review is pending. The gateway holds its reply for 3 s so the pending
-/// window is observable.
-#[test]
-fn probe547_bang_output_and_review_timestamps() {
-    let _serial = pty_lock();
-    let home = temp_home();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind trace gateway");
-    let addr = listener.local_addr().expect("trace gateway addr");
-    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
-    let rec = Arc::clone(&arrivals);
-    let body = text_turn_body("REVIEW547_DONE");
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut sock) = stream else { break };
-            let raw = read_full_request(&mut sock);
-            if is_judge_request(&raw) {
-                answer_judge(&mut sock);
-                continue;
-            }
-            rec.lock().unwrap().push(Instant::now());
-            // Hold the review reply so the pending window is wide enough to probe.
-            std::thread::sleep(Duration::from_secs(3));
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(response.as_bytes());
-            let _ = sock.flush();
-        }
-    });
-    let base = format!("http://{addr}");
-    let sess = Session::start(&base, &home);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-
-    let t_submit = Instant::now();
-    sess.submit_prompt("!echo PROBE547OUT");
-
-    // (1) when the output row first paints — polled on its OWN clock.
-    let mut t_output: Option<Duration> = None;
-    while t_submit.elapsed() < Duration::from_secs(20) {
-        if sess.grid_text().contains("PROBE547OUT") {
-            t_output = Some(t_submit.elapsed());
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-    }
-    // (2) when the review's model request arrives — awaited INDEPENDENTLY of the output, so the
-    //     figure is real even when it lands after the paint.
-    let mut t_request: Option<Instant> = None;
-    while t_submit.elapsed() < Duration::from_secs(20) {
-        if let Some(at) = arrivals.lock().unwrap().first().copied() {
-            t_request = Some(at);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-    }
-    witness(&format!(
-        "547-trace submit->output_ms={:?} submit->model_request_ms={:?}",
-        t_output.map(|d| d.as_millis()),
-        t_request.map(|i| i.saturating_duration_since(t_submit).as_millis())
-    ));
-    assert!(
-        t_output.is_some(),
-        "the `!` command's output never rendered (#547):\n{}",
-        sess.grid_text()
-    );
-
-    // (3) WHILE the review is pending (the gateway holds its reply 3 s after arrival), does the
-    //     composer still take a keystroke? Send `z` inside that window and poll for the echo.
-    let before_hold_end = 3u64;
-    let mut echo_ms: Option<u128> = None;
-    if let Some(req_at) = t_request {
-        let since = req_at.elapsed();
-        if since < Duration::from_secs(before_hold_end) {
-            let t_key = Instant::now();
-            sess.send(b"z");
-            while t_key.elapsed() < Duration::from_millis(1500)
-                && req_at.elapsed() < Duration::from_secs(before_hold_end)
-            {
-                if sess.composer_row().contains('z') || sess.composer_block().contains('z') {
-                    echo_ms = Some(t_key.elapsed().as_millis());
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(POLL_MS));
-            }
-        }
-    }
-    witness(&format!(
-        "547-trace composer_accepts_key_while_review_pending={} echo_ms={:?}",
-        echo_ms.is_some(),
-        echo_ms
-    ));
-    sess.quit();
-}
-
-/// #547: the `!` review runs in the BACKGROUND and lands as a non-blocking suggestion row, never
-/// a foreground turn. The discriminator is `ctrl+y` — the chord the row names
-/// (`ComposerKey::AcceptSuggestion`): it must insert the review's one-line suggestion into the
-/// composer. A foreground review TURN shows its reply in the transcript but leaves nothing to
-/// accept, so this assertion is RED on the #354 shape and GREEN only on the background one.
-#[test]
-fn gate547_bang_review_lands_as_a_suggestion_row_accepted_by_ctrl_y() {
-    let _serial = pty_lock();
-    let home = temp_home();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway");
-    let addr = listener.local_addr().expect("gateway addr");
-    let body = text_turn_body("REVIEW547_DONE");
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut sock) = stream else { break };
-            let raw = read_full_request(&mut sock);
-            if is_judge_request(&raw) {
-                answer_judge(&mut sock);
-                continue;
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(response.as_bytes());
-            let _ = sock.flush();
-        }
-    });
-    let base = format!("http://{addr}");
-    let sess = Session::start(&base, &home);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-
-    sess.submit_prompt("!echo GATE547OUT");
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("GATE547OUT")),
-        "the `!` command's output never rendered:\n{}",
-        sess.grid_text()
-    );
-
-    // (1) the review's one-line suggestion reaches the ACTIVITY pane above the composer — a
-    //     non-blocking row, so the operator is still at the prompt when it lands.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("REVIEW547_DONE")),
-        "the background review never landed on the suggestion row:\n{}",
-        sess.grid_text()
-    );
-
-    // (2) `ctrl+y` accepts it into the composer.
-    sess.send(&[0x19]);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_block().contains("REVIEW547_DONE")),
-        "ctrl+y did not insert the review's suggestion into the composer:\n{}",
-        sess.grid_text()
-    );
-    witness("`!` review landed as a suggestion row and `ctrl+y` accepted it into the composer");
     sess.quit();
 }

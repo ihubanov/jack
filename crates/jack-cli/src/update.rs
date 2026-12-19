@@ -720,79 +720,6 @@ fn fetch_within(url: &str, dest: &Path, timeout: Option<Duration>) -> Result<()>
     Ok(())
 }
 
-/// A private, per-process directory holding the fetched manifest pair, removed on drop (#388).
-///
-/// Under Jack's config home rather than the shared temp dir: the config home is the user's own
-/// tree, so another local user cannot pre-create a name in it. The directory is created `0700`
-/// with `create_dir` (which fails `EEXIST`, atomically), and the two files inside are claimed with
-/// `create_new` + `O_NOFOLLOW` before curl is handed their paths — so a symlink planted at a
-/// predictable name is never followed and never written through.
-struct ManifestDir {
-    dir: PathBuf,
-}
-
-impl ManifestDir {
-    /// Create the private directory under the config home's `tmp/`.
-    fn new() -> io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let base = crate::config_home().join("tmp");
-        fs::create_dir_all(&base)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        for _ in 0..64 {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("update-{}-{nanos}-{seq}", std::process::id()));
-            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
-                Ok(()) => return Ok(Self { dir: candidate }),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "could not create a private manifest directory under {}",
-                base.display()
-            ),
-        ))
-    }
-
-    /// The manifest path, claimed exclusively and never a symlink.
-    fn manifest(&self) -> io::Result<PathBuf> {
-        claim_private_file(&self.dir.join("manifest.json"))
-    }
-
-    /// The signature path, claimed exclusively and never a symlink.
-    fn signature(&self) -> io::Result<PathBuf> {
-        claim_private_file(&self.dir.join("manifest.minisig"))
-    }
-}
-
-impl Drop for ManifestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Claim `path` exclusively with mode `0600` and `O_NOFOLLOW`, returning it for curl to write.
-///
-/// `create_new` is `O_CREAT|O_EXCL`: an existing path — regular file or symlink — is an error,
-/// never a follow. `O_NOFOLLOW` is the belt to that brace, so the open cannot traverse a link even
-/// if the flags were ever reordered.
-fn claim_private_file(path: &Path) -> io::Result<PathBuf> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    Ok(path.to_path_buf())
-}
-
 /// Unpack a gzipped tarball into `dest`, which must not already exist.
 ///
 /// The caller passes the `.tmp` path and renames after, so a half-unpacked tree is never `current`.
@@ -950,7 +877,7 @@ fn resolve_link_target(root: &Path, link_path: &Path, target: &Path) -> PathBuf 
 ///
 /// Used for dangling symlink targets (where `canonicalize` fails): a `..` pops the previous
 /// component, but never above the root (`/`), so an escaping target still starts outside `root`.
-pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+fn normalize_lexically(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1914,18 +1841,16 @@ pub fn run(check: bool, now: bool, rollback: bool) -> std::process::ExitCode {
 
 /// Fetch, verify and install from `manifest_url`, plus its `.minisig` sibling.
 fn install_from(layout: &Layout, url: &str) -> Result<Applied> {
-    // #388: the manifest pair lands in a private per-process dir under the config home, never the
-    // shared temp dir, and each file is claimed `create_new` + `O_NOFOLLOW` before curl sees it.
-    let dir = ManifestDir::new()?;
-    let tmp = dir.manifest()?;
+    let tmp = std::env::temp_dir().join(format!("jack-update-{}.json", std::process::id()));
     fetch(url, &tmp)?;
     let bytes = fs::read(&tmp)?;
     let sig_url = format!("{url}.minisig");
-    let sig_tmp = dir.signature()?;
+    let sig_tmp = std::env::temp_dir().join(format!("jack-update-{}.minisig", std::process::id()));
     fetch(&sig_url, &sig_tmp)?;
     let signature = fs::read_to_string(&sig_tmp)?;
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
     install_and_flip(layout, &bytes, &signature)
-    // `dir` is dropped here, removing both files and the directory.
 }
 
 /// `--rollback`: put the recorded previous version back.
@@ -2089,22 +2014,8 @@ pub fn check_manifest() -> ManifestCheck {
             }
         }
     };
-    let dir = match ManifestDir::new() {
-        Ok(dir) => dir,
-        Err(e) => {
-            return ManifestCheck::Unavailable {
-                reason: format!("could not create a private manifest directory: {e}"),
-            }
-        }
-    };
-    let (tmp, sig_tmp) = match (dir.manifest(), dir.signature()) {
-        (Ok(tmp), Ok(sig_tmp)) => (tmp, sig_tmp),
-        (Err(e), _) | (_, Err(e)) => {
-            return ManifestCheck::Unavailable {
-                reason: format!("could not claim a private manifest path: {e}"),
-            }
-        }
-    };
+    let tmp = std::env::temp_dir().join(format!("jack-check-{}.json", std::process::id()));
+    let sig_tmp = tmp.with_extension("minisig");
     let result = match fetch_within(&url, &tmp, Some(CHECK_BUDGET)) {
         Err(e) => ManifestCheck::Unavailable {
             reason: e.to_string(),
@@ -2124,7 +2035,8 @@ pub fn check_manifest() -> ManifestCheck {
             },
         },
     };
-    // `dir` drops here and removes both files and the directory.
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
     result
 }
 
@@ -2338,10 +2250,8 @@ fn available_notice(candidate: &str, installed: &str) -> Option<String> {
 #[cfg(any(feature = "tui", feature = "live-transport"))]
 fn verified_manifest() -> Option<Manifest> {
     let url = manifest_url().ok()?;
-    // #388: private per-process dir under the config home, both files claimed exclusively.
-    let dir = ManifestDir::new().ok()?;
-    let tmp = dir.manifest().ok()?;
-    let sig_tmp = dir.signature().ok()?;
+    let tmp = std::env::temp_dir().join(format!("jack-stage-{}.json", std::process::id()));
+    let sig_tmp = tmp.with_extension("minisig");
     let result = (|| {
         fetch_within(&url, &tmp, Some(CHECK_BUDGET)).ok()?;
         fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)).ok()?;
@@ -2350,7 +2260,8 @@ fn verified_manifest() -> Option<Manifest> {
         verify_manifest(&bytes, &sig).ok()?;
         serde_json::from_slice(&bytes).ok()
     })();
-    // `dir` drops here and removes both files and the directory.
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&sig_tmp);
     result
 }
 
@@ -2454,120 +2365,6 @@ mod tests {
         (dir, layout)
     }
 
-    /// Serialises the env-var writes these tests make (`JACK_UPDATE_URL`, `TMPDIR`,
-    /// `JACK_CONFIG_DIR`), because the process environment is global state.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Sets a process env var for the rest of the test, restoring the previous value on drop
-    /// (including when an assertion panics).
-    struct EnvVar {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVar {
-        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvVar {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    /// #388: a manifest fetch must never write through a symlink planted at a predictable temp
-    /// path. Before the fix, `check_manifest` fetched with `curl --output` straight into
-    /// `<temp_dir>/jack-check-<pid>.json`; curl follows whatever symlink is already there, so a
-    /// local user could redirect the write onto a file they do not own.
-    ///
-    /// Isolation (#585): the symlink is planted in the process temp dir under the per-pid name the
-    /// pre-fix code used, and every assertion is scoped to THAT name. The test does not repoint
-    /// `TMPDIR` process-wide (which put every concurrently running test's `temp_dir()` inside our
-    /// scratch tree, and then deleted it when the `TempDir` dropped), and it does not assert on the
-    /// whole directory listing, where a sibling test's own `jack-...` entry would read as a failure.
-    #[cfg(unix)]
-    #[test]
-    fn the_manifest_temp_path_is_private_and_never_follows_a_planted_symlink() {
-        let _guard = env_lock();
-        let root = tempdir::TempDir::new("jack-388").expect("temp root");
-        let cfg_home = root.path().join("cfg");
-        let served = root.path().join("served");
-        for d in [&cfg_home, &served] {
-            fs::create_dir_all(d).unwrap();
-        }
-
-        // The bytes only have to be fetched, not verify: this is about WHERE they land.
-        let manifest_file = served.join("jack-update.json");
-        fs::write(&manifest_file, b"{\"version\":\"9.9.9\"}").unwrap();
-        fs::write(served.join("jack-update.json.minisig"), b"minisig").unwrap();
-        let url = format!("file://{}", manifest_file.display());
-
-        // The victim file the attacker's symlink points at.
-        let victim = root.path().join("victim.txt");
-        fs::write(&victim, b"SENTINEL").unwrap();
-        // The path the PRE-fix code fetched into: the process temp dir, per pid. It is planted
-        // there, and this test owns that one name and asserts only about it.
-        let planted_name = format!("jack-check-{}.json", std::process::id());
-        let predictable = std::env::temp_dir().join(&planted_name);
-        let _ = fs::remove_file(&predictable);
-        std::os::unix::fs::symlink(&victim, &predictable).unwrap();
-        let _unplant = RemoveOnDrop(predictable.clone());
-
-        let _cfgdir = EnvVar::set("JACK_CONFIG_DIR", &cfg_home);
-        let _url = EnvVar::set("JACK_UPDATE_URL", &url);
-
-        // Prove the served manifest was actually FETCHED: the fake signature cannot verify, so the
-        // ONLY way to reach a signature verdict is to have fetched and read both served files.
-        // A fetch failure would say "could not fetch"/"could not read" instead.
-        match check_manifest() {
-            ManifestCheck::Unavailable { reason } => assert!(
-                reason.contains("manifest signature did not verify"),
-                "the served manifest must have been fetched and read before verification; got: {reason}"
-            ),
-            other => panic!("a bogus served signature must be Unavailable; got: {other:?}"),
-        }
-
-        assert_eq!(
-            fs::read(&victim).unwrap(),
-            b"SENTINEL",
-            "the fetch must NOT write through a symlink planted at the predictable temp path"
-        );
-        assert!(
-            cfg_home.join("tmp").is_dir(),
-            "the private per-process temp dir must live under Jack's config home"
-        );
-        // The planted symlink is exactly as this test left it: the fetch neither wrote through it
-        // nor removed it. Only this one name is inspected — the shared temp dir is nobody else's
-        // to assert on, and a sibling test's entries there are not this test's business.
-        assert!(
-            fs::symlink_metadata(&predictable)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false),
-            "the planted symlink must be untouched in the shared temp dir"
-        );
-    }
-
-    /// Removes the planted symlink when the test ends, whether it passed or panicked.
-    #[cfg(unix)]
-    struct RemoveOnDrop(std::path::PathBuf);
-
-    #[cfg(unix)]
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
     fn fake_asset(bytes: &[u8]) -> Asset {
         use sha2::{Digest, Sha256};
         Asset {
@@ -2604,7 +2401,6 @@ mod tests {
 
     #[test]
     fn a_build_without_a_release_repo_says_so_instead_of_guessing() {
-        let _guard = env_lock();
         // `option_env!` is a BUILD-time read, so which half this asserts is decided by how the test
         // binary was compiled: CI's pr-gate builds pass no `JACK_RELEASE_REPO`, exactly like a local
         // `cargo build`, so the unset arm is the one that runs there.

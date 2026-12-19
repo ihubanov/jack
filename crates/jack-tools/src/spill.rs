@@ -66,9 +66,9 @@ fn safe_stem(stem: &str) -> String {
 
 /// Write `text` to `dir/<name>.log` and return the marker the model sees for it.
 fn spill_to(dir: &Path, name: &str, tool: &str, text: &str) -> Option<String> {
-    jack_config::create_private_dir_all(dir).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{}.log", safe_stem(name)));
-    let mut file = jack_config::open_private_truncate(&path).ok()?;
+    let mut file = std::fs::File::create(&path).ok()?;
     file.write_all(text.as_bytes()).ok()?;
     let preview = prefix_bytes(text, SPILL_PREVIEW_BYTES);
     Some(format!(

@@ -227,24 +227,12 @@ impl ToolRunner for ReadRunner {
 /// Two `running` subtasks is `Frontier::ready_total() == 2`, so `Frontier::branches()` stays true on
 /// every evaluation — the chronic condition of the #774 session, where the graph never collapsed
 /// back to a single frontier choice and so every turn looked like a reason to re-plan.
-///
-/// #581: the brief is recorded FIRST and the rows are stamped past it, because `Frontier::of` drops
-/// every row untouched since the newest brief. A fixture stamped `ts: 1` / `ts: 2` described rows
-/// from an *earlier* brief, and the session's own arrival then recorded a brief at "now" — so the
-/// filter rightly read the frontier as empty and the replay never consulted the planner at all.
-/// These are the CURRENT brief's rows, in flight (mirrors the same fix in `agent.rs`).
 fn branching_journal(ready: usize, dir: &std::path::Path) -> Journal {
     let journal = Journal::new(dir.join("774.graph.jsonl"));
-    const ARRIVAL: u64 = 10;
-    const CREATED: u64 = 15;
-    const TOUCHED: u64 = 20;
-    journal
-        .append(&GraphEvent::Brief { ts: ARRIVAL })
-        .expect("arrival");
     let node = |id: &str, kind: NodeKind| GraphEvent::Node {
         id: id.to_string(),
         kind,
-        ts: CREATED,
+        ts: 1,
         fields: json!({ "summary": id }),
     };
     journal
@@ -266,7 +254,7 @@ fn branching_journal(ready: usize, dir: &std::path::Path) -> Journal {
             .append(&GraphEvent::State {
                 id,
                 state: NodeState::Running,
-                ts: TOUCHED,
+                ts: 2,
             })
             .expect("running state");
     }

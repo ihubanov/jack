@@ -504,7 +504,7 @@ impl Tool for MonitorTool {
         let id = next_job_id();
         let dir = sink.output_dir();
         let output_path = dir.join(format!("{id}.log"));
-        if let Err(err) = jack_config::create_private_dir_all(&dir) {
+        if let Err(err) = std::fs::create_dir_all(&dir) {
             return Outcome::error(format!(
                 "Monitor: cannot create the job output directory {}: {err}",
                 dir.display()
@@ -616,8 +616,7 @@ impl Tool for MonitorTool {
         // single merged stream and a full pipe buffer can never wedge the script.
         let pending: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let log = Arc::new(Mutex::new(
-            // #578: monitor output is command output under the config home; born 0600, not 0644.
-            jack_config::open_private_truncate(&output_path)
+            std::fs::File::create(&output_path)
                 .map(std::io::BufWriter::new)
                 .ok(),
         ));

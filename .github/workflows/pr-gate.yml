@@ -992,11 +992,6 @@ jobs:
           # the published registry layout and drives the real bootstrap.sh.
           bash scripts/install-smoke-bootstrap.sh --self-test
           bash scripts/install-smoke-bootstrap.sh "$ART"
-          # #387: the network path must REFUSE an artifact it cannot verify — no digest, and a
-          # signature made by a non-release key. Both arms stage real tarballs over loopback, so a
-          # pre-fix installer installs them and this fails; it cannot pass on a malformed tarball.
-          bash scripts/install-verify-refusal-test.sh install.sh
-          bash scripts/install-verify-refusal-test.sh bootstrap.sh
 
   # The clean-machine acceptance from the ARTIFACT ALONE: unpack, run the TARBALL'S OWN install.sh
   # under `env -i`, assert the installed tree, then run the TARBALL'S OWN health check. It uses

@@ -36,15 +36,13 @@ const NOT_READ: &str =
 ///
 /// The not-read refusal is byte-pinned, so this is a second string rather than an edit of it: a
 /// call that lands here would be refused identically by `Read`, and "read it first" is therefore
-/// advice the model cannot act on. It names the gate that actually stands in the way and the one
-/// way to open it that actually opens it — `--add-dir`. The outside-read switch is named only to
-/// say what it does NOT do: it widens `Read`/`Grep` and no write path consults it (#680, #381).
-/// Reported through the same `--debug` line as its sibling.
+/// advice the model cannot act on. It names the gate that actually stands in the way and the two
+/// ways to open it. Reported through the same `--debug` line as its sibling.
 pub(crate) const OUT_OF_SCOPE: &str =
     "<tool_use_error>File has not been read yet, and it is outside the session's readable scope \
      (the workspace root and any --add-dir root), so a Read of it was refused and re-reading \
-     cannot help. Restart with --add-dir on its directory to read it; --add-dir grants reading \
-     only, and the outside-read switch widens Read/Grep, never a write.</tool_use_error>";
+     cannot help. Restart with --add-dir on its directory, or enable the outside-read switch.\
+     </tool_use_error>";
 
 /// Whether `Read` would refuse `path` on SCOPE grounds — i.e. whether "read it first" is advice
 /// the caller cannot act on (#895).
@@ -58,10 +56,7 @@ pub(crate) const OUT_OF_SCOPE: &str =
 /// `Read` records unconditionally (#889), so a file that reached here unrecorded was not admitted
 /// by it. Where the two disagree the OUT_OF_SCOPE advice is merely suboptimal, never wrong — both
 /// strings tell the model to widen its launch.
-///
-/// `pub(crate)` because `Write` refuses an unread out-of-scope file with the SAME string through
-/// this same test (#895): the two tools must not drift on what "a Read would refuse it" means.
-pub(crate) fn read_would_refuse_scope(
+fn read_would_refuse_scope(
     ctx: &ToolContext,
     created: &CreatedPaths,
     path: &std::path::Path,
@@ -299,18 +294,7 @@ impl Tool for Edit {
             .unwrap_or(false);
 
         // #673: `~` is the running user's home for every file tool, this one included.
-        // #381 (PR #574 review M1): a RELATIVE path resolves against the call's `cwd` — the SAME
-        // base `Read` uses — so the file the write-scope gate judges and the file this tool edits
-        // are never two different files. Before this the raw `PathBuf` went straight to
-        // `std::fs::read_to_string`/`std::fs::write`, which resolve against the PROCESS cwd: a
-        // different directory for an `isolation: "worktree"` subagent and for any launch whose cwd
-        // is not the workspace root.
-        let given = crate::home::expand_tilde(&PathBuf::from(file_path));
-        let path = if given.is_absolute() {
-            given
-        } else {
-            ctx.cwd.join(given)
-        };
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         if !ledger::has(&self.ledger, &path) {
             // #895: name the gate that actually refused. Out of scope, the `Read` itself was
             // refused and "read it first" is advice that cannot work — the old single message sent

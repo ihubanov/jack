@@ -227,11 +227,6 @@ impl Key {
     /// Ctrl-V — attach the clipboard's image to this prompt (#740). Free in the composer: no
     /// other action claims it, and the reader's raw fall-through ignores an unbound ctrl letter.
     pub const CTRL_V: Self = Self::ctrl_char('v');
-    /// Ctrl+Y — accept the pending `!`-command suggestion (#547).
-    ///
-    /// Free in the composer: no other action binds a `Ctrl-Y` and it is not on the
-    /// `Ctrl-C`/`Ctrl-D` policy paths, so binding it here takes the chord from nothing.
-    pub const CTRL_Y: Self = Self::ctrl_char('y');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
     pub const CTRL_O: Self = Self::ctrl_char('o');
     /// Ctrl+G — expand the last finished tool card's full output in a pager (#319).
@@ -619,17 +614,6 @@ pub enum ComposerKey {
     /// operator wants to paste the answer somewhere else as markdown, so this is its own intent —
     /// the raw source the model wrote, byte-for-byte, with no terminal chrome in it.
     CopySource,
-    /// `Ctrl-Y` — accept the pending `!`-command **suggestion** (#547).
-    ///
-    /// The `!` review runs in the background and lands as a non-blocking suggestion row, so the
-    /// operator needs a key that says "do that" WITHOUT typing it out. An action in the one table
-    /// rather than a raw key, so the T-49 override surface covers it and the suggestion row names
-    /// the LIVE chord (T-50).
-    ///
-    /// `Ctrl-Y` is free in the composer: no other action claims it, it is not on the
-    /// `Ctrl-C`/`Ctrl-D` policy paths, and the reader's raw fall-through ignores an unbound ctrl
-    /// letter — so binding it takes the chord from nothing.
-    AcceptSuggestion,
 }
 
 impl ComposerKey {
@@ -684,7 +668,6 @@ impl ComposerKey {
             "newline" => Some(Self::Newline),
             "paste-image" | "paste_image" => Some(Self::PasteImage),
             "copy-source" | "copy_source" => Some(Self::CopySource),
-            "accept-suggestion" | "accept_suggestion" => Some(Self::AcceptSuggestion),
             _ => None,
         }
     }
@@ -891,10 +874,6 @@ impl Keymap {
                 // #740: attach the clipboard's image. A bracketed paste is TEXT by definition, so
                 // an image needs an intent of its own; `ctrl+v` is free in the composer.
                 (Key::CTRL_V, ComposerKey::PasteImage),
-                // #547: accept the pending `!`-command suggestion. A row in this table rather
-                // than a raw key, so the T-49 override surface covers it and the suggestion row
-                // names the LIVE chord (T-50) instead of a hard-coded glyph.
-                (Key::CTRL_Y, ComposerKey::AcceptSuggestion),
                 // #550: copy the last answer's SOURCE. Shifted on purpose: a legacy terminal
                 // reports `ctrl+shift+c` as a bare 0x03, so the binding simply never matches there
                 // and `Ctrl-C` keeps its interrupt meaning rather than being stolen by a copy key.

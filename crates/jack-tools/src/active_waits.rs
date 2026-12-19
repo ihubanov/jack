@@ -195,23 +195,9 @@ pub fn snapshot() -> Option<Vec<(String, u64)>> {
 mod tests {
     use super::*;
 
-    /// Serializes this module's tests against each other. The store is ONE process-global
-    /// `Mutex<Option<Vec<Wait>>>`; a concurrent `sweep()` here could reap a wait another test armed
-    /// before that test counted it (#566). Tests elsewhere in the binary (`bash.rs`) also sweep it
-    /// and cannot take this lock, so the sweep test states its proof in an OUTCOME that tolerates
-    /// that interleaving rather than in its own sweep's return count.
-    static STORE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        STORE_SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// The store is process-global, so each test uses its own id and reads the shared set.
     #[test]
     fn an_armed_wait_shows_with_its_kind_and_disappears_when_settled() {
-        let _serial = serial();
         armed("watch", "test-arm", "CI jobs for the MR".to_string(), None);
         let shown = snapshot().expect("a session is registered");
         assert!(
@@ -232,7 +218,6 @@ mod tests {
 
     #[test]
     fn registering_a_session_with_no_waits_is_some_not_none() {
-        let _serial = serial();
         session_registered();
         assert!(
             snapshot().is_some(),
@@ -242,7 +227,6 @@ mod tests {
 
     #[test]
     fn arming_twice_on_one_id_lists_it_once() {
-        let _serial = serial();
         armed("monitor", "test-dup", "the deploy log".to_string(), None);
         armed("monitor", "test-dup", "the deploy log".to_string(), None);
         let shown = snapshot().expect("registered");
@@ -267,15 +251,9 @@ mod tests {
     /// the test harness's own group answers for the TEST BINARY, not itself — every wait then reads
     /// as live and the sweep drops nothing. Each child is made its own group leader, exactly as the
     /// product does.
-    ///
-    /// #566: the store is ONE process-global set shared with the rest of this test binary, and a
-    /// sibling's `sweep()` — `bash.rs` polls its own in a loop — can reap this test's dead entry
-    /// before this test's sweep counts it. So the assertions are on the OUTCOME (the dead wait is
-    /// not counted, the live one is) with a bounded retry, never on this sweep's own return count.
     #[cfg(unix)]
     #[test]
     fn a_swept_wait_whose_group_ended_is_dropped_and_a_live_one_is_kept() {
-        let _serial = serial();
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let mut dead = Command::new("bash")
@@ -296,62 +274,36 @@ mod tests {
             .spawn()
             .expect("start the live group");
         let live_group = live.id();
-        // The live wait is armed BEFORE the sweep loop so the sweep below is exposed to it and its
-        // survival is a real assertion, not something armed after the fact (#566).
+        armed(
+            "agent",
+            "test-sweep-dead",
+            "the doomed one".to_string(),
+            Some(dead_group),
+        );
         armed(
             "agent",
             "test-sweep-live",
             "the live one".to_string(),
             Some(live_group),
         );
-        // Reap the doomed one and let the kernel make its group answer ESRCH BEFORE anything is
-        // armed, so the sweep below always judges a group that is already gone and this test never
-        // depends on the kernel catching up mid-assertion (#566).
+        // Reap the doomed one, then give the kernel the moment it needs to make the group answer
+        // ESRCH — the state the sweep judges.
         let _ = dead.wait();
-        let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while group_alive(dead_group) {
-            assert!(
-                std::time::Instant::now() < gone_by,
-                "the reaped group {dead_group} still answers kill(-gid, 0) after 5s: something else \
-                 is still a member of it"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // #566: re-arm and re-sweep until this test OBSERVES the doomed wait go from listed to
-        // gone, so a sibling test's sweep taking the entry first is a retry rather than a false
-        // pass or a false failure. `armed` de-dupes by id, so re-arming an entry that is still
-        // listed changes nothing. The wait is bounded and its failure names what it saw.
-        let swept_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            armed(
-                "agent",
-                "test-sweep-dead",
-                "the doomed one".to_string(),
-                Some(dead_group),
-            );
-            let listed_before = snapshot()
-                .expect("registered")
-                .iter()
-                .any(|(w, _)| w.contains("the doomed one"));
-            let swept = sweep();
-            let shown = snapshot().expect("registered");
-            let listed_after = shown.iter().any(|(w, _)| w.contains("the doomed one"));
-            if listed_before && !listed_after {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < swept_by,
-                "the doomed wait (group {dead_group}) was not observed going from listed to \
-                 dropped in 5s — listed_before={listed_before}, listed_after={listed_after}, the \
-                 sweep dropped {swept}: {shown:?}"
-            );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while group_alive(dead_group) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            group_alive(live_group),
-            "the live group {live_group} ended while the test ran, so keeping it would prove nothing"
+            !group_alive(dead_group),
+            "the reaped group must read as gone"
         );
+        let swept = sweep();
+        assert!(swept >= 1, "the dead wait is swept");
         let shown = snapshot().expect("registered");
+        assert!(
+            !shown.iter().any(|(w, _)| w.contains("the doomed one")),
+            "a wait whose group ended is not counted: {shown:?}"
+        );
         assert!(
             shown.iter().any(|(w, _)| w.contains("the live one")),
             "a wait whose group is running is kept: {shown:?}"
@@ -366,7 +318,6 @@ mod tests {
     /// so a sweep can run at any cadence without losing it.
     #[test]
     fn a_wait_with_no_group_survives_a_sweep() {
-        let _serial = serial();
         armed(
             "watch",
             "test-sweep-groupless",
@@ -392,7 +343,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn any_dead_is_false_when_every_held_group_is_running() {
-        let _serial = serial();
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let mut live = Command::new("bash")

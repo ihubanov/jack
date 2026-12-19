@@ -105,19 +105,6 @@ impl SageError {
         matches!(self, Self::Transport(_))
     }
 
-    /// #556: the node was **alive but slow** — it took the connection and did not answer inside
-    /// the deadline. Distinct from an unreachable node on purpose: a slow node still has the
-    /// write, so a deadline must DELAY the commit, never drop it. A transport error that is not a
-    /// timeout (connection refused, no such host) is the node being gone, and that keeps the
-    /// old unreachable wording.
-    #[must_use]
-    pub fn is_slow_timeout(&self) -> bool {
-        match self {
-            Self::Transport(detail) => crate::http::is_timeout(detail),
-            _ => false,
-        }
-    }
-
     /// Whether this is specifically the **embedding dependency** failing (#109), as opposed to
     /// the SAGE node or the request shape.
     #[must_use]
@@ -161,10 +148,6 @@ pub struct StagedCommit {
     /// failures and they are NOT durable-proven: the receipt must say "accepted by the node, not
     /// verified" and never "not stored" or "re-send".
     pub unverified: usize,
-    /// #556: records whose commit hit a node that was **alive but slow** (a read timeout) and were
-    /// therefore queued in the durable outbox to be retried until the node accepts them. They are
-    /// NOT lost and NOT stored yet: the receipt says queued and never asks for a re-state.
-    pub queued: usize,
 }
 
 impl StagedCommit {

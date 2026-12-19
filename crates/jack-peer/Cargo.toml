@@ -20,10 +20,6 @@ uuid = { workspace = true }
 # #340: `SO_PEERCRED` is a getsockopt(2) call with no std wrapper — it is what authenticates a
 # connecting process as this session's uid. Already in the tree via `jack-cli`.
 libc = "0.2"
-# #386: the registry lives under `<config-home>/sessions`, so its directory and file are created
-# through the same owner-only choke points every other state writer uses. `jack-config` is serde
-# only, so this adds no tree.
-jack-config.workspace = true
 
 # Windows pid liveness for peer discovery (#365): `kill(pid, 0)` has no Windows spelling, so the
 # same question is asked with `OpenProcess` + `GetExitCodeProcess`. Target-scoped.
