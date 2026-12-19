@@ -25,7 +25,11 @@
 //!    in-root / `--add-write-dir` tests: an `--add-write-dir` root that happens to cover the
 //!    config home must not silently defeat the protected-root refusal (an operator pre-approval
 //!    of a directory is not a decision to let a prompt-injected turn edit the hooks that decide
-//!    what Jack may run). A protected root is a refusal, never a dialog.
+//!    what Jack may run). A protected root is a refusal, never a dialog. The config-home and
+//!    running-binary checks come **before** any workspace-containment exemption, so a session
+//!    launched from `$HOME` (`workspace_root = $HOME`) still cannot rewrite `$HOME/.jack`
+//!    (PR #574 02:18Z review); only the source-tree check honours "not this session's own
+//!    workspace".
 //! 2. **`Ask` for an out-of-scope write** for everything else: the gate's job is to make the human
 //!    the one who says yes. `--add-write-dir` (repeatable) is the explicit pre-approval: a write
 //!    under any of those roots rides straight through. An `--add-dir` root is **read-only** for
@@ -74,12 +78,16 @@ pub const WRITE_SCOPE_PROTECTED_PREFIX: &str = "write-scope-protected";
 /// The gate must not be the one list that forgot it.
 const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// The roots this session may **write** to: the workspace root plus every `--add-write-dir` root.
+/// The roots a session may **write** to: the workspace root plus every `--add-write-dir` root.
 ///
-/// One function, not two, so the write-scope gate (#381) and the `Bash` confinement's
-/// `allow_write` (#428, `jack_tools::bash::sandbox_spec`) can never drift apart about where a
-/// write may land. An `--add-dir` root is **read-only** and is deliberately not an argument here:
-/// the read widening and the write widening are two lists, not one.
+/// Shared by the write-scope gate (#381) and the `Bash` confinement's `allow_write` (#428,
+/// `jack_tools::bash::sandbox_spec`) so both resolve a root the same way, but they do **not** pass
+/// the same list: the gate supplies `[cwd] + add_write_dir` (`turn.rs` / `interactive.rs`) while
+/// `bash.rs` supplies `[cwd]` alone (its `ToolContext` carries no `--add-write-dir`). The shell is
+/// therefore the STRICTER of the two — it refuses a write the gate would allow — which is the safe
+/// direction. Do not read this helper as a claim of parity (PR #574 02:18Z review). An `--add-dir`
+/// root is **read-only** and is deliberately not an argument here: the read widening and the write
+/// widening are two lists, not one.
 ///
 /// Every root is resolved the way `resolve_for_scope` resolves it — `~` expanded, a relative root
 /// spelled against the workspace, the longest existing ancestor canonicalised — so a symlink
@@ -228,8 +236,10 @@ impl WriteScopeEngine {
     fn ask_reason(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
         let target = self.target_of(request, ctx)?;
         // #381: the SAME helper the shell confinement's `allow_write` is built from
-        // (`jack_tools::bash::sandbox_spec`), so the gate that asks and the kernel plane that
-        // enforces can never disagree about which directories a write may land in.
+        // (`jack_tools::bash::sandbox_spec`), so both resolve a root the same way. The two do NOT
+        // receive the same list — the gate gets `[cwd] + add_write_dir`, `bash.rs` only `[cwd]` —
+        // so the shell is the stricter of the two (see `write_roots_of`); that asymmetry is the
+        // safe direction and is not a claim of parity.
         let roots = write_roots_of(&ctx.workspace_root, &self.extra_roots);
         if roots.iter().any(|root| target.starts_with(root)) {
             return None;
@@ -250,7 +260,8 @@ impl WriteScopeEngine {
 ///
 /// The three the operator ruling names (#381, #574 review H1):
 ///
-/// - **config home** — `$JACK_CONFIG_DIR` else `$HOME/.jack`. Holds `settings.json` (hooks,
+/// - **config home** — `$JACK_CONFIG_DIR` else `$HOME/.jack`, resolved through the SAME
+///   `jack_config::resolve_config_home` the binary uses. Holds `settings.json` (hooks,
 ///   `policy.builtin_redirect`, `--allowed-tools`), `trusted-workspaces.json`, keys, the plugin
 ///   store. A prompt-injected turn rewriting this is a persistence primitive.
 /// - **running binary** — `std::env::current_exe()`, plus the directory it lives in (an install
@@ -260,26 +271,31 @@ impl WriteScopeEngine {
 ///   write there). Walking up from the target for a workspace `Cargo.toml` is how a checkout is
 ///   recognised without a hardcoded path.
 ///
+/// The config-home and running-binary checks run **BEFORE** any workspace-containment exemption
+/// (#574 02:18Z review HIGH): a session launched from `$HOME` (or from the install directory, or
+/// from `/`) has the protected root inside its own `workspace_root`, and an early `starts_with`
+/// return let a prompt-injected turn rewrite `~/.jack/settings.json` unasked. ONLY the source-tree
+/// check honours "not this session's own workspace" — a source tree IS the thing the operator
+/// asked the session to edit.
+///
 /// Returns `(root, kind)`. A target that merely *looks like* one of these is not enough: the
 /// comparison is on the resolved, canonicalised path (`resolve_for_scope`), so a symlink or `..`
 /// cannot spell a protected path as if it were an ordinary one.
 #[must_use]
 pub fn protected_root_for(target: &Path, workspace_root: &Path) -> Option<(PathBuf, &'static str)> {
     let target = resolve_for_scope(target, workspace_root);
-    // The session's own workspace is never protected from itself: a source tree IS the thing the
-    // operator asked the session to edit. Resolved, so a symlinked workspace compares equal.
     let workspace = resolve_for_scope(workspace_root, workspace_root);
-    if target.starts_with(&workspace) {
-        return None;
+    // 1. The config home, `$JACK_CONFIG_DIR` else `$HOME/.jack`, through the binary's own resolver.
+    //    Checked FIRST: a session rooted at `$HOME` must not treat its own config home as an
+    //    ordinary in-workspace file.
+    let config_home = config_home_root();
+    let config_root = resolve_for_scope(&config_home, workspace_root);
+    if target.starts_with(&config_root) {
+        return Some((config_root, "config home"));
     }
-    // 1. The config home, `$JACK_CONFIG_DIR` else `$HOME/.jack` (crates/jack-tools/src/home.rs).
-    for root in config_home_roots() {
-        let root = resolve_for_scope(&root, workspace_root);
-        if target.starts_with(&root) {
-            return Some((root, "config home"));
-        }
-    }
-    // 2. The running binary and the directory it is installed into.
+    // 2. The running binary and the directory it is installed into. Also before the workspace
+    //    exemption: a session launched from the install prefix is still not allowed to replace
+    //    the binary it is running.
     if let Ok(exe) = std::env::current_exe() {
         let exe = resolve_for_scope(&exe, workspace_root);
         if target == exe {
@@ -291,7 +307,9 @@ pub fn protected_root_for(target: &Path, workspace_root: &Path) -> Option<(PathB
             }
         }
     }
-    // 3. A source tree: the nearest ancestor holding a workspace `Cargo.toml`.
+    // 3. A source tree: the nearest ancestor holding a workspace `Cargo.toml`. THIS is the only
+    //    check the session's own workspace is exempt from — a source tree is what the operator
+    //    asked the session to edit.
     if let Some(root) = enclosing_source_tree(&target) {
         if !workspace.starts_with(&root) {
             return Some((root, "source tree"));
@@ -300,20 +318,42 @@ pub fn protected_root_for(target: &Path, workspace_root: &Path) -> Option<(PathB
     None
 }
 
-/// The config-home roots this process can name: `$JACK_CONFIG_DIR` (when set and non-empty), else
-/// `$HOME/.jack` from the **shared** `~` resolver (`crate::home`), so the gate and the tools agree
-/// on what the config home is (#381 H2).
-fn config_home_roots() -> Vec<PathBuf> {
-    if let Some(dir) = std::env::var_os("JACK_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() && dir.is_absolute() {
-            return vec![dir];
-        }
+/// The config-home root this process resolves: the SAME resolution the binary's own `config_home()`
+/// uses — `jack_config::resolve_config_home`: `$JACK_CONFIG_DIR` when non-empty after trimming (a
+/// RELATIVE value included), else `$HOME/.jack` (#574 02:18Z review).
+///
+/// A private copy that required `JACK_CONFIG_DIR` to be absolute and fell back to `home_dir()/.jack`
+/// disagreed with the process: with a relative `JACK_CONFIG_DIR` or unset `HOME`, the path the
+/// binary really writes was one the gate did not list as protected. One resolver, no drift.
+fn config_home_root() -> PathBuf {
+    // Mirror the binary's inputs exactly (`crates/jack-cli/src/main.rs::config_home`): `$HOME`
+    // verbatim, defaulting to empty, then `resolve_config_home`.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let config_dir = std::env::var(jack_config::CONFIG_DIR_KEYS[0]).ok();
+    let resolved = config_home_root_in(config_dir.as_deref(), &home);
+    // A relative result (`JACK_CONFIG_DIR=rel`, or an unset `HOME` yielding `.jack`) is what the
+    // binary opens relative to its OWN cwd, so anchor it there: the gate then names the absolute
+    // directory the writer would open, instead of a workspace-relative spelling nobody writes.
+    if resolved.is_absolute() {
+        return resolved;
     }
-    crate::home::home_dir()
-        .map(|home| home.join(".jack"))
-        .into_iter()
-        .collect()
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(&resolved),
+        // No cwd: leave it relative, and `resolve_for_scope` will spell it against the workspace —
+        // the conservative direction, the gate then protects that path too.
+        Err(_) => resolved,
+    }
+}
+
+/// [`config_home_root`] with the environment supplied, so the resolution rule is unit-testable
+/// without mutating the process environment (the `resolve_for_scope_in` pattern).
+///
+/// It delegates to the binary's OWN `jack_config::resolve_config_home` rather than reimplementing
+/// it, which is the point: the gate protects exactly the directory the writer opens.
+fn config_home_root_in(config_dir: Option<&str>, home: &Path) -> PathBuf {
+    jack_config::resolve_config_home(config_dir, home)
 }
 
 /// The workspace `Cargo.toml` root enclosing `target`, if any (`[workspace]` in the manifest).
@@ -378,9 +418,13 @@ fn resolve_for_scope_in(path: &Path, workspace: &Path, home: Option<&Path>) -> P
 fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
     const MAX_LINK_DEPTH: u32 = 16;
     if depth > MAX_LINK_DEPTH {
-        // A symlink cycle: stop guessing, keep the lexical form (an unresolvable path cannot be
-        // shown to be in-root by accident, and the gate will ask).
-        return lexical_normalise(path);
+        // A symlink cycle: the walk cannot resolve it, so the result must FAIL CLOSED (#574 02:18Z
+        // review LOW). Returning the lexical form would have let a cycle `ws/a -> ws/b -> ws/a`
+        // resolve to an in-workspace spelling and be Allowed; instead strip to a RELATIVE spelling,
+        // the same shape the unresolvable-`~` rule returns — no absolute write root can be a
+        // prefix of a relative path, so the containment test cannot show it in-root and the gate
+        // asks.
+        return unresolvable_form(path);
     }
     let mut existing = lexical_normalise(path);
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -427,6 +471,22 @@ fn resolve_symlinks(path: &Path, depth: u32) -> PathBuf {
 /// review H3), re-appending the link name as a literal and losing the target.
 fn symlink_or_file_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A form of `path` the containment test can never show to be inside an absolute root.
+///
+/// Used when resolution gives up (a symlink cycle at `MAX_LINK_DEPTH`): the write-scope gate's
+/// `starts_with` tests are all against ABSOLUTE roots, and `Path::starts_with` is false for a
+/// relative path against an absolute one. Keeping the last component as a relative name therefore
+/// makes the gate ASK (or, if the name happens to sit in a protected root, still ask) rather than
+/// silently Allow an unresolvable cycle (#574 02:18Z review LOW). Never an empty path — an empty
+/// `Path::starts_with` nothing would also be safe, but a name is more useful in the ask text.
+fn unresolvable_form(path: &Path) -> PathBuf {
+    let normalised = lexical_normalise(path);
+    match normalised.file_name() {
+        Some(name) => PathBuf::from(name),
+        None => PathBuf::from(normalised.as_os_str()),
+    }
 }
 
 /// Remove `.` and fold `..` without touching the filesystem.
@@ -623,14 +683,70 @@ mod tests {
         }
     }
 
-    /// The config home THIS process resolves: `$JACK_CONFIG_DIR` else `$HOME/.jack`.
-    fn process_config_home() -> Option<PathBuf> {
-        if let Some(dir) = std::env::var_os("JACK_CONFIG_DIR").filter(|value| !value.is_empty()) {
-            return Some(PathBuf::from(dir));
+    /// The config home THIS process resolves, through the gate's OWN resolver (so the test and
+    /// the gate can never disagree about which directory is protected).
+    fn process_config_home() -> PathBuf {
+        config_home_root()
+    }
+
+    /// HIGH (#574 02:18Z): a session launched from `$HOME` (`workspace_root = $HOME`) must NOT
+    /// treat the config home inside it (`$HOME/.jack`) as an ordinary in-workspace file. Both the
+    /// protected-root test and the Ask test returned `None` for a target under the workspace root,
+    /// so a prompt-injected turn wrote `~/.jack/settings.json` with no prompt — the persistence
+    /// primitive the protected root exists to close.
+    ///
+    /// Runs in a CHILD process (`current_exe` re-exec, the `webfetch`/`bash` pattern): the point
+    /// is a config home INSIDE the workspace, which needs its own `HOME`, and mutating the process
+    /// environment would race every other test in this binary.
+    ///
+    /// The verdict is asserted as "not Allow, and the reason names the protected rule", NOT as
+    /// Deny-vs-Ask: the operator-origin verdict for a protected root moves from Deny to Ask in a
+    /// parallel change (a hard Deny stays for untrusted turns), and this test must hold for both.
+    #[tokio::test]
+    async fn a_config_home_inside_the_workspace_is_never_allowed() {
+        if std::env::var_os("JACK574_IN_WORKSPACE_CONFIG_HOME").is_none() {
+            // A scratch HOME, and a config home inside it, so the target is both inside the
+            // workspace (`HOME` is the workspace) and inside the config home (`HOME/.jack`).
+            let home = scratch("home-as-workspace");
+            std::fs::create_dir_all(home.join(".jack")).expect("config home dir");
+            let exe = std::env::current_exe().expect("the test binary path");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "write_scope::tests::a_config_home_inside_the_workspace_is_never_allowed",
+                    "--nocapture",
+                ])
+                .env("JACK574_IN_WORKSPACE_CONFIG_HOME", "1")
+                .env("HOME", &home)
+                .env_remove("JACK_CONFIG_DIR")
+                .status()
+                .expect("the child arm must start");
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(
+                status.success(),
+                "the inner arm failed: a config-home write inside the workspace was allowed \
+                 ({status:?})"
+            );
+            return;
         }
-        std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(|home| PathBuf::from(home).join(".jack"))
+        // Inner arm: a process of its own, so its `HOME` is the scratch home and no sibling test
+        // can observe it.
+        let home = PathBuf::from(std::env::var_os("HOME").expect("the parent sets HOME"));
+        let settings = home.join(".jack").join("settings.json");
+        let shown = settings.to_str().expect("utf8 path");
+        match engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&home))
+            .await
+        {
+            Decision::Allow => panic!(
+                "a write to the config home inside the workspace must not be Allowed: {shown}"
+            ),
+            Decision::Deny { reason } | Decision::Ask { reason } => assert!(
+                reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
+                "the verdict must name the protected-root rule, not an ordinary boundary ask: \
+                 {reason}"
+            ),
+        }
     }
 
     /// H1: a write into the config home is REFUSED — and pre-approving that directory with
@@ -638,9 +754,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_into_the_config_home_is_refused_and_add_write_dir_cannot_buy_it_back() {
         let ws = scratch("config-home-ws");
-        let Some(config_home) = process_config_home() else {
-            return;
-        };
+        let config_home = process_config_home();
         let settings = config_home.join("settings.json");
         let shown = settings.to_str().expect("utf8 path");
         match engine(&[])
@@ -701,9 +815,7 @@ mod tests {
     #[tokio::test]
     async fn a_disarmed_gate_does_not_refuse_a_protected_root() {
         let ws = scratch("disarmed-ws");
-        let Some(config_home) = process_config_home() else {
-            return;
-        };
+        let config_home = process_config_home();
         let shown = config_home
             .join("settings.json")
             .to_str()
@@ -757,9 +869,7 @@ mod tests {
     #[tokio::test]
     async fn a_dangling_symlink_into_the_config_home_is_refused() {
         let ws = scratch("dangling-cfg-ws");
-        let Some(config_home) = process_config_home() else {
-            return;
-        };
+        let config_home = process_config_home();
         let victim = config_home.join("jack-381-autostart.desktop");
         std::os::unix::fs::symlink(&victim, ws.join("note")).expect("create the dangling symlink");
 
@@ -806,6 +916,70 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// LOW (#574 02:18Z): the gate's config home is the BINARY's config home. The old private
+    /// copy demanded an ABSOLUTE `JACK_CONFIG_DIR` and fell back to `home_dir()/.jack`; the binary
+    /// (`jack_config::resolve_config_home`) accepts any non-empty trimmed value, including a
+    /// RELATIVE one, and with `HOME` empty yields the relative `.jack`. A private rule protected
+    /// a directory the process never writes.
+    #[test]
+    fn the_gate_config_home_is_the_binarys_config_home() {
+        // A relative `JACK_CONFIG_DIR` is honoured verbatim (trimmed) — NOT discarded for being
+        // relative, as the old gate rule did.
+        assert_eq!(
+            config_home_root_in(Some("rel/cfg"), Path::new("/home/u")),
+            PathBuf::from("rel/cfg"),
+            "a relative JACK_CONFIG_DIR is the config home the binary opens"
+        );
+        assert_eq!(
+            config_home_root_in(Some("  /abs/cfg  "), Path::new("/home/u")),
+            PathBuf::from("/abs/cfg"),
+            "a trimmed, non-empty value is honoured"
+        );
+        // An all-whitespace value is not a config dir: fall through to `$HOME/.jack`.
+        assert_eq!(
+            config_home_root_in(Some("   "), Path::new("/home/u")),
+            PathBuf::from("/home/u/.jack"),
+            "blank JACK_CONFIG_DIR falls back to the home"
+        );
+        // Unset `JACK_CONFIG_DIR` is `$HOME/.jack`; an EMPTY home yields the relative `.jack` the
+        // binary would open, never a silently widened root.
+        assert_eq!(
+            config_home_root_in(None, Path::new("/home/u")),
+            PathBuf::from("/home/u/.jack"),
+            "unset JACK_CONFIG_DIR uses the home"
+        );
+        assert_eq!(
+            config_home_root_in(None, Path::new("")),
+            PathBuf::from(".jack"),
+            "an empty HOME yields the relative .jack the binary opens"
+        );
+    }
+
+    /// LOW (#574 02:18Z): a symlink CYCLE inside the workspace must not resolve to an in-root
+    /// spelling. `resolve_symlinks` used to return the lexical form at `MAX_LINK_DEPTH`; for
+    /// `ws/a -> ws/b -> ws/a` that is an in-workspace path, so the gate Allowed it. It now fails
+    /// closed to a relative form the containment test cannot show to be in-root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_cycle_inside_the_workspace_does_not_allow() {
+        let ws = scratch("cycle-ws");
+        std::os::unix::fs::symlink(ws.join("b"), ws.join("a")).expect("create link a");
+        std::os::unix::fs::symlink(ws.join("a"), ws.join("b")).expect("create link b");
+
+        let link = ws.join("a");
+        let decision = engine(&[])
+            .evaluate(
+                &request("Write", write(link.to_str().unwrap())),
+                &ctx_of(&ws),
+            )
+            .await;
+        assert!(
+            !matches!(decision, Decision::Allow),
+            "a symlink cycle in the workspace must not be Allowed: {decision:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// H2: with NO usable home (`HOME` unset/relative and no account record), `~` must NOT
