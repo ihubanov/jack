@@ -102,6 +102,11 @@ fn agent_over(bodies: impl IntoIterator<Item = String>) -> (Agent, Arc<AtomicUsi
 fn agent_over_with_ids(
     bodies: impl IntoIterator<Item = String>,
 ) -> (Agent, Arc<AtomicUsize>, SeenIds) {
+    // #621: the empty-transport ladder now spans 110 s (5/15/30/60 s) and these rows walk it to
+    // its end. `JACK_RETRY_WAIT_CAP_MS` caps each `retry_sleep_default` wait (#297), so the rows
+    // stay millisecond-scale; the schedule itself is pinned by the unit test
+    // `the_empty_transport_retry_schedule_spans_about_two_minutes` in `jack-core`.
+    std::env::set_var("JACK_RETRY_WAIT_CAP_MS", "1");
     let calls = Arc::new(AtomicUsize::new(0));
     let ids = Arc::new(Mutex::new(Vec::new()));
     let transport = ReplayTransport {
@@ -139,7 +144,10 @@ fn user(text: &str) -> Message {
 /// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
 /// product side). Every count below is derived from it, so a budget change moved in one place here
 /// cannot leave an arm pinning the old number.
-const TRIES: usize = 3;
+///
+/// #621: taken from the shipped constant rather than a copied literal — the ladder is one table
+/// (`EMPTY_REPLY_RETRY_WAITS_MS`) and this row must move with it.
+const TRIES: usize = jack_core::EMPTY_REPLY_RETRY_MAX as usize;
 
 /// Acceptance (a): the no-stop empty stream is discarded and the turn completes on the retry.
 ///

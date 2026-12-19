@@ -201,6 +201,10 @@ fn run_once(first: String, later: String, label: &str) -> Run {
         // live lane and pure dead time in a test. Shortened here to 1 ms so the escapes are free;
         // the COUNT is what this file asserts, not the wall clock. Read at use, so it applies.
         .env("JACK_EMPTY_ESCAPE_BASE_MS", "1")
+        // #621: the fast ladder now spans 110 s (5/15/30/60 s). `JACK_RETRY_WAIT_CAP_MS` caps each
+        // `retry_sleep_default` wait (#297), so the stranded arm stays millisecond-scale; the
+        // schedule itself is pinned by the unit test in `jack-core`, not by this file.
+        .env("JACK_RETRY_WAIT_CAP_MS", "1")
         .current_dir(&home)
         .output()
         .expect("run jack -p");
@@ -220,7 +224,7 @@ fn run_once(first: String, later: String, label: &str) -> Run {
 /// How many retries the ladder spends before the turn strands (`EMPTY_REPLY_RETRY_MAX` on the
 /// product side). The asserts derive every call count from it, so a budget change moved in one
 /// place here cannot leave an arm pinning the old number.
-const TRIES: usize = 3;
+const TRIES: usize = jack_core::EMPTY_REPLY_RETRY_MAX as usize;
 
 /// How many SLOWER escape rounds a run with no reader spends after the fast tries (`#169`,
 /// `EMPTY_ESCAPE_ROUNDS` on the product side). Summed with [`TRIES`] rather than pinned, for the
