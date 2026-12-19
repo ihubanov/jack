@@ -977,38 +977,70 @@ fn ssh_destination(args: &[String]) -> Destination {
     }
 }
 
-/// The remote-command text of every `ssh <dest> <command>` segment in `command` (`#575`).
+/// The REMOTE command texts and the remaining LOCAL texts of `command` (`#575` shape 2).
 ///
 /// `ssh` runs the words after its destination on the REMOTE host, so a path they carry
 /// (`ssh example-host 'ls ~/work/x'`) is not a path on this machine: it must not be
 /// judged against the local `$HOME` or the session's workspace, and its `~` is the remote user's
 /// home. Options before the destination are skipped exactly as [`ssh_destination`] skips them, so
-/// a local option value (`-i /home/u/key`) is NOT part of the returned text.
+/// a local option value (`-i /home/u/key`) is NOT part of the returned remote text — it is part of
+/// the local text, and stays under the guard.
 ///
-/// Only `ssh` is covered: `scp`/`rsync` operands name LOCAL files too, so their words stay under
-/// the guard. The words after the destination are joined with a single space, which reproduces the
-/// command text as written for both the quoted (`'ls ~/x'`) and the unquoted (`ls -la /tmp`) form.
-pub(crate) fn ssh_remote_command_texts(command: &str) -> Vec<String> {
-    // A command substitution (`$(…)`, backticks) inside a double-quoted remote string is expanded
-    // LOCALLY by the shell before `ssh` sends it — `ssh host "$(cat ~/secret)"` reads the local
-    // file. The tokenizer below drops quote context, so it cannot tell that case from the
-    // fully-remote `ssh host 'cat ~/secret'`. Conservative answer: when the line carries ANY
-    // substitution or backtick, exempt nothing — every token stays under the guard.
-    if command.contains("$(") || command.contains('`') {
-        return Vec::new();
+/// Only `ssh` is covered: `scp`/`rsync` operands name LOCAL files too, so their words stay local.
+/// The words after the destination are joined with a single space, which reproduces the command
+/// text as written for both the quoted (`'ls ~/x'`) and the unquoted (`ls -la /tmp`) form.
+///
+/// The LOCAL half is what makes the exemption safe (security re-review of #609, finding 1): a
+/// token that appears in the LOCAL text (`cat ~/secret`, or a word the tokenizer stitched from
+/// `'~/sec'ret`) must never be skipped as "remote-only", however the remote text spells it.
+///
+/// An input redirect's target is opened LOCALLY by the shell before `ssh` starts, so `segments`'
+/// recorded `input_redirects` words are kept in the LOCAL half and never in the remote text:
+/// `ssh host 'true' < ~/secret` must keep `~/secret` under the guard (finding 2).
+pub(crate) fn ssh_remote_and_local_texts(command: &str) -> (Vec<String>, Vec<String>) {
+    // A command substitution (`$(…)`, backticks) or a process substitution (`<(…)`, `>(…)`) is
+    // expanded LOCALLY by the shell before `ssh` sends anything — `ssh host "$(cat ~/secret)"` and
+    // `ssh host cat <(cat ~/secret)` both read the local file. The tokenizer below drops quote
+    // context, so it cannot tell those from the fully-remote `ssh host 'cat ~/secret'`. Conservative
+    // answer: when the line carries ANY substitution, exempt nothing — every token stays under the
+    // guard.
+    if command.contains("$(")
+        || command.contains('`')
+        || command.contains("<(")
+        || command.contains(">(")
+    {
+        return (Vec::new(), Vec::new());
     }
-    let mut out = Vec::new();
+    let mut remote_out = Vec::new();
+    let mut local_out: Vec<String> = Vec::new();
     for segment in segments(&tokenize(command)) {
-        let Some(index) = command_index(&segment.words) else {
+        // An input-redirect target is opened locally. Keep it in the LOCAL half so a token the
+        // remote text also names is still judged (`ssh host 'cat ~/secret' < ~/secret`).
+        for (i, word) in segment.words.iter().enumerate() {
+            if segment.input_redirects.contains(&i) {
+                local_out.push(word.clone());
+            }
+        }
+        let words: Vec<String> = segment
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !segment.input_redirects.contains(i))
+            .map(|(_, word)| word.clone())
+            .collect();
+        let Some(index) = command_index(&words) else {
+            local_out.extend(words);
             continue;
         };
-        if basename(&segment.words[index]) != "ssh" {
+        if basename(&words[index]) != "ssh" {
+            local_out.extend(words);
             continue;
         }
-        let args = &segment.words[index + 1..];
-        let mut i = 0;
+        let args = &words[index + 1..];
+        let mut local: Vec<String> = words[..=index].to_vec();
         let mut remote: Vec<String> = Vec::new();
         let mut loopback = false;
+        let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
             if !remote.is_empty() {
@@ -1017,6 +1049,7 @@ pub(crate) fn ssh_remote_command_texts(command: &str) -> Vec<String> {
                 continue;
             }
             if let Some(flags) = arg.strip_prefix('-') {
+                local.push(arg.clone());
                 let mut consumed_next = false;
                 for (j, c) in flags.chars().enumerate() {
                     if SSH_OPTS_WITH_ARG.contains(&c) {
@@ -1026,12 +1059,20 @@ pub(crate) fn ssh_remote_command_texts(command: &str) -> Vec<String> {
                         break;
                     }
                 }
-                i += if consumed_next { 2 } else { 1 };
+                i += 1;
+                if consumed_next {
+                    if let Some(value) = args.get(i) {
+                        local.push(value.clone());
+                        i += 1;
+                    }
+                }
                 continue;
             }
             // The destination word itself, then everything after it is the remote command.
             // A LOOPBACK destination runs the "remote" command on THIS machine, so its paths are
             // local and stay under the guard (`ssh localhost 'cat ~/secret'`).
+            local.push(arg.clone());
+            i += 1;
             if extract_host(arg)
                 .map(|host| normalize_host(&host))
                 .is_some_and(|host| {
@@ -1041,19 +1082,20 @@ pub(crate) fn ssh_remote_command_texts(command: &str) -> Vec<String> {
                 })
             {
                 loopback = true;
+                local.extend(args[i..].iter().cloned());
                 break;
             }
-            i += 1;
             if let Some(first) = args.get(i) {
                 remote.push(first.clone());
                 i += 1;
             }
         }
+        local_out.extend(local);
         if !remote.is_empty() && !loopback {
-            out.push(remote.join(" "));
+            remote_out.push(remote.join(" "));
         }
     }
-    out
+    (remote_out, local_out)
 }
 
 /// The host of an `ssh -W host:port` direct connection, if one is present.
