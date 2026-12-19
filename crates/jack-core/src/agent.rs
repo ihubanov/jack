@@ -3814,6 +3814,21 @@ pub struct Agent {
     /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
     /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
     fold_cache: Mutex<jack_dynmem::FoldCache<Message>>,
+    /// #482: the untrusted-recall text that the fold cache's **stable prefix** latches, keyed like
+    /// the cache itself by [`jack_dynmem::ThreadKey`].
+    ///
+    /// The #469 latch sits in the arm that BUILDS a prefix, but a CONTINUED fold (`cached &&
+    /// !refold`) re-sends the cached prefix byte-for-byte without rebuilding recall — so it never
+    /// latched, even though the prefix can carry a `<recalled-memory>` block naming a path. The fold
+    /// cache outlives the turn and `run_with_inner` resets the per-turn origin, so the planted path
+    /// survived onto a fresh turn with no origin at all. This field records what the prefix currently
+    /// in the cache names, so the continued arm can re-latch it. The stored text is the RAW named
+    /// paths and the #575 shape-1 subtraction is re-applied per turn, so a continued fold latches
+    /// exactly what a refold would have latched for the same brief. Rewritten exactly where the
+    /// prefix is built or replaced, removed when the new prefix names nothing.
+    prefix_recall_latch: Mutex<
+        std::collections::HashMap<jack_dynmem::ThreadKey, jack_perm::peer_origin::UntrustedText>,
+    >,
     /// #545 layer 2: the turn's **shed store** — where a released tool payload's original bytes go,
     /// keyed by the recall id its stub names. One per `Agent`, so a handle stays redeemable for as
     /// long as the stub sits in the history. Disk-spooled by default: `#277` releases a payload to
@@ -4490,6 +4505,7 @@ impl Agent {
             prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
+            prefix_recall_latch: Mutex::new(std::collections::HashMap::new()),
             recall_shed: std::sync::OnceLock::new(),
             sink: None,
             thread_state: None,
@@ -14396,6 +14412,13 @@ impl Agent {
         // `prefix_ids` is the #201 record of what the NEW attachment carries; `None` on a reuse
         // means the ids recorded when that prefix was built stay authoritative.
         let (prefix, counts, prefix_ids) = if cached && !refold {
+            // #482: a continued fold re-sends the CACHED prefix verbatim — which may still carry a
+            // `<recalled-memory>` block naming a path — without rebuilding recall. The #469 latch
+            // sits only in the `else` arm below (it runs where the prefix is BUILT), and the
+            // per-turn origin was reset at the turn boundary, so the planted path rode a fresh
+            // turn with no origin and a tool call on it was allowed. Re-latch what the cached
+            // prefix names, with the #575 shape-1 subtraction against this turn's brief.
+            self.relatch_prefix_recall(thread, &latest_user_task(messages));
             (None, None, None)
         } else {
             // `&recall` reaches the trait through `RecallDeps for Arc<T>` (#699), not by
@@ -14568,6 +14591,18 @@ impl Agent {
                 // turn may have been folded away or belong to a previous process).
                 let operator_words = self.operator_remembered_words(messages);
                 self.note_untrusted_recall(&merged, operator_words.as_str());
+                // #482: remember the RAW named paths this prefix is built from, so a later turn's
+                // CONTINUED fold re-latches them (with its own #575 subtraction) instead of
+                // re-sending them unlatched.
+                let raw_recall = Self::recall_text_of(&merged);
+                {
+                    let mut latches = self.prefix_recall_latch.lock_ok();
+                    if raw_recall.is_empty() {
+                        latches.remove(thread);
+                    } else {
+                        latches.insert(thread.clone(), raw_recall);
+                    }
+                }
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -16938,18 +16973,41 @@ impl Agent {
             return None;
         }
         // **#590**: whether this is a stated-but-not-done block that the turn's own final message
-        // structurally proves: axis (C) voted, and the reply ends by announcing an action the turn
-        // did not take. Read off the reply with the same detector the narration arms use
-        // (`narration::decide`), so it is a fact about THIS turn and not the judge's opinion — the
-        // same standing a failing check read off the call log has.
+        // proves: axis (C) voted, and the reply announces an action the turn ends without taking.
         //
-        // **#605**: `decide` is consulted ONLY when headless — the #596 construction the spec
-        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run
-        // has a reader who can say "you did not finish", so its (C) block keeps
-        // `cites_check: false` exactly like (A) and (B).
+        // **#605**: the reply half is consulted ONLY when headless — the #596 construction the spec
+        // states outright (`docs/spec/core/task-acceptance-surface.md:501`). An interactive run has
+        // a reader who can say "you did not finish", so its (C) block keeps `cites_check: false`
+        // exactly like (A) and (B).
+        //
+        // **#604**: the question is the SPEC's (`docs/AGENTIC_HARNESS_SPEC.md:314`) — *does the
+        // final message announce an imminent action the agent was about to take itself while the
+        // turn ends with no corresponding tool call (judged by intent, in any language — not by
+        // keywords)?* The English keyword list (`narration::decide`) was the wrong instrument for
+        // a reply half: a Spanish announcement, a rephrased English one, an announcement outside
+        // the last sentence, or a completion word anywhere all read as `End`, so the confirmed (C)
+        // block became an evidence-free judge opinion and the default-ON `refusal_evidence` waiver
+        // withdrew it as `noop` — the fail-open #593 set out to close.
+        //
+        // So the cheap list is a FAST PATH, not the verdict: when it matches, no call is spent (the
+        // common English announcement costs nothing extra); when it misses, the SAME verify judge
+        // the axes and the confirm pass just used — `judge`, the `Arc<dyn JudgeTransport>` bound
+        // above, synchronous like `confirm_block` and run on its own OS thread for the same reason
+        // — is asked the spec's question by intent (`verify::announces_unmade_action`). Every way
+        // that call can fail or hesitate lands on `false`: the old conservative `cites_check`, so
+        // an absent or broken judge degrades to the pre-#604 behaviour and never invents a
+        // citation.
         let stated_but_not_done = verdict.axis == crate::verify::AXIS_STATED
             && self.config.dispatch.headless
-            && crate::narration::decide(&final_message) == crate::narration::Decision::Continue;
+            && (crate::narration::decide(&final_message) == crate::narration::Decision::Continue
+                || std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            crate::verify::announces_unmade_action(judge.as_ref(), &final_message)
+                        })
+                        .join()
+                        .unwrap_or(false)
+                }));
         // **#606**: axis (D) sat in the identical hole #590 closed
         // for (C). A judge-voted (D) block arrives here as a judge opinion too, so with
         // `cites_check` computed from (C) alone it kept `false`, the evidence-free waiver below
@@ -16973,19 +17031,17 @@ impl Agent {
             // The judge's opinion, not a check: `verdict.reason` is its own prose and the run's
             // call log was not what produced it. This is the shape the #680 evidence is about.
             //
-            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605: `decide` is
-            // consulted only when headless, the #596 construction), and this turn's own final
-            // message announces an action the turn ends without taking. That is not an opinion
-            // about the work: it is read off the reply by the same structural detector the
-            // narration arms
-            // use (`narration::decide`, `narration::announces_future_work`), exactly as a failing
-            // check is read off the call log, so it is evidence ABOUT THIS TURN and the
-            // evidence-free waiver below must not withdraw it. Without this, axis (C) — a judge
-            // vote by construction — could never refuse while `refusal_evidence` is default-ON:
-            // the gate formed the block, the confirm pass upheld it (verify_confirm=1.00), and
-            // the waiver turned it into `noop` and let the turn end with the announced edit
-            // unmade. Axes (A) and (B) keep `cites_check: false` — the #680 evidence bar for a
-            // judge's opinion is untouched.
+            // **#590**: EXCEPT when the block is axis (C), the run is HEADLESS (#605), and this
+            // turn's own final message announces an action the turn ends without taking (#604: a
+            // reply in any language yields that from the phrase fast path, else from a judge
+            // intent call that fails toward `false`). That is not an opinion about the work: it is
+            // read off the reply, exactly as a failing check is read off the call log, so it is
+            // evidence ABOUT THIS TURN and the evidence-free waiver below must not withdraw it.
+            // Without this, axis (C) — a judge vote by construction — could never refuse while
+            // `refusal_evidence` is default-ON: the gate formed the block, the confirm pass upheld
+            // it (verify_confirm=1.00), and the waiver turned it into `noop` and let the turn end
+            // with the announced edit unmade. Axes (A) and (B) keep `cites_check: false` — the
+            // #680 evidence bar for a judge's opinion is untouched.
             //
             // **#606**: the identical argument covers axis (D). A (D)
             // block whose reply says, in its own words, that a requirement is still unmet is read
@@ -17472,16 +17528,7 @@ impl Agent {
     /// is usually named by an OLDER brief that recall re-served, or by a pin whose turn is already
     /// folded away). What the recall names on its own still latches, so #466 / #469 stay closed.
     fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
-        let mut text = jack_perm::peer_origin::UntrustedText::default();
-        for item in items {
-            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
-                &item.text,
-            ));
-        }
-        if text.is_empty() {
-            return;
-        }
-        let text = text.without_paths_named_by(operator_brief);
+        let text = Self::recall_untrusted_text(items, operator_brief);
         if text.is_empty() {
             return;
         }
@@ -17509,6 +17556,52 @@ impl Agent {
                 *text = text.without_paths_named_by(operator_brief);
             }
         }
+    }
+
+    /// #466 / #469: every path-like token the recalled items name, before the #575 shape-1
+    /// subtraction. This is what a fold's stable prefix latches while that prefix is cached (#482).
+    fn recall_text_of(
+        items: &[jack_dynmem::RecalledItem],
+    ) -> jack_perm::peer_origin::UntrustedText {
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &item.text,
+            ));
+        }
+        text
+    }
+
+    /// #466 / #469 / #575 shape 1: the untrusted text a recalled set latches against THIS turn's
+    /// operator brief — the raw named paths minus those the operator's own live brief named.
+    /// Spelled once so a fold that builds the prefix and one that continues the cached prefix (#482)
+    /// cannot disagree about the rule.
+    fn recall_untrusted_text(
+        items: &[jack_dynmem::RecalledItem],
+        operator_brief: &str,
+    ) -> jack_perm::peer_origin::UntrustedText {
+        let text = Self::recall_text_of(items);
+        if text.is_empty() {
+            return text;
+        }
+        text.without_paths_named_by(operator_brief)
+    }
+
+    /// #482: re-latch the untrusted-recall origin for a CONTINUED (cached, non-refold) fold, whose
+    /// stable prefix re-sends the recalled block built on an earlier turn without rebuilding it.
+    /// The stored raw text is the one the cached prefix was built from; the #575 shape-1 subtraction
+    /// is re-applied against THIS turn's operator brief, so a continued fold latches exactly what a
+    /// refold would have latched for the same turn.
+    fn relatch_prefix_recall(&self, thread: &jack_dynmem::ThreadKey, operator_brief: &str) {
+        let raw = self.prefix_recall_latch.lock_ok().get(thread).cloned();
+        let Some(raw) = raw else {
+            return;
+        };
+        let text = raw.without_paths_named_by(operator_brief);
+        if text.is_empty() {
+            return;
+        }
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope

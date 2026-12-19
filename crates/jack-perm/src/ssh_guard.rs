@@ -488,6 +488,11 @@ impl std::fmt::Display for SshRefusal {
 struct Segment {
     words: Vec<String>,
     input_redirects: BTreeSet<usize>,
+    /// #575 shape 2, security delta review of #609 (HIGH): the targets of `>` / `>>` redirects.
+    /// The shell opens them LOCALLY before the command runs, so they are never part of an ssh
+    /// remote command text — and they are kept OUT of `words` so no caller (the ssh egress guard,
+    /// the wrapper skipper) ever reads them as command operands.
+    output_redirects: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -594,7 +599,7 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
         match &tokens[i] {
             Token::Word(word) => current.words.push(word.clone()),
             Token::Separator => {
-                if !current.words.is_empty() {
+                if !current.words.is_empty() || !current.output_redirects.is_empty() {
                     result.push(std::mem::take(&mut current));
                 }
             }
@@ -609,15 +614,18 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
                 }
             }
             Token::OutRedirect => {
-                // Consume the target so it is never read as a command operand.
-                if matches!(tokens.get(i + 1), Some(Token::Word(_))) {
+                // Consume the target so it is never read as a command operand — but RECORD it:
+                // the shell opens `> file` LOCALLY before the command runs, so it must stay in the
+                // local half (#575 shape 2, security delta review of #609).
+                if let Some(Token::Word(word)) = tokens.get(i + 1) {
+                    current.output_redirects.push(word.clone());
                     i += 1;
                 }
             }
         }
         i += 1;
     }
-    if !current.words.is_empty() {
+    if !current.words.is_empty() || !current.output_redirects.is_empty() {
         result.push(current);
     }
     result
@@ -975,6 +983,132 @@ fn ssh_destination(args: &[String]) -> Destination {
     } else {
         Destination::Ambiguous
     }
+}
+
+/// The REMOTE command texts and the remaining LOCAL texts of `command` (`#575` shape 2).
+///
+/// `ssh` runs the words after its destination on the REMOTE host, so a path they carry
+/// (`ssh example-host 'ls ~/work/x'`) is not a path on this machine: it must not be
+/// judged against the local `$HOME` or the session's workspace, and its `~` is the remote user's
+/// home. Options before the destination are skipped exactly as [`ssh_destination`] skips them, so
+/// a local option value (`-i /home/u/key`) is NOT part of the returned remote text — it is part of
+/// the local text, and stays under the guard.
+///
+/// Only `ssh` is covered: `scp`/`rsync` operands name LOCAL files too, so their words stay local.
+/// The words after the destination are joined with a single space, which reproduces the command
+/// text as written for both the quoted (`'ls ~/x'`) and the unquoted (`ls -la /tmp`) form.
+///
+/// The LOCAL half is what makes the exemption safe (security re-review of #609, finding 1): a
+/// token that appears in the LOCAL text (`cat ~/secret`, or a word the tokenizer stitched from
+/// `'~/sec'ret`) must never be skipped as "remote-only", however the remote text spells it.
+///
+/// An input redirect's target is opened LOCALLY by the shell before `ssh` starts, so `segments`'
+/// recorded `input_redirects` words are kept in the LOCAL half and never in the remote text:
+/// `ssh host 'true' < ~/secret` must keep `~/secret` under the guard (finding 2).
+pub(crate) fn ssh_remote_and_local_texts(command: &str) -> (Vec<String>, Vec<String>) {
+    // A command substitution (`$(…)`, backticks) or a process substitution (`<(…)`, `>(…)`) is
+    // expanded LOCALLY by the shell before `ssh` sends anything — `ssh host "$(cat ~/secret)"` and
+    // `ssh host cat <(cat ~/secret)` both read the local file. The tokenizer below drops quote
+    // context, so it cannot tell those from the fully-remote `ssh host 'cat ~/secret'`. Conservative
+    // answer: when the line carries ANY substitution, exempt nothing — every token stays under the
+    // guard.
+    if command.contains("$(")
+        || command.contains('`')
+        || command.contains("<(")
+        || command.contains(">(")
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let mut remote_out = Vec::new();
+    let mut local_out: Vec<String> = Vec::new();
+    for segment in segments(&tokenize(command)) {
+        // An input-redirect target is opened locally. Keep it in the LOCAL half so a token the
+        // remote text also names is still judged (`ssh host 'cat ~/secret' < ~/secret`).
+        for (i, word) in segment.words.iter().enumerate() {
+            if segment.input_redirects.contains(&i) {
+                local_out.push(word.clone());
+            }
+        }
+        // #575 shape 2, security delta review of #609 (HIGH): an OUTPUT redirect target is opened
+        // locally by the shell too, so it belongs in the LOCAL half for the same reason — when the
+        // remote text spells the same token (`ssh host 'cat ~/secret' > ~/secret`) the local target
+        // must still be judged rather than skipped as "remote-only".
+        local_out.extend(segment.output_redirects.iter().cloned());
+        let words: Vec<String> = segment
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !segment.input_redirects.contains(i))
+            .map(|(_, word)| word.clone())
+            .collect();
+        let Some(index) = command_index(&words) else {
+            local_out.extend(words);
+            continue;
+        };
+        if basename(&words[index]) != "ssh" {
+            local_out.extend(words);
+            continue;
+        }
+        let args = &words[index + 1..];
+        let mut local: Vec<String> = words[..=index].to_vec();
+        let mut remote: Vec<String> = Vec::new();
+        let mut loopback = false;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if !remote.is_empty() {
+                remote.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if let Some(flags) = arg.strip_prefix('-') {
+                local.push(arg.clone());
+                let mut consumed_next = false;
+                for (j, c) in flags.chars().enumerate() {
+                    if SSH_OPTS_WITH_ARG.contains(&c) {
+                        if j + 1 == flags.chars().count() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += 1;
+                if consumed_next {
+                    if let Some(value) = args.get(i) {
+                        local.push(value.clone());
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // The destination word itself, then everything after it is the remote command.
+            // A LOOPBACK destination runs the "remote" command on THIS machine, so its paths are
+            // local and stay under the guard (`ssh localhost 'cat ~/secret'`).
+            local.push(arg.clone());
+            i += 1;
+            if extract_host(arg)
+                .map(|host| normalize_host(&host))
+                .is_some_and(|host| {
+                    LOOPBACK_HOSTS
+                        .iter()
+                        .any(|loop_host| normalize_host(loop_host) == host)
+                })
+            {
+                loopback = true;
+                local.extend(args[i..].iter().cloned());
+                break;
+            }
+            if let Some(first) = args.get(i) {
+                remote.push(first.clone());
+                i += 1;
+            }
+        }
+        local_out.extend(local);
+        if !remote.is_empty() && !loopback {
+            remote_out.push(remote.join(" "));
+        }
+    }
+    (remote_out, local_out)
 }
 
 /// The host of an `ssh -W host:port` direct connection, if one is present.

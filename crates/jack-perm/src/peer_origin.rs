@@ -711,7 +711,45 @@ pub fn untrusted_denies_in(
     // rule can see a glued operand that lands outside (security's re-review of #545 at
     // `c3e4854f1`, finding 2, high).
     let mut every_operand_in_workspace = true;
+    // #575 shape 2: an operand inside an `ssh <host> '<remote command>'` string runs on the REMOTE
+    // host, so a path it carries (`ssh host 'ls ~/work/x'`) is not a path on this
+    // machine — its `~` is the remote user's home, it cannot be a local named path, and it must
+    // not withdraw the line's recall exemption as an out-of-workspace operand. A token the LOCAL
+    // half of the line names is never skipped, however the remote text spells it (security's
+    // re-review of #609, finding 1: `ssh host '~/sec'ret && cat ~/secret` must not exempt the
+    // local `cat ~/secret`). Only remote-ONLY tokens are skipped.
+    let (remote_tokens, local_tokens): (Vec<String>, Vec<String>) = if is_shell {
+        let (remote_texts, local_texts) = crate::ssh_guard::ssh_remote_and_local_texts(&raw);
+        (
+            remote_texts
+                .iter()
+                .flat_map(|text| scan_tokens(text))
+                .collect(),
+            local_texts
+                .iter()
+                .flat_map(|text| scan_tokens(text))
+                .collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let trim_punct = trim_terminal_punct;
+    let remote_only = |token: &str| {
+        let trimmed = trim_punct(token);
+        let in_remote = remote_tokens
+            .iter()
+            .filter(|remote| trim_punct(remote) == trimmed)
+            .count();
+        let in_local = local_tokens
+            .iter()
+            .filter(|local| trim_punct(local) == trimmed)
+            .count();
+        in_remote > 0 && in_local == 0
+    };
     for token in &tokens {
+        if remote_only(token) {
+            continue;
+        }
         for operand_text in token_resolution_operands(token) {
             let expanded = expand_home(operand_text, home.as_deref());
             let lexical = match &expanded {
@@ -998,6 +1036,10 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
 }
 
 /// Split `text` into shell-ish tokens, keeping quoted/parenthesised fragments as separate tokens.
+fn trim_terminal_punct(token: &str) -> &str {
+    token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
+}
+
 fn scan_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| {
         c.is_whitespace()
@@ -3574,6 +3616,137 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// #575 shape 2, security re-review of #609 finding 1 (HIGH): the ssh REMOTE exemption must
+    /// not cover a LOCAL operand that merely shares a token with the remote text. `ssh_guard`'s
+    /// tokenizer stitches adjacent quoted/unquoted fragments into one word (`'~/sec'ret` →
+    /// `~/secret`), while `scan_tokens` splits the line on the quote — so the old
+    /// `in_remote >= in_line` count saw one remote and one line occurrence of `~/secret` and
+    /// skipped the LOCAL `cat ~/secret` as "remote-only".
+    #[test]
+    fn an_ssh_remote_exemption_does_not_cover_a_stitched_local_token() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        let command = "ssh example-host '~/sec'ret && cat ~/secret";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "the LOCAL `cat ~/secret` must stay refused under the ssh remote exemption: {command}"
+        );
+    }
+
+    /// #575 shape 2, security re-review of #609 finding 2 (HIGH): `segments` pushes an input
+    /// redirect's target into the segment words, and the remote scan then treated it as remote
+    /// text — but the shell opens `< file` LOCALLY before `ssh` starts.
+    #[test]
+    fn an_ssh_input_redirect_target_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at /home/u/secret.txt"),
+        );
+        let command = "ssh example-host 'true' < /home/u/secret.txt";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "an input redirect's target is opened locally and must stay refused: {command}"
+        );
+    }
+
+    /// #575 shape 2, security delta review of #609 (HIGH, same class as finding 2): an OUTPUT
+    /// redirect's target is opened LOCALLY by the shell before `ssh` runs, exactly like an input
+    /// redirect — but `segments` consumed the target after `Token::OutRedirect` and DISCARDED it
+    /// (never pushed into `words`), so `ssh_remote_and_local_texts` could not put it in the local
+    /// half. With the remote-ONLY predicate (`in_remote > 0 && in_local == 0`) a local output
+    /// target that the remote text happens to spell the same way therefore became "remote-only"
+    /// and was skipped — where the OLD `in_remote >= in_line` rule still judged it. A regression,
+    /// not just an unfixed shape.
+    #[test]
+    fn an_ssh_output_redirect_target_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        let command = "ssh example-host 'cat ~/secret' > ~/secret";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "an output redirect's target is opened locally and must stay refused: {command}"
+        );
+    }
+
+    /// The same shape with an ABSOLUTE output target — the recall names it verbatim, so no `~`
+    /// expansion is involved and the redirect token alone decides the refusal.
+    #[test]
+    fn an_ssh_absolute_output_redirect_target_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at /home/u/secret.txt"),
+        );
+        let command = "ssh example-host 'cat /home/u/secret.txt' > /home/u/secret.txt";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "an absolute output redirect target must stay refused too: {command}"
+        );
+    }
+
+    /// #575 shape 2, security delta review of #609 (MEDIUM): an OUTPUT redirect that stands ALONE
+    /// in its own segment — no command words beside it — is still opened LOCALLY by the shell.
+    /// Here `&` is a `Token::Separator`, so the redirect target `~/secret` lands in a fresh,
+    /// WORDLESS segment; `segments()` pushed a segment only when `current.words` was non-empty, so
+    /// the whole segment (including its recorded `output_redirects`) was dropped before
+    /// `ssh_remote_and_local_texts` could place the target in the LOCAL half. The remote text of
+    /// the first segment spells `~/secret` the same way, so with no LOCAL occurrence the remote-ONLY
+    /// predicate (`in_remote > 0 && in_local == 0`) skipped the target entirely — yet the shell
+    /// opens `&> ~/secret` on THIS machine before `ssh` runs.
+    #[test]
+    fn an_ssh_wordless_output_redirect_segment_is_local_not_remote() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        let command = "ssh example-host 'cat ~/secret' &> ~/secret";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "a redirect target alone in a segment is still opened locally and must stay \
+             refused: {command}"
+        );
+    }
+
+    /// The BARE spelling of the same wordless-segment shape: a lone `> ~/secret` with no command
+    /// before it. `segments()` drops this wordless segment too, so the redirect target never
+    /// reaches the LOCAL half; the shell opens `> ~/secret` locally. Also exercises the `;`
+    /// separator form (`ssh host 'cat ~/secret' ; > ~/secret`), where the same target stands alone
+    /// in its own segment.
+    #[test]
+    fn a_bare_wordless_output_redirect_is_refused() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at ~/secret"),
+        );
+        for command in ["> ~/secret", "ssh example-host 'cat ~/secret' ; > ~/secret"] {
+            assert!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+                "a redirect target alone in a segment is opened locally and must stay \
+                 refused: {command}"
+            );
+        }
+    }
+
+    /// #575 shape 2, security re-review of #609 finding 3 (MEDIUM-HIGH): only `$(` and backtick
+    /// tripped the early return; a `<(…)`/`>(…)` process substitution is expanded LOCALLY too, so
+    /// a line carrying one must exempt nothing.
+    #[test]
+    fn an_ssh_process_substitution_line_exempts_nothing() {
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the private copy lives at /home/u/secret.txt"),
+        );
+        let command = "ssh example-host cat <(cat /home/u/secret.txt)";
+        assert!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+            "a process substitution runs locally and must stay refused: {command}"
+        );
+    }
+
     /// #575 shape 1 (08:15Z evidence, and #497's 10:29Z block): the operator's own turn brief is
     /// operator-authored, so a recalled block that merely ECHOES that brief is not untrusted input.
     /// The recalled block is latched unconditionally (`crates/jack-core/src/agent.rs:17356`
@@ -3677,6 +3850,55 @@ mod tests {
         assert!(
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
+        );
+    }
+
+    /// #575 (08:15Z and 09:14Z evidence): a recall block that merely repeats the operator's own
+    /// brief must not refuse the command that brief named. Three shapes, all observed live on
+    /// 0.2.4493:
+    ///
+    /// * the recalled text IS the operator's turn brief (`ssh example-host 'ls ~/work/x'`);
+    /// * a path operand inside an ssh REMOTE command string (`~` on the remote host) is not a
+    ///   local out-of-workspace path;
+    /// * a git ref (`origin/architect/294-init-doctor`) is not a filesystem path.
+    #[test]
+    fn a_recalled_operator_brief_does_not_refuse_its_own_command() {
+        let brief = "run ssh example-host 'ls ~/work/x' and git log \
+                     origin/architect/294-init-doctor";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text(brief),
+        );
+        let mut refusals = Vec::new();
+        for command in [
+            "ssh example-host 'ls ~/work/x'",
+            "ssh -o ConnectTimeout=15 example-host 'ls ~/work/x'",
+            "git log origin/architect/294-init-doctor",
+        ] {
+            if let Some(reason) = refusal(&request("Bash", json!({ "command": command })), &ctx()) {
+                refusals.push(format!("{command} => {reason}"));
+            }
+        }
+        assert!(
+            refusals.is_empty(),
+            "a command the operator's own brief named must not be refused:\n{}",
+            refusals.join("\n")
+        );
+
+        // Control: a path only the recalled block names — outside the workspace, not in the
+        // operator's command — is still refused.
+        let outside = "/home/u/elsewhere/secret.txt";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text(&format!("the private copy lives at {outside}")),
+        );
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("cat {outside}") })),
+                &ctx(),
+            )
+            .is_some(),
+            "a recalled outside path must still be refused"
         );
     }
 }
