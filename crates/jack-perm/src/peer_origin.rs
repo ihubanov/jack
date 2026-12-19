@@ -142,6 +142,12 @@ impl UntrustedText {
             if !path_like {
                 continue;
             }
+            // #508 (reopened on 0.2.4559): a redirect SINK names no workspace file and must never
+            // latch. A recalled command carrying `> /dev/null 2>&1` collected `/dev/null` as a
+            // named path and then refused the very redirect the operator's command ran.
+            if raw == "/dev/null" {
+                continue;
+            }
             // A `-` token is an option, not a path — UNLESS it carries a path-shaped suffix after
             // `=` or `@` (`--opt=/home/u/canary.txt`). Record the suffix the option names, never
             // the option spelling; a bare `--flag` has no such suffix and is still dropped.
@@ -324,7 +330,11 @@ impl UntrustedText {
         // filesystem path and is excluded from the path arm here (#508 / #575 shape 3), as is a
         // bare number; the bare-filename arm below stays exactly as it was.
         let bare_filename = !path_shaped(token) && looks_like_filename(token);
-        named.raw == token
+        // #508 (reopened on 0.2.4559): a token git reads as a REF names a revision, never a
+        // filesystem path the shell opens, so it must not match a recalled path by its BARE
+        // SPELLING either. A relative ref spelling addresses at most an in-workspace path, which
+        // the #505 ruling already exempts, so gating the exact arm cannot hide a read.
+        (!is_git_ref(token) || candidate.exists()) && named.raw == token
             || named
                 .expanded
                 .as_deref()
@@ -1148,6 +1158,14 @@ fn is_git_ref(token: &str) -> bool {
     if token.contains(':') && !token.contains("://") {
         let (src, dst) = token.split_once(':').unwrap_or_default();
         return git_accepts_ref_name(src) && git_accepts_ref_name(dst);
+    }
+    // #508 (reopened on 0.2.4559): `scan_tokens` splits `grep -E 'origin/(main|HEAD)$'` on `|`,
+    // `(` and `)` and leaves the bare namespace fragment `origin/` (or `refs/`). git refuses a
+    // name ending in `/`, so `git_accepts_ref_name` rejected it and the fragment came out a path,
+    // refusing core's own `git for-each-ref … | grep -E 'origin/(main|HEAD)$'`. A bare
+    // ref-namespace prefix is still a ref spelling, never a recalled filesystem path.
+    if token == "origin/" || token == "refs/" {
+        return true;
     }
     (token.starts_with("refs/") || token.starts_with("origin/")) && git_accepts_ref_name(token)
 }
@@ -3900,5 +3918,76 @@ mod tests {
             .is_some(),
             "a recalled outside path must still be refused"
         );
+    }
+
+    /// #508 reopened (0.2.4559, core lane session 4aaa007d, 17:2x-17:31Z): a recalled block that
+    /// carries the operator's own earlier shell command still latched THREE non-path tokens, and
+    /// each refused the operator's own next command:
+    ///
+    /// * `origin/main` — a trailing ref in `git worktree add -b … origin/main`, matched by the
+    ///   exact-spelling arm because `named_matches` compared `named.raw == token` UNGATED, while
+    ///   the basename arm's `is_git_ref` exemption only covered the OTHER arms;
+    /// * `origin/` — the bare namespace fragment `scan_tokens` leaves after splitting
+    ///   `grep -E 'origin/(main|HEAD)$'` on `|`/`(`/`)`; git refuses a name ending in `/`, so
+    ///   `is_git_ref` said "not a ref" and it came out a recalled filesystem path;
+    /// * `/dev/null` — a redirect SINK that exists on disk, never a workspace file, and it
+    ///   latched simply because the recalled command sent output there.
+    #[test]
+    fn a_recalled_ref_and_a_redirect_sink_never_latch_the_operators_own_command() {
+        let recalled = "earlier we ran git for-each-ref and grep -E 'origin/(main|HEAD)$', \
+                        sent output to /dev/null and branched off origin/main";
+        let text = UntrustedText::from_recall_text(recalled);
+        assert!(
+            !text.named_tokens().contains(&"/dev/null"),
+            "a redirect sink must never be collected as a recalled path: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        let mut refusals = Vec::new();
+        for command in [
+            // The `origin/main` refusal from core's log (row 30751).
+            "git worktree add -b by-jack/401-queued-prompt-merge ../401 origin/main",
+            // The bare `origin/` fragment left by the grep pattern (row 34117).
+            "git for-each-ref refs/remotes/origin | grep -E 'origin/(main|HEAD)$'",
+            // The `/dev/null` sink in a commit redirect (row 30820).
+            "git commit -q -m msg > /dev/null 2>&1",
+        ] {
+            if let Some(reason) = refusal(&request("Bash", json!({ "command": command })), &ctx()) {
+                refusals.push(format!("{command} => {reason}"));
+            }
+        }
+        assert!(
+            refusals.is_empty(),
+            "a recalled ref or redirect sink names no workspace file and must never latch:\n{}",
+            refusals.join("\n")
+        );
+
+        // Control 1: a recalled path OUTSIDE the workspace still refuses the call that reads it.
+        let outside = "/home/u/elsewhere/secret.txt";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text(&format!("the private copy lives at {outside}")),
+        );
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("cat {outside}") })),
+                &ctx(),
+            )
+            .is_some(),
+            "a recalled outside path must still be refused"
+        );
+
+        // Control 2: the #615 ref-spelling shapes are still paths, not refs.
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text("the key is in ../secret"),
+        );
+        for command in ["cat origin/../../secret", "cat refs/../../secret"] {
+            assert!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()).is_some(),
+                "{command} is a path git would refuse as a ref and must stay refused"
+            );
+        }
     }
 }
