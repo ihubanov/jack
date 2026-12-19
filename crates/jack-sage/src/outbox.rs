@@ -113,34 +113,58 @@ pub const LEGACY_DEBUG_DIR: &str = "debug";
 /// Records are moved one at a time by `rename` so a crash mid-migration leaves every record in
 /// exactly one of the two places, never in neither. The legacy directory is removed only when it
 /// is empty, so a directory holding something this code does not recognise is left for a human.
+///
+/// #618: the #561 migration looked only at top-level `.json` records, so a legacy `dead-letter/`
+/// subdirectory — the writes the drain had already given up on — stayed behind under `--debug`,
+/// where the live queue's [`dead_letter_count`] (and `jack vitals`) could not see it. Its records
+/// and their `.reason.txt` sidecars move too, and the legacy tree is removed once empty.
 fn migrate_legacy(config_home: &Path, dir: &Path) {
     let legacy = config_home.join(LEGACY_DEBUG_DIR).join(OUTBOX_DIR_NAME);
-    let Ok(entries) = std::fs::read_dir(&legacy) else {
-        return;
-    };
-    let records: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    if records.is_empty() {
+    if !legacy.is_dir() {
         return;
     }
     if ensure_private_dir(dir).is_err() {
         return;
     }
-    for record in records {
-        let Some(name) = record.file_name() else {
+    move_matching(&legacy, dir, |path| {
+        path.extension().is_some_and(|ext| ext == "json")
+    });
+    let legacy_dead = legacy.join(DEAD_LETTER_DIR_NAME);
+    if legacy_dead.is_dir() {
+        let live_dead = dir.join(DEAD_LETTER_DIR_NAME);
+        if ensure_private_dir(&live_dead).is_ok() {
+            // Every file travels: the `.reason.txt` sidecar has a `.txt` extension, and a record
+            // separated from its reason is a refusal nobody can read.
+            move_matching(&legacy_dead, &live_dead, |_| true);
+            let _ = std::fs::remove_dir(&legacy_dead); // only succeeds when empty
+        }
+    }
+    let _ = std::fs::remove_dir(&legacy); // only succeeds when empty
+}
+
+/// Move each regular file in `from` that passes `keep` into `to`, one `rename` at a time.
+///
+/// A name already present in `to` is left alone and the source copy kept, so a migration never
+/// clobbers a record — nothing is lost either way.
+fn move_matching(from: &Path, to: &Path, keep: impl Fn(&Path) -> bool) {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() || !keep(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
             continue;
         };
-        let target = dir.join(name);
+        let target = to.join(name);
         if target.exists() {
             // A record already moved under that name: nothing to do.
             continue;
         }
-        let _ = std::fs::rename(&record, &target);
+        let _ = std::fs::rename(&path, &target);
     }
-    let _ = std::fs::remove_dir(&legacy); // only succeeds when empty
 }
 
 /// Resolve from the real process environment.
@@ -1209,6 +1233,54 @@ mod tests {
         assert!(
             stranded.exists(),
             "a clobbering move must not lose the record"
+        );
+    }
+
+    /// #618: the #561 migration moved only top-level `.json` records, so a legacy `dead-letter/`
+    /// subdirectory stayed stranded under `--debug` — `jack vitals` counts the live queue's
+    /// dead-letter, so a given-up write there was invisible. It moves, with its reason sidecar.
+    #[test]
+    fn a_legacy_debug_dead_letter_is_migrated_into_the_live_queue() {
+        let home = scratch("legacy-dead-home");
+        let legacy = home
+            .join(".jack")
+            .join(LEGACY_DEBUG_DIR)
+            .join(OUTBOX_DIR_NAME);
+        let legacy_dead = legacy.join(DEAD_LETTER_DIR_NAME);
+        std::fs::create_dir_all(&legacy_dead).unwrap();
+        let record_name = "00000000000000000000-7-0.json";
+        std::fs::write(
+            legacy_dead.join(record_name),
+            b"{\"tool\":\"sage_remember\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_dead.join(format!("{record_name}.reason.txt")),
+            b"the node refused this write\n",
+        )
+        .unwrap();
+
+        let dir =
+            outbox_from(|_keys: &[&str]| None, Some(&home)).expect("a home resolves to a queue");
+        let live_dead = dir.join(DEAD_LETTER_DIR_NAME);
+        assert_eq!(
+            dead_letter_count(&dir),
+            1,
+            "the given-up record must be counted in the live dead-letter (live: {:?})",
+            entries(&live_dead)
+        );
+        assert_eq!(
+            std::fs::read_to_string(live_dead.join(format!("{record_name}.reason.txt")))
+                .expect("the reason sidecar travels with its record"),
+            "the node refused this write\n"
+        );
+        assert!(
+            !legacy_dead.exists(),
+            "the emptied legacy dead-letter is removed, not left as a decoy"
+        );
+        assert!(
+            !legacy.exists(),
+            "with nothing else left, the legacy queue directory is gone too"
         );
     }
 
