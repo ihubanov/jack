@@ -17505,10 +17505,7 @@ impl Agent {
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
-            if matches!(
-                origin,
-                jack_perm::peer_origin::TurnOrigin::UntrustedRecall
-            ) {
+            if matches!(origin, jack_perm::peer_origin::TurnOrigin::UntrustedRecall) {
                 *text = text.without_paths_named_by(operator_brief);
             }
         }
