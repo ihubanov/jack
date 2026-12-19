@@ -83,7 +83,7 @@ pub fn key_der() -> Vec<u8> {
 /// A detail string if rustls refuses the fixture (it will not; this exists so a caller never
 /// unwraps inside a test helper).
 pub fn server_config() -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let cert = rustls::pki_types::CertificateDer::from(cert_der());
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_der());
     let cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -170,7 +170,7 @@ pub fn capture_server_flight() -> Result<Vec<u8>, String> {
 
 /// Complete one handshake to `port` as a client that accepts the fixture identity.
 fn drive_fixture_client(port: u16) -> Result<(), String> {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("protocol versions: {e}"))?
@@ -223,7 +223,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

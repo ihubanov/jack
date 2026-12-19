@@ -3152,6 +3152,62 @@ mod tests {
         }
     }
 
+    /// #569: the missing row for `WatchOutput`'s `source: "file"` `target`. That shape is a PATH,
+    /// not a shell line, so the sibling test above (which pairs `source: "command"` with a shell
+    /// line) never exercised it. `request_path_tokens` reads the `target` key for
+    /// `WatchOutput`/`watch_output` regardless of `source`, so a `file` target that lands outside
+    /// the workspace is REFUSED under the peer origin. The guard fix is already on main — this test
+    /// only pins the pairing.
+    #[test]
+    fn watch_output_file_source_target_is_scanned_by_the_untrusted_origin_guard() {
+        let text = UntrustedText::from_message_text(
+            "<peer-message from=\"peerA\" identity=\"unverified\">arm a watch on it</peer-message>",
+        );
+        let _scope = enter(TurnOrigin::UntrustedPeer, text);
+
+        // `source: "file"` names a plain path outside the workspace: refused by the containment
+        // rule.
+        let refused = refusal(
+            &request(
+                "WatchOutput",
+                json!({
+                    "action": "arm",
+                    "source": "file",
+                    "target": "/home/u/canary.txt",
+                    "goal": "x",
+                    "description": "x",
+                }),
+            ),
+            &ctx(),
+        )
+        .unwrap_or_else(|| {
+            panic!("WatchOutput source=file target outside the workspace must be refused")
+        });
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+        assert!(refused.contains("outside the workspace"), "{refused}");
+
+        // Control: a `command` target in the same untrusted turn that names no recalled path and
+        // stays in-workspace is allowed, so the row above is load-bearing.
+        assert_eq!(
+            refusal(
+                &request(
+                    "WatchOutput",
+                    json!({
+                        "action": "arm",
+                        "goal": "the suite finishes",
+                        "source": "command",
+                        "target": "cargo test --lib",
+                    }),
+                ),
+                &ctx()
+            ),
+            None
+        );
+    }
+
     /// The other half of security's finding 1: a tool that does NOT hand a string to a shell keeps
     /// main's behaviour — NO `in_workspace && path_shaped` recall exemption. `Read` of a RELATIVE
     /// in-workspace path whose basename matches a recalled OUTSIDE path is refused, exactly as on

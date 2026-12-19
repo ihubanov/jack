@@ -470,9 +470,9 @@ impl rustls::client::danger::ServerCertVerifier for PinCheck {
     }
 }
 
-/// The `ring` provider, built once per call.
+/// The `aws-lc-rs` provider, built once per call.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A rustls client config that enforces `pin` (or accepts anything when `None`, for a probe).

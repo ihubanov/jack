@@ -116,10 +116,10 @@ pub fn recall_handle(name: &str) -> String {
 /// with nothing behind it is worse than one that admits the loss — the same rule `elide` states.
 #[must_use]
 pub fn spill_payload(path: &std::path::Path, payload: &[u8]) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(path, payload).is_ok()
+    // #578: the spill is plain text (a pasted operator payload) under the config home, so BOTH the
+    // directory and the file are created owner-only — `create_dir_all` + `std::fs::write` applied
+    // the umask and left them 0755/0644 on a fresh machine.
+    jack_config::write_private(path, payload).is_ok()
 }
 
 /// The `location` sentence for a spill that did (or did not) land, kept beside [`spill_marker`] so
@@ -219,5 +219,40 @@ mod tests {
             !marker.contains("width") && !marker.contains("height"),
             "dimensions are unavailable, so they must not be promised: {marker}"
         );
+    }
+
+    /// #578 HIGH 2: a spilled payload under the config home is plain text — the file must be 0600
+    /// in a 0700 directory whatever the umask, not the world-readable 0644/0755 the old
+    /// `create_dir_all` + `std::fs::write` produced.
+    #[cfg(unix)]
+    #[test]
+    fn a_spilled_payload_lands_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jack-spill578-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("tool-output").join("paste.txt");
+
+        assert!(spill_payload(&path, b"pasted secret text"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "pasted secret text"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the spill file must be 0600"
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the spill directory must be 0700"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
