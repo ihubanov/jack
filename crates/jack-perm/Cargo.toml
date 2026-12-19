@@ -18,6 +18,18 @@ publish = false
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# #381 (PR #574 02:18Z review): the write-scope gate's config home must be the BINARY's config
+# home. The one resolver is `jack_config::resolve_config_home` — `$JACK_CONFIG_DIR` when non-empty
+# (a RELATIVE value included) else `$HOME/.jack` — and a private copy in this crate that required
+# an absolute `JACK_CONFIG_DIR` protected a directory the process never writes while the real one
+# stayed unlisted. `jack-config` depends only on serde/serde_json, so the edge is acyclic.
+jack-config = { path = "../jack-config" }
+
+# #381 (security review H2): the shared `~` expander lives here so the tools and the write-scope
+# gate resolve a home identically. `getpwuid_r` is the account-record fallback for an unusable
+# `$HOME` (#673), and it is unix-only — same shape as `jack-tools`' own `libc` edge.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Only so the async `PermissionEngine::evaluate` path can be exercised in tests.

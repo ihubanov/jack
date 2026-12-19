@@ -101,9 +101,22 @@ fn read_reports_numbered_content_and_raw_data() {
 fn edit_without_a_prior_read_is_error_but_exit_zero() {
     let path = tmp("edit.txt");
     std::fs::write(&path, "present\n").unwrap();
+    // #574 (M3): `--invoke-tool` now runs the call through the same permission chain a live
+    // session uses, and the write-scope gate asks before any write that lands outside the
+    // workspace (#381) — the scratch dir is outside the process cwd, so an Edit there would be
+    // refused as `denied` BEFORE the read-before-edit check this test is about ever runs. Name
+    // the dir on both widenings so the call reaches the tool: `--add-write-dir` clears the
+    // write-scope gate, and `--add-dir` puts the file in the session's readable scope too so the
+    // refusal is the byte-pinned NOT_READ rather than the #895 out-of-scope variant (an
+    // `--add-dir` root is read-only, hence both).
+    let dir = path.parent().unwrap().to_str().unwrap();
     let (code, stdout, _) = jack(&[
         "--invoke-tool",
         "Edit",
+        "--add-dir",
+        dir,
+        "--add-write-dir",
+        dir,
         "--input",
         &format!(
             "{{\"file_path\":\"{}\",\"old_string\":\"present\",\"new_string\":\"x\"}}",
@@ -114,18 +127,15 @@ fn edit_without_a_prior_read_is_error_but_exit_zero() {
     assert_eq!(code, Some(0));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["status"], "error");
-    // #895: a temp file outside the session's readable scope gets the scope-naming variant of
-    // the not-read refusal; either variant must still be the not-read refusal.
-    let content = v["content"].as_str().unwrap_or_default();
-    assert!(
-        content.starts_with("<tool_use_error>File has not been read yet")
-            && content.ends_with("</tool_use_error>"),
-        "{content}"
+    // The byte-pinned NOT_READ refusal (docs/spec/tools/edit-write.md §4): the file is in scope
+    // both ways, so the only thing standing in the way is that nothing read it this session.
+    assert_eq!(
+        v["content"],
+        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
     );
-    let data = v["data"].as_str().unwrap_or_default();
-    assert!(
-        data.starts_with("Error: File has not been read yet"),
-        "{data}"
+    assert_eq!(
+        v["data"],
+        "Error: File has not been read yet. Read it first before writing to it."
     );
 }
 

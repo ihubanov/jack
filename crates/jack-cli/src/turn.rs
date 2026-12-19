@@ -72,6 +72,12 @@ pub struct Launch<'a> {
     pub skip_permissions: bool,
     /// `--add-dir` (#142): additional readable roots (a scope gate, not a permission bypass).
     pub add_dir: &'a [PathBuf],
+    /// `--add-write-dir` (#381): the WRITE roots, pre-approving a Write/Edit outside the workspace.
+    ///
+    /// Deliberately a separate list from [`Self::add_dir`]: an `--add-dir` root grants reading
+    /// only and stays read-only for writes. Threaded to the one engine chain every launch path
+    /// builds, so the interactive host, `-p`, the held session and every child judge the same roots.
+    pub add_write_dir: &'a [PathBuf],
     /// `--allowed-tools` / `--allowedTools` (#164) values as given. A **pre-approval** list, not
     /// a whitelist — recorded as `Allow` rules in the permission engine; it removes nothing.
     pub allowed_tools: &'a [String],
@@ -959,6 +965,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         permission_mode,
         skip_permissions,
         add_dir,
+        add_write_dir,
         allowed_tools,
         disallowed_tools,
         json_schema,
@@ -986,6 +993,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         permission_mode,
         skip_permissions,
         add_dir,
+        add_write_dir,
         system,
         system_append,
         allowed_tools,
@@ -2101,6 +2109,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         plan,
         skip_permissions,
         add_dir,
+        add_write_dir,
         allowed_tools,
         disallowed_tools,
         trust,
@@ -2140,6 +2149,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         permission_mode,
         skip_permissions,
         add_dir,
+        add_write_dir,
         system,
         system_append,
         allowed_tools,
@@ -3714,6 +3724,10 @@ async fn prepare(
     permission_mode: Option<&str>,
     skip_permissions: bool,
     add_dir: &[PathBuf],
+    // #381: the `--add-write-dir` roots — the explicit pre-approval for a Write/Edit outside the
+    // workspace. Carried beside `add_dir` and deliberately NOT merged into it: an `--add-dir` root
+    // is readable only, and one list would silently make the read widening a write one.
+    add_write_dir: &[PathBuf],
     system: Option<&str>,
     system_append: Option<&str>,
     allowed_tools: &[String],
@@ -4277,7 +4291,35 @@ async fn prepare(
     // asks; with no viewer the chain is byte-identical to before.
     let policy: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
-            Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+            // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
+            // credential floor. For a write into a protected root (Jack's config home, the running
+            // binary, a foreign source tree) it DENIES an untrusted-origin turn and ASKS an
+            // operator-origin turn (`--add-write-dir` cannot pre-approve it); it also ASKS about a
+            // Write/Edit whose target is outside the workspace and outside any `--add-write-dir`
+            // root. A `Deny` from anything under it still wins (the gate checks its inner verdict
+            // first); the protected-root split is the PR #574 03:11Z operator ruling. Disarmed only
+            // under `bypassPermissions`, where the operator turned every prompt off and an `Ask`
+            // would fail closed instead of bypassing — which also disarms the protected-root
+            // verdict, a declared limit (PR #574 review M5, kept by the operator's no-refusal
+            // ruling). `--add-dir` is NOT passed: it is read-only.
+            Arc::new(
+                jack_perm::WriteScopeEngine::new(
+                    Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+                    {
+                        // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
+                        // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
+                        // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
+                        // workspace root, so the two lists coincide today; spelling it here keeps
+                        // them equal by construction if a launch ever separates the two, and
+                        // `write_roots_of` folds the duplicate away.
+                        let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+                        roots.push(cwd.clone());
+                        roots.extend(add_write_dir.iter().cloned());
+                        roots
+                    },
+                )
+                .enabled(mode != PermissionMode::BypassPermissions),
+            ),
             local_build_forbidden,
         )
         .allow(local_build_allow.clone()),
