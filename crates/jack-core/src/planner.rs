@@ -525,10 +525,18 @@ impl Frontier {
         // planner spent an inference — and dispatched workers — on rows nobody had asked for.
         //
         // `brief_ms() == 0` (no brief recorded, or a graph recorded before this existed) makes the
-        // set empty, so an unarmed graph keeps exactly the frontier it always had. A row the
-        // operator deliberately resumed carries a fresh state record and is therefore not stale
-        // (`Graph::stale_subtasks_for` reads the row's own timestamps).
-        let stale = graph.stale_subtasks_for(graph.brief_ms());
+        // set empty, so an unarmed graph keeps exactly the frontier it always had.
+        //
+        // #588: the predicate is the graph's GENERATION rule
+        // (`Graph::superseded_subtasks`), not a bare comparison of each row's timestamp against the
+        // newest brief's instant. A row's instant only means "earlier" relative to a brief, and a
+        // journal's FIRST brief is written by `quarantine_superseded` at session start for every
+        // armed run — including a journal that held rows before any brief at all. Under the instant
+        // rule those rows were read as an earlier brief's work and filtered out of the frontier
+        // (#581's own test fixtures hit exactly this, and so did the #782 cost fixtures); the
+        // generation rule keeps them current while still filtering a row that carries an older
+        // brief's generation, which is the behaviour #581 is about.
+        let stale = graph.superseded_subtasks();
 
         // Rows in flight: `running` is the "being worked" state. An absent state reads as `open`
         // (matching `Graph::state`), which is queued, not ready. `blocked`/`exhausted` are counted
@@ -1546,6 +1554,10 @@ impl Decomposition {
             let mut fields = serde_json::json!({
                 "summary": node.summary,
                 "source": "planner-decomposition",
+                // #588: the brief generation this row was planned under, so a later brief can
+                // supersede it by GENERATION rather than by comparing its timestamp against the
+                // newest brief's instant. `Frontier::of` reads this (`graph.superseded_subtasks`).
+                "brief_gen": graph.brief_gen(),
             });
             // Absent when undeclared, so the width reads it as "did not say" rather than as a
             // claim of independence.
@@ -2234,12 +2246,29 @@ mod tests {
     ///
     /// With the brief arriving after every row, those rows belong to another task: the frontier
     /// must be empty and the split `Collapse`. The pool already refuses to dispatch them
-    /// (`graph_workers::stale_filtered`); the frontier was the last place they could branch.
+    /// (`graph_workers::stale_filtered`) and still keys that on the timestamp rule.
+    ///
+    /// #588: the frontier now keys staleness on the brief GENERATION, not on a comparison of each
+    /// row's timestamp against the newest brief's instant (`Graph::superseded_subtasks`). A row's
+    /// instant says nothing on its own — every armed run's FIRST brief is written at session start
+    /// by `quarantine_superseded`, so rows that predate any brief were being read as an earlier
+    /// brief's work and filtered out of an ordinary fixture's frontier. This arm's rows carry
+    /// `brief_gen: 1` while the journal's SECOND `brief` record advances the generation to 2, so all
+    /// ten are still stale. The assertions below are unchanged; only the predicate they exercise
+    /// moved.
     #[test]
     fn stale_exhausted_rows_from_an_earlier_brief_do_not_branch_the_frontier() {
         let mut events = vec![node("g", store::NodeKind::Goal)];
         for id in ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"] {
-            events.push(node(id, store::NodeKind::Subtask));
+            // #588: a row now carries the brief GENERATION it was planned under, so a later brief
+            // supersedes it by generation rather than by its timestamp. These are the first brief's
+            // rows, which is what makes the frontier below see them as another task's work.
+            events.push(store::Event::Node {
+                id: id.to_string(),
+                kind: store::NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "summary": id, "brief_gen": 1 }),
+            });
             events.push(edge("g", id, store::EdgeKind::Spawns));
             events.push(store::Event::State {
                 id: id.to_string(),
@@ -2247,10 +2276,14 @@ mod tests {
                 ts: 2,
             });
         }
-        // The operator's new brief arrives AFTER the stale rows, so they predate it.
+        // The operator's new brief arrives after the stale rows. Two arrivals so the generation
+        // advances past the one the rows were planned under — a single arrival cannot say a row
+        // belonged to an earlier brief, because nothing preceded it to be superseded.
         events.push(store::Event::Brief { ts: 100 });
+        events.push(store::Event::Brief { ts: 200 });
         let graph = graph_of(&events);
-        assert_eq!(graph.brief_ms(), 100, "the brief is recorded on the graph");
+        assert_eq!(graph.brief_ms(), 200, "the brief is recorded on the graph");
+        assert_eq!(graph.brief_gen(), 2, "and it is the second arrival");
         assert_eq!(
             graph.stale_subtasks_for(100).len(),
             10,
