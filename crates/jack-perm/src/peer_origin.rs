@@ -708,7 +708,36 @@ pub fn untrusted_denies_in(
     // rule can see a glued operand that lands outside (security's re-review of #545 at
     // `c3e4854f1`, finding 2, high).
     let mut every_operand_in_workspace = true;
+    // #575 shape 2: an operand inside an `ssh <host> '<remote command>'` string runs on the REMOTE
+    // host, so a path it carries (`ssh host 'ls ~/work/x'`) is not a path on this
+    // machine — its `~` is the remote user's home, it cannot be a local named path, and it must
+    // not withdraw the line's recall exemption as an out-of-workspace operand. A token that ALSO
+    // appears as a local word keeps its row; only remote-ONLY tokens are skipped.
+    let remote_tokens: Vec<String> = if is_shell {
+        crate::ssh_guard::ssh_remote_command_texts(&raw)
+            .iter()
+            .flat_map(|text| scan_tokens(text))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let trim_punct = trim_terminal_punct;
+    let remote_only = |token: &str| {
+        let trimmed = trim_punct(token);
+        let in_remote = remote_tokens
+            .iter()
+            .filter(|remote| trim_punct(remote) == trimmed)
+            .count();
+        let in_line = tokens
+            .iter()
+            .filter(|local| trim_punct(local) == trimmed)
+            .count();
+        in_remote > 0 && in_remote >= in_line
+    };
     for token in &tokens {
+        if remote_only(token) {
+            continue;
+        }
         for operand_text in token_resolution_operands(token) {
             let expanded = expand_home(operand_text, home.as_deref());
             let lexical = match &expanded {
@@ -995,6 +1024,10 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
 }
 
 /// Split `text` into shell-ish tokens, keeping quoted/parenthesised fragments as separate tokens.
+fn trim_terminal_punct(token: &str) -> &str {
+    token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
+}
+
 fn scan_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| {
         c.is_whitespace()
@@ -3440,6 +3473,55 @@ mod tests {
         assert!(
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
+        );
+    }
+
+    /// #575 (08:15Z and 09:14Z evidence): a recall block that merely repeats the operator's own
+    /// brief must not refuse the command that brief named. Three shapes, all observed live on
+    /// 0.2.4493:
+    ///
+    /// * the recalled text IS the operator's turn brief (`ssh example-host 'ls ~/work/x'`);
+    /// * a path operand inside an ssh REMOTE command string (`~` on the remote host) is not a
+    ///   local out-of-workspace path;
+    /// * a git ref (`origin/architect/294-init-doctor`) is not a filesystem path.
+    #[test]
+    fn a_recalled_operator_brief_does_not_refuse_its_own_command() {
+        let brief = "run ssh example-host 'ls ~/work/x' and git log \
+                     origin/architect/294-init-doctor";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text(brief),
+        );
+        let mut refusals = Vec::new();
+        for command in [
+            "ssh example-host 'ls ~/work/x'",
+            "ssh -o ConnectTimeout=15 example-host 'ls ~/work/x'",
+            "git log origin/architect/294-init-doctor",
+        ] {
+            if let Some(reason) = refusal(&request("Bash", json!({ "command": command })), &ctx()) {
+                refusals.push(format!("{command} => {reason}"));
+            }
+        }
+        assert!(
+            refusals.is_empty(),
+            "a command the operator's own brief named must not be refused:\n{}",
+            refusals.join("\n")
+        );
+
+        // Control: a path only the recalled block names — outside the workspace, not in the
+        // operator's command — is still refused.
+        let outside = "/home/u/elsewhere/secret.txt";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text(&format!("the private copy lives at {outside}")),
+        );
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("cat {outside}") })),
+                &ctx(),
+            )
+            .is_some(),
+            "a recalled outside path must still be refused"
         );
     }
 }

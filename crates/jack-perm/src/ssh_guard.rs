@@ -977,6 +977,85 @@ fn ssh_destination(args: &[String]) -> Destination {
     }
 }
 
+/// The remote-command text of every `ssh <dest> <command>` segment in `command` (`#575`).
+///
+/// `ssh` runs the words after its destination on the REMOTE host, so a path they carry
+/// (`ssh example-host 'ls ~/work/x'`) is not a path on this machine: it must not be
+/// judged against the local `$HOME` or the session's workspace, and its `~` is the remote user's
+/// home. Options before the destination are skipped exactly as [`ssh_destination`] skips them, so
+/// a local option value (`-i /home/u/key`) is NOT part of the returned text.
+///
+/// Only `ssh` is covered: `scp`/`rsync` operands name LOCAL files too, so their words stay under
+/// the guard. The words after the destination are joined with a single space, which reproduces the
+/// command text as written for both the quoted (`'ls ~/x'`) and the unquoted (`ls -la /tmp`) form.
+pub(crate) fn ssh_remote_command_texts(command: &str) -> Vec<String> {
+    // A command substitution (`$(…)`, backticks) inside a double-quoted remote string is expanded
+    // LOCALLY by the shell before `ssh` sends it — `ssh host "$(cat ~/secret)"` reads the local
+    // file. The tokenizer below drops quote context, so it cannot tell that case from the
+    // fully-remote `ssh host 'cat ~/secret'`. Conservative answer: when the line carries ANY
+    // substitution or backtick, exempt nothing — every token stays under the guard.
+    if command.contains("$(") || command.contains('`') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for segment in segments(&tokenize(command)) {
+        let Some(index) = command_index(&segment.words) else {
+            continue;
+        };
+        if basename(&segment.words[index]) != "ssh" {
+            continue;
+        }
+        let args = &segment.words[index + 1..];
+        let mut i = 0;
+        let mut remote: Vec<String> = Vec::new();
+        let mut loopback = false;
+        while i < args.len() {
+            let arg = &args[i];
+            if !remote.is_empty() {
+                remote.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if let Some(flags) = arg.strip_prefix('-') {
+                let mut consumed_next = false;
+                for (j, c) in flags.chars().enumerate() {
+                    if SSH_OPTS_WITH_ARG.contains(&c) {
+                        if j + 1 == flags.chars().count() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            // The destination word itself, then everything after it is the remote command.
+            // A LOOPBACK destination runs the "remote" command on THIS machine, so its paths are
+            // local and stay under the guard (`ssh localhost 'cat ~/secret'`).
+            if extract_host(arg)
+                .map(|host| normalize_host(&host))
+                .is_some_and(|host| {
+                    LOOPBACK_HOSTS
+                        .iter()
+                        .any(|loop_host| normalize_host(loop_host) == host)
+                })
+            {
+                loopback = true;
+                break;
+            }
+            i += 1;
+            if let Some(first) = args.get(i) {
+                remote.push(first.clone());
+                i += 1;
+            }
+        }
+        if !remote.is_empty() && !loopback {
+            out.push(remote.join(" "));
+        }
+    }
+    out
+}
+
 /// The host of an `ssh -W host:port` direct connection, if one is present.
 fn ssh_forward_host(args: &[String]) -> Option<String> {
     let mut i = 0;
