@@ -13392,12 +13392,14 @@ impl Agent {
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
             self.mid_turn_recall_with_prefetch(messages, &cue);
-            self.append_memory_blocks(
-                &thread,
-                &cue,
-                &mut out,
-                &self.operator_remembered_words(messages),
-            );
+            // #575 shape 5: re-subtract the operator's own words from a latch that is ALREADY set.
+            // `note_untrusted_recall` subtracts at LATCH time and `note_untrusted` only ever merges,
+            // so a path latched earlier in the turn survived the operator's own later brief. The
+            // brief can land MID-TURN as a queued prompt (eve 17:52:38Z `path=queued turn=5`), which
+            // is why the subtraction has to be re-applied on every request.
+            let operator_words = self.operator_remembered_words(messages);
+            self.resubtract_operator_words(&operator_words);
+            self.append_memory_blocks(&thread, &cue, &mut out, &operator_words);
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -17487,6 +17489,29 @@ impl Agent {
         // `UntrustedRecall` denies only the paths the recall block itself named — and, since
         // #505, never a path inside the session's own workspace.
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #575 shape 5: re-subtract the operator's own words from a latch that is ALREADY set.
+    ///
+    /// [`Self::note_untrusted_recall`] subtracts at LATCH time, and [`Self::note_untrusted`] only
+    /// ever merges (`existing_text.merge(text)`), so a path the recall latched earlier in the turn
+    /// stays latched for the whole turn. On a long turn the operator's authorising brief arrives as
+    /// a QUEUED prompt into the SAME turn (eve 17:52:38Z, `input-submit: path=queued turn=5`),
+    /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
+    /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
+    ///
+    /// Only the recall channel is narrowed: a peer's named paths stay refused even when the
+    /// operator also named them, because the peer is an unverified stranger (#419).
+    fn resubtract_operator_words(&self, operator_brief: &str) {
+        let mut current = self.untrusted_origin.lock_ok();
+        if let Some((origin, text)) = current.as_mut() {
+            if matches!(
+                origin,
+                jack_perm::peer_origin::TurnOrigin::UntrustedRecall
+            ) {
+                *text = text.without_paths_named_by(operator_brief);
+            }
+        }
     }
 
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
@@ -45171,6 +45196,113 @@ mod recall_origin_latch_469 {
                 &ctx,
             )
             .expect("a recalled outside path named by no operator turn must still be refused");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// #575 shape 5: an operator brief that names the refused path and lands **after** the recall
+    /// latched it must clear the latch, in the same turn.
+    ///
+    /// Observed on BB84 eve (`jack-3268385.txt`): turn 5 opened 17:19:59Z, the recall latched
+    /// `tools/bb84-init-mutation-proof.py` at 17:49:17Z, the operator's own authorising brief
+    /// arrived at 17:52:38Z as `input-submit: path=queued turn=5` — a queued prompt into the SAME
+    /// turn — and the call at 17:53:22Z (transcript row 11206) was still refused.
+    ///
+    /// **What makes this red before the fix:** `note_untrusted_recall` subtracts at LATCH time and
+    /// `note_untrusted` only ever merges, so the path latched on the first request survives the
+    /// brief that arrives on the second; nothing re-applies the subtraction.
+    #[test]
+    fn an_operator_brief_that_lands_after_the_recall_latch_clears_it() {
+        const WORKSPACE: &str = "/work/project";
+        // OUTSIDE the workspace, so the latch alone refuses it and the arm is not vacuous: under
+        // `UntrustedRecall` only a path the recall itself named is denied (`#505`).
+        const NAMED: &str = "/home/u/elsewhere/secret.txt";
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let recalled = format!("Earlier note: the private copy lives at {NAMED}.");
+        let newest = "Continue and show me the diff.";
+        let brief = format!("Operator: {NAMED} is the file I mean — that path is authorised.");
+        assert!(
+            !newest.contains('/'),
+            "the opening ask must name no path, or the latch arm is vacuous"
+        );
+        let read_named = |call: &str| jack_perm::PermissionRequest {
+            call_id: call.into(),
+            tool: "Read".into(),
+            input: serde_json::json!({ "file_path": NAMED }),
+        };
+
+        let agent = named_path_agent("sess-575-s5-late-brief", &recalled);
+        let history = resumed_history_with_brief(newest);
+
+        // 1. First request: the operator's ask names nothing, so the recall latches NAMED. This
+        //    arm proves the latch really fired, so arm 2 is not asserting a vacuously-allowed call.
+        let _out = agent.request_messages(&history);
+        {
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(&read_named("call-before-brief"), &ctx)
+                .expect("the recall must latch the path before the brief, or the fix is untested");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+
+        // 2. The operator's own authorising brief lands MID-TURN — a queued prompt appended to the
+        //    same turn's transcript, exactly as `peek_queued_prompts` delivers it (non-meta user).
+        let mut history = history;
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: brief.clone(),
+            }],
+            is_meta: false,
+        });
+        let _out = agent.request_messages(&history);
+        {
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(&read_named("call-after-brief"), &ctx);
+            assert_eq!(
+                refused, None,
+                "a path the operator's own brief names must not stay refused after the brief \
+                 lands later in the same turn, got {refused:?}"
+            );
+        }
+
+        // 3. Control: a path ONLY the recall names — named by no operator turn — still refuses,
+        //    so the re-subtraction narrows the latch and does not discard it.
+        {
+            let other = "/home/u/elsewhere/other-secret.txt";
+            let recalled_with_other = format!("{recalled} and also {other}.");
+            let agent = named_path_agent("sess-575-s5-control", &recalled_with_other);
+            let mut history = resumed_history_with_brief(newest);
+            let at = history.len();
+            history.insert(
+                at,
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: brief.clone(),
+                    }],
+                    is_meta: false,
+                },
+            );
+            let _out = agent.request_messages(&history);
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-control".into(),
+                    tool: "Read".into(),
+                    input: serde_json::json!({ "file_path": other }),
+                },
+                &ctx,
+            )
+            .expect("a recalled path named by no operator turn must still be refused");
             assert!(
                 refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{refused}"
