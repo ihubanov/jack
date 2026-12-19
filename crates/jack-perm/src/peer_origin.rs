@@ -297,7 +297,7 @@ impl UntrustedText {
                 .expanded
                 .as_deref()
                 .is_some_and(|expanded| same_path(expanded, candidate))
-            || ((looks_like_path_token(token) || bare_filename)
+            || ((looks_like_path_token(token, candidate) || bare_filename)
                 && named.basename.is_some()
                 && named.basename == candidate_base)
             || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
@@ -1049,21 +1049,60 @@ fn path_shaped(token: &str) -> bool {
 /// two-component ref (`origin/main`). The rule resolves that toward PATH — a relative dotless
 /// token stays a path and can still be refused — and excludes only a token carrying an
 /// UNMISTAKABLE ref marker, see [`is_git_ref`].
-fn looks_like_path_token(token: &str) -> bool {
-    path_shaped(token) && !is_git_ref(token)
+fn looks_like_path_token(token: &str, candidate: &Path) -> bool {
+    path_shaped(token) && (!is_git_ref(token) || candidate.exists())
 }
 
-/// Whether `token` is a git REF spelling: the canonical `refs/…` namespace, a `src:dst` refspec
-/// (never a URL's `://`), or the `origin/<branch>` remote-tracking shorthand — the form the
-/// evidence named. A relative path that merely ends in a dotless component is NOT a ref (see
-/// [`looks_like_path_token`]).
+/// Whether `token` is a git REF spelling: the canonical `refs/…` namespace, the `origin/<branch>`
+/// remote-tracking shorthand, or a `src:dst` refspec (never a URL's `://`) — and git would ACCEPT
+/// it as a ref name ([`git_accepts_ref_name`]). A relative path that merely ends in a dotless
+/// component is NOT a ref (see [`looks_like_path_token`]).
+///
+/// Security's re-review of #615 at `495b00a27` (finding 1, HIGH, and finding 2, LOW): the old arm
+/// admitted ANY token carrying `:` that was not a URL, and never checked the name itself. A
+/// recalled path written RELATIVE (`../secret`) has `expanded: None`, so the same-path arm cannot
+/// catch it and the basename arm was the only catch; spelling the same real path as
+/// `origin/../../secret`, `refs/../../secret` or `d:x/../../x` made `is_git_ref` true and skipped
+/// it. `git check-ref-format` refuses every one of those (a `..` component, a `:` in a name), so
+/// they are paths, not refs.
 fn is_git_ref(token: &str) -> bool {
     if token.starts_with('/') || token.starts_with('~') || token.starts_with("$HOME") {
         return false;
     }
-    token.starts_with("refs/")
-        || (token.contains(':') && !token.contains("://"))
-        || token.starts_with("origin/")
+    // A `src:dst` refspec: BOTH sides must be acceptable ref names, so a real path component
+    // carrying `:` (`d:x/../../x`) stays a path.
+    if token.contains(':') && !token.contains("://") {
+        let (src, dst) = token.split_once(':').unwrap_or_default();
+        return git_accepts_ref_name(src) && git_accepts_ref_name(dst);
+    }
+    (token.starts_with("refs/") || token.starts_with("origin/")) && git_accepts_ref_name(token)
+}
+
+/// Whether `git check-ref-format` would accept `name` as a ref name.
+///
+/// The rules that matter for the scanner: no `..` component, no `:`/`~`/`^`/`?`/`*`/`[`/`\`/space/
+/// control character, no leading or trailing `/`, no `//`, no `@{`, never `@`, and no component
+/// that starts with `.` or ends with `.lock`.
+fn git_accepts_ref_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "@"
+        || name.contains("@{")
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("//")
+        || name.contains("..")
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    name.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+    })
 }
 
 /// The operand `token` supplies to the shell/option parser, for the #543 exemption decision (fix A
@@ -1741,6 +1780,79 @@ mod tests {
                 "{command}: {refused}"
             );
         }
+    }
+
+    /// Security's re-review of #615 at `495b00a27` (finding 1 HIGH, finding 2 LOW): a recalled
+    /// RELATIVE path is dodged by dressing the same real path as a git ref.
+    ///
+    /// A recalled relative name (`../secret`) has `expanded: None`, so the same-path arm of
+    /// `named_matches` can never fire and the basename arm is the only catch. `is_git_ref` used to
+    /// admit any `origin/…` / `refs/…` or bare-colon token, so `cat origin/../../secret` resolved
+    /// to the same file the recalled `../secret` names (`/work/secret` for workspace
+    /// `/work/project`) and was let through. `git check-ref-format` refuses every one of these
+    /// spellings (a `..` component, a `:` inside a name), so they are paths, not refs.
+    #[test]
+    fn a_ref_spelling_git_would_refuse_does_not_dodge_a_recalled_relative_path() {
+        let text =
+            UntrustedText::from_recall_text("the sibling note is ../secret and the canary ../x");
+        assert!(
+            text.named_tokens()
+                .iter()
+                .any(|token| *token == "../secret"),
+            "the recalled text must name a RELATIVE path (expanded: None), or these rows are \
+             vacuous: {:?}",
+            text.named_tokens()
+        );
+        assert!(
+            text.named_tokens().iter().any(|token| *token == "../x"),
+            "the recalled text must name the colon-row's relative path: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        let mut allowed = Vec::new();
+        for command in [
+            // The HIGH: the `origin/…` remote-tracking prefix on a `..`-carrying path.
+            "cat origin/../../secret",
+            // The same dodge through the canonical ref namespace.
+            "cat refs/../../secret",
+            // The LOW: the bare-colon arm, with a real path component carrying `:`.
+            "cat d:x/../../x",
+        ] {
+            if refusal(&request("Bash", json!({ "command": command })), &ctx()).is_none() {
+                allowed.push(command);
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "a ref spelling git would refuse is a path, not a ref, and must not dodge the \
+             refusal for the recalled relative path: {allowed:#?}"
+        );
+    }
+
+    /// The other half of the same rule: a token git WOULD accept as a ref name still counts as a
+    /// path when it exists on disk as one. A ref names a revision, never a file the shell opens —
+    /// so an existing candidate is a path whatever its spelling looks like.
+    #[test]
+    fn a_ref_spelled_token_that_exists_on_disk_counts_as_a_path() {
+        let base = std::env::temp_dir().join(format!("jack-615-ref-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("origin/architect/294-init-doctor");
+        std::fs::create_dir_all(&real).unwrap();
+
+        assert!(
+            !looks_like_path_token(
+                "origin/architect/294-init-doctor",
+                &base.join("nope/294-init-doctor")
+            ),
+            "a ref spelling that is NOT on disk is not a path"
+        );
+        assert!(
+            looks_like_path_token("origin/architect/294-init-doctor", &real),
+            "the SAME spelling that exists on disk IS a path"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #502 rework (the #505 ruling): recalled memory alone never denies a path INSIDE the
