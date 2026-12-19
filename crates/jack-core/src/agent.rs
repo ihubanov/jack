@@ -29645,7 +29645,7 @@ mod tests {
         );
     }
 
-        /// #625: a read-budget hand-off nudge must never END the job.
+    /// #625: a read-budget hand-off nudge must never END the job.
     ///
     /// The armed inspection nudge tells an armed lead to stop reading and hand off. A lead that
     /// reads that as "and stop" ends the turn on plain text with no spawn: nothing was delegated,
@@ -29751,9 +29751,9 @@ mod tests {
         );
         assert!(
             result.messages.iter().any(|message| {
-                message.content.iter().any(|block| {
-                    matches!(block, ContentBlock::ToolUse { name, .. } if name == "Agent")
-                })
+                message.content.iter().any(
+                    |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == "Agent"),
+                )
             }),
             "the spawned hand-off is in the transcript"
         );
