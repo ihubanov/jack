@@ -218,7 +218,10 @@ fn summarize_requests_497(requests: &[GatewayRequest497]) -> String {
             req.after_release
         ));
         if carries {
-            out.push_str(&format!("    excerpt: {}\n", excerpt_497(&req.raw, FOLLOWUP_497)));
+            out.push_str(&format!(
+                "    excerpt: {}\n",
+                excerpt_497(&req.raw, FOLLOWUP_497)
+            ));
         }
     }
     out
@@ -345,7 +348,13 @@ fn trust_dir_497(home: &Path, dir: &Path) {
 }
 
 impl Session497 {
-    fn start(home: &Path, gateway_url: &str, node_stub: &Path, marker: &Path, released: &Path) -> Self {
+    fn start(
+        home: &Path,
+        gateway_url: &str,
+        node_stub: &Path,
+        marker: &Path,
+        released: &Path,
+    ) -> Self {
         trust_dir_497(home, Path::new("."));
         let bin = env!("CARGO_BIN_EXE_jack");
         // The environment and argv are built HERE, in the parent: nothing between `forkpty` and
