@@ -7504,7 +7504,13 @@ mod tests {
         // them (inline, at the next turn, or from a durable outbox); today the buffer is already
         // empty, so this turn sends no submit at all.
         let _ = capture.finish_turn(true, None);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // #497: the verified turn end no longer submits anything — it spools to the durable
+        // outbox and returns, so `finish_turn` no longer sits in the slow node for the 60 s write
+        // deadline. It is the backoff retrier that now walks into the slow connection this stub
+        // puts FIRST, burns that deadline and comes back after its 1 s pause to a node that
+        // answers. The wait therefore has to cover the deadline it used to cover inside
+        // `finish_turn`, not just the delivery that used to follow it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         let mut delivered = false;
         while std::time::Instant::now() < deadline {
             if submits.lock().unwrap().iter().any(|c| c == fact) {
