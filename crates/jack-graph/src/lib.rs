@@ -585,6 +585,19 @@ pub struct Graph {
     /// Only the newest is kept: the dispatch rule is "a row older than the current brief is not
     /// the current brief's work", so an older arrival answers nothing a newer one does not.
     brief_ms: u64,
+    /// The brief GENERATION the journal has reached (#588): the number of distinct instants that
+    /// advanced `brief_ms`, so `0` when the journal holds none and `1` for the single session-start
+    /// stamp every armed run writes.
+    ///
+    /// `brief_ms` answers *when* the newest arrival was, which is all a comparison against it needs
+    /// and not enough for the question the frontier has to answer: is this arrival the FIRST stamp
+    /// the graph ever received, or does it supersede rows that belonged to an earlier brief? A first
+    /// arrival proves nothing — `quarantine_superseded` writes one into every journal at session
+    /// start, including a journal that had no brief at all, where the rows already in it predate
+    /// nothing and belong to nobody's earlier task. A second, strictly NEWER one is a real
+    /// transition. Counting the advancing instants is what lets `Frontier::of` key staleness on the
+    /// brief generation rather than on a timestamp comparison alone.
+    brief_gen: u64,
     /// When each row's state last moved, in millis (#276).
     ///
     /// Staleness is "untouched since the brief arrived", not "created before it". The difference is
@@ -655,7 +668,17 @@ impl Graph {
             // arrivals were appended out of clock order still folds to the latest one. An earlier
             // brief is overwritten rather than stacked, because the only reader is a comparison
             // against it and keeping history here would be a `Vec` nothing ever scans.
-            GraphEvent::Brief { ts } => self.brief_ms = self.brief_ms.max(*ts),
+            GraphEvent::Brief { ts } => {
+                // #588: the generation advances only on a strictly NEWER instant. It must: the
+                // session start is stamped by `reclaim_dead_leases` and `quarantine_superseded`
+                // then re-appends the SAME instant (#285), and every later ask in one session
+                // reuses it again, so counting records would read one session as many briefs. A
+                // genuinely later stamp is what a new session / a real supersession looks like.
+                if *ts > self.brief_ms {
+                    self.brief_gen += 1;
+                }
+                self.brief_ms = self.brief_ms.max(*ts);
+            }
             // Never mutates the task graph: a choice is the record of a decision, not a node, an
             // edge or a state. Nothing here can fail, which is why an absent pointer and a pick
             // by code need no special record shape.
@@ -818,6 +841,20 @@ impl Graph {
         self.brief_ms
     }
 
+    /// The brief GENERATION the journal has reached (#588): how many distinct instants advanced
+    /// `brief_ms`, so `0` when the journal holds no brief, `1` for the single session-start stamp
+    /// every armed run writes, and `2` or more after a genuinely later brief.
+    ///
+    /// The generation of the brief, as opposed to its instant: `0` is a graph nobody has asked
+    /// anything of, `1` is the single session-start stamp every armed run writes (a resume's
+    /// `reclaim_dead_leases` or the arrival's `quarantine_superseded`), and `2` or more is a brief
+    /// that genuinely supersedes an earlier one. Only the last can say a row belongs to another
+    /// task — a first stamp proves nothing, because nothing preceded it to be superseded.
+    #[must_use]
+    pub fn brief_gen(&self) -> u64 {
+        self.brief_gen
+    }
+
     /// Every **unfinished subtask untouched since `ts`** — the rows an arriving brief of that
     /// instant leaves behind (#276), sorted by id.
     ///
@@ -844,6 +881,69 @@ impl Graph {
                 // NOT `Exhausted`: that row is stalled, not delivered. It stays out of the pool
                 // either way, but it must be NAMED, or the operator never learns a skipped plan
                 // still holds a row that burned its retries and needs a decision.
+                !matches!(
+                    self.state(&node.id),
+                    Some(NodeState::Done) | Some(NodeState::Paused) | Some(NodeState::Dropped)
+                )
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        stale.sort();
+        stale
+    }
+
+    /// Every **unfinished subtask that belongs to an earlier brief than the newest one** (#588),
+    /// sorted by id. This is the predicate the planner FRONTIER filters with.
+    ///
+    /// ## Why this is not [`Self::stale_subtasks_for`]
+    ///
+    /// The pool still uses the timestamp rule, because a journal it reads is the operator's own and
+    /// its rows always carry real wall-clock stamps. A frontier read is different: a row's *instant*
+    /// answers nothing on its own, because an instant only means "earlier" relative to a brief — and
+    /// a graph that holds no brief yet, or holds the single session-start stamp every armed run
+    /// writes (#285), has no earlier brief for anything to belong to. Under the timestamp rule those
+    /// rows looked stale, so a test journal seeded with fixture timestamps read as an empty frontier.
+    ///
+    /// So staleness here is **generation**, not clock:
+    ///
+    /// * a row the planner created carries the `brief_gen` it was created under (see
+    ///   `Decomposition::to_events`), so it is stale exactly when that generation is behind the
+    ///   current one — a real multi-brief supersession, which is the #581 behaviour;
+    /// * a row that carries NO stamp is a legacy journal or a fixture: it belongs to no earlier
+    ///   brief of its own, so it counts as current unless the journal shows a genuine supersession
+    ///   (a second arrival), which is what keeps a fixture with no brief a live frontier (#588);
+    /// * a row touched at or after the newest brief was resumed into it and is current again —
+    ///   the same rule `stale_subtasks_for` states with `<`;
+    /// * `done`, `paused` and `dropped` are out for the same reason as in `stale_subtasks_for`:
+    ///   finished is not work, and the other two are the operator's own hand.
+    #[must_use]
+    pub fn superseded_subtasks(&self) -> Vec<String> {
+        let generation = self.brief_gen;
+        let superseded = self.brief_gen >= 2;
+        let mut stale: Vec<String> = self
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Subtask)
+            .filter(|node| {
+                // A resume writes a fresh `state` record: a row touched at or after the newest
+                // brief is live again whatever generation it was planned under, or resuming it
+                // would be a no-op and it would stay withheld for ever. `>=` for the same reason
+                // as `stale_subtasks_for`'s `<`: #285 stamps the session start and re-opens its
+                // rows at that identical millisecond.
+                if self.brief_ms > 0 && self.touched_at(&node.id, node.ts) >= self.brief_ms {
+                    return false;
+                }
+                match node.fields.get("brief_gen").and_then(Value::as_u64) {
+                    // A planner-created row: stale exactly when it was planned under an earlier
+                    // brief than the current one — real multi-brief staleness (#581).
+                    Some(gen) => gen < generation,
+                    // An unstamped row is a legacy journal or a test fixture. It predates no
+                    // brief of its own, so it stays current unless the journal shows a genuine
+                    // supersession (a second arrival) — that is what keeps a fixture with no
+                    // brief a live frontier (#588) while #581's legacy rows are still filtered.
+                    None => superseded,
+                }
+            })
+            .filter(|node| {
                 !matches!(
                     self.state(&node.id),
                     Some(NodeState::Done) | Some(NodeState::Paused) | Some(NodeState::Dropped)
