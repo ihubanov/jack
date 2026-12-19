@@ -381,8 +381,8 @@ fn config_home_root() -> PathBuf {
 /// [`config_home_root`] with the environment supplied, so the resolution rule is unit-testable
 /// without mutating the process environment (the `resolve_for_scope_in` pattern).
 ///
-/// It delegates to the binary's OWN `jack_config::resolve_config_home` rather than reimplementing
-/// it, which is the point: the gate protects exactly the directory the writer opens.
+/// It delegates to the binary's OWN `jack_config::resolve_config_home` and keeps no second copy
+/// of the rule, which is the point: the gate protects exactly the directory the writer opens.
 fn config_home_root_in(config_dir: Option<&str>, home: &Path) -> PathBuf {
     jack_config::resolve_config_home(config_dir, home)
 }
