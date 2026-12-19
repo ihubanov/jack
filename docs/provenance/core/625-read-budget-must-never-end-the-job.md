@@ -40,6 +40,25 @@ child, and it is the boundary the armed-lead test drives.
   which after the fix is caught by the bounded `handoff_continues` arm in `agent.rs` (armed +
   `EndTurn` + no hand-off + not a plain-text "not work" → re-prompted with
   `read_budget::HAND_OFF_CONTINUE`, at most `narration::MAX_CONTINUATIONS` times).
+- **The arm is SCOPED to the nudge (PR #632 fix).** The first cut fired on *any* armed plain-text
+  ending, on the reasoning that `is_armed()` stays true for the whole armed turn — which re-prompted
+  every legitimate plain-text end of an armed turn and broke 20 existing tests (an interactive
+  question ending, an armed turn that reports its dispatch outcome, the folded-request tests, a
+  multi-step turn writing no task, …). The scope is now the defect's own shape: `armed_nudge_rode_request`
+  is set/cleared in `append_lead_read_nudge` per REQUEST, so the arm fires only when the reply now
+  in hand came from the request that carried the nudge. An armed turn nudged three rounds earlier
+  that kept working and finally answered in plain text is an ordinary ending and ends. "No tool
+  call" is structural (`if !calls.is_empty()` ends in `continue`), not a clause. Pinned by the
+  scoping witness in `an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge` (the
+  re-prompt is the request immediately after the nudge-carrying one) and by
+  `an_armed_turn_reports_its_dispatch_outcome` (un-nudged armed plain-text end still ends).
+- **Jetson verification of the scoped arm** (`CARGO_TARGET_DIR=…/target-632`,
+  `CARGO_PROFILE_DEV_DEBUG=0`): `jack-core` `read_budget` 25 passed / 0 failed;
+  `an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge` 1 passed / 0 failed;
+  `jack-core` `agent::tests::` 335 passed / 0 failed (the whole module, which contains every one of
+  the 17 `agent::tests::*` names that PR #632's scoping broke). The remaining four tests in the
+  failing list run under `--features tui` (they drive the real binary / the TUI); they matched zero
+  tests without the feature and are re-run with it.
 - On the pre-fix tree the loop had no check tying an armed turn's `EndTurn` to whether the turn
   actually handed off; a tool-free turn ended the run, and the `auto-dispatch-outcome` line
   reported `local` with no spawn. That is the silent drop.

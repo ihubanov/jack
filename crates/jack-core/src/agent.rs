@@ -4150,6 +4150,13 @@ pub struct Agent {
     /// turn start ([`Self::begin_dispatch`]), because the budget it guards is per-turn — an armed
     /// turn that is nudged and still does not hand off must not be nudged every round.
     armed_inspection_nudged: AtomicBool,
+    /// #625: whether the **request last assembled** carried the armed hand-off nudge. Set or
+    /// cleared on every armed request ([`Self::append_lead_read_nudge`]), so it answers "did the
+    /// nudge ride the request whose reply is now in hand" — the ONE shape the re-prompt arm
+    /// refuses. The per-turn latch above is not enough: an armed turn that is nudged, then keeps
+    /// making tool calls and finally answers in plain text is an ordinary ending, and it is the
+    /// turn that ended RIGHT AFTER the nudge with no tool call that drops the job in silence.
+    armed_nudge_rode_request: AtomicBool,
     /// #378: read-only calls this child has had **refused** (its budget was spent) since its last
     /// edit. Past [`crate::read_budget::REFUSAL_LIMIT`] the loop stops asking and takes over the
     /// report. A write resets it, like the budget itself.
@@ -4548,6 +4555,7 @@ impl Agent {
             read_budget_nudged: AtomicBool::new(false),
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
             armed_inspection_nudged: AtomicBool::new(false),
+            armed_nudge_rode_request: AtomicBool::new(false),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
             verification_exhausted: AtomicBool::new(false),
@@ -10145,12 +10153,21 @@ impl Agent {
             // Clauses, each the narrow direction:
             //  (i) `is_armed()` — this is the ARMED nudge's failure, not an unarmed lead's;
             //  (ii) `!handed_off()` — a turn that handed off has nothing to refuse;
-            //  (iii) `!declares_not_work` — the nudge's second honest exit is respected;
-            //  (iv) bounded by `narration::MAX_CONTINUATIONS`, so a model that never hands off
+            //  (iii) `armed_nudge_rode_request` — the nudge must have ridden the request whose
+            //        reply is now in hand. This is the SCOPING the supervisor ruled: an armed turn
+            //        that was nudged three rounds ago, kept making tool calls, and finally answered
+            //        in plain text is an ordinary ending — only the turn that ended RIGHT AFTER the
+            //        nudge got it because the nudge told it to stop reading;
+            //  (iv) `!declares_not_work` — the nudge's second honest exit is respected;
+            //  (v) bounded by `narration::MAX_CONTINUATIONS`, so a model that never hands off
             //       and never says "not work" still ends the run instead of spinning.
+            //
+            // "No tool call" is structural rather than a clause: the `if !calls.is_empty()` block
+            // above ends in `continue`, so every turn that reaches here is tool-free.
             let said = turn_text(&turn.blocks);
             if self.dispatch_state.is_armed()
                 && !self.dispatch_state.handed_off()
+                && self.armed_nudge_rode_request.load(Ordering::Relaxed)
                 && handoff_continues < crate::narration::MAX_CONTINUATIONS
                 && !crate::read_budget::declares_not_work(&said)
             {
@@ -11140,6 +11157,9 @@ impl Agent {
         // #390: the armed inspection budget is per-turn, so its latch is cleared with the directive
         // it guards. Without this, one nudged turn would silence every later turn's reminder.
         self.armed_inspection_nudged.store(false, Ordering::Relaxed);
+        // #625: and the "did the last request carry the nudge" witness belongs to the same turn.
+        self.armed_nudge_rode_request
+            .store(false, Ordering::Relaxed);
         let Some((text, machine_delivered)) = turn_request_text(messages) else {
             return;
         };
@@ -13986,6 +14006,13 @@ impl Agent {
                 self.armed_inspection_nudged.store(true, Ordering::Relaxed);
                 jack_provider::debug::log("jack-read-budget: nudged armed lead to hand off");
                 out.push(nudge);
+                // #625: this request carries the nudge, so its reply is the one the re-prompt arm
+                // judges. Recorded per REQUEST, not per turn: the very next request without the
+                // nudge clears it again.
+                self.armed_nudge_rode_request.store(true, Ordering::Relaxed);
+            } else {
+                self.armed_nudge_rode_request
+                    .store(false, Ordering::Relaxed);
             }
             return out;
         }
@@ -29744,6 +29771,31 @@ mod tests {
             "the nudge must not end the turn: the model is asked again for the hand-off \
              (requests={})",
             requests.len()
+        );
+        // #625 scoping witness: the re-prompt is keyed to the NUDGE, not to "an armed turn ended
+        // in plain text". The request that carried the nudge produced the plain-text ending, so
+        // the FIRST request naming the re-prompt is the very next one — nothing earlier, and it
+        // was not carried by some earlier armed turn.
+        let carries = |request: &jack_provider::Request, needle: &str| -> bool {
+            request.messages.iter().any(|message| {
+                message.content.iter().any(
+                    |block| matches!(block, ContentBlock::Text { text } if text.contains(needle)),
+                )
+            })
+        };
+        let nudge_index = requests
+            .iter()
+            .position(|request| carries(request, "<read-budget>"))
+            .expect("the armed nudge rode one of the requests");
+        let continue_index = requests
+            .iter()
+            .position(|request| carries(request, "[read-budget] Your last reply ended the turn"))
+            .expect("the plain-text reply to the nudged request was re-prompted");
+        assert_eq!(
+            continue_index,
+            nudge_index + 1,
+            "the re-prompt must answer the request that carried the nudge, and only that one \
+             (nudge={nudge_index}, re-prompt={continue_index})"
         );
         assert!(
             agent.dispatch_state.handed_off(),
