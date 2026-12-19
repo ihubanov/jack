@@ -1282,7 +1282,10 @@ mod tests {
         let outside = crate::scratch::ScratchDir::scratch("jack-edit-597-outside");
         let real_dir = outside.join("dir");
         std::fs::create_dir_all(&real_dir).unwrap();
-        let outside_file = real_dir.join("target.txt");
+        // The kernel resolves `ws/link/..` to the LINK TARGET's parent (`outside`), NOT to the
+        // link's own directory (`outside/dir`), so `<ws>/link/../target.txt` IS `outside/target.txt`
+        // — that is the file the call would open, so it is the one to license and assert untouched.
+        let outside_file = outside.join("target.txt");
         std::fs::write(&outside_file, "present\n").unwrap();
         std::os::unix::fs::symlink(&real_dir, ws.join("link")).unwrap();
 
