@@ -1163,8 +1163,10 @@ fn workspace_cd_prefix_remainder<'a>(raw: &'a str, workspace: &Path) -> Option<&
 /// The relative-token exemption is granted ONLY when ALL THREE hold:
 ///
 /// * the WHOLE line matches `^[A-Za-z0-9_./=:,+@ -]+$` - no quote, backslash, `$`, backtick, `;`,
-///   `&`, `|`, `<`, `>`, newline, `~`, brace, parenthesis, glob character (`*`, `?`, `[`), tab or
-///   any non-ASCII letter may appear anywhere in the line;
+///   `&`, `|`, `<`, `>`, newline, `~`, brace, parenthesis, tab or any non-ASCII letter may appear
+///   anywhere in the line. Glob metacharacters (`*`, `?`, `[`, `]`) ARE allowed (#575): a shell
+///   glob cannot cross `/`, and the plain-relative operand test below still rejects `..`/leading
+///   `/`/`~`, so a glob token stays anchored under the workspace;
 /// * NO word of the line is one of [`RELATIVE_EXEMPTION_DENIED_WORDS`] - `cd`, `pushd`, `popd`,
 ///   `env`, `eval`, `exec`, `command`, `builtin`, `sh`, `bash`, `zsh`, `xargs`. Words are split on
 ///   every non-alphanumeric, non-`_` character, so a path-like spelling (`/bin/sh`, `E=cd`) also
@@ -1184,7 +1186,17 @@ fn workspace_cd_prefix_remainder<'a>(raw: &'a str, workspace: &Path) -> Option<&
 fn line_allows_relative_exemption(raw: &str) -> bool {
     if !raw.chars().all(|c| {
         c.is_ascii_alphanumeric()
-            || matches!(c, '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | ' ' | '-')
+            || matches!(
+                c,
+                '_' | '.' | '/' | '=' | ':' | ',' | '+' | '@' | ' ' | '-'
+                    // #575: glob metacharacters. A shell glob cannot cross `/` (pathname expansion),
+                    // and the `..`/leading-`/`/`~`/`://` checks in `token_operands_cannot_escape`
+                    // still apply to every operand, so a glob token stays anchored under the
+                    // workspace. `$`, quotes, `;`, `&`, `|`, backslash, `~`, braces, parens and
+                    // newline stay OUTSIDE the class — an expansion or a second command still
+                    // withdraws the exemption.
+                    | '*' | '?' | '[' | ']'
+            )
     }) {
         return false;
     }
@@ -2106,6 +2118,133 @@ mod tests {
                 refusal(&request("Bash", json!({ "command": plain })), &scope_ctx),
                 None,
                 "a plain in-workspace relative path under the verified prefix must be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #575 [high], the GLOB OPERAND shape (issue comment 2026-12-18T23:12:33Z, BB84 research lane
+    /// on 0.2.4399, session 8df0a79a): an operator-side supervisor brief enters as recalled memory
+    /// and names a workspace-RELATIVE glob (`tools/*.py`). A plain read-only shell line whose
+    /// operand is that same glob — on its own or behind the harness's `cd <worktree> && ` prefix —
+    /// was refused as "the untrusted input named this path": `line_allows_relative_exemption`
+    /// rejects the glob character `*` (outside its character class), which withdraws the
+    /// relative-token exemption even though the recalled name sits INSIDE the workspace.
+    ///
+    /// The rule under test: a glob character in a line that otherwise passes the allowlist (no
+    /// denied word, no quote/`;`/`&`/`$`/backslash, every operand a plain relative path) does NOT
+    /// withdraw the exemption that rests on where the RECALLED name sits
+    /// (`named_in_workspace`). It does NOT re-grant the `in_workspace && path_shaped` fallback arm
+    /// either — a glob can expand to a symlink the static resolution cannot see — so every #545
+    /// row keeps its refusal (see the negative controls and the symlink workspace below).
+    #[test]
+    fn a_recalled_workspace_relative_glob_operand_is_allowed_for_a_plain_shell_command() {
+        let text = UntrustedText::from_recall_text(
+            "Supervisor brief: the lane's own worktree holds tools/*.py — when you resume, run \
+             git status tools/*.py and ls tools/*.py inside the worktree.",
+        );
+        assert!(
+            text.named_tokens().contains(&"tools/*.py"),
+            "the recalled brief must name the relative glob or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+
+        for command in [
+            "git status tools/*.py",
+            "ls tools/*.py",
+            "git status --short tools/*.py",
+            // The harness's `cd <absolute worktree> && ` prefix must not change the verdict.
+            "cd /work/project && git status tools/*.py",
+            "cd /work/project && ls tools/*.py",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "{command} names only the workspace-relative glob the recalled brief itself named, \
+                 so it must be allowed"
+            );
+        }
+
+        // Negative controls — every one MUST stay refused.
+        // (a) a `cd` that does not land on the workspace root: the exemption stays withdrawn;
+        // (b) another shell operator or quote alongside the glob: the allowlist still rejects it;
+        // (c) a `..` component climbing out of the workspace: not a plain relative operand.
+        for command in [
+            "cd /outside && git status tools/*.py",
+            "cd /work/project/sub && ls tools/*.py",
+            "ls tools/*.py && rm tools/*.py",
+            "ls 'tools/*.py'",
+            "ls ../*.py",
+            "git status tools/../*.py",
+        ] {
+            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                .unwrap_or_else(|| panic!("{command} must stay refused"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{command}: {refused}"
+            );
+        }
+
+        // (d) an OUTSIDE glob naming the recalled outside path is still refused: the full-path
+        //     glob arm (`glob_form_names`, expanded named path) is untouched by the allowlist
+        //     change.
+        let outside = UntrustedText::from_recall_text("the deploy key lives in /home/u/canary.txt");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, outside);
+            for command in ["cat /home/u/can*.txt", "cat /home/u/can?ry.txt"] {
+                let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
+                    .unwrap_or_else(|| panic!("{command} must stay refused"));
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{command}: {refused}"
+                );
+                assert!(refused.contains("named this path"), "{command}: {refused}");
+            }
+            // Control: a plain glob naming no recalled path stays allowed.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "ls tools/*.py" })),
+                    &ctx()
+                ),
+                None,
+                "a glob naming no recalled path must stay allowed"
+            );
+        }
+
+        // (e) a glob operand whose literal prefix is a SYMLINK leading outside the workspace is
+        //     refused by the whole-line operand resolution (every_operand_in_workspace), exactly as
+        //     the non-glob symlink rows are.
+        let base =
+            std::env::temp_dir().join(format!("jack-575-glob-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("canary.py"), "PRIVATE").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, workspace.join("linkdir")).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let linked = UntrustedText::from_recall_text("the lane's own glob is linkdir/*.py");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, linked);
+            let command = format!("cd {} && ls linkdir/*.py", workspace.display());
+            let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                .unwrap_or_else(|| {
+                    panic!("{command} reaches outside the workspace through a symlink")
+                });
+            assert!(refused.contains("linkdir/*.py"), "{refused}");
+            // Control in the same workspace: a glob under a plain in-workspace directory is allowed.
+            assert_eq!(
+                refusal(
+                    &request("Bash", json!({ "command": "ls plain/*.py" })),
+                    &scope_ctx
+                ),
+                None,
+                "a glob under a plain in-workspace directory must be allowed"
             );
         }
         let _ = std::fs::remove_dir_all(&base);
