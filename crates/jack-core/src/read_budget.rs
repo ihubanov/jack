@@ -354,6 +354,11 @@ pub(crate) fn armed_inspection_nudge_message(messages: &[Message]) -> Option<Mes
 /// already writable. It offers the same two honest ways out as the discipline — hand off, or say
 /// the request is not work — because a lead that genuinely cannot write a brief has to be able to
 /// say so rather than keep reading.
+///
+/// #625: the nudge may tell the lead to stop READING. It must NEVER tell it to end the turn or to
+/// stop: the observed shape was a lead that read "then end the turn" as permission to settle the
+/// turn on plain text with nothing spawned and nothing written. If it does not hand off, it keeps
+/// working. Pinned by `the_armed_nudge_never_tells_the_lead_to_end_the_turn`.
 fn armed_inspection_nudge(reads: usize) -> Message {
     Message {
         role: Role::User,
@@ -362,10 +367,10 @@ fn armed_inspection_nudge(reads: usize) -> Message {
                 "<read-budget>\n\
                  This turn is armed for dispatch: it was classified as work to hand off, and you \
                  have now made {reads} read-only tool calls without handing any of it off. The \
-                 brief is writable — the goal, the paths, the check that proves it done. Stop \
-                 surveying and spawn the teammate(s) with the Agent tool now, then end the turn. \
-                 If this request is genuinely not work, say so in plain text instead of reading \
-                 further.\n\
+                 brief is writable — the goal, the paths, the check that proves it done. Spawn \
+                 the teammate(s) with the Agent tool now; if you do not hand off, keep working on \
+                 the request yourself. If this request is genuinely not work, say so in plain \
+                 text instead of reading further.\n\
                  </read-budget>"
             ),
         }],
@@ -1163,7 +1168,18 @@ mod tests {
             .collect();
         assert!(text.contains("armed for dispatch"), "{text}");
         assert!(text.contains("Agent tool"), "{text}");
-        assert!(text.contains("then end the turn"), "{text}");
+        assert!(
+            !text.to_lowercase().contains("end the turn"),
+            "#625: the nudge must never tell the lead to end the turn: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("stop"),
+            "#625: the nudge may tell the lead to stop READING, never to stop: {text}"
+        );
+        assert!(
+            text.contains("keep working"),
+            "#625: a lead that does not hand off keeps working: {text}"
+        );
         assert!(
             text.contains("genuinely not work"),
             "a lead that cannot write a brief must be able to say so: {text}"
