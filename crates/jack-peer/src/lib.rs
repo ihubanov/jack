@@ -39,12 +39,12 @@ pub mod inbox;
 pub mod official;
 pub mod registry;
 
+#[cfg(unix)]
+pub use client::connect_peer;
 pub use client::{
     send, send_bytes_tracked, send_message, send_message_tracked, socket_path, Reply,
     RECEIPT_TIMEOUT,
 };
-#[cfg(unix)]
-pub use client::connect_peer;
 pub use frame::Frame;
 #[cfg(unix)]
 pub use inbox::parent_is_acceptable;
