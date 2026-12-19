@@ -2093,9 +2093,7 @@ async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on()
          is unmade"
     );
     assert!(
-        !observed(&recorder)
-            .iter()
-            .any(|(_, word)| word == "noop"),
+        !observed(&recorder).iter().any(|(_, word)| word == "noop"),
         "the evidence-free waiver must not reach an axis (C) block on a narrating turn: {:?}",
         observed(&recorder)
     );
