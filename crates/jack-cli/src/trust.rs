@@ -156,7 +156,8 @@ impl TrustStore {
         }
         if let Some(parent) = self.path.parent() {
             // #386: the record's parent is the config home; create it through the ONE choke point.
-            jack_config::ensure_private_config_home(parent)?;
+            let privacy = jack_config::ensure_private_config_home(parent)?;
+            jack_config::report_tightened(privacy, parent);
         }
         let body = serde_json::to_string_pretty(&self.trusted)?;
         write_atomically(&self.path, body.as_bytes())?;

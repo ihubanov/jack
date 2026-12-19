@@ -660,7 +660,8 @@ impl SessionStore {
             ));
         }
         // #386: the fork's copy is a transcript too, so its home is created through the choke point.
-        jack_config::ensure_private_config_home(self.home())?;
+        let privacy = jack_config::ensure_private_config_home(self.home())?;
+        jack_config::report_tightened(privacy, self.home());
         fs::create_dir_all(self.project_dir())?;
         fs::copy(&parent, self.transcript_path(new_id))?;
         Session::open(self.clone(), new_id, Some(new_id))
@@ -1175,7 +1176,8 @@ impl Session {
         // it owner-only (0700) whatever the umask, so every directory and transcript below it is
         // unreachable by another user. `create_dir_all(&dir)` would otherwise create the home
         // itself at the umask's 0755.
-        jack_config::ensure_private_config_home(store.home())?;
+        let privacy = jack_config::ensure_private_config_home(store.home())?;
+        jack_config::report_tightened(privacy, store.home());
         fs::create_dir_all(&dir)?;
         // #753: take the session's EXCLUSIVE lock before a single record is read or appended. Two
         // processes appending to one jsonl interleave their lines and garble the chain; the lock

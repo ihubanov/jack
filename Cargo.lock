@@ -1174,6 +1174,7 @@ dependencies = [
 name = "jack-config"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -1182,6 +1183,7 @@ dependencies = [
 name = "jack-context"
 version = "0.2.0"
 dependencies = [
+ "jack-config",
  "jack-provider",
  "serde_json",
 ]

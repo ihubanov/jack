@@ -42,7 +42,8 @@ pub(crate) fn save(config_home: &Path, shown: &[String]) -> std::io::Result<()> 
     ids.sort();
     ids.dedup();
     // #386: the config home is created through the ONE choke point, so it is born owner-only.
-    jack_config::ensure_private_config_home(config_home)?;
+    let privacy = jack_config::ensure_private_config_home(config_home)?;
+    jack_config::report_tightened(privacy, config_home);
     let body = serde_json::to_string_pretty(&ids)?;
     crate::trust::write_atomically(&ledger(config_home), body.as_bytes())
 }

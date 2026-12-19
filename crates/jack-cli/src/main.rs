@@ -1737,13 +1737,10 @@ async fn run(mut cli: Cli) -> ExitCode {
     // Best-effort: an error is logged nowhere and gates nothing — this is a permission fix, never
     // a refusal (#386 requires no behaviour change).
     let home = config_home();
-    if let Ok(jack_config::ConfigHomePrivacy::Tightened) =
-        jack_config::tighten_existing_config_home(&home)
-    {
-        eprintln!(
-            "jack: tightened {} to owner-only (0700) — it was group- or world-readable",
-            home.display()
-        );
+    if let Ok(privacy) = jack_config::tighten_existing_config_home(&home) {
+        if let Some(notice) = jack_config::privacy_notice(privacy, &home) {
+            eprintln!("{notice}");
+        }
     }
     // #169: Jack's OWN `agents` command ACTS — and it is the ONE arm that CONSUMES `--plugin-dir`,
     // so it dispatches first; every other acting arm sits BELOW the plugin-dir guard (#280).

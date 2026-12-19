@@ -74,7 +74,7 @@ fn head_bytes(text: &str, max: usize) -> &str {
 pub(crate) fn elide(payload: &str, label: &str, path: &Path, head_max: usize) -> String {
     let head = head_bytes(payload, head_max);
     let cut = payload.len().saturating_sub(head.len());
-    let wrote = std::fs::write(path, payload).is_ok();
+    let wrote = jack_config::write_private(path, payload.as_bytes()).is_ok();
     let where_is = if wrote {
         format!(
             "the full text is at {} (use Read on that path)",

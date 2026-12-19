@@ -375,7 +375,8 @@ fn read_json(path: &Path) -> Result<Option<serde_json::Value>, String> {
 /// caller's `BTreeMap`, two-space indent, trailing newline).
 fn write_json(path: &Path, doc: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        // #578: the parent chain is born owner-only; the file itself is 0600 via write_atomically.
+        jack_config::create_private_dir_all(parent)
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     }
     let body = serde_json::to_string_pretty(doc)
