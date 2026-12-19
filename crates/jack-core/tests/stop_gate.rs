@@ -2035,3 +2035,79 @@ async fn a_block_that_cites_a_check_still_refuses_with_the_switch_on() {
     );
     witness("WITNESS #680 lever=2-1 arm=on cites_check=true still=refused");
 }
+
+// ==== #590: a (C) stated-but-not-done block is evidence, not an opinion =================
+//
+// The reported defect: the stop gate formed the axis (C) block ("stated-but-not-done"), the
+// max-effort confirm pass upheld it (`verify_confirm=1.00`), and then the #680 lever-2(1)
+// evidence-free waiver withdrew it as `noop` — because the judge-opinion block set
+// `cites_check: false` unconditionally and `refusal_evidence` is ON by default. Axis (C) is a
+// judge vote by construction, so it could never refuse in a shipped install; the turn ended with
+// the announced edit unmade and the lane idled.
+//
+// This row reproduces it exactly: `refusal_evidence: true` (the shipped value — the `gate()`
+// helper sets it false, so it is overridden here), axis (A) and (B) passing, axis (C) at 0.05,
+// confirm at 0.95 (upheld, as the observed run's 1.00 did), and a final message that announces
+// future work with no tool call. Before the fix the verdicts are `C/block` then `C/noop` and the
+// run ends after ONE turn, unverified, with the announced action never requested; after it the
+// block stands and a correction turn is asked for.
+
+#[tokio::test]
+async fn a_stated_but_not_done_block_is_not_waived_when_refusal_evidence_is_on() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("Continuing: I need to update that function"))
+            .with_script(text_turn("done — the function is updated and checked")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        // Upheld, exactly as the observed run's verify_confirm=1.00 did — the confirm pass is not
+        // the culprit here and must not be the thing that stops the block.
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let settings = VerificationSettings {
+        // The shipped value (#680 lever 2 (1)): the waiver is ON, which is the configuration the
+        // defect was reported in.
+        refusal_evidence: true,
+        declared_unmet: false,
+        ..gate(true)
+    };
+    let result = agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "the (C) block stands and refuses; it is never withdrawn as noop while the announced work \
+         is unmade"
+    );
+    assert!(
+        !observed(&recorder)
+            .iter()
+            .any(|(_, word)| word == "noop"),
+        "the evidence-free waiver must not reach an axis (C) block on a narrating turn: {:?}",
+        observed(&recorder)
+    );
+    assert_eq!(
+        result.turns, 2,
+        "the announced-but-unmade work buys the correction turn it was reported to be denied"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "the refusal reached the model as a second request, not a silent conclusion"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    witness("WITNESS #590 axis=C refusal_evidence=on block=confirmed noop=false correction_turns=1");
+}
