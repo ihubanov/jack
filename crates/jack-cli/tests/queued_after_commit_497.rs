@@ -9,10 +9,12 @@
 //!
 //! This file is the PROOF, and it is deliberately blind to the mechanism: it stands a SAGE node
 //! whose `/v1/memory/submit` HOLDS for [`COMMIT_HOLD_497`] (so the post-turn commit is provably in
-//! flight — the stub drops a marker file when the submit arrives), answers the model with one
-//! `remember_fact` round followed by a plain answer, then types the follow-up message INTO that
-//! window. The assertion is the operator's own: the message reaches the model (some later gateway
-//! request carries its text) before [`DELIVERY_DEADLINE_497`].
+//! flight — the stub drops a marker file when the submit arrives and a second marker file when it
+//! finally releases its held response), answers the model with one `remember_fact` round followed
+//! by a plain answer, then types the follow-up message INTO that window. The assertion is the
+//! operator's own: the message reaches the model (some gateway request carries its text) WHILE the
+//! commit is in flight — i.e. while the held submit has not yet been released, since a message
+//! that only arrives after the commit returned was never the promise the pane made.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -24,11 +26,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the node stub holds `POST /v1/memory/submit`, so the operator's message can be typed
-/// while the post-turn commit is provably running.
-const COMMIT_HOLD_497: &str = "6";
+/// while the post-turn commit is provably running AND so a correctly routed turn has time to reach
+/// the model gateway inside the same window.
+const COMMIT_HOLD_497: &str = "15";
 
-/// How long the message may take to reach the model once the commit has been released. The commit
-/// holds for [`COMMIT_HOLD_497`] s and the retry/read-back tail after it, so this is generous.
+/// How long the node stub has to release its held submit (the hold itself, [`COMMIT_HOLD_497`],
+/// plus scheduling slack). This is the second observable edge of the window: a request captured
+/// before this marker exists is one the model saw WHILE the commit was still in flight.
+const RELEASE_DEADLINE_497: Duration = Duration::from_secs(45);
+
+/// How long the message may take to reach the model at all, so a failure can say WHEN it arrived
+/// rather than only that it did not arrive inside the window. The commit holds for
+/// [`COMMIT_HOLD_497`] s and the held-fence retry ladder (2/4/6 s) after it, so this is generous.
 const DELIVERY_DEADLINE_497: Duration = Duration::from_secs(45);
 
 /// How long the cold start may take before the pane is ready.
@@ -133,9 +142,24 @@ fn read_full_request_497(sock: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&raw).to_string()
 }
 
+/// One model-gateway request as the mock gateway saw it: the raw HTTP text, and whether the node
+/// stub had ALREADY released its held `POST /v1/memory/submit` by the instant this request was
+/// read. The flag is taken at arrival — not re-derived afterwards — so the commit window's closing
+/// edge is an observable fact of the run, not a wall-clock guess by the test body.
+#[derive(Clone, Debug)]
+struct GatewayRequest497 {
+    raw: String,
+    after_release: bool,
+}
+
 /// A scripted model gateway: the first request gets `first`, every later one `rest`, and EVERY
-/// request body is recorded so the assertion can look for the follow-up message.
-fn gateway_497(first: String, rest: String) -> (String, Arc<Mutex<Vec<String>>>) {
+/// request body is recorded (with whether the held submit had been released when it arrived) so
+/// the assertion can look for the follow-up message INSIDE the commit window.
+fn gateway_497(
+    first: String,
+    rest: String,
+    release_marker: PathBuf,
+) -> (String, Arc<Mutex<Vec<GatewayRequest497>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway (497)");
     let addr = listener.local_addr().expect("mock gateway addr (497)");
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -144,13 +168,14 @@ fn gateway_497(first: String, rest: String) -> (String, Arc<Mutex<Vec<String>>>)
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let raw = read_full_request_497(&mut sock);
+            let after_release = release_marker.exists();
             let mut n = sink.lock().unwrap();
             let body = if n.is_empty() {
                 first.clone()
             } else {
                 rest.clone()
             };
-            n.push(raw);
+            n.push(GatewayRequest497 { raw, after_release });
             drop(n);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -164,9 +189,46 @@ fn gateway_497(first: String, rest: String) -> (String, Arc<Mutex<Vec<String>>>)
     (format!("http://{addr}"), captured)
 }
 
+/// A bounded excerpt around `needle` in `raw` — the full bodies are mostly the system prompt, so a
+/// failure message summarizes them instead of dumping megabytes.
+fn excerpt_497(raw: &str, needle: &str) -> String {
+    let Some(at) = raw.find(needle) else {
+        return String::new();
+    };
+    let before: String = raw[..at]
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let after: String = raw[at + needle.len()..].chars().take(80).collect();
+    format!("{before}[{needle}]{after}")
+}
+
+/// A compact one-line-per-request picture of what the model gateway saw, for the failure message.
+fn summarize_requests_497(requests: &[GatewayRequest497]) -> String {
+    let mut out = String::new();
+    for (i, req) in requests.iter().enumerate() {
+        let carries = req.raw.contains(FOLLOWUP_497);
+        out.push_str(&format!(
+            "  request {i}: {} bytes, after_release={}, carries_followup={carries}\n",
+            req.raw.len(),
+            req.after_release
+        ));
+        if carries {
+            out.push_str(&format!("    excerpt: {}\n", excerpt_497(&req.raw, FOLLOWUP_497)));
+        }
+    }
+    out
+}
+
 /// The python SAGE node stand-in: answers every route Jack asks for, and HOLDS
-/// `POST /v1/memory/submit` for `STUB497_SUBMIT_HOLD` seconds after dropping the
-/// `STUB497_SUBMIT_MARKER` file — the marker is what makes the commit window observable.
+/// `POST /v1/memory/submit` for `STUB497_SUBMIT_HOLD` seconds. Two markers make the commit window
+/// observable at both edges: `STUB497_SUBMIT_MARKER` is dropped when the held submit ARRIVES (the
+/// window opens, the commit is in flight) and `STUB497_SUBMIT_RELEASED` when the hold ENDS and the
+/// 503 fence answer is finally written (the window closes, the commit is returning).
 fn write_node_stub_497(home: &Path) -> PathBuf {
     let py = home.join("node_stub_497.py");
     std::fs::write(
@@ -176,6 +238,7 @@ fn write_node_stub_497(home: &Path) -> PathBuf {
          \n\
          host, _, port = sys.argv[1].rpartition(\":\")\n\
          marker = os.environ.get(\"STUB497_SUBMIT_MARKER\", \"\")\n\
+         released = os.environ.get(\"STUB497_SUBMIT_RELEASED\", \"\")\n\
          hold = float(os.environ.get(\"STUB497_SUBMIT_HOLD\", \"0\"))\n\
          attempts = [0]\n\
          \n\
@@ -208,6 +271,8 @@ fn write_node_stub_497(home: &Path) -> PathBuf {
          \x20           if marker and attempts[0] == 1:\n\
          \x20               open(marker, \"w\").write(\"1\")\n\
          \x20               time.sleep(hold)\n\
+         \x20               if released:\n\
+         \x20                   open(released, \"w\").write(\"1\")\n\
          \x20           if attempts[0] <= 3:\n\
          \x20               self._send({\"title\": \"Signing key temporarily held\",\n\
          \x20                           \"detail\": \"the signing-key fence is held\",\n\
@@ -280,7 +345,7 @@ fn trust_dir_497(home: &Path, dir: &Path) {
 }
 
 impl Session497 {
-    fn start(home: &Path, gateway_url: &str, node_stub: &Path, marker: &Path) -> Self {
+    fn start(home: &Path, gateway_url: &str, node_stub: &Path, marker: &Path, released: &Path) -> Self {
         trust_dir_497(home, Path::new("."));
         let bin = env!("CARGO_BIN_EXE_jack");
         // The environment and argv are built HERE, in the parent: nothing between `forkpty` and
@@ -301,6 +366,10 @@ impl Session497 {
             (
                 "STUB497_SUBMIT_MARKER".into(),
                 marker.as_os_str().to_owned(),
+            ),
+            (
+                "STUB497_SUBMIT_RELEASED".into(),
+                released.as_os_str().to_owned(),
             ),
             ("STUB497_SUBMIT_HOLD".into(), COMMIT_HOLD_497.into()),
             ("JACK_JUDGE_URL".into(), "http://127.0.0.1:9/".into()),
@@ -436,19 +505,22 @@ impl Drop for Session497 {
 }
 
 /// gate — ACCEPTANCE (#497): a message sent while the post-turn SAGE submit is running is
-/// delivered, not left queued forever.
+/// delivered, not left queued forever — and delivered WHILE the commit is still in flight.
 ///
-/// The window is made real, not guessed: the node stub drops [`marker`] the instant it receives
-/// `POST /v1/memory/submit` and then holds the response for [`COMMIT_HOLD_497`] seconds, so the
-/// follow-up is typed while the commit is PROVABLY in flight and the turn's answer has already
-/// landed. The assertion is the model gateway's own request log: some request after the commit
-/// carries [`FOLLOWUP_497`].
+/// The window is made real at BOTH edges, not guessed: the node stub drops [`marker`] the instant
+/// it receives `POST /v1/memory/submit`, holds the answer for [`COMMIT_HOLD_497`] seconds, and
+/// drops [`released`] the moment the hold ends and the 503 fence answer is written. The follow-up
+/// is typed while the first marker exists and the second does not, so the commit is PROVABLY in
+/// flight and the turn's answer has already landed. The assertion is the model gateway's own
+/// request log: some request carrying [`FOLLOWUP_497`] arrived BEFORE [`released`] existed — the
+/// gateway stamps `after_release` at arrival, so this is an observed fact, not a wall-clock race.
 #[test]
 fn a_message_sent_while_the_post_turn_commit_runs_is_still_delivered() {
     let home = scratch_497("commit-window");
     std::fs::create_dir_all(home.join("sage")).expect("scratch sage dir (497)");
     let node_stub = write_node_stub_497(&home);
     let marker = home.join("submit_seen_497");
+    let released = home.join("submit_released_497");
 
     // Turn 1: one `remember_fact` round (so the turn stages a durable record and the post-turn
     // commit has something to submit), then a plain answer.
@@ -462,9 +534,9 @@ fn a_message_sent_while_the_post_turn_commit_runs_is_still_delivered() {
         .to_string(),
     );
     let rest = sse_text_497(ANSWER_497);
-    let (gateway_url, requests) = gateway_497(first, rest);
+    let (gateway_url, requests) = gateway_497(first, rest, released.clone());
 
-    let mut sess = Session497::start(&home, &gateway_url, &node_stub, &marker);
+    let mut sess = Session497::start(&home, &gateway_url, &node_stub, &marker, &released);
 
     let ready = sess.wait_until(READY_DEADLINE_497, |s| s.pane().contains("ready"));
     assert!(
@@ -478,9 +550,8 @@ fn a_message_sent_while_the_post_turn_commit_runs_is_still_delivered() {
     let answered = sess.wait_until(COMMIT_DEADLINE_497, |_| requests.lock().unwrap().len() >= 2);
     assert!(
         answered,
-        "the turn never reached its second model request (tool round → answer): requests = {:#?}\n\
-         pane:\n{}",
-        requests.lock().unwrap(),
+        "the turn never reached its second model request (tool round → answer):\n{}\npane:\n{}",
+        summarize_requests_497(&requests.lock().unwrap()),
         sess.pane()
     );
 
@@ -495,23 +566,69 @@ fn a_message_sent_while_the_post_turn_commit_runs_is_still_delivered() {
         sess.pane()
     );
 
-    // INTO the window: the operator's next message, while the commit is still held.
+    // INTO the window: the operator's next message, while the commit is still held. The window
+    // must still be open at the instant it is typed, or the test proves nothing about #497.
+    assert!(
+        !released.exists(),
+        "the commit window closed before the follow-up could be typed (#497): the stub already \
+         released its held submit at {released:?}\npane:\n{}",
+        sess.pane()
+    );
     sess.submit(FOLLOWUP_497);
 
-    // The assertion: the message reaches the model — some gateway request carries it.
-    let delivered = sess.wait_until(DELIVERY_DEADLINE_497, |_| {
+    // Stop as soon as either the window closes (the stub released its held answer, so no further
+    // in-window request can ever arrive) or an in-window request carrying the follow-up is seen.
+    let window_bounded = sess.wait_until(RELEASE_DEADLINE_497, |_| {
+        released.exists()
+            || requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.raw.contains(FOLLOWUP_497) && !r.after_release)
+    });
+    assert!(
+        window_bounded,
+        "neither the follow-up arrived nor the stub released its submit within \
+         {RELEASE_DEADLINE_497:?} (#497): released = {:?}\n{}\npane:\n{}",
+        released.exists(),
+        summarize_requests_497(&requests.lock().unwrap()),
+        sess.pane()
+    );
+
+    // Diagnostic wait: did the follow-up reach the model at all, even too late?
+    let delivered_any = sess.wait_until(DELIVERY_DEADLINE_497, |_| {
         requests
             .lock()
             .unwrap()
             .iter()
-            .any(|raw| raw.contains(FOLLOWUP_497))
+            .any(|r| r.raw.contains(FOLLOWUP_497))
     });
-    let bodies = requests.lock().unwrap().clone();
+
+    // THE ASSERTION: the follow-up reached the model WHILE the commit was still held. The gateway
+    // stamps `after_release` at arrival, so this is an observed ordering, not a clock race: the
+    // request arrived before the `released` marker existed, i.e. before the stub answered the held
+    // submit. A message that only arrives after the commit returned is exactly the #497 loss the
+    // pane promised would not happen ("queued — the model sees it at the next tool call").
+    let snapshot = requests.lock().unwrap().clone();
+    let hits: Vec<&GatewayRequest497> = snapshot
+        .iter()
+        .filter(|r| r.raw.contains(FOLLOWUP_497))
+        .collect();
+    let in_window = hits.iter().any(|r| !r.after_release);
     assert!(
-        delivered,
-        "a message sent while the post-turn commit ran was never delivered to the model (#497): \
-         {} gateway requests, none carrying {FOLLOWUP_497}:\n{bodies:#?}\n\npane:\n{}",
-        bodies.len(),
+        in_window,
+        "a message sent while the post-turn commit was held did NOT reach the model until the \
+         commit had returned (#497): no gateway request carrying {FOLLOWUP_497} arrived before \
+         the stub released its held POST /v1/memory/submit.\n\
+         window opened when {marker:?} appeared and closed when {released:?} appeared \
+         (released={}).\n\
+         delivered at all: {delivered_any}; requests carrying the follow-up: {} \
+         (after_release flags: {:?}).\n\
+         gateway log:\n{}\npane:\n{}",
+        released.exists(),
+        hits.len(),
+        hits.iter().map(|h| h.after_release).collect::<Vec<_>>(),
+        summarize_requests_497(&snapshot),
         sess.pane()
     );
 }
