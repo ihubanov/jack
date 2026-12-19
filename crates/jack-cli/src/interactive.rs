@@ -2724,13 +2724,14 @@ pub async fn run_interactive(
     ));
     // #381: the write-scope gate sits INSIDE `UiEngine` so its Ask reaches the TUI permission
     // dialog the operator answers, and OUTSIDE `policy` so a `Deny` from the policy under it still
-    // wins (the gate checks its inner verdict first). The gate DENIES a write into a protected root
-    // (Jack's config home, the running binary, a foreign source tree) outright — the one refusal it
-    // mints — and ASKS about an out-of-scope write. `ModeGatedEngine` wraps the whole thing, so a
-    // live `shift+tab` bypass still short-circuits to allow-all before the ask — and, by the same
-    // `ModeGatedEngine` path, before the protected-root Deny, which is the declared limit the
-    // operator's no-refusal ruling keeps (PR #574 review M5). `--add-dir` roots are NOT consulted
-    // here — reading is not writing; `--add-write-dir` is the write grant.
+    // wins (the gate checks its inner verdict first). For a write into a protected root (Jack's
+    // config home, the running binary, a foreign source tree) the gate DENIES an untrusted-origin
+    // turn and ASKS an operator-origin turn (`--add-write-dir` cannot pre-approve it); it also ASKS
+    // about an out-of-scope write. `ModeGatedEngine` wraps the whole thing, so a live `shift+tab`
+    // bypass still short-circuits to allow-all before the ask — and, by the same `ModeGatedEngine`
+    // path, before the protected-root verdict, which is the declared limit the operator's
+    // no-refusal ruling keeps (PR #574 review M5). `--add-dir` roots are NOT consulted here —
+    // reading is not writing; `--add-write-dir` is the write grant.
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
         inner: Arc::new(jack_perm::WriteScopeEngine::new(policy, {
             // #381 (PR #574 review M4): the gate's root list carries `cwd` as well, matching

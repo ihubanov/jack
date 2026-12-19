@@ -4289,14 +4289,16 @@ async fn prepare(
     let policy: Arc<dyn PermissionEngine> = Arc::new(
         jack_perm::LocalBuildEngine::new(
             // #381: the write-scope gate sits INSIDE the local-build floor and OUTSIDE the
-            // credential floor. It DENIES a write into a protected root (Jack's config home, the
-            // running binary, a foreign source tree — the hard floor the PR review added) and ASKS
-            // about a Write/Edit whose target is outside the workspace and outside any
-            // `--add-write-dir` root; a `Deny` from anything under it still wins (the gate checks
-            // its inner verdict first). Disarmed only under `bypassPermissions`, where the operator
-            // turned every prompt off and an `Ask` would fail closed instead of bypassing — which
-            // also disarms the protected-root Deny, a declared limit (PR #574 review M5, kept by
-            // the operator's no-refusal ruling). `--add-dir` is NOT passed: it is read-only.
+            // credential floor. For a write into a protected root (Jack's config home, the running
+            // binary, a foreign source tree) it DENIES an untrusted-origin turn and ASKS an
+            // operator-origin turn (`--add-write-dir` cannot pre-approve it); it also ASKS about a
+            // Write/Edit whose target is outside the workspace and outside any `--add-write-dir`
+            // root. A `Deny` from anything under it still wins (the gate checks its inner verdict
+            // first); the protected-root split is the PR #574 03:11Z operator ruling. Disarmed only
+            // under `bypassPermissions`, where the operator turned every prompt off and an `Ask`
+            // would fail closed instead of bypassing — which also disarms the protected-root
+            // verdict, a declared limit (PR #574 review M5, kept by the operator's no-refusal
+            // ruling). `--add-dir` is NOT passed: it is read-only.
             Arc::new(
                 jack_perm::WriteScopeEngine::new(
                     Arc::new(CredentialStoreEngine::new(builtin_redirect)),

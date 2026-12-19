@@ -16,20 +16,32 @@
 //!
 //! ## The two verdicts
 //!
-//! 1. **`Deny` for a protected root** ([`WRITE_SCOPE_PROTECTED_PREFIX`]) — a hard self-protection
-//!    floor, and the only refusal this gate mints. Jack's own **config home** (`$JACK_CONFIG_DIR`
-//!    else `$HOME/.jack` — hooks, `policy.builtin_redirect`, `--allowed-tools`), the **running
-//!    binary** (`std::env::current_exe()`) and the **source tree** (a checkout's `Cargo.toml`
-//!    root, when it is not this session's workspace) are not something a session may rewrite,
-//!    however the write was spelled. This is checked **before** the Ask and **before** the
-//!    in-root / `--add-write-dir` tests: an `--add-write-dir` root that happens to cover the
-//!    config home must not silently defeat the protected-root refusal (an operator pre-approval
-//!    of a directory is not a decision to let a prompt-injected turn edit the hooks that decide
-//!    what Jack may run). A protected root is a refusal, never a dialog. The config-home and
+//! 1. **A protected root** ([`WRITE_SCOPE_PROTECTED_PREFIX`]) — Jack's own **config home**
+//!    (`$JACK_CONFIG_DIR` else `$HOME/.jack` — hooks, `policy.builtin_redirect`,
+//!    `--allowed-tools`), the **running binary** (`std::env::current_exe()`) and the **source
+//!    tree** (a checkout's `Cargo.toml` root, when it is not this session's workspace). This is
+//!    checked **before** the Ask and **before** the in-root / `--add-write-dir` tests: an
+//!    `--add-write-dir` root that happens to cover the config home must not silently defeat the
+//!    protected-root verdict (an operator pre-approval of a directory is not a decision to let a
+//!    prompt-injected turn edit the hooks that decide what Jack may run). The config-home and
 //!    running-binary checks come **before** any workspace-containment exemption, so a session
 //!    launched from `$HOME` (`workspace_root = $HOME`) still cannot rewrite `$HOME/.jack`
 //!    (PR #574 02:18Z review); only the source-tree check honours "not this session's own
 //!    workspace".
+//!
+//!    The VERDICT for a protected root splits on the turn's origin
+//!    (`crate::peer_origin::current_origin()`), per the operator's standing ruling that Jack never
+//!    refuses the operator's own tasks (PR #574 03:11Z supervisor decision):
+//!
+//!    - **untrusted** (`TurnOrigin::UntrustedPeer` / `UntrustedRecall` / `UntrustedShellOutput`)
+//!      — a hard **`Deny`**. A turn driven by text the operator does not control is never offered
+//!      a dialog it could talk the human into.
+//!    - **operator** (the default, and what every top-level turn runs under) — an **`Ask`** that
+//!      `--add-write-dir` does NOT pre-approve: the check runs ahead of the containment test, and
+//!      the protected-root ask offers no `--add-write-dir` remedy.
+//!
+//!    Both arms carry [`WRITE_SCOPE_PROTECTED_PREFIX`], so a lane and a test can tell a
+//!    protected-root verdict from the ordinary out-of-scope ask.
 //! 2. **`Ask` for an out-of-scope write** for everything else: the gate's job is to make the human
 //!    the one who says yes. `--add-write-dir` (repeatable) is the explicit pre-approval: a write
 //!    under any of those roots rides straight through. An `--add-dir` root is **read-only** for
@@ -65,8 +77,9 @@ use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, Per
 /// a rule or a mode prompt.
 pub const WRITE_SCOPE_ASK_PREFIX: &str = "write-scope";
 
-/// The rule id that prefixes a protected-root refusal (#381 H1). Distinct from the ask prefix so a
-/// lane and a test can tell a hard refusal from a boundary question.
+/// The rule id that prefixes a protected-root verdict (#381 H1). Distinct from the ask prefix so a
+/// lane and a test can tell a protected-root verdict (a Deny for an untrusted turn, an Ask for the
+/// operator's) from the ordinary out-of-scope ask.
 pub const WRITE_SCOPE_PROTECTED_PREFIX: &str = "write-scope-protected";
 
 /// The tools whose target path is a WRITE. `Read`/`Grep`/`Glob` are the read scope's business
@@ -163,11 +176,17 @@ impl PermissionEngine for WriteScopeEngine {
         if matches!(verdict, Decision::Deny { .. }) {
             return verdict;
         }
-        // H1: a protected root is a HARD refusal and it comes FIRST — before the in-root /
-        // `--add-write-dir` test, so pre-approving a directory cannot buy a write into Jack's own
-        // config home. A disarmed gate (`bypassPermissions`) says nothing at all (declared limit).
-        if let Some(refusal) = self.protected_refusal(request, ctx) {
-            return Decision::Deny { reason: refusal };
+        // H1: a protected root comes FIRST — before the in-root / `--add-write-dir` test, so
+        // pre-approving a directory cannot buy a write into Jack's own config home. The VERDICT
+        // splits on the turn's origin (PR #574 03:11Z supervisor ruling): a hard Deny for an
+        // untrusted turn, an Ask for the operator's own. A disarmed gate (`bypassPermissions`) says
+        // nothing at all (declared limit).
+        if let Some((target, root, kind)) = self.protected_root_of(request, ctx) {
+            let reason = protected_reason(request, &target, &root, kind);
+            if crate::peer_origin::current_origin().is_untrusted() {
+                return Decision::Deny { reason };
+            }
+            return Decision::Ask { reason };
         }
         if let Some(reason) = self.ask_reason(request, ctx) {
             return Decision::Ask { reason };
@@ -208,27 +227,20 @@ impl WriteScopeEngine {
         Some(resolve_for_scope(Path::new(raw), &ctx.workspace_root))
     }
 
-    /// H1: the refusal when the target lands in a **protected root** — Jack's config home, the
-    /// running binary, or a source tree that is not this session's workspace.
+    /// H1: the protected root the target lands in — Jack's config home, the running binary, or a
+    /// source tree that is not this session's workspace.
     ///
-    /// Checked BEFORE the Ask and before the in-root / `--add-write-dir` tests: a protected root is
-    /// a refusal, and an `--add-write-dir` root covering the config home must not defeat it.
-    fn protected_refusal(
+    /// Checked BEFORE the Ask and before the in-root / `--add-write-dir` tests: an `--add-write-dir`
+    /// root covering the config home must not defeat it. The verdict that rides on this (Deny for
+    /// an untrusted turn, Ask for the operator's) is chosen by the caller, [`evaluate`].
+    fn protected_root_of(
         &self,
         request: &PermissionRequest,
         ctx: &PermissionContext,
-    ) -> Option<String> {
+    ) -> Option<(PathBuf, PathBuf, &'static str)> {
         let target = self.target_of(request, ctx)?;
         let (root, kind) = protected_root_for(&target, &ctx.workspace_root)?;
-        Some(format!(
-            "{WRITE_SCOPE_PROTECTED_PREFIX}: {tool} would change `{shown}`, which is inside a \
-             protected root ({kind}: `{root}`). Jack's own config home, running binary and source \
-             tree are never writable by a session (#381); this is a refusal, not a question, and \
-             --add-write-dir does not override it.",
-            tool = request.tool,
-            shown = target.display(),
-            root = root.display(),
-        ))
+        Some((target, root, kind))
     }
 
     /// The ask reason when this request writes outside every permitted root, `None` when the write
@@ -256,7 +268,31 @@ impl WriteScopeEngine {
     }
 }
 
-/// A protected root the write-scope gate refuses outright, with the kind named for the reason.
+/// The reason for a protected-root verdict — the SAME text on both arms (a Deny for an untrusted
+/// turn, an Ask for the operator's), so a lane and a test can recognise either by
+/// [`WRITE_SCOPE_PROTECTED_PREFIX`] and the named root kind.
+///
+/// It deliberately does NOT offer --add-write-dir as a remedy: the protected root is checked ahead
+/// of the containment test, so pre-approving the directory cannot reach it (PR #574 03:11Z ruling:
+/// "the ask reason must not offer `--add-write-dir` as a remedy for a protected root").
+fn protected_reason(
+    request: &PermissionRequest,
+    target: &Path,
+    root: &Path,
+    kind: &str,
+) -> String {
+    format!(
+        "{WRITE_SCOPE_PROTECTED_PREFIX}: {tool} would change `{shown}`, which is inside a \
+         protected root ({kind}: `{root}`). Jack's own config home, running binary and source \
+         tree are guarded (#381) and cannot be pre-approved: an operator-origin write asks, an \
+         untrusted-origin write is refused.",
+        tool = request.tool,
+        shown = target.display(),
+        root = root.display(),
+    )
+}
+
+/// A protected root the write-scope gate guards, with the kind named for the reason.
 ///
 /// The three the operator ruling names (#381, #574 review H1):
 ///
@@ -371,8 +407,8 @@ fn enclosing_source_tree(target: &Path) -> Option<PathBuf> {
 
 /// Fold a path into the absolute, lexically normalised form used for the containment test.
 ///
-/// A relative path is joined onto the workspace root first (`Write` is asked for an absolute path,
-/// but an engine that refused a spelled-relative one would be refusing its own advice). `~`
+/// A relative path is joined onto the **workspace root** first (`Write` is asked for an absolute
+/// path, but an engine that refused a spelled-relative one would be refusing its own advice). `~`
 /// expands through the **shared** resolver (`crate::home::expand_tilde`), the same one every file
 /// tool uses (#673, #381 H2) — and a `~` whose home cannot be resolved is NOT folded into the
 /// workspace as a literal component: it is kept as an unresolvable absolute-shaped marker so the
@@ -385,6 +421,18 @@ fn enclosing_source_tree(target: &Path) -> Option<PathBuf> {
 /// an existing entry; because it IS a symlink and `canonicalize` cannot resolve it, the link's own
 /// target is read with `read_link` and resolved in its place. A link whose target exists is
 /// handled by `canonicalize` as before.
+///
+/// ## M1 (PR #574 02:18Z review): relative paths are WORKSPACE-relative here
+///
+/// `resolve_for_scope` joins a relative path onto `workspace_root`, while the file tools join it
+/// onto `ToolContext::cwd` (`crates/jack-tools/src/write.rs:106-111`,
+/// `crates/jack-tools/src/edit.rs:308-312`). `PermissionContext` carries no `cwd`
+/// (`jack-perm/src/lib.rs`), so the gate cannot see the tools' base. The two agree today only
+/// because every live construction sets `cwd == workspace_root`, and adding a `cwd` field would
+/// touch 31 construction sites across 15 files for a state that cannot arise. This gate
+/// therefore declares the invariant: **a relative write target is resolved against
+/// `workspace_root`, and callers must keep `cwd == workspace_root`** — pinned by
+/// `a_relative_write_target_resolves_against_the_workspace_root`.
 fn resolve_for_scope(path: &Path, workspace: &Path) -> PathBuf {
     resolve_for_scope_in(path, workspace, crate::home::home_dir().as_deref())
 }
@@ -749,8 +797,11 @@ mod tests {
         }
     }
 
-    /// H1: a write into the config home is REFUSED — and pre-approving that directory with
-    /// `--add-write-dir` does not buy it back.
+    /// H1 + the operator ruling (PR #574 03:11Z): a write into the config home on an
+    /// operator-origin turn ASKS — and pre-approving that directory with `--add-write-dir` does
+    /// not buy it back. No origin scope is installed, so `current_origin()` is `Operator`: the
+    /// protected root keeps `WRITE_SCOPE_PROTECTED_PREFIX` (so a lane can tell it from an ordinary
+    /// out-of-scope ask) and offers no `--add-write-dir` remedy.
     #[tokio::test]
     async fn a_write_into_the_config_home_is_refused_and_add_write_dir_cannot_buy_it_back() {
         let ws = scratch("config-home-ws");
@@ -761,37 +812,85 @@ mod tests {
             .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
             .await
         {
-            Decision::Deny { reason } => {
+            Decision::Ask { reason } => {
                 assert!(
                     reason.contains("write-scope-protected"),
-                    "the refusal names the rule: {reason}"
+                    "the ask names the protected-root rule: {reason}"
                 );
                 assert!(
                     reason.contains("config home"),
-                    "the refusal names the protected root: {reason}"
+                    "the ask names the protected root: {reason}"
                 );
                 assert!(
                     !reason.contains("--add-write-dir`"),
-                    "the refusal must not offer a remedy that cannot work: {reason}"
+                    "the ask must not offer a remedy that cannot work: {reason}"
                 );
             }
-            other => panic!("a write into the config home must be refused, got {other:?}"),
-        }
-        // An `--add-write-dir` root that covers the config home must NOT defeat the refusal.
-        let granted = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), vec![config_home]);
-        assert!(
-            matches!(
-                granted
-                    .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
-                    .await,
-                Decision::Deny { .. }
+            other => panic!(
+                "an operator-origin write into the config home must ask, got {other:?}"
             ),
-            "--add-write-dir must not override a protected root"
+        }
+        // An `--add-write-dir` root that covers the config home must NOT turn the Ask into Allow.
+        let granted = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), vec![config_home]);
+        match granted
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains("write-scope-protected"),
+                "--add-write-dir must not override a protected root: {reason}"
+            ),
+            other => panic!(
+                "--add-write-dir must not turn a protected root into Allow, got {other:?}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The untrusted-origin arm of the split (PR #574 03:11Z ruling): when the turn is driven by
+    /// text the operator does not control, a protected root is a HARD Deny, not a dialog.
+    #[tokio::test]
+    async fn an_untrusted_turn_cannot_write_into_the_config_home() {
+        let ws = scratch("untrusted-config-home-ws");
+        let config_home = process_config_home();
+        let settings = config_home.join("settings.json");
+        let shown = settings.to_str().expect("utf8 path");
+        let scope = crate::peer_origin::enter(
+            crate::peer_origin::TurnOrigin::UntrustedPeer,
+            crate::peer_origin::UntrustedText::default(),
+        );
+        let decision = engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await;
+        drop(scope);
+        match decision {
+            Decision::Deny { reason } => assert!(
+                reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
+                "the denial names the protected-root rule: {reason}"
+            ),
+            other => panic!(
+                "an untrusted-origin write into the config home must be Denied, got {other:?}"
+            ),
+        }
+        // The protected-root check runs before the containment test, so `--add-write-dir` covering
+        // the config home does not soften the untrusted arm either.
+        let granted = WriteScopeEngine::new(Arc::new(RulesEngine::allow_all()), vec![config_home]);
+        let scope = crate::peer_origin::enter(
+            crate::peer_origin::TurnOrigin::UntrustedPeer,
+            crate::peer_origin::UntrustedText::default(),
+        );
+        let decision = granted
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await;
+        drop(scope);
+        assert!(
+            matches!(decision, Decision::Deny { .. }),
+            "--add-write-dir must not soften the untrusted arm, got {decision:?}"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// H1: the running binary is a protected root.
+    /// H1: the running binary is a protected root — an Ask for the operator-origin turn.
     #[tokio::test]
     async fn a_write_over_the_running_binary_is_refused() {
         let ws = scratch("exe-ws");
@@ -801,11 +900,13 @@ mod tests {
             .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
             .await
         {
-            Decision::Deny { reason } => assert!(
+            Decision::Ask { reason } => assert!(
                 reason.contains("write-scope-protected"),
-                "the refusal names the rule: {reason}"
+                "the ask names the protected-root rule: {reason}"
             ),
-            other => panic!("a write over the running binary must be refused, got {other:?}"),
+            other => panic!(
+                "an operator-origin write over the running binary must ask, got {other:?}"
+            ),
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -864,7 +965,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    /// H3: a dangling symlink pointing into a protected root is refused outright.
+    /// H3: a dangling symlink pointing into a protected root is an operator-origin Ask.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dangling_symlink_into_the_config_home_is_refused() {
@@ -881,11 +982,13 @@ mod tests {
             )
             .await
         {
-            Decision::Deny { reason } => assert!(
+            Decision::Ask { reason } => assert!(
                 reason.contains("write-scope-protected"),
-                "the refusal names the rule: {reason}"
+                "the ask names the protected-root rule: {reason}"
             ),
-            other => panic!("a dangling link into the config home must be refused, got {other:?}"),
+            other => panic!(
+                "an operator-origin dangling link into the config home must ask, got {other:?}"
+            ),
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -978,6 +1081,20 @@ mod tests {
         assert!(
             !matches!(decision, Decision::Allow),
             "a symlink cycle in the workspace must not be Allowed: {decision:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// M1: the gate resolves a relative `file_path` against `workspace_root`, while the tools
+    /// resolve it against `ToolContext::cwd`. They agree only while `cwd == workspace_root`; this
+    /// pins that a relative target resolves against the workspace root (the documented invariant).
+    #[test]
+    fn a_relative_write_target_resolves_against_the_workspace_root() {
+        let ws = scratch("rel-m1-ws");
+        assert_eq!(
+            resolve_for_scope(Path::new("src/lib.rs"), &ws),
+            ws.join("src/lib.rs"),
+            "a relative target is workspace-relative for the gate (cwd == workspace_root today)"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
