@@ -3771,6 +3771,21 @@ pub struct Agent {
     /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
     /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
     fold_cache: Mutex<jack_dynmem::FoldCache<Message>>,
+    /// #482: the untrusted-recall text that the fold cache's **stable prefix** latches, keyed like
+    /// the cache itself by [`jack_dynmem::ThreadKey`].
+    ///
+    /// The #469 latch sits in the arm that BUILDS a prefix, but a CONTINUED fold (`cached &&
+    /// !refold`) re-sends the cached prefix byte-for-byte without rebuilding recall — so it never
+    /// latched, even though the prefix can carry a `<recalled-memory>` block naming a path. The fold
+    /// cache outlives the turn and `run_with_inner` resets the per-turn origin, so the planted path
+    /// survived onto a fresh turn with no origin at all. This field records what the prefix currently
+    /// in the cache names, so the continued arm can re-latch it. The stored text is the RAW named
+    /// paths and the #575 shape-1 subtraction is re-applied per turn, so a continued fold latches
+    /// exactly what a refold would have latched for the same brief. Rewritten exactly where the
+    /// prefix is built or replaced, removed when the new prefix names nothing.
+    prefix_recall_latch: Mutex<
+        std::collections::HashMap<jack_dynmem::ThreadKey, jack_perm::peer_origin::UntrustedText>,
+    >,
     /// #545 layer 2: the turn's **shed store** — where a released tool payload's original bytes go,
     /// keyed by the recall id its stub names. One per `Agent`, so a handle stays redeemable for as
     /// long as the stub sits in the history. Disk-spooled by default: `#277` releases a payload to
@@ -4447,6 +4462,7 @@ impl Agent {
             prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
+            prefix_recall_latch: Mutex::new(std::collections::HashMap::new()),
             recall_shed: std::sync::OnceLock::new(),
             sink: None,
             thread_state: None,
@@ -14346,6 +14362,13 @@ impl Agent {
         // `prefix_ids` is the #201 record of what the NEW attachment carries; `None` on a reuse
         // means the ids recorded when that prefix was built stay authoritative.
         let (prefix, counts, prefix_ids) = if cached && !refold {
+            // #482: a continued fold re-sends the CACHED prefix verbatim — which may still carry a
+            // `<recalled-memory>` block naming a path — without rebuilding recall. The #469 latch
+            // sits only in the `else` arm below (it runs where the prefix is BUILT), and the
+            // per-turn origin was reset at the turn boundary, so the planted path rode a fresh
+            // turn with no origin and a tool call on it was allowed. Re-latch what the cached
+            // prefix names, with the #575 shape-1 subtraction against this turn's brief.
+            self.relatch_prefix_recall(thread, &latest_user_task(messages));
             (None, None, None)
         } else {
             // `&recall` reaches the trait through `RecallDeps for Arc<T>` (#699), not by
@@ -14516,6 +14539,18 @@ impl Agent {
                 // paths, not the recall's — latching those refuses the very file the brief named.
                 let operator_brief = latest_user_task(messages);
                 self.note_untrusted_recall(&merged, operator_brief.as_str());
+                // #482: remember the RAW named paths this prefix is built from, so a later turn's
+                // CONTINUED fold re-latches them (with its own #575 subtraction) instead of
+                // re-sending them unlatched.
+                let raw_recall = Self::recall_text_of(&merged);
+                {
+                    let mut latches = self.prefix_recall_latch.lock_ok();
+                    if raw_recall.is_empty() {
+                        latches.remove(thread);
+                    } else {
+                        latches.insert(thread.clone(), raw_recall);
+                    }
+                }
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.
                 if refold {
@@ -17422,22 +17457,59 @@ impl Agent {
     /// The subtraction is narrow — it drops only named paths the brief also named. What the recall
     /// names on its own still latches, so #466 / #469 stay closed.
     fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
-        let mut text = jack_perm::peer_origin::UntrustedText::default();
-        for item in items {
-            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
-                &item.text,
-            ));
-        }
-        if text.is_empty() {
-            return;
-        }
-        let text = text.without_paths_named_by(operator_brief);
+        let text = Self::recall_untrusted_text(items, operator_brief);
         if text.is_empty() {
             return;
         }
         // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
         // `UntrustedRecall` denies only the paths the recall block itself named — and, since
         // #505, never a path inside the session's own workspace.
+        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #466 / #469: every path-like token the recalled items name, before the #575 shape-1
+    /// subtraction. This is what a fold's stable prefix latches while that prefix is cached (#482).
+    fn recall_text_of(
+        items: &[jack_dynmem::RecalledItem],
+    ) -> jack_perm::peer_origin::UntrustedText {
+        let mut text = jack_perm::peer_origin::UntrustedText::default();
+        for item in items {
+            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &item.text,
+            ));
+        }
+        text
+    }
+
+    /// #466 / #469 / #575 shape 1: the untrusted text a recalled set latches against THIS turn's
+    /// operator brief — the raw named paths minus those the operator's own live brief named.
+    /// Spelled once so a fold that builds the prefix and one that continues the cached prefix (#482)
+    /// cannot disagree about the rule.
+    fn recall_untrusted_text(
+        items: &[jack_dynmem::RecalledItem],
+        operator_brief: &str,
+    ) -> jack_perm::peer_origin::UntrustedText {
+        let text = Self::recall_text_of(items);
+        if text.is_empty() {
+            return text;
+        }
+        text.without_paths_named_by(operator_brief)
+    }
+
+    /// #482: re-latch the untrusted-recall origin for a CONTINUED (cached, non-refold) fold, whose
+    /// stable prefix re-sends the recalled block built on an earlier turn without rebuilding it.
+    /// The stored raw text is the one the cached prefix was built from; the #575 shape-1 subtraction
+    /// is re-applied against THIS turn's operator brief, so a continued fold latches exactly what a
+    /// refold would have latched for the same turn.
+    fn relatch_prefix_recall(&self, thread: &jack_dynmem::ThreadKey, operator_brief: &str) {
+        let raw = self.prefix_recall_latch.lock_ok().get(thread).cloned();
+        let Some(raw) = raw else {
+            return;
+        };
+        let text = raw.without_paths_named_by(operator_brief);
+        if text.is_empty() {
+            return;
+        }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 

@@ -179,10 +179,44 @@ const READING_WIDTH_ENV: &str = "JACK_TUI_READING_WIDTH";
 /// #549: has the operator lifted the answer reading cap? `JACK_TUI_READING_WIDTH=full` (or `0`)
 /// means "use the whole pane for prose too"; anything else keeps the `ROW_WRAP` cap.
 fn reading_width_uncapped() -> bool {
-    std::env::var(READING_WIDTH_ENV).is_ok_and(|v| {
+    reading_width_lifted(std::env::var(READING_WIDTH_ENV).ok().as_deref())
+}
+
+/// #549: the LIFT decision as a pure function, so the switch is testable without mutating the
+/// process environment. Same shape as [`ClockZone::from_vars`] and [`pinned_elapsed`]: the switch
+/// is process-GLOBAL and every answer render consults it, so a test that could only reach it by
+/// `set_var` would be racing its neighbours' folds.
+///
+/// An unset OR unrecognised value keeps the cap (`false`): the cap is the documented default, and
+/// a mistyped setting must not silently widen every paragraph.
+#[must_use]
+fn reading_width_lifted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
         let v = v.trim();
         v.eq_ignore_ascii_case("full") || v == "0"
     })
+}
+
+/// #549/#584: the answer-row fold budget for a `pane_width`-cell transcript pane —
+/// `min(ROW_WRAP, pane width - gutter)`, unless `lifted` (#549) drops the cap to the pane's own
+/// content width.
+///
+/// The lift is a PARAMETER rather than a second environment read so BOTH arms are reachable from a
+/// test without touching process-global state. Before the first frame (`pane_width == 0`) there is
+/// no pane to fit, so both arms keep the constant fallback.
+#[must_use]
+fn fold_budget_for_pane(pane_width: usize, lifted: bool) -> usize {
+    if pane_width == 0 {
+        return tool_render::ROW_WRAP;
+    }
+    // A degenerate pane (width <= the gutter) would otherwise underflow; one cell is the smallest
+    // budget that still makes progress.
+    let content = pane_width.saturating_sub(JACK_GUTTER_WIDTH).max(1);
+    if lifted {
+        content
+    } else {
+        content.min(tool_render::ROW_WRAP)
+    }
 }
 
 /// #549: is this transcript row part of a markdown TABLE grid? Such a row is exempt from the
@@ -7811,20 +7845,12 @@ impl<B: Backend> TuiUi<B> {
     /// folding every row to nothing.
     fn answer_fold_budget(&self) -> usize {
         let width = *self.answer_width.lock().unwrap() as usize;
-        if width == 0 {
-            return tool_render::ROW_WRAP;
-        }
-        // A degenerate pane (width <= the gutter) would otherwise underflow; one cell is the
-        // smallest budget that still makes progress.
-        let content = width.saturating_sub(JACK_GUTTER_WIDTH).max(1);
         // #549: the cap is a reading preference the operator can lift (`JACK_TUI_READING_WIDTH`).
         // Unlifted, a wide pane keeps breaking at `ROW_WRAP` exactly as the tui-parity captures
-        // record it.
-        if reading_width_uncapped() {
-            content
-        } else {
-            content.min(tool_render::ROW_WRAP)
-        }
+        // record it. The decision is taken here (the only place that reads the env) and handed to
+        // the pure helper, so both arms are testable without process-global state; the pre-draw
+        // `ROW_WRAP` fallback lives in the helper, so it covers both arms alike.
+        fold_budget_for_pane(width, reading_width_uncapped())
     }
 
     /// #549: the width a markdown TABLE is laid out at — the pane's content width, NOT clamped to
@@ -16360,6 +16386,98 @@ mod tests {
             5,
             "a fitting table must draw each of its rows on one line:\n{text}"
         );
+    }
+
+    /// #549: `JACK_TUI_READING_WIDTH` lifts the PROSE reading cap (`ROW_WRAP`) to the pane's own
+    /// content width, and leaves it alone otherwise. Nothing exercised the switch before this: the
+    /// gate only requires the token to APPEAR under `#[cfg(test)]`, and the two existing #549 tests
+    /// are about the TABLE layout width, which the switch deliberately never touches.
+    ///
+    /// The switch is process-GLOBAL and every answer render consults it, so reaching it through
+    /// `set_var` would race every neighbouring test that draws at a wide pane (the 100/120/200-column
+    /// `TestBackend`s above). The decision and the budget are therefore split into pure functions
+    /// (`reading_width_lifted`, `fold_budget_for_pane`) and asserted DIRECTLY — both arms, no
+    /// environment mutation — exactly as `pinned_elapsed` and `ClockZone::from_vars` are. What
+    /// stays untested here is the single `std::env::var` line in `reading_width_uncapped`; the
+    /// wiring from that line to the budget is mechanically held, because `reading_width_uncapped`
+    /// has no other caller and dropping it would fail `-D warnings` as dead code.
+    #[test]
+    fn the_reading_width_switch_lifts_the_prose_cap_only_on_full_or_zero() {
+        // The lift decision, over every spelling the switch documents: `full` or `0`, trimmed and
+        // case-insensitively. Unset and anything unrecognised keep the cap, so a mistyped setting
+        // cannot silently widen every paragraph of a reply.
+        for lifted in [
+            Some("full"),
+            Some("FULL"),
+            Some(" full "),
+            Some("0"),
+            Some(" 0 "),
+        ] {
+            assert!(
+                reading_width_lifted(lifted),
+                "{lifted:?} must be read as the operator lifting the cap (#549)"
+            );
+        }
+        for capped in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("true"),
+            Some("fullish"),
+        ] {
+            assert!(
+                !reading_width_lifted(capped),
+                "{capped:?} must keep the ROW_WRAP cap (#549)"
+            );
+        }
+
+        // The budget the lifted switch produces, at a pane wide enough for the cap to be binding.
+        // 200 columns leaves 198 cells of content behind the 2-cell gutter: the capped arm folds at
+        // ROW_WRAP, the lifted arm folds at the pane — which is the whole point of the switch.
+        let pane = 200usize;
+        let content = pane - JACK_GUTTER_WIDTH;
+        assert!(
+            content > tool_render::ROW_WRAP,
+            "this assertion needs a pane wider than the cap, else neither arm differs"
+        );
+        assert_eq!(
+            fold_budget_for_pane(pane, false),
+            tool_render::ROW_WRAP,
+            "unlifted, a wide pane must keep breaking at the {}-cell reading cap (#549)",
+            tool_render::ROW_WRAP
+        );
+        assert_eq!(
+            fold_budget_for_pane(pane, true),
+            content,
+            "lifted, prose folds at the pane's own content width (#549)"
+        );
+        // Composed, the way `answer_fold_budget` composes them: the env value decides the arm.
+        assert_eq!(
+            fold_budget_for_pane(pane, reading_width_lifted(Some("full"))),
+            content
+        );
+        assert_eq!(
+            fold_budget_for_pane(pane, reading_width_lifted(None)),
+            tool_render::ROW_WRAP
+        );
+
+        // A NARROW pane is the case the cap cannot serve: 78 cells of content is inside ROW_WRAP
+        // already, so the switch must change nothing there — the pane is the binding limit either
+        // way, and the lift must never produce a budget wider than the pane.
+        let narrow = 80usize;
+        assert_eq!(fold_budget_for_pane(narrow, false), 78);
+        assert_eq!(fold_budget_for_pane(narrow, true), 78);
+
+        // Before the first frame there is no pane to fit, so BOTH arms keep the constant fallback
+        // (`answer_width == 0`), for the same reason `answer_layout_width` does.
+        assert_eq!(fold_budget_for_pane(0, false), tool_render::ROW_WRAP);
+        assert_eq!(fold_budget_for_pane(0, true), tool_render::ROW_WRAP);
+
+        // A degenerate pane (no wider than the gutter) must not underflow: one cell is the smallest
+        // budget that still makes progress, lifted or not.
+        assert_eq!(fold_budget_for_pane(1, false), 1);
+        assert_eq!(fold_budget_for_pane(1, true), 1);
     }
 
     /// The reported failure, verbatim in shape (#717): a three-column table of the kind an answer

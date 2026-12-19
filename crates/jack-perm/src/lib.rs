@@ -73,7 +73,7 @@ pub use ssh_guard::{SshPolicy, SshRefusal, DEFAULT_ALLOW_HOSTS, SSH_ALLOW_HOSTS_
 pub use verification::VerificationBashEngine;
 pub use write_scope::{
     protected_root_for, write_roots_of, WriteScopeEngine, WRITE_SCOPE_ASK_PREFIX,
-    WRITE_SCOPE_PROTECTED_PREFIX,
+    WRITE_SCOPE_PROTECTED_PREFIX, WRITE_SCOPE_UNRESOLVABLE_PREFIX,
 };
 
 pub use rules::RulesEngine;
