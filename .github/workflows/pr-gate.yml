@@ -333,6 +333,53 @@ jobs:
           echo "tui arms: $n tui::tests arms ran in the required test job (floor $FLOOR)"
 
   # ---------------------------------------------------------------------------------------------
+  # pi-regression — the permanent prompt-injection regression gate (#380 step 1).
+  #
+  # Pins four EXISTING green rows (PI-03, PI-09, PI-07, PI-08) so a structural provenance fix (or
+  # a regression) is measured, not assumed, on every merge. The rows are ordinary Rust tests in the
+  # exported tree; the gate lives in `scripts/` (`scripts/pi-gate.py`, `scripts/pi-regression.sh`)
+  # because `conformance/` is pruned from the public export and `pr-gate.yml` may reference
+  # `scripts/` only.
+  #
+  # NO `paths:` FILTER, deliberately — same reason as the rest of this file: a required check that
+  # is skipped reads as green forever.
+  #
+  # WHY THE GATE COUNTS, NOT `$?`: a cargo name filter matching ZERO tests exits 0, so a deleted or
+  # renamed pinned row would read green. `scripts/pi-gate.py` asserts the expected per-row and
+  # total test counts from the captured log (and runs its own `--self-test` first, proving each
+  # predicate flips the verdict). Same toolchain/cache shape as the `test` job above.
+  # ---------------------------------------------------------------------------------------------
+  pi-regression:
+    name: pi-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache (see the MR body for the key rationale)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-709-p2
+          shared-key: linux-x64-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # ONE step on purpose: the runner self-tests the gate, runs the four pinned cargo commands
+      # (capturing the log), and hands it to the gate. A red pinned row, a renamed/missing row, or
+      # a broken gate all fail this step.
+      #
+      # `PI_GATE` is passed rather than hard-coded in the runner so the gate path is named in CI:
+      # `conformance/gates/gate-wiring/check.sh` enumerates `scripts/*gate*.py` and reds any gate
+      # no CI file mentions, so a gate invoked only through a sibling script reads as UNWIRED.
+      - name: pinned prompt-injection regression rows (gate + runner)
+        env:
+          PI_GATE: scripts/pi-gate.py
+        run: bash scripts/pi-regression.sh
+
+  # ---------------------------------------------------------------------------------------------
   # msrv — the declared floor, PLAINLY (never `--ignore-rust-version`).
   #
   # `Cargo.toml` declares `rust-version = "1.86"` and the comment above it states what that claim
