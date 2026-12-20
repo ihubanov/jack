@@ -95,6 +95,20 @@ pub enum SkillSource {
 }
 
 impl SkillSource {
+    /// **#378** — whether a skill from this layer can have come from a cloned repository's contents.
+    ///
+    /// A repo can carry `.jack/skills`, a `--plugin-dir` root, or a compatibility root under the
+    /// workspace; a body loaded from any of those is **data about the project**, never an
+    /// instruction from the operator. The three trusted layers (`Bundled`, `Squire`, `Managed`,
+    /// `User`) are installed by the operator and are not tagged.
+    #[must_use]
+    pub fn is_untrusted(self) -> bool {
+        matches!(
+            self,
+            SkillSource::Source | SkillSource::Project | SkillSource::Plugin
+        )
+    }
+
     /// The lowercase label used in the upstream accounting line (§1.2).
     #[must_use]
     pub fn as_str(self) -> &'static str {

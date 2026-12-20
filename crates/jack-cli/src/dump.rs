@@ -1137,6 +1137,10 @@ pub async fn dump_tools(
     // `jack_tools::default_set`, and before the removal below so `--disallowed-tools Schedule`
     // still drops it.
     set.register(std::sync::Arc::new(jack_tools::ScheduleTool::new()));
+    // #398: `RequestRestart` on the same capture-less route, so `--dump-tools` reports the tool a
+    // live launch advertises. This report installs no interviewer, so listing it here can never
+    // approve a restart: the approval is the human keypress behind `ToolContext::interviewer`.
+    set.register(std::sync::Arc::new(jack_tools::RequestRestart::new()));
     // #314: the self-map tool, on the same capture-less cli-level route (see above), and before
     // the removal below so `--disallowed-tools self_map` still drops it from the report. Without
     // this the command that reports the model's surface would omit a tool the live turn gives it.

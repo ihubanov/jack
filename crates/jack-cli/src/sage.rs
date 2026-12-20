@@ -2888,6 +2888,8 @@ fn decision_items<'a>(
                 session: None,
                 workspace: None,
                 agent: Some(record.submitting_agent.clone()),
+                // #656: a SAGE memory is not a stored operator turn, so it carries no such flag.
+                operator_origin: false,
             },
             links: Vec::new(),
         })
