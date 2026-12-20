@@ -1136,6 +1136,14 @@ pub enum InputEvent {
         /// Whether the human accepted the opt-in.
         accepted: bool,
     },
+    /// The **restart confirmation** was resolved by a keystroke (#398): `accepted: true` means the
+    /// human moved the cursor to `Restart now` and confirmed it; `false` is a decline — `Esc`,
+    /// `Ctrl-C`, or `Enter` on the row the dialog opens on (`Not now`). The renderer closes the
+    /// dialog as part of resolving it; only the driver can act on the approval.
+    RestartResolved {
+        /// Whether the human approved the restart.
+        accepted: bool,
+    },
     /// A **fatal input failure** (#329): the terminal could not be read, so no further keystroke
     /// can arrive and the session cannot continue. Distinct from [`InputEvent::Quit`], which is
     /// the human asking to leave — a session that ends because its input stream died must not
