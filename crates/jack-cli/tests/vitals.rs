@@ -1338,9 +1338,7 @@ fn the_canary_recall_is_domain_scoped_so_an_answering_node_passes() {
     let canary = bodies
         .iter()
         .find(|body| body["query"] == json!("jack vitals canary"))
-        .unwrap_or_else(|| {
-            panic!("no recall body carried the canary query; bodies: {bodies:?}")
-        });
+        .unwrap_or_else(|| panic!("no recall body carried the canary query; bodies: {bodies:?}"));
     assert!(
         canary["domain_tag"]
             .as_str()
