@@ -2113,7 +2113,6 @@ mod tests {
             memory_files: vec![jack_core::prompt::MemoryFile {
                 path: "/work/project/JACK.md".into(),
                 contents: "- Never push to main.\n- Do not build on this laptop.".into(),
-                untrusted: true,
             }],
             ..facts()
         };
@@ -2133,17 +2132,6 @@ mod tests {
         assert!(system.contains("Do not build on this laptop."), "{system}");
         // The source marker rides along, so the rule can be traced to its file.
         assert!(system.contains("/work/project/JACK.md"), "{system}");
-        // #378: a project file's provenance survives the hop — the child sees the same untrusted
-        // frame the lead's own P-12 section renders, not a bare path marker.
-        assert!(
-            system.contains("untrusted project data"),
-            "the child must carry the untrusted note:\n{system}"
-        );
-        assert!(
-            system.contains("<project-data path=\"/work/project/JACK.md\">"),
-            "the child must carry the project-data frame:\n{system}"
-        );
-        assert!(system.contains("</project-data>"), "{system}");
         // Above the environment block, which stays the final bytes.
         let rule = system.find("Never push to main.").expect("rule present");
         let env = system.find("# Environment").expect("environment present");

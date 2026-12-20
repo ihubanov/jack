@@ -615,7 +615,21 @@ pub(crate) fn open_lesson_store(
     scope: &LessonScope,
     gate_on: bool,
 ) -> Arc<dyn LessonStorage> {
+    // #428: this function IS the body of the `reasoning-window-store` startup step, and on a
+    // resumed session that step ran well past the drift rebuild it also spans — leaving everything
+    // after the rebuild unattributed in the `--debug` log. The `jack-startup-step` lines below split
+    // it into the parts that actually run here — the file-store open, the node-store construction,
+    // and the one-time `migrate_from_file` (both its completion and its refusal) — so a rolled
+    // lane's log names the slow sub-step instead of showing a silent gap. Trace only: no order, no
+    // value and no behaviour changes.
+    let file_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window-store-file-open", "start", None);
     let fallback = Arc::new(LessonFileStore::open(dir));
+    crate::startup_overlap::log_step(
+        "reasoning-window-store-file-open",
+        "end",
+        Some(file_step.elapsed()),
+    );
     // #433: the reasoning gate is answered BEFORE the node is touched. A gate-off session must
     // perform zero node reads and upload nothing, so the node store (and the one-time migration
     // that would read and upload every local lesson) is not built at all.
@@ -625,12 +639,29 @@ pub(crate) fn open_lesson_store(
     match node {
         None => fallback,
         Some(node) => {
+            let build_step = std::time::Instant::now();
+            crate::startup_overlap::log_step("reasoning-window-store-node-build", "start", None);
             let store = Arc::new(NodeLessonStore::new(node, Arc::clone(&fallback)));
-            if let Err(err) = store.migrate_from_file(scope) {
+            crate::startup_overlap::log_step(
+                "reasoning-window-store-node-build",
+                "end",
+                Some(build_step.elapsed()),
+            );
+            let migrate_step = std::time::Instant::now();
+            crate::startup_overlap::log_step("reasoning-window-store-migrate", "start", None);
+            let migrated = store.migrate_from_file(scope);
+            if let Err(err) = migrated {
                 jack_provider::debug::log(&format!(
                     "#397: lesson migration from the file store did not complete: {err}"
                 ));
             }
+            // #428: the `end` line lands on BOTH outcomes, so a failed migration still shows its
+            // elapsed time rather than a `start` with no closing line in the log.
+            crate::startup_overlap::log_step(
+                "reasoning-window-store-migrate",
+                "end",
+                Some(migrate_step.elapsed()),
+            );
             store
         }
     }
@@ -1057,5 +1088,49 @@ mod tests {
         );
         assert_eq!(store.generations(&scope).unwrap().len(), 2);
         assert_eq!(store.pointer(&scope).unwrap().map(|p| p.live), Some(2));
+    }
+
+    /// #428: the store open emits its three sub-steps to the `--debug` sink with a matching
+    /// start/end pair, so a rolled lane's log names which part of `reasoning-window-store` was
+    /// slow instead of showing a silent gap. Gated `live-transport` because the shared capture
+    /// helper lives beside the transport-gated `adopt_probe` test.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn open_lesson_store_logs_its_sub_steps() {
+        // The sink is process-wide and FIRST-WINS, so prime it before the open below logs.
+        let _ = crate::deferred::tests::captured_lines();
+        let dir = tempdir::TempDir::new("lessons-node-substeps").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &generation).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let node = Arc::new(MemoryLessonNode::new());
+        let _store = open_lesson_store(dir.path().to_path_buf(), Some(node), &scope, true);
+
+        let lines = crate::deferred::tests::captured_lines();
+        for step in [
+            "reasoning-window-store-file-open",
+            "reasoning-window-store-node-build",
+            "reasoning-window-store-migrate",
+        ] {
+            let start = format!("jack-startup-step: step={step} phase=start");
+            let end_prefix = format!("jack-startup-step: step={step} phase=end elapsed_ms=");
+            assert!(
+                lines.iter().any(|line| line == &start),
+                "missing the start line for {step}; captured {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.starts_with(&end_prefix)),
+                "missing the end line for {step}; captured {lines:#?}"
+            );
+        }
     }
 }

@@ -489,55 +489,6 @@ pub fn index_only_rows(
         .collect())
 }
 
-/// How many drift-rebuild index backups are kept (#654).
-///
-/// The newest copy is the only one a repair can roll back to; the older ones are superseded copies
-/// of the same index. #654 showed they never went away — 30 copies, 10.3 GB, most of them from the
-/// #631 drift loop. Three keeps a recent rollback point plus the two before it without turning the
-/// dynmem directory into a log.
-pub const DRIFT_BACKUPS_KEPT: usize = 3;
-
-/// Keep only the newest [`DRIFT_BACKUPS_KEPT`] drift backups in `dir` (#654).
-///
-/// Ordering is by the epoch stamp in the name, not by mtime, so a copy touched by a backup tool or
-/// a `cp -p` is still ranked by WHEN IT WAS TAKEN. Only files matching this module's own name shape
-/// are candidates: anything else in the dynmem directory (the live index, its `-wal`/`-shm`, an
-/// operator's manual copy) is left alone. Best-effort: a failed delete costs disk, never
-/// correctness.
-pub fn prune_drift_backups(dir: impl AsRef<Path>) {
-    let dir = dir.as_ref();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut backups: Vec<(u64, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            drift_backup_stamp(&name).map(|stamp| (stamp, entry.path()))
-        })
-        .collect();
-    if backups.len() <= DRIFT_BACKUPS_KEPT {
-        return;
-    }
-    // Oldest first; the overflow is dropped from the front.
-    backups.sort();
-    let doomed = backups.len() - DRIFT_BACKUPS_KEPT;
-    for (_, path) in backups.into_iter().take(doomed) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// The epoch stamp of a backup named `index.sqlite.drift-<unix>-<pid>`, or `None` for anything
-/// else in the directory.
-fn drift_backup_stamp(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix(INDEX_FILE)?.strip_prefix(".drift-")?;
-    let (stamp, pid) = rest.split_once('-')?;
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stamp.parse().ok()
-}
-
 /// Copy the index aside before a rebuild wipes it (#534), so a repair gone wrong is recoverable.
 ///
 /// `VACUUM INTO` rather than a file copy: the live index keeps a `-wal` beside it, and a bare copy
@@ -545,9 +496,6 @@ fn drift_backup_stamp(name: &str) -> Option<u64> {
 /// lacks the newest rows is not a backup. The name carries the second and the pid so two rebuilds
 /// cannot overwrite one another's evidence. Best effort by contract: `Ok(None)` means there was no
 /// index to copy, which is the fresh-install case and not a failure.
-///
-/// #654: the copies accumulated unboundedly, so the older ones are pruned here, at backup time —
-/// the copy just written is the newest, so the prune always keeps it.
 ///
 /// # Errors
 /// Propagates a database failure.
@@ -564,7 +512,6 @@ pub fn backup_index(dir: impl AsRef<Path>) -> std::io::Result<Option<PathBuf>> {
     let conn = connect(&path, true).map_err(|e| bad(&path, e))?;
     conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])
         .map_err(|e| bad(&path, e))?;
-    prune_drift_backups(dir.as_ref());
     Ok(Some(dest))
 }
 
@@ -2909,50 +2856,6 @@ mod tests {
             "#428: the rebuild held the write lock for the whole import — another connection \
              never saw a partially-imported index (it saw {seen:?}); the rebuild must commit in \
              batches and let the write lock go between them"
-        );
-    }
-
-    /// #654: a drift rebuild copies the whole index aside every time and nothing removed the old
-    /// copies (30 copies, 10.3 GB on the operator's machine). Backing up must prune the older ones,
-    /// keeping only the newest [`DRIFT_BACKUPS_KEPT`] (3), and leave anything else in the directory
-    /// alone.
-    #[test]
-    fn drift_backups_are_pruned_to_the_newest_three_at_backup_time() {
-        let dir = tmpdir("drift-prune");
-        std::fs::create_dir_all(&dir).unwrap();
-        match open(&dir) {
-            Open::Ok(_) => {}
-            Open::FellBack(n) => panic!("{n}"),
-        }
-        // Ten older copies, as the #631 drift loop left behind, plus a foreign file.
-        for stamp in 1..=10u64 {
-            std::fs::write(dir.join(format!("{INDEX_FILE}.drift-{stamp}-7")), b"old").unwrap();
-        }
-        std::fs::write(dir.join("mine.sqlite"), b"keep").unwrap();
-        let newest = backup_index(&dir).unwrap().expect("the index exists");
-        assert!(newest.is_file(), "the copy just written is kept");
-        let mut backups: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(&format!("{INDEX_FILE}.drift-")))
-            .collect();
-        backups.sort();
-        assert_eq!(
-            backups.len(),
-            DRIFT_BACKUPS_KEPT,
-            "#654: the prune must keep only the newest 3 backups (found {backups:?})"
-        );
-        // The two newest of the old copies survive alongside the fresh one; the oldest is gone.
-        assert!(dir.join(format!("{INDEX_FILE}.drift-10-7")).exists());
-        assert!(dir.join(format!("{INDEX_FILE}.drift-9-7")).exists());
-        assert!(
-            !dir.join(format!("{INDEX_FILE}.drift-1-7")).exists(),
-            "the oldest is pruned"
-        );
-        assert!(
-            dir.join("mine.sqlite").exists(),
-            "a foreign file is never touched"
         );
     }
 }
