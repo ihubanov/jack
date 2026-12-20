@@ -61,6 +61,129 @@ fn user(text: &str) -> Message {
     }
 }
 
+/// #431 follow-up: one recalled item, so the fold has a replacement for the `older` history it
+/// drops (an empty recall makes `fold_history` return `Unchanged`, and a fixture that cannot fold
+/// would leave the seat hashes absent for the wrong reason).
+struct OneHitRecall;
+
+impl jack_dynmem::RecallDeps for OneHitRecall {
+    fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn search_transcript(
+        &self,
+        _query_vec: Option<&[f32]>,
+        _query_text: &str,
+        _k: usize,
+    ) -> Vec<jack_dynmem::RecalledItem> {
+        vec![jack_dynmem::RecalledItem {
+            id: "recall:431-probe".into(),
+            text: RECALL_TEXT.into(),
+            source: jack_dynmem::RecallSource::Transcript,
+            is_prompt: false,
+            provenance: jack_dynmem::RecallProvenance::default(),
+            links: Vec::new(),
+        }]
+    }
+
+    fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+        Vec::new()
+    }
+}
+
+/// The recalled item's body — distinctive, so the name-and-hash-only row below can assert it never
+/// reaches the line.
+const RECALL_TEXT: &str = "RECALL-BODY-431-do-not-log-me";
+
+/// The window this fold fixture pins: the fold engages above `window / 2` and caps the verbatim
+/// tail at `window / 4`, so the fold below is owed to THIS setting.
+const FOLD_WINDOW: usize = 4_000;
+
+fn read_file_tool() -> jack_provider::ToolDefinition {
+    jack_provider::ToolDefinition {
+        name: "read_file".into(),
+        description: "Read a file".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": { "file_path": { "type": "string" } },
+            "required": ["file_path"]
+        }),
+    }
+}
+
+/// A history the fold is owed on: an earlier exchange plus a long tool tail whose tokens exceed
+/// both the fold budget and the tail cap.
+fn foldable_history() -> Vec<Message> {
+    let read = "filler line that stands in for a large file read\n".repeat(150);
+    let mut history = vec![user("an earlier ask")];
+    history.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "an earlier answer".into(),
+        }],
+        is_meta: false,
+    });
+    for i in 0..12 {
+        let id = format!("read-{i}");
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: "read_file".into(),
+                input: serde_json::json!({ "file_path": "report.md" }),
+            }],
+            is_meta: false,
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: serde_json::Value::String(read.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+    }
+    history.push(user("and now a fresh ask"));
+    history
+}
+
+/// Run one folding turn and return its `request block-hash` line plus every line it emitted.
+async fn fold_block_hash_line(sink: &LineRecorder) -> (String, Vec<String>) {
+    let before = sink.len();
+    let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
+    let agent = Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            model: "stub-model".into(),
+            session_id: Some("sess-431-fold".into()),
+            context_window: Some(FOLD_WINDOW),
+            ..Default::default()
+        },
+    )
+    .with_dynmem(Box::new(OneHitRecall))
+    .with_tools(
+        vec![read_file_tool()],
+        Box::new(jack_core::testing::StubToolRunner::returning("line 1")),
+    );
+    let result = agent
+        .run(foldable_history())
+        .await
+        .expect("the fold turn completes");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let all = sink.lines_since(before);
+    let lines = sink.block_hash_lines_since(before);
+    assert_eq!(
+        lines.len(),
+        1,
+        "one block-hash line per model call; got {lines:?}"
+    );
+    (lines.into_iter().next().expect("one line"), all)
+}
+
 fn text_turn(text: &str) -> Vec<Event> {
     vec![
         Event::TextDelta { text: text.into() },
@@ -423,4 +546,53 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
         "the live teammate's activity",
     );
     assert_absent(&teammate_a_lines, "<teammates>", "the rendered teams block");
+
+    // ---- #431 follow-up: the fold seats and the recalled-block identity ----
+
+    // Row 5 — the two SEAT hashes exist on a folded request and nowhere else. `msg0..msg3=` can say
+    // a slot moved; only these say where the fold cut and what the tail ends on.
+    let (folded, fold_all) = fold_block_hash_line(&sink).await;
+    assert!(
+        fold_all
+            .iter()
+            .any(|line| line.starts_with("jack-fold: folded")),
+        "the fixture must actually fold, or the seat hashes are absent for the wrong reason; \
+         sink saw: {fold_all:?}"
+    );
+    let folded_fields = fields(&folded);
+    for key in ["fold_anchor", "tail_end", "recall_block"] {
+        assert_short_hex(&folded_fields, key);
+    }
+    assert_ne!(
+        field(&folded_fields, "fold_anchor"),
+        field(&folded_fields, "tail_end"),
+        "the anchor (last message left out) and the tail end (newest kept) must be different \
+         messages: {folded}"
+    );
+
+    // Row 6 — a request that did NOT fold carries neither seat, so an absent field reads as
+    // "no fold", never as "the seats held".
+    for key in ["fold_anchor", "tail_end"] {
+        assert!(
+            !has_field(&parsed, key),
+            "an unfolded request must carry no {key}: {first}"
+        );
+    }
+
+    // Row 7 — the recalled item's ids ride BOTH id hashes (one item: sorted and emission order
+    // coincide, so the two agree here by construction — the three-way discrimination between a set
+    // change, a reorder and a field change is unit-tested where the ids can be varied).
+    for key in ["recall_set", "recall_seq"] {
+        assert_short_hex(&folded_fields, key);
+    }
+    assert_eq!(
+        field(&folded_fields, "recall_set"),
+        field(&folded_fields, "recall_seq"),
+        "with one recalled item the sorted set and the emission order are the same sequence: \
+         {folded}"
+    );
+
+    // Row 8 — NAMES AND HASHES ONLY, the same rule as Row 4: the recalled item's TEXT must never
+    // reach a line, only the hash of the block that carries it.
+    assert_absent(&fold_all, RECALL_TEXT, "the recalled item's body");
 }
