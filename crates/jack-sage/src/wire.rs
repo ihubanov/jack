@@ -6276,6 +6276,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
@@ -6571,6 +6572,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
@@ -6728,6 +6730,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
