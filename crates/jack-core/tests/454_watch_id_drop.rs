@@ -141,13 +141,13 @@ async fn a_consumed_watch_id_never_drops_the_next_watch_verdict() {
             terminal_delivered = true;
             break;
         }
-        if registry.live().is_empty() {
-            terminal_delivered = channel
-                .drain()
-                .iter()
-                .any(|n| n.terminal && n.handle.id == watch_id);
-            break;
-        }
+        // #671: an empty `live()` set is NOT the signal that the verdict will never arrive.
+        // `mark_finished()` — which makes `is_finished()` true and so removes the watcher from
+        // `live()` (watch_output.rs:992-1001, 1115-1118) — runs STRICTLY BEFORE `emit()`, which is
+        // what deposits the terminal notification (watch_output.rs:2093-2102, #470). Breaking on
+        // the first empty `live()` drain therefore used to land in the window between the two and
+        // find the notification not yet deposited. Keep draining until the terminal emit follows
+        // (guaranteed) or the deadline expires.
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
