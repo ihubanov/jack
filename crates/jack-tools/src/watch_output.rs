@@ -751,6 +751,50 @@ fn default_reason(verdict: Verdict) -> String {
     }
 }
 
+/// Build/test failures that are never a success, whatever a marker line says (#668).
+///
+/// Deliberately NOT in [`FATAL_SIGNATURES`]: that tier is `NeedsAttention` and non-terminal, is
+/// checked *before* the judge, and would therefore replace the verdict rather than qualify it. The
+/// guard in [`run_look`] fires only when the judge already wanted to say [`Verdict::DoneSuccess`],
+/// so a run that printed a goal marker over a refusal cannot be read as green.
+const FAILURE_SIGNATURES: [&str; 4] = [
+    "could not compile",
+    "no library targets found",
+    "test result: failed",
+    "aborting due to",
+];
+
+/// The first [`FAILURE_SIGNATURES`] hit in an already-lowered window, if any.
+fn failure_hit(lowered: &str) -> Option<&'static str> {
+    FAILURE_SIGNATURES
+        .iter()
+        .copied()
+        .find(|signature| lowered.contains(signature))
+}
+
+/// The last few lines of a window, capped — the "tail it read" the `--debug` trace quotes (#668).
+fn trace_tail(evidence: &str) -> String {
+    let lines: Vec<&str> = evidence.lines().collect();
+    let start = lines.len().saturating_sub(4);
+    cap_line(&lines[start..].join(" | "))
+}
+
+/// Record the judge's verdict and the tail it read (#668).
+///
+/// The pane rendering was the only witness of the #668 misjudgement — `watch-output` wrote nothing
+/// to `--debug` at all. One line per judged look, naming the verdict the judge returned and the
+/// verdict this look actually produced (they differ when the failure guard overrides it).
+fn trace_judged(request: &LookRequest, judged: Verdict, outcome: &WatchOutcome) {
+    jack_provider::debug::log(&format!(
+        "watch-output {}: judge={} verdict={} reason={:?} tail={:?}",
+        request.what,
+        judged.as_str(),
+        outcome.verdict.as_str(),
+        outcome.reason,
+        trace_tail(&outcome.evidence),
+    ));
+}
+
 /// The first fatal signature in the window whose occurrence count is new.
 ///
 /// Counts occurrences per signature across the watcher, so a line merely *present* because the
@@ -858,7 +902,35 @@ fn run_look(
     } else {
         judged.reason
     };
-    WatchOutcome::new(judged.verdict, reason, evidence, look)
+    // #668: a build/test failure in the window beats a judged success. The judge was told not to
+    // call a run failed "only because a line says 'error'", which is right for a transient error a
+    // retry recovered from — but a cargo refusal (`error: no library targets found …`) followed by
+    // the goal's own DONE marker means nothing ran, and the pane read that as green.
+    if judged.verdict == Verdict::DoneSuccess {
+        if let Some(signature) = failure_hit(&lowered) {
+            let line = evidence
+                .lines()
+                .find(|line| line.to_lowercase().contains(signature))
+                .map_or_else(
+                    || evidence.lines().last().unwrap_or_default().to_string(),
+                    cap_line,
+                );
+            let failed = WatchOutcome::new(
+                Verdict::DoneFailure,
+                format!(
+                    "`{signature}` in the window — the run failed even though the goal's marker \
+                     printed"
+                ),
+                line,
+                look,
+            );
+            trace_judged(request, judged.verdict, &failed);
+            return failed;
+        }
+    }
+    let outcome = WatchOutcome::new(judged.verdict, reason, evidence, look);
+    trace_judged(request, judged.verdict, &outcome);
+    outcome
 }
 
 /// Ask the judge on a short-lived thread, bounded by [`JUDGE_SLACK`]. `None` on any failure.
@@ -1954,13 +2026,16 @@ fn supervise(
             Err(err) => {
                 watch.looks.fetch_add(1, Ordering::Relaxed);
                 watch.news.fetch_add(1, Ordering::Relaxed);
+                // #685: settled BEFORE `finished` is published, so a reader that observes this
+                // watcher ended (the terminal push below, `live_count()`) never finds its wait
+                // still named. The row and the watcher must disagree for no interval at all.
+                crate::active_waits::settled(watch.id());
                 watch.mark_finished();
                 emit(
                     &watch,
                     &registry,
                     WatchOutcome::new(Verdict::DoneFailure, err, String::new(), 0),
                 );
-                crate::active_waits::settled(watch.id());
                 return;
             }
         },
@@ -2097,6 +2172,13 @@ fn supervise(
     // read of `finished`/`live_count`; marking afterwards left the final published count
     // still including this watcher and nothing pushed a correction, so an ended watch was
     // counted as running for the session's life.
+    // #685: settled BEFORE `finished` is published and before the terminal push, so a reader that
+    // observes this watcher ended (the push below, `live_count()`) never finds its wait still
+    // named. Previously the settle sat AFTER marking finished and AFTER reaping the child — a
+    // window in which `live_count() == 0` held while the row still listed the wait, which is the
+    // flake the active-waits test hit (`the ended wait no longer appears in the row`). The child
+    // is reaped below; the row does not depend on that reap and must not wait for it.
+    crate::active_waits::settled(watch.id());
     watch.mark_finished();
     watch.news.fetch_add(1, Ordering::Relaxed);
     emit(&watch, &registry, outcome);
@@ -2108,8 +2190,6 @@ fn supervise(
         #[cfg(unix)]
         crate::bash::untrack_group_of(child.id());
     }
-    // It ended, however it did — the row must not keep naming a watcher nobody is holding.
-    crate::active_waits::settled(watch.id());
 }
 
 /// Hint lines present in the window, for the judge's orientation. Only ever shown, never applied.
@@ -3458,7 +3538,24 @@ mod tests {
     async fn arming_a_watch_records_a_wait_and_stopping_it_clears_the_wait() {
         let dir = fixture("waitfeed");
         std::fs::write(dir.join("run.log"), "x\n").unwrap();
-        let registry = WatchRegistry::new(&*dir, "wf");
+        // #685: every push the supervisor makes, paired with whether the active-waits row still
+        // named this wait at that instant. `finished` used to be published BEFORE the wait was
+        // settled, so a reader that observed the watcher end (`live_count() == 0` below) could
+        // still find the wait listed — this records the ordering at the one push that is
+        // guaranteed to happen right after the ending.
+        let pushes: std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&pushes);
+        let registry = WatchRegistry::new(&*dir, "wf").with_notify(std::sync::Arc::new(
+            move |watch: &Watch| {
+                let named = crate::active_waits::snapshot().is_some_and(|waits| {
+                    waits.iter().any(|(what, _)| what == "watch the deploy log")
+                });
+                if let Ok(mut pushes) = sink.lock() {
+                    pushes.push((watch.is_finished(), named));
+                }
+            },
+        ));
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
         let ctx = ctx(&dir);
         let armed = tool
@@ -3497,6 +3594,26 @@ mod tests {
                 .iter()
                 .any(|(what, _)| what == "watch the deploy log"),
             "the ended wait no longer appears in the row"
+        );
+        // #685: the flake was a reader that legitimately observes the watcher END finding the wait
+        // still named, because `finished` was published (and the terminal push sent) before the
+        // store was settled. The fix settles the store BEFORE `finished` is published, so the push
+        // that first reports the watcher ended must already NOT name its wait. Assert at the push
+        // itself, where the ordering is observable and does not depend on a test thread's sleep.
+        let ended_pushes: Vec<bool> = pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(finished, _)| *finished)
+            .map(|(_, named)| *named)
+            .collect();
+        assert!(
+            !ended_pushes.is_empty(),
+            "the watcher ending publishes a terminal push"
+        );
+        assert!(
+            ended_pushes.iter().all(|named| !named),
+            "a push reporting the watcher ended must not still name its wait: {ended_pushes:?}"
         );
     }
 
@@ -3997,6 +4114,129 @@ mod tests {
         assert!(
             until(|| registry.live().is_empty()),
             "a dead producer ends the watch, so the slot is freed"
+        );
+    }
+
+    /// #668: the incident. A cargo refusal prints `error: …` and the goal's own `########## DONE`
+    /// marker in the SAME window, and the model judge read the marker as success (1.00) while the
+    /// `failed` check was told not to treat a bare `error:` line as failure. A build/test failure in
+    /// the window must therefore beat a judged `DoneSuccess`, deterministically.
+    #[test]
+    fn a_judged_done_success_over_a_cargo_error_is_a_done_failure() {
+        let fake = FakeJudge::new(Some(Verdict::DoneSuccess));
+        let mut budget = Budget::new(10);
+        let mut seen = Seen::default();
+        let text = "error: no library targets found in package `jack-cli`\n########## DONE\n";
+        let (request, window) = req(text, Duration::ZERO, 1);
+        let out = run_look(
+            &request,
+            &window,
+            Some(&as_judge(&fake)),
+            &mut budget,
+            &mut seen,
+            DEFAULT_STALL,
+        );
+        assert_eq!(
+            out.verdict,
+            Verdict::DoneFailure,
+            "a cargo refusal in the window is a failure whatever the marker says"
+        );
+        assert!(
+            out.reason.contains("no library targets found"),
+            "the reason names the failing signature: {:?}",
+            out.reason
+        );
+        assert_eq!(
+            out.quoted_line(),
+            "error: no library targets found in package `jack-cli`",
+            "the report quotes the failing line, not the DONE marker"
+        );
+    }
+
+    /// Every build/test failure signature the guard knows, under a judged success and a printed
+    /// marker — the shape is one, the spellings are four.
+    #[test]
+    fn every_build_failure_signature_beats_a_judged_success() {
+        for text in [
+            "error: could not compile `jack-tools` (lib test) due to 2 previous errors\n########## DONE\n",
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored\n########## DONE\n",
+            "error: aborting due to 2 previous errors\n########## DONE\n",
+        ] {
+            let fake = FakeJudge::new(Some(Verdict::DoneSuccess));
+            let mut budget = Budget::new(10);
+            let mut seen = Seen::default();
+            let (request, window) = req(text, Duration::ZERO, 1);
+            let out = run_look(
+                &request,
+                &window,
+                Some(&as_judge(&fake)),
+                &mut budget,
+                &mut seen,
+                DEFAULT_STALL,
+            );
+            assert_eq!(
+                out.verdict,
+                Verdict::DoneFailure,
+                "must be a failure: {text:?}"
+            );
+        }
+    }
+
+    /// The control: a clean run whose tests passed is still a success — "13 passed; 0 failed" is
+    /// not a failure signature, so the guard must not turn a real green run red.
+    #[test]
+    fn a_judged_done_success_with_clean_output_is_still_a_success() {
+        let fake = FakeJudge::new(Some(Verdict::DoneSuccess));
+        let mut budget = Budget::new(10);
+        let mut seen = Seen::default();
+        let text = "test result: ok. 13 passed; 0 failed; 0 ignored\n########## DONE\n";
+        let (request, window) = req(text, Duration::ZERO, 1);
+        let out = run_look(
+            &request,
+            &window,
+            Some(&as_judge(&fake)),
+            &mut budget,
+            &mut seen,
+            DEFAULT_STALL,
+        );
+        assert_eq!(
+            out.verdict,
+            Verdict::DoneSuccess,
+            "a clean run is still a success, got {:?} — {:?}",
+            out.verdict,
+            out.reason
+        );
+    }
+
+    /// #668 (the issue's second Expected): the judge's verdict and the tail it read are traced, so
+    /// the next occurrence is diagnosable from `--debug` instead of from the pane rendering alone.
+    #[test]
+    fn the_judges_verdict_and_the_tail_it_read_are_traced() {
+        // `debug::install` is process-wide and first-wins; this row reads the one shared capture
+        // and selects its own line by the unique `what` it gives the request.
+        let capture = crate::debug_capture::debug_capture();
+        let fake = FakeJudge::new(Some(Verdict::DoneSuccess));
+        let mut budget = Budget::new(10);
+        let mut seen = Seen::default();
+        let marker = "trace-668-tail-marker";
+        let text = format!("{marker}\n########## DONE\n");
+        let (mut request, window) = req(&text, Duration::ZERO, 1);
+        request.what = "watch-668-trace".into();
+        let _ = run_look(
+            &request,
+            &window,
+            Some(&as_judge(&fake)),
+            &mut budget,
+            &mut seen,
+            DEFAULT_STALL,
+        );
+        let lines = capture.lines();
+        assert!(
+            lines.iter().any(|line| line.contains("watch-output")
+                && line.contains("watch-668-trace")
+                && line.contains("verdict=done-success")
+                && line.contains(marker)),
+            "the verdict AND the tail it read must be traced: {lines:?}"
         );
     }
 

@@ -23,6 +23,6 @@ Both findings came from security's reviews of #657 (#376) and #659 (#377).
 
 ## What is deliberately not in this change
 
-Items 3–5 of #662 are untouched: the corrections section still prepends ahead of the frame, the
-dynmem headers still carry their wording, `recalled_items` still counts `"- "` lines, and the
-prompt's `<user-prompt-submit-hook>` mention is unchanged.
+Items 3–5 of #662 were out of scope for the first PR. They landed separately — see
+`docs/provenance/core/662-frame-followups.md`, which records the corrections placement, the
+`recalled_items` count and the two #659 prompt wordings.
