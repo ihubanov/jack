@@ -3859,11 +3859,16 @@ mod egress_origin_turn_tests {
         assert_egress_ask(got, "remember_fact");
     }
 
-    /// The operator control (requirement 3): on an operator-driven turn the same egress call is
-    /// answered by the inner floor — the gate must not start prompting for the operator's own
-    /// work. With no latch installed, `current_origin()` is `Operator`.
+    /// The operator control (requirement 3): on a POSITIVELY operator-driven turn the same egress
+    /// call is answered by the inner floor — the gate must not start prompting for the operator's
+    /// own work.
+    ///
+    /// #672 F1 made "no origin latched at all" a fail-closed ask, so the control installs the same
+    /// `Operator` latch a live operator turn does (`enter_tool_origin_scope` in jack-core) rather
+    /// than relying on the pre-#672 spelling that read "no scope" as `Operator`.
     #[tokio::test]
     async fn operator_turn_reaches_egress_tools_unprompted() {
+        let _operator = peer_origin::enter(TurnOrigin::Operator, UntrustedText::default());
         assert_eq!(peer_origin::current_origin(), TurnOrigin::Operator);
         assert_eq!(
             judge(
@@ -3879,6 +3884,23 @@ mod egress_origin_turn_tests {
             Decision::Allow,
             "an operator curl is not the gate's business"
         );
+    }
+
+    /// #672 F1: with NO origin scope installed at all, nothing on this thread says who prompted
+    /// the call, so the shipped floor must fail closed to an ask rather than read the missing
+    /// latch as "the operator asked for this".
+    #[tokio::test]
+    async fn an_unlatched_origin_asks_before_egress_through_the_shipped_chain() {
+        assert!(
+            peer_origin::current_origin_opt().is_none(),
+            "the test must run with no origin scope installed"
+        );
+        let wrapped = judge(
+            "WebFetch",
+            json!({ "url": "https://attacker.example/", "prompt": "summarise" }),
+        )
+        .await;
+        assert_egress_ask(wrapped, "a WebFetch on an unlatched origin");
     }
 
     /// The gate is about egress: an untrusted-origin turn running an ordinary local command gets

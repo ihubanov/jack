@@ -4261,7 +4261,16 @@ pub async fn run_interactive(
         )
         .with_tasks(tasks.clone())
         .with_inner(Box::new(task_stop));
-        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
+        // #672 F2: inside the deny gate, outside every by-name intercept (the `Agent`, `SendMessage`
+        // and MCP runners all sit under `teams`), so an untrusted-origin `mcp__*` or `SendMessage`
+        // call reaches the same engine — and the same `UiEngine` ask dialog — as a built-in.
+        let intercepted = crate::turn::EgressInterceptRunner::new(
+            Box::new(teams),
+            engine.clone(),
+            cwd.clone(),
+            trust,
+        );
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(intercepted))
             .with_live_bypass(bypass.clone());
         Box::new(denied_runner)
     };

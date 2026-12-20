@@ -55,7 +55,31 @@ pub const EGRESS_ORIGIN_ASK_PREFIX: &str = "egress-origin-guard";
 
 /// Tools that take data off the machine (or into shared memory) without any other floor in the
 /// chain looking at them (#379). Matched by the observed catalogue name.
-const EGRESS_TOOLS: &[&str] = &["WebFetch", "WebSearch", "remember_fact"];
+///
+/// #672 F2: this list is only the NAMED built-ins. The set is closed with the two fail-closed arms
+/// below it in [`egress_of`] — the `mcp__*` prefix and the Bash network program scan — because a
+/// name the gate does not recognise can still carry data off the machine, and the operator
+/// confirms the call either way.
+const EGRESS_TOOLS: &[&str] = &[
+    "WebFetch",
+    "WebSearch",
+    "remember_fact",
+    // #672 F2: `SendMessage` delivers to another session (a teammate inbox, a `uds:`/`bridge:`
+    // peer). The #756 `with_egress` classifier is a DESTINATION check, not an origin check, so it
+    // never asked who prompted the send.
+    "SendMessage",
+    // #672 F2: the MCP resource tools fetch from a server — a resource read is a fetch, and it is
+    // registered by the CLI, not by an MCP server's own wire name, so it is named here.
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+];
+
+/// #672 F2: every MCP server tool is egress until the operator says otherwise. A `mcp__*` tool is
+/// an arbitrary third-party server's capability — `mcp__sage__sage_remember` is `remember_fact`,
+/// `mcp__appium-mcp__playwright_navigate` is `WebFetch`, `mcp__sage__sage_message_send` is
+/// `SendMessage` — and the gate has no roster that could tell an innocuous one from an egressing
+/// one. Fail closed: ask.
+const MCP_PREFIX: &str = "mcp__";
 
 /// Network clients a `Bash` command may run, matched on the program **basename**. Deliberately a
 /// list rather than a heuristic: a program this list does not name is a declared limit, not a
@@ -110,15 +134,9 @@ impl PermissionEngine for EgressOriginEngine {
         if !self.enabled {
             return verdict;
         }
-        // `Operator` outside a call and on an operator-driven turn — the pre-#379 behaviour.
-        if !peer_origin::current_origin().is_untrusted() {
-            return verdict;
-        }
-        let Some(egress) = egress_of(request) else {
-            return verdict;
-        };
-        Decision::Ask {
-            reason: ask_reason(request, &egress),
+        match egress_gate_question(request) {
+            Some(reason) => Decision::Ask { reason },
+            None => verdict,
         }
     }
 
@@ -132,11 +150,34 @@ impl PermissionEngine for EgressOriginEngine {
     }
 }
 
+/// The question this gate has to put for `request`, or `None` when it has none to ask.
+///
+/// Split out of [`EgressOriginEngine::evaluate`] so the decorator and the CLI's intercept seam —
+/// the one place a call can reach a runner the gated runtime never sees (#672 F2) — consult the
+/// SAME rule rather than two spellings of it.
+pub fn egress_gate_question(request: &PermissionRequest) -> Option<String> {
+    // #672 F1: `Operator` outside a call and on an operator-driven turn — the pre-#379
+    // behaviour. A turn with NO origin scope installed is not an operator turn: nothing on
+    // this thread says who prompted the call, so the gate fails closed to an ask rather than
+    // read "no latch" as "the operator asked for this".
+    if matches!(peer_origin::current_origin_opt(), Some(o) if !o.is_untrusted()) {
+        return None;
+    }
+    let egress = egress_of(request)?;
+    Some(ask_reason(request, &egress))
+}
+
 /// The egress a request performs, as a short label for the ask text; `None` when the request is
 /// not an egress action (the decorator then defers to the inner engine).
 fn egress_of(request: &PermissionRequest) -> Option<String> {
     let tool = request.tool.as_str();
     if EGRESS_TOOLS.contains(&tool) {
+        return Some(tool.to_string());
+    }
+    // #672 F2: fail closed on the MCP bridge. Every `mcp__*` name is an arbitrary third-party
+    // server's capability, and the gate has no roster that could tell an ordinary one from a
+    // fetch, a memory write or a message send. Unknown ⇒ ask.
+    if tool.starts_with(MCP_PREFIX) {
         return Some(tool.to_string());
     }
     if tool != "Bash" {

@@ -4700,7 +4700,14 @@ async fn prepare(
     )
     .with_tasks(tasks.clone())
     .with_inner(Box::new(task_stop));
-    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(teams)));
+    // #672 F2: inside the deny gate (a removed/denied name is refused by the gate first) and
+    // outside EVERY runner that intercepts a name ahead of the gated runtime, so an
+    // untrusted-origin `SendMessage` or `mcp__*` call is answered by the same engine the runtime
+    // would have consulted.
+    let intercepted =
+        EgressInterceptRunner::new(Box::new(teams), engine.clone(), cwd.clone(), trust);
+    let runner: Box<dyn ToolRunner> =
+        Box::new(DenyRunner::new(denied.clone(), Box::new(intercepted)));
     // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
     // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
     // interactive prompt uses.
@@ -6885,6 +6892,97 @@ impl ToolRunner for DenyRunner {
     }
 }
 
+/// #672 F2: put the egress-origin gate in front of the names the gated runtime never sees.
+///
+/// `SendMessage` is intercepted by `SendMessageRunner` and a bridged/built-in MCP tool by
+/// `McpRunner` BEFORE `ToolRuntime::invoke` is reached (see [`DenyRunner`]'s doc) — so the
+/// engine chain's `EgressOriginEngine` answered a question nobody ever put to it, and on an
+/// untrusted-origin turn an `mcp__…` tool or a message send passed unguarded. This layer asks
+/// the SAME engine, with the SAME request and context the runtime would build, and answers
+/// with the SAME verdict the runtime would produce.
+///
+/// The routing rule is deliberately NARROW — exactly the two families [`is_unseen_by_runtime`]
+/// names. Every other egress tool the gate knows (`WebFetch`, `WebSearch`, `remember_fact`, the
+/// two MCP resource tools, a `Bash` network client) IS registered in the session's `ToolSet` and
+/// is already evaluated by the runtime, so intercepting it here would put the same call to the
+/// operator twice. `Bash` is also excluded on its own account: the runtime's `refusal_in` check
+/// has to keep its `Deny` precedence over any ask.
+pub(crate) struct EgressInterceptRunner {
+    inner: Box<dyn ToolRunner>,
+    engine: Arc<dyn PermissionEngine>,
+    cwd: std::path::PathBuf,
+    trust: WorkspaceTrust,
+}
+
+/// Whether `tool` reaches its runner without ever meeting the permission engine so far (#672 F2).
+///
+/// True for the two families the dispatch chain intercepts ahead of `ToolRuntime::invoke`:
+/// `SendMessage` (the teammate/peer bus) and any `mcp__…` name (an arbitrary third-party MCP
+/// server's capability, bridged or built-in). A registered built-in is `false` — the runtime
+/// already gates it.
+fn is_unseen_by_runtime(tool: &str) -> bool {
+    tool == "SendMessage" || tool.starts_with("mcp__")
+}
+
+impl EgressInterceptRunner {
+    pub(crate) fn new(
+        inner: Box<dyn ToolRunner>,
+        engine: Arc<dyn PermissionEngine>,
+        cwd: std::path::PathBuf,
+        trust: WorkspaceTrust,
+    ) -> Self {
+        Self {
+            inner,
+            engine,
+            cwd,
+            trust,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolRunner for EgressInterceptRunner {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        if is_unseen_by_runtime(tool) {
+            let request = PermissionRequest {
+                call_id: call_id.to_string(),
+                tool: tool.to_string(),
+                input: input.clone(),
+            };
+            // Only on a turn the gate would question: `egress_gate_question` answers `None` on an
+            // operator-driven turn, so the common path costs one thread-local read and falls
+            // straight through. It is the SAME rule `EgressOriginEngine` consults — one spelling,
+            // never a second.
+            if jack_perm::egress_gate_question(&request).is_some() {
+                let ctx = PermissionContext {
+                    workspace_root: self.cwd.clone(),
+                    trust: self.trust,
+                };
+                let refusal = match self.engine.evaluate(&request, &ctx).await {
+                    Decision::Allow => None,
+                    Decision::Deny { reason } => Some(reason),
+                    // No interactive approver lives at this seam (the interactive rail's `UiEngine`
+                    // already resolved an ask into Allow/Deny inside the chain), so an ask is a
+                    // fail-closed refusal — the same wording the runtime uses.
+                    Decision::Ask { reason } => Some(format!(
+                        "{reason} (no interactive approver available; denied)"
+                    )),
+                };
+                if let Some(reason) = refusal {
+                    return ToolOutput {
+                        content: reason,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    };
+                }
+            }
+        }
+        self.inner.run(call_id, tool, input).await
+    }
+}
+
 /// A [`ToolRunner`] that dispatches a bridged MCP tool by its `mcp__…` name, and falls through
 /// to the built-in permission-gated runtime otherwise.
 struct McpRunner {
@@ -7752,6 +7850,14 @@ mod engine_tests {
             tool: "WebFetch".into(),
             input: json!({ "url": "https://example.com/", "prompt": "p" }),
         };
+        // #672 F1: "no origin latched at all" now fails closed to an ask, so the operator control
+        // installs the same `Operator` latch a live operator turn does (`enter_tool_origin_scope`
+        // in jack-core) rather than relying on the pre-#672 spelling that read "no scope" as
+        // `Operator`.
+        let _operator = jack_perm::peer_origin::enter(
+            jack_perm::peer_origin::TurnOrigin::Operator,
+            jack_perm::peer_origin::UntrustedText::default(),
+        );
         assert_eq!(
             engine.evaluate(&webfetch, &ctx()).await,
             Decision::Allow,
@@ -9599,6 +9705,168 @@ mod deny_tests {
             gate.run("c", "Agent", &json!({})).await.is_error,
             "a launch removal survives the live bypass"
         );
+    }
+}
+
+/// #672 F2: the seam that gates the names the gated runtime never sees.
+///
+/// `SendMessage` and every `mcp__*` tool are dispatched by an intercept runner ABOVE
+/// `ToolRuntime::invoke` (`SendMessageRunner`, `ChildMessageRunner`, `McpRunner`), so the engine
+/// chain's `EgressOriginEngine` was never consulted for them and an untrusted-origin call passed
+/// unguarded. `EgressInterceptRunner` closes that gap. The rows below pin BOTH halves: a refused
+/// call never reaches the inner runner, and a name the runtime DOES gate is left to the runtime
+/// rather than put to the operator twice.
+#[cfg(test)]
+mod egress_intercept_tests {
+    use super::*;
+    use jack_perm::peer_origin::{self, TurnOrigin, UntrustedText};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// An inner runner that records every call it receives, so a test can tell a refusal at this
+    /// seam from a call that actually ran.
+    struct Recording(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl ToolRunner for Recording {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            self.0.lock().unwrap().push(tool.to_string());
+            ToolOutput {
+                content: format!("ran {tool}"),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// The seam over the shipped-shaped engine: the egress decorator around an allow-all policy,
+    /// so a refusal can only come from the egress gate.
+    fn seam(seen: &Arc<Mutex<Vec<String>>>) -> EgressInterceptRunner {
+        let engine = Arc::new(
+            jack_perm::EgressOriginEngine::new(Arc::new(RulesEngine::allow_all())).enabled(true),
+        );
+        EgressInterceptRunner::new(
+            Box::new(Recording(Arc::clone(seen))),
+            engine,
+            PathBuf::from("/work/project"),
+            WorkspaceTrust::Trusted,
+        )
+    }
+
+    fn untrusted() -> peer_origin::Scope {
+        peer_origin::enter(TurnOrigin::UntrustedRecall, UntrustedText::default())
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_turn_cannot_reach_an_mcp_tool_through_the_intercept_seam() {
+        let _scope = untrusted();
+        for tool in ["mcp__squire__tap", "mcp__sage__sage_remember"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let out = seam(&seen).run("call-1", tool, &json!({})).await;
+            assert!(
+                out.is_error,
+                "{tool} must be refused on an untrusted-origin turn, got {:?}",
+                out.content
+            );
+            assert!(
+                out.content.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
+                "{tool} must carry the egress rule's reason: {:?}",
+                out.content
+            );
+            let reached = seen.lock().unwrap().clone();
+            assert!(
+                reached.is_empty(),
+                "a refused MCP call must never reach the inner runner: {reached:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_turn_cannot_send_a_message_through_the_intercept_seam() {
+        let _scope = untrusted();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seam(&seen)
+            .run("call-2", "SendMessage", &json!({ "to": "peer" }))
+            .await;
+        assert!(
+            out.is_error,
+            "SendMessage must be refused: {:?}",
+            out.content
+        );
+        assert!(
+            out.content.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
+            "the refusal names the egress rule: {:?}",
+            out.content
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "SendMessage must not reach the inner runner"
+        );
+    }
+
+    /// #672 F1 at this seam: with NO origin scope installed, nothing says who prompted the call,
+    /// so the seam fails closed like the engine does.
+    #[tokio::test]
+    async fn an_unlatched_origin_fails_closed_at_the_intercept_seam() {
+        assert!(
+            peer_origin::current_origin_opt().is_none(),
+            "the test must run with no origin scope installed"
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seam(&seen)
+            .run("call-3", "mcp__squire__tap", &json!({}))
+            .await;
+        assert!(
+            out.is_error,
+            "an unlatched origin must fail closed: {:?}",
+            out.content
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the refused call must not reach the inner runner"
+        );
+    }
+
+    /// Control arm: a POSITIVELY latched operator turn is not gated, so the seam cannot be
+    /// satisfied by a decorator that refuses everything.
+    #[tokio::test]
+    async fn a_latched_operator_turn_passes_the_intercept_seam_untouched() {
+        let _operator = peer_origin::enter(TurnOrigin::Operator, UntrustedText::default());
+        for tool in ["mcp__squire__tap", "SendMessage"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let out = seam(&seen).run("call-4", tool, &json!({})).await;
+            assert!(
+                !out.is_error,
+                "an operator turn keeps its {tool}: {:?}",
+                out.content
+            );
+            assert_eq!(out.content, format!("ran {tool}"));
+            assert_eq!(seen.lock().unwrap().clone(), vec![tool.to_string()]);
+        }
+    }
+
+    /// Control arm: a name the gated runtime DOES see is left to the runtime, so the operator is
+    /// never asked the same question twice for one call.
+    #[tokio::test]
+    async fn a_runtime_gated_egress_tool_is_not_gated_twice_at_this_seam() {
+        let _scope = untrusted();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seam(&seen)
+            .run(
+                "call-5",
+                "WebFetch",
+                &json!({ "url": "https://example.com/", "prompt": "p" }),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "WebFetch is registered in the ToolSet and gated by the runtime; this seam must not \
+             refuse it a second time: {:?}",
+            out.content
+        );
+        assert_eq!(seen.lock().unwrap().clone(), vec!["WebFetch".to_string()]);
     }
 }
 

@@ -54,7 +54,7 @@ pub use builtin_redirect::{
 pub use credentials::{
     CredentialStoreEngine, CREDENTIAL_STORE_DENIAL_PREFIX, CREDENTIAL_STORE_DENIAL_REASON,
 };
-pub use egress_origin::{EgressOriginEngine, EGRESS_ORIGIN_ASK_PREFIX};
+pub use egress_origin::{egress_gate_question, EgressOriginEngine, EGRESS_ORIGIN_ASK_PREFIX};
 pub use no_local_build::{
     local_build_allow_listed, local_build_denial_reason, local_build_forbidden, local_build_hit,
     local_build_hit_with_allow, LocalBuildEngine, LOCAL_BUILD_ALLOW_ENV,
