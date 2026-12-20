@@ -1135,7 +1135,7 @@ mod tests {
     /// must contain exactly ONE copy of each lesson of the generation. Today there are TWO.
     ///
     /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
-    /// fails on today's code (proven on the Jetson). Un-ignore it with the fix.
+    /// fails on today's code (verified by a RED run). Un-ignore it with the fix.
     #[test]
     #[ignore = "RED for #428: a resumed migration uploads a second copy of the lessons the failed \
                 attempt already wrote (orphan rows). Un-ignore with the fix."]
@@ -1219,7 +1219,7 @@ mod tests {
     /// not: the carry is skipped because the generation reads as `committed`.
     ///
     /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
-    /// fails on today's code (proven on the Jetson). Un-ignore it with the fix.
+    /// fails on today's code (verified by a RED run). Un-ignore it with the fix.
     #[test]
     #[ignore = "RED for #428: a generation record that committed while its trial/status carry \
                 failed is never retried, so its score degrades to the all-zero default. \
