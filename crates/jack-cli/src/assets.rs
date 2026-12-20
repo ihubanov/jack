@@ -197,6 +197,7 @@ pub(crate) fn menu_rows_for(
         }
         Tab::Tools => tool_rows(),
         Tab::Mcp => mcp_rows(config_home, cwd, plugin_dirs, disabled),
+        Tab::Plugins => plugin_rows(config_home, cwd, plugin_dirs),
     }
 }
 
@@ -299,6 +300,400 @@ fn mcp_server_is_excluded(name: &str, excluded: &[String]) -> bool {
         })
     })
 }
+
+/// #358: the source tier a plugin row is listed under — where the plugin came from.
+///
+/// The tiers are the ones the issue names, and every one is read from the same source the session
+/// assembly reads: the assembled `plugin_dirs` (the roots the session loads, where the precedence
+/// was already decided), the two lockfile stores, the project `exclude-plugins` record and the
+/// installed Squire. Nothing here re-derives a precedence rule.
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginTier {
+    /// The built-in Squire assets (#797).
+    Squire,
+    /// An explicit `--plugin-dir` root (the personal plugin, guards, …).
+    FlagDir,
+    /// The project's own `.jack/plugin` tree.
+    ProjectPluginDir,
+    /// A pin in `<cwd>/.jack/plugins` (#329/#344).
+    ProjectInstall,
+    /// A pin in `<config-home>/plugins` (#741).
+    UserInstall,
+    /// Named only in this project's `exclude-plugins` record (#356).
+    Excluded,
+}
+
+#[cfg(feature = "tui")]
+impl PluginTier {
+    /// The operator-facing label the Source column prints.
+    #[must_use]
+    fn label(self) -> &'static str {
+        match self {
+            PluginTier::Squire => "built-in (Squire)",
+            PluginTier::FlagDir => "--plugin-dir",
+            PluginTier::ProjectPluginDir => "project .jack/plugin",
+            PluginTier::ProjectInstall => "project install",
+            PluginTier::UserInstall => "user install",
+            PluginTier::Excluded => "exclude list",
+        }
+    }
+
+    /// Rank for a stable, tier-ordered listing (the closer tiers first).
+    #[must_use]
+    fn rank(self) -> u8 {
+        match self {
+            PluginTier::Squire => 0,
+            PluginTier::FlagDir => 1,
+            PluginTier::ProjectPluginDir => 2,
+            PluginTier::ProjectInstall => 3,
+            PluginTier::UserInstall => 4,
+            PluginTier::Excluded => 5,
+        }
+    }
+}
+
+/// What one plugin root brings: `(agents, skills, commands, hooks, MCP servers)`, counted with the
+/// same payload loader a session reads (#282) so the tab cannot overstate a plugin.
+#[cfg(feature = "tui")]
+fn plugin_brings(root: &Path) -> (usize, usize, usize, usize, usize) {
+    let roots = [root.to_path_buf()];
+    let payload = crate::plugin_cmd::plugin_payloads(&roots);
+    let hooks: usize = payload
+        .hooks
+        .iter()
+        .map(|(_, hooks)| hooks.as_object().map_or(0, |events| events.len()))
+        .sum();
+    let mcp: usize = crate::plugin_cmd::plugin_mcp_servers(&roots)
+        .iter()
+        .map(|(_, servers)| servers.len())
+        .sum();
+    (
+        payload.agents.len(),
+        payload.skills.len(),
+        payload.commands.len(),
+        hooks,
+        mcp,
+    )
+}
+
+/// The "Brings" cell: the nonzero counts, or `nothing`.
+#[cfg(feature = "tui")]
+fn brings_cell(counts: (usize, usize, usize, usize, usize)) -> String {
+    let parts: Vec<String> = [
+        (counts.0, "agent"),
+        (counts.1, "skill"),
+        (counts.2, "command"),
+        (counts.3, "hook"),
+        (counts.4, "mcp"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, label)| {
+        if *label == "mcp" {
+            format!("{n} mcp")
+        } else if *n == 1 {
+            format!("1 {label}")
+        } else {
+            format!("{n} {label}s")
+        }
+    })
+    .collect();
+    if parts.is_empty() {
+        "nothing".to_string()
+    } else {
+        parts.join(" \u{b7} ")
+    }
+}
+
+/// How many skills the Squire installation ships, read from its own `skills/` tree.
+#[cfg(feature = "tui")]
+fn count_squire_skills(root: &Path) -> usize {
+    std::fs::read_dir(root.join("skills"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().join("SKILL.md").is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// #358: the Plugins tab's rows — one per plugin the session loaded or could load, with its source
+/// tier, version, state and what it brings.
+///
+/// A root in `plugin_dirs` is LOADED (the session assembly already decided which roots load and in
+/// what precedence); a pin in either store whose root is not loaded is described by why — installed
+/// but disabled, disabled in this project (#356), or failed to load with the reason (#329 unmet
+/// dependencies). A name only in `exclude-plugins` is listed as excluded in this project.
+#[cfg(feature = "tui")]
+fn plugin_rows(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+) -> Vec<jack_tui::asset_menu::MenuRow> {
+    let squire_home = crate::squire_assets::home();
+    plugin_rows_with(config_home, cwd, plugin_dirs, squire_home.as_deref())
+}
+
+/// [`plugin_rows`] with the home Squire is installed under passed in, so a test can place a
+/// built-in fixture without mutating the process `HOME`.
+#[cfg(feature = "tui")]
+fn plugin_rows_with(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+    squire_home: Option<&Path>,
+) -> Vec<jack_tui::asset_menu::MenuRow> {
+    use jack_tui::asset_menu::MenuRow;
+
+    let project_store =
+        crate::plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+    let user_store = crate::plugin_install::Store::at(config_home);
+    let excluded = crate::plugin_exclude::excluded(cwd);
+    let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
+
+    let project_pins = project_store.installed().unwrap_or_default();
+    let user_pins = user_store.installed().unwrap_or_default();
+    let project_roots: Vec<PathBuf> = project_pins
+        .values()
+        .filter_map(|entry| crate::plugin_install::pin_root(&project_store, entry))
+        .collect();
+    let user_roots: Vec<PathBuf> = user_pins
+        .values()
+        .filter_map(|entry| crate::plugin_install::pin_root(&user_store, entry))
+        .collect();
+
+    let mut rows: Vec<MenuRow> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // The built-in Squire row: not a root the session was handed, but the session does load it.
+    if let Some(source) = squire_home.and_then(crate::squire_assets::resolve) {
+        let name = "squire".to_string();
+        seen.insert(name.clone());
+        let brings = (
+            source.agents().len(),
+            count_squire_skills(source.root()),
+            0,
+            0,
+            0,
+        );
+        rows.push(MenuRow::new(
+            name.clone(),
+            vec![
+                PluginTier::Squire.label().to_string(),
+                source.version().unwrap_or("-").to_string(),
+                "loaded".to_string(),
+                brings_cell(brings),
+            ],
+            format!(
+                "{name} — built-in, read from {}\npath: {}\nstate: loaded\nbrings: {}",
+                source.origin(),
+                source.root().display(),
+                brings_cell(brings)
+            ),
+        ));
+    }
+
+    // Every root the session actually loads, attributed to the tier that produced it.
+    let mut loaded_rows: Vec<(u8, String, MenuRow)> = Vec::new();
+    for root in plugin_dirs {
+        let Some(name) = crate::plugin_cmd::plugin_name(root) else {
+            continue; // no manifest: not a plugin at all (the E4 shape)
+        };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let tier = if *root == project_root {
+            PluginTier::ProjectPluginDir
+        } else if project_roots.iter().any(|candidate| candidate == root) {
+            PluginTier::ProjectInstall
+        } else if user_roots.iter().any(|candidate| candidate == root) {
+            PluginTier::UserInstall
+        } else {
+            PluginTier::FlagDir
+        };
+        let version =
+            crate::plugin_cmd::version_at(root).unwrap_or_else(|| "unversioned".to_string());
+        let brings = brings_cell(plugin_brings(root));
+        loaded_rows.push((
+            tier.rank(),
+            name.to_lowercase(),
+            MenuRow::new(
+                name.clone(),
+                vec![
+                    tier.label().to_string(),
+                    version.clone(),
+                    "loaded".to_string(),
+                    brings.clone(),
+                ],
+                format!(
+                    "{name} {version} — {}\npath: {}\nstate: loaded\nbrings: {brings}",
+                    tier.label(),
+                    root.display()
+                ),
+            ),
+        ));
+    }
+    loaded_rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows.extend(loaded_rows.into_iter().map(|(_, _, row)| row));
+
+    // Pins that are NOT loaded: described by why, closer store first.
+    let mut unloaded: Vec<(u8, String, MenuRow)> = Vec::new();
+    for (rank, store, pins) in [
+        (
+            PluginTier::ProjectInstall.rank(),
+            &project_store,
+            &project_pins,
+        ),
+        (PluginTier::UserInstall.rank(), &user_store, &user_pins),
+    ] {
+        let tier = if rank == PluginTier::ProjectInstall.rank() {
+            PluginTier::ProjectInstall
+        } else {
+            PluginTier::UserInstall
+        };
+        for entry in pins.values() {
+            if seen.contains(&entry.name) {
+                continue;
+            }
+            seen.insert(entry.name.clone());
+            let root = crate::plugin_install::pin_root(store, entry);
+            let state = if excluded.iter().any(|name| name == &entry.name) {
+                "disabled in this project".to_string()
+            } else if !entry.enabled {
+                "installed but disabled".to_string()
+            } else if let Some(root) = root.as_deref() {
+                if !root.is_dir() {
+                    "failed to load: its install directory is missing".to_string()
+                } else if let Some(missing) = crate::plugin_install::unmet_dependencies(root) {
+                    format!("failed to load: {missing}")
+                } else {
+                    "installed but not loaded by this session".to_string()
+                }
+            } else {
+                "failed to load: its install path escapes the store".to_string()
+            };
+            let brings = root
+                .as_deref()
+                .filter(|root| root.is_dir())
+                .map(plugin_brings)
+                .map(brings_cell)
+                .unwrap_or_else(|| "nothing".to_string());
+            let path = root
+                .as_deref()
+                .map(|root| root.display().to_string())
+                .unwrap_or_else(|| "<store>".to_string());
+            unloaded.push((
+                rank,
+                entry.name.to_lowercase(),
+                MenuRow::new(
+                    entry.name.clone(),
+                    vec![
+                        tier.label().to_string(),
+                        entry.version.clone(),
+                        state.clone(),
+                        brings.clone(),
+                    ],
+                    format!(
+                        "{} {} — {tier_label}\npath: {path}\nstate: {state}\nbrings: {brings}",
+                        entry.name,
+                        entry.version,
+                        tier_label = tier.label()
+                    ),
+                ),
+            ));
+        }
+    }
+    unloaded.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows.extend(unloaded.into_iter().map(|(_, _, row)| row));
+
+    // Names the launcher's exclude list carries that no store or root explained already.
+    for name in &excluded {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        rows.push(MenuRow::new(
+            name.clone(),
+            vec![
+                PluginTier::Excluded.label().to_string(),
+                "-".to_string(),
+                "disabled in this project".to_string(),
+                "nothing".to_string(),
+            ],
+            format!(
+                "{name} — named in this project's exclude-plugins record\n\
+                 state: disabled in this project"
+            ),
+        ));
+    }
+
+    rows
+}
+
+/// #358: the `/plugins enable|disable <name> [--project]` and `/plugins install <path> [--project]`
+/// sub-commands — an in-session door onto the SAME toggle and install the CLI runs.
+///
+/// The toggle is [`crate::plugin_cmd::toggle_plugin_in`], the one rule that routes user-scope pins to
+/// the user store and project-scope ones to the project store or, when the plugin is not pinned
+/// there, to the project's `exclude-plugins` record (#356). The result message names the effect the
+/// caller reports — a store write is read at the next session start, so the caller appends that
+/// the change takes effect from the next session.
+#[cfg(feature = "tui")]
+pub(crate) fn plugins_command(args: &str, cwd: &Path) -> Result<String, String> {
+    let tokens: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    let (verb, rest) = tokens
+        .split_first()
+        .ok_or_else(|| "expected an action: enable, disable or install".to_string())?;
+    let want = match verb.as_str() {
+        "enable" => true,
+        "disable" => false,
+        "install" => false,
+        other => {
+            return Err(format!(
+                "unknown plugins action `{other}`: use `enable`, `disable` or `install`"
+            ))
+        }
+    };
+    let mut project = false;
+    let mut positional: Vec<String> = Vec::new();
+    for token in rest {
+        if token == "--project" {
+            project = true;
+        } else if token.starts_with("--") {
+            return Err(format!("unknown flag `{token}` (known: --project)"));
+        } else {
+            positional.push(token.clone());
+        }
+    }
+    if positional.is_empty() {
+        return Err(format!(
+            "no plugin named: `/plugins {verb} <name>{}`",
+            if verb == "install" { " <path>" } else { "" }
+        ));
+    }
+    if positional.len() > 1 {
+        return Err(format!(
+            "expected one plugin, got {}: quote the name if it contains spaces",
+            positional.join(" ")
+        ));
+    }
+    let scope = if project { "project" } else { "user" };
+    let outcome = if verb == "install" {
+        let store = crate::plugin_cmd::scoped_store_at(cwd, scope)?;
+        crate::plugin_install::install_with_report(&store, &positional[0])
+    } else {
+        crate::plugin_cmd::toggle_plugin_in(cwd, scope, &positional, want)
+    }?;
+    Ok(format!("{outcome}\n{APPLIES_NEXT_SESSION}"))
+}
+
+/// #358: every `/plugins` action writes a record the session reads when it ASSEMBLES its plugin
+/// roots (`main.rs`) and its exclusion record, never the live set — so the reply says which of the
+/// two the change is, instead of leaving the operator to wonder why nothing changed in the pane.
+#[cfg(feature = "tui")]
+const APPLIES_NEXT_SESSION: &str =
+    "next session: this writes the plugin record, which is read when a session starts";
 
 /// #847: the per-tab row counts the menu header summarises.
 ///
@@ -1701,5 +2096,194 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A plugin root at `dir` whose manifest is `name` @ `version`, with one skill and one command
+    /// — the shape a plugin root a session loads carries. Returns `dir`.
+    #[cfg(feature = "tui")]
+    fn plugin_root_at(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let manifest_dir = dir.join(crate::plugin_ident::MANIFEST_DIR);
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join(crate::plugin_ident::PLUGIN_FILE),
+            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        write_skill(
+            &dir.join("skills"),
+            &format!("{name}-skill"),
+            &format!("{name} skill"),
+        );
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::write(dir.join("commands").join("go.md"), "body").unwrap();
+        dir.to_path_buf()
+    }
+
+    /// #358: the Plugins tab lists every source tier with its own label — built-in Squire, an
+    /// explicit `--plugin-dir`, the project `.jack/plugin`, a project install, a user install and
+    /// the launcher's exclude list — so the operator can see WHERE each plugin came from.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn the_plugins_tab_lists_every_source_tier_with_its_label() {
+        let home = scratch("plugins-tiers-home");
+        let cwd = scratch("plugins-tiers-cwd");
+        let sources = scratch("plugins-tiers-src");
+
+        // built-in (Squire): an installation under the home the session reads it from.
+        let squire_root = home.join(crate::squire_assets::PLUGIN_SUBPATH);
+        write_skill(&squire_root.join("skills"), "squire-skill", "squire skill");
+        std::fs::create_dir_all(squire_root.join(crate::plugin_ident::MANIFEST_DIR)).unwrap();
+        std::fs::write(
+            squire_root
+                .join(crate::plugin_ident::MANIFEST_DIR)
+                .join(crate::plugin_ident::PLUGIN_FILE),
+            r#"{"name":"squire","version":"0.9.99"}"#,
+        )
+        .unwrap();
+
+        // --plugin-dir: an explicit root the session was handed.
+        let flag_root = plugin_root_at(&sources.join("personal"), "personal", "1.2.3");
+
+        // project .jack/plugin: the project's own tree.
+        let project_plugin_root = plugin_root_at(
+            &cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin"),
+            "local",
+            "0.1.0",
+        );
+
+        // project install: a pin in <cwd>/.jack's store, enabled there.
+        let project_store =
+            crate::plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+        let project_source = plugin_root_at(&sources.join("proj"), "pinnedhere", "2.0.0");
+        crate::plugin_install::install_with_report(
+            &project_store,
+            &project_source.to_string_lossy(),
+        )
+        .unwrap();
+        crate::plugin_install::enable(&project_store, "pinnedhere").unwrap();
+
+        // user install: a pin in the config home's store, enabled there.
+        let user_store = crate::plugin_install::Store::at(&home);
+        let user_source = plugin_root_at(&sources.join("user"), "userwide", "3.0.0");
+        crate::plugin_install::install_with_report(&user_store, &user_source.to_string_lossy())
+            .unwrap();
+        crate::plugin_install::enable(&user_store, "userwide").unwrap();
+
+        // the launcher's exclude list: a name only that record explains.
+        std::fs::write(
+            cwd.join(jack_config::PROJECT_SETTINGS_DIR)
+                .join("exclude-plugins"),
+            "offlimits\n",
+        )
+        .unwrap();
+
+        let rows = plugin_rows_with(
+            &home,
+            &cwd,
+            &[flag_root, project_plugin_root],
+            Some(home.as_path()),
+        );
+        let label_of = |plugin: &str| -> String {
+            rows.iter()
+                .find(|row| row.name == plugin)
+                .unwrap_or_else(|| panic!("{plugin} is listed: {rows:?}"))
+                .cells[0]
+                .clone()
+        };
+        assert_eq!(label_of("squire"), "built-in (Squire)");
+        assert_eq!(label_of("personal"), "--plugin-dir");
+        assert_eq!(label_of("local"), "project .jack/plugin");
+        assert_eq!(label_of("pinnedhere"), "project install");
+        assert_eq!(label_of("userwide"), "user install");
+        assert_eq!(label_of("offlimits"), "exclude list");
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&sources);
+    }
+
+    /// #358: `disable <name> --project` hides the plugin in THIS project only — the record is the
+    /// project's `exclude-plugins`, the user-wide pin stays enabled, a sibling project is
+    /// untouched, and the reply says when the change applies.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn plugins_disable_project_hides_the_plugin_in_that_project_only() {
+        let _cwd = crate::plugin_cmd::tests::cwd_lock();
+        let home = scratch("plugins-excl-home");
+        let project = scratch("plugins-excl-project");
+        let other = scratch("plugins-excl-other");
+        let sources = scratch("plugins-excl-src");
+
+        // `plugins_command` and `toggle_plugin_in` resolve the user store through
+        // `crate::config_home()`, which reads the environment — pin it at this scratch home,
+        // resolve the store the SAME way they do, and put the environment back afterwards.
+        let had_home = std::env::var_os("HOME");
+        let had_config = std::env::var_os("JACK_CONFIG_DIR");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("JACK_CONFIG_DIR", &home);
+        let config_home = crate::config_home();
+
+        let user_store = crate::plugin_install::Store::at(&config_home);
+        let source = plugin_root_at(&sources.join("acme"), "acme", "1.0.0");
+        crate::plugin_install::install_with_report(&user_store, &source.to_string_lossy()).unwrap();
+        crate::plugin_install::enable(&user_store, "acme").unwrap();
+
+        let outcome = plugins_command("disable acme --project", &project);
+        if let Some(value) = had_home {
+            std::env::set_var("HOME", value);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(value) = had_config {
+            std::env::set_var("JACK_CONFIG_DIR", value);
+        } else {
+            std::env::remove_var("JACK_CONFIG_DIR");
+        }
+        let message = outcome.expect("disable --project");
+
+        assert!(
+            crate::plugin_exclude::is_excluded(&project, "acme"),
+            "the project records the exclusion: {message}"
+        );
+        assert!(
+            !crate::plugin_exclude::is_excluded(&other, "acme"),
+            "a sibling project is untouched"
+        );
+        assert!(
+            user_store
+                .installed()
+                .unwrap()
+                .get("acme@local")
+                .map(|entry| entry.enabled)
+                .unwrap_or(false),
+            "the user-wide pin stays enabled"
+        );
+        assert!(
+            message.contains("next session"),
+            "the reply says when it applies: {message}"
+        );
+
+        // The tab in the excluded project shows the plugin OFF, and only there.
+        let excluded_rows = plugin_rows_with(&home, &project, &[], Some(home.as_path()));
+        let row = excluded_rows
+            .iter()
+            .find(|row| row.name == "acme")
+            .unwrap_or_else(|| {
+                panic!("acme is still listed in the project that excluded it: {excluded_rows:?}")
+            });
+        assert_eq!(row.cells[2], "disabled in this project");
+        assert_eq!(row.cells[0], "user install");
+
+        let other_rows = plugin_rows_with(&home, &other, &[], Some(home.as_path()));
+        let other_row = other_rows
+            .iter()
+            .find(|row| row.name == "acme")
+            .unwrap_or_else(|| panic!("acme is listed in the sibling project: {other_rows:?}"));
+        assert_ne!(other_row.cells[2], "disabled in this project");
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&sources);
     }
 }
