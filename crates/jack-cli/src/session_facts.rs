@@ -251,11 +251,13 @@ fn scratchpad(layers: &SettingsLayers, config_home: &Path, session_id: &str) -> 
     } else {
         "default"
     };
-    config_home
-        .join("scratchpad")
-        .join(component)
-        .display()
-        .to_string()
+    let dir = config_home.join("scratchpad").join(component);
+    // #542: create the leaf owner-only HERE, before the prompt hands the path to the model — the
+    // model's tools would otherwise mkdir it at the ambient umask (~0755), leaving intermediate
+    // results readable by other local users (security MEDIUM on #645). Best-effort like every
+    // other `create_private_dir_all` caller: a permission fix, never a gate on the run.
+    let _ = jack_config::create_private_dir_all(&dir);
+    dir.display().to_string()
 }
 
 /// How many most-recent tool results are always kept (P-18), or `None` when clearing is off.
@@ -749,6 +751,27 @@ mod tests {
             a.starts_with(&dir.display().to_string()),
             "the per-session dir lives under the config home, got: {a}"
         );
+        // #542 / security MEDIUM on #645: the leaf is created owner-only before the prompt hands
+        // the path to the model, so it is never left at the ambient umask's ~0755.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the per-session scratchpad must be 0700");
+        }
+        // #542 / security LOW on #645: a session id that is not ONE plain path component must not
+        // escape the config home — it falls back to `default`, still under `<config-home>/`.
+        for escape in ["../secret", "../../secret", "/etc/passwd", ".", ""] {
+            let got = build_facts(&cfg_for(escape)).scratchpad;
+            assert!(
+                got.starts_with(&dir.display().to_string()),
+                "id {escape:?} must stay contained under the config home, got: {got}"
+            );
+            assert!(
+                got.ends_with("scratchpad/default"),
+                "id {escape:?} must fall back to `default`, got: {got}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

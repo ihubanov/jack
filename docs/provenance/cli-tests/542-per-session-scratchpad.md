@@ -17,9 +17,15 @@ session: `<config-home>/scratchpad/<session-id>`, reusing the same id `self_tran
 the `default` component rather than the bare shared directory, so an enabled scratchpad is never
 shared. `JACK_SCRATCHPAD_DIR` still wins when set; empty string when the setting is off.
 
+The leaf is also created there and then with `jack_config::create_private_dir_all` (`mkdtemp`-style
+`DirBuilder` + `mode(0o700)`), rather than left to the model's own tools, which would mkdir it at
+the ambient umask (~0755) — security MEDIUM on #645. A non-plain session id (`../x`, `/etc/x`, empty)
+is not joined: it falls back to `default`, so the path cannot leave the config home.
+
 ## Verified
 
 CI on the PR (`crates/jack-cli/src/session_facts.rs` unit tests):
 `an_enabled_scratchpad_is_per_session_not_the_one_shared_directory` — two sessions with different
 session ids get different scratchpad paths, each carrying its own id and neither the bare shared
-dir. RED before the fix (both resolved to `<config-home>/scratchpad`), GREEN after.
+dir, and the leaf really exists at mode 0700. RED before the fix (both resolved to
+`<config-home>/scratchpad`), GREEN after.
