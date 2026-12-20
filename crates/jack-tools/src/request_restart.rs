@@ -11,8 +11,10 @@
 //! only a session with a live keystroke installs (the same one `AskUserQuestion` uses). So the
 //! worst a bypass can do is let the prompt be shown sooner; it can never answer it.
 //!
-//! Without an interviewer (`-p`, headless, a child, a test) the tool refuses and says so: there is
-//! nobody to approve, and nothing was restarted.
+//! Without an interviewer (a `-p` session with **no viewer**, headless, a child, a test) the tool
+//! refuses and says so: there is nobody to approve, and nothing was restarted. A `-p` run WITH a
+//! herdr viewer does install an interviewer (`turn.rs` `.with_interviewer(inbound.hitl(...))`), so
+//! the refusal is about the absence of a viewer, never about `-p` by itself.
 //!
 //! ## What this tool does not do
 //!
@@ -55,8 +57,8 @@ to take effect, and say what you are on and what is installed.";
 
 /// The reply when there is no interviewer: nobody can approve, so nothing happens.
 const REFUSAL_NO_HUMAN: &str = "Restart requested, but nobody can approve it at this terminal: \
-restarting needs a human keypress in an interactive session, and this run has none. Nothing was \
-restarted. The human can restart Jack themselves with /restart.";
+restarting needs a human keypress in an interactive session with a viewer, and this run has none. \
+Nothing was restarted. The human can restart Jack themselves with /restart.";
 
 /// The `RequestRestart` tool.
 #[derive(Debug, Default, Clone, Copy)]
@@ -70,6 +72,20 @@ impl RequestRestart {
     }
 }
 
+/// The reason a human gave when **approving** a restart, read straight out of an `Outcome::data`
+/// payload, or `None` for any other shape (declined, Esc, refused).
+///
+/// The structured key is private to this module: a caller that only ever holds the JSON payload
+/// (the turn observer, which is handed `data` rather than the whole [`Outcome`]) reads the answer
+/// through here rather than re-spelling `"restartApproved"` and drifting from the writer.
+#[must_use]
+pub fn restart_approved_data(data: &Value) -> Option<&str> {
+    if data.get(APPROVED_KEY).and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    data.get("reason").and_then(Value::as_str)
+}
+
 /// The outcome of an **approved** call carries the marker and the human's reason; the session's
 /// restart path reads it from here. Any other outcome (declined, Esc, refused) yields `None`.
 #[must_use]
@@ -80,10 +96,7 @@ pub fn restart_approved(outcome: &Outcome) -> Option<&str> {
     else {
         return None;
     };
-    if data.get(APPROVED_KEY).and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    data.get("reason").and_then(Value::as_str)
+    restart_approved_data(data)
 }
 
 /// Whether an answer chose [`RESTART_NOW`] for the single question asked.
@@ -136,14 +149,18 @@ impl Tool for RequestRestart {
             ),
             header: "Restart".to_owned(),
             options: vec![
-                Choice {
-                    label: RESTART_NOW.to_owned(),
-                    description: "Re-exec the installed build with --resume.".to_owned(),
-                    preview: None,
-                },
+                // #398 MEDIUM: `Not now` is FIRST, so the dialog opens with `❯ 1. Not now`
+                // highlighted. The question dialog selects the highlighted row on a bare `Enter`,
+                // so putting `Restart now` here would let a stray double-Enter approve a process
+                // restart. Approving now REQUIRES moving the cursor to option 2 first.
                 Choice {
                     label: NOT_NOW.to_owned(),
                     description: "Keep this process running.".to_owned(),
+                    preview: None,
+                },
+                Choice {
+                    label: RESTART_NOW.to_owned(),
+                    description: "Re-exec the installed build with --resume.".to_owned(),
                     preview: None,
                 },
             ],
@@ -263,7 +280,9 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert!(!asked[0].multi_select);
         let labels: Vec<&str> = asked[0].options.iter().map(|o| o.label.as_str()).collect();
-        assert_eq!(labels, vec![RESTART_NOW, NOT_NOW]);
+        // `Not now` is offered FIRST so the dialog opens on the decline: a bare Enter can never
+        // approve a restart without the human moving the cursor to `Restart now`.
+        assert_eq!(labels, vec![NOT_NOW, RESTART_NOW]);
         assert!(asked[0].question.contains("0.2.3928 installed"));
     }
 

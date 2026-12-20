@@ -2193,7 +2193,7 @@ impl<B: Backend> TuiUi<B> {
             pending_session: Mutex::new(None),
             session_selected: Mutex::new(1),
             pending_restart: Mutex::new(None),
-            restart_selected: Mutex::new(1),
+            restart_selected: Mutex::new(PermissionDialog::RESTART_DECLINE_INDEX),
             pending_menu: Mutex::new(None),
             menu_counts: Mutex::new(Vec::new()),
             composer: Mutex::new(String::new()),
@@ -4102,13 +4102,13 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// Show the **restart** confirmation (#398) as the pending overlay, its selection reset to
-    /// option 1 (`Restart now`), matching [`TuiUi::render_mode_confirm`]. The caller drives it with
+    /// option 1 (`Not now`), matching [`TuiUi::render_mode_confirm`]. The caller drives it with
     /// real keys ([`TuiUi::restart_move`] / [`TuiUi::apply_restart_key`]) and closes it with
     /// [`TuiUi::clear_restart`]. The highlight alone restarts nothing: only a keypress resolves the
     /// dialog, and the session's restart path is the only code that re-execs.
     pub fn render_restart(&self) {
         *self.pending_restart.lock().unwrap() = Some(PermissionDialog::restart_confirm());
-        *self.restart_selected.lock().unwrap() = 1;
+        *self.restart_selected.lock().unwrap() = PermissionDialog::RESTART_DECLINE_INDEX;
         self.draw();
     }
 
@@ -4150,7 +4150,7 @@ impl<B: Backend> TuiUi<B> {
     /// Apply a key to the open restart confirmation (#398), mirroring
     /// [`TuiUi::apply_mode_confirm_key`].
     ///
-    /// Returns the human's answer — `Some(true)` only when they confirm option 1 (`Restart now`),
+    /// Returns the human's answer — `Some(true)` only when they confirm option 2 (`Restart now`),
     /// `Some(false)` on a cancel (`Esc`, and `Ctrl-C` through the live table) or the "Not now"
     /// option — and clears the dialog. `None` when the key has no terminal meaning here or no
     /// dialog is open. Only this keypress can approve a restart: nothing else answers it.
@@ -4164,7 +4164,8 @@ impl<B: Backend> TuiUi<B> {
         let selected = *self.restart_selected.lock().unwrap();
         let mut pending = self.pending_restart.lock().unwrap();
         pending.as_ref()?;
-        let accepted = matches!(intent, DialogKey::Confirm) && selected == 1;
+        let accepted = matches!(intent, DialogKey::Confirm)
+            && selected == PermissionDialog::RESTART_APPROVE_INDEX;
         *pending = None;
         drop(pending);
         self.draw();
@@ -19439,11 +19440,11 @@ mod tests {
         assert_eq!(ui.apply_mode_confirm_key(crate::Key::ENTER), None);
     }
 
-    /// #398: the restart confirmation opens on option 1 (`Restart now`), matching the sibling
-    /// dialogs, and Enter is the ONLY thing that approves. Enter on option 2 (`Not now`) declines,
+    /// #398: the restart confirmation opens on option 1 (`Not now`), matching the sibling
+    /// dialogs, and Enter is the ONLY thing that approves. Enter on option 1 (`Not now`) declines,
     /// and the selection clamps to the option count.
     #[tokio::test]
-    async fn restart_confirm_enter_on_option_1_approves_and_option_2_declines() {
+    async fn restart_confirm_enter_on_option_1_declines_and_option_2_approves() {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_restart();
         assert!(ui.modal_is_restart());
@@ -19453,15 +19454,27 @@ mod tests {
         );
         assert_eq!(ui.restart_selected(), 1);
 
-        // Move to option 2 ("Not now"): Enter then declines, not approves.
-        ui.restart_move(1);
-        assert_eq!(ui.restart_selected(), 2);
+        // The DRAWN cursor is on the decline row: the frame the operator reads says `❯ 1. Not now`,
+        // so a stray Enter visibly answers the highlighted row and declines (#398 MEDIUM).
+        let text = frame(&ui);
+        assert!(
+            text.contains("\u{276f} 1. Not now"),
+            "the restart dialog did not open with the cursor on `Not now` (#398):\n{text}"
+        );
+        assert!(
+            !text.contains("\u{276f} 2. Restart now"),
+            "the restart dialog opened with the cursor on `Restart now` (#398):\n{text}"
+        );
+
+        // The dialog opens on option 1 ("Not now"): a stray Enter declines, not approves.
         assert_eq!(ui.apply_restart_key(crate::Key::ENTER), Some(false));
         assert!(!ui.modal_is_restart());
 
-        // Back on option 1 ("Restart now"): Enter approves and closes.
+        // Move to option 2 ("Restart now"): Enter now approves and closes.
         ui.render_restart();
         assert_eq!(ui.restart_selected(), 1);
+        ui.restart_move(1);
+        assert_eq!(ui.restart_selected(), 2);
         assert_eq!(ui.apply_restart_key(crate::Key::ENTER), Some(true));
         assert!(!ui.modal_is_restart());
     }
@@ -19472,7 +19485,7 @@ mod tests {
     async fn restart_confirm_escape_and_ctrl_c_decline_and_other_keys_do_not() {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_restart();
-        // On the approving option 1: neither shift+tab nor tab may approve.
+        // On the declining option 1: neither shift+tab nor tab may approve.
         assert_eq!(ui.restart_selected(), 1);
         assert_eq!(ui.apply_restart_key(crate::Key::SHIFT_TAB), None);
         assert_eq!(ui.apply_restart_key(crate::Key::TAB), None);

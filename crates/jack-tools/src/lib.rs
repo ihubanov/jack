@@ -734,7 +734,7 @@ pub use notebook_edit::NotebookEdit;
 /// #680: the out-of-workspace read switch and the gate a launcher opens.
 pub use outside_read::{OutsideRead, Posture, OUTSIDE_READ_ENV};
 pub use read::Read;
-pub use request_restart::{restart_approved, RequestRestart};
+pub use request_restart::{restart_approved, restart_approved_data, RequestRestart};
 pub use runtime::ToolRuntime;
 pub use schedule::{owner_cell, ScheduleTool};
 pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};

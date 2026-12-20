@@ -13548,8 +13548,8 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
 // bypass (the mode lets the call run and STILL cannot answer), and unattended (a lane is refused
 // rather than parked).
 
-/// GATE 929 (#398) — the model's `RequestRestart` reaches a human, `Enter` on the highlighted
-/// `Restart now` approves it, and the model receives the approval.
+/// GATE 929 (#398) — the model's `RequestRestart` reaches a human, moving to `Restart now` and
+/// confirming approves it, and the model receives the approval.
 ///
 /// Launched WITHOUT `--no-guardrails` (the shipped default engine, `guardrails = false`), so this
 /// is the ordinary attended session. Two observables, neither a rendered claim: before any keypress
@@ -13596,7 +13596,10 @@ fn gate929_request_restart_reaches_a_human_and_enter_approves_it() {
         "the restart was answered with no human keypress (#398)"
     );
 
-    // `Enter` selects the highlighted option (`Restart now`, the first), then the confirm.
+    // The dialog opens on `Not now` (option 1), so a stray Enter declines; `Down` then `Enter`
+    // selects `Restart now`, and the submit step takes the second `Enter`.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
     sess.send(b"\r");
     std::thread::sleep(Duration::from_millis(200));
     sess.send(b"\r");
@@ -13619,6 +13622,548 @@ fn gate929_request_restart_reaches_a_human_and_enter_approves_it() {
         "the approved restart never reached the model (#398); captured {} request(s):\n{}",
         bodies.len(),
         bodies.join("\n---\n")
+    );
+    sess.quit();
+}
+
+/// GATE 932 (#398 HIGH-1) — `/restart`, typed by the human, DISPATCHES to the restart
+/// confirmation and never falls through to the not-implemented catch-all.
+///
+/// The one registry advertises `/restart` and the interactive loop intercepts it as a builtin, so
+/// without a match arm of its own the catch-all answers the one command a human reaches for with
+/// `"/restart is not implemented — press Ctrl-C to exit"`. The observables are read off the
+/// terminal the operator sees: the confirmation (both answers, the confirm footer) renders, and
+/// the error line never does. Nothing here restarts anything — this gate is about DISPATCH.
+#[test]
+fn gate932_slash_restart_dispatches_to_the_confirmation_not_an_error() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, _seen) = serve_seq_capturing(vec![text_turn_body("RESTARTSLASH_UNUSED")]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("/restart");
+
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Not now") && t.contains("Enter to confirm")
+        }),
+        "`/restart` never opened the restart confirmation (#398 HIGH-1):\n{}",
+        sess.grid_text()
+    );
+    let text = sess.grid_text();
+    assert!(
+        !text.contains("is not implemented"),
+        "`/restart` fell through to the not-implemented catch-all (#398 HIGH-1):\n{text}"
+    );
+    sess.quit();
+}
+
+/// GATE 933 (#398 MEDIUM) — the restart confirmation opens on the DECLINE row: one bare `Enter`
+/// answers No and the session keeps running.
+///
+/// The dialog opens with the cursor on option `1` and `Enter` selects the highlighted row. With
+/// `Restart now` on option `1`, a stray — or doubled — `Enter` approves a process restart the
+/// human never chose. So the RED observable is positional: the frame the operator reads shows the
+/// cursor on `1. Not now`, a single `Enter` with NO cursor movement declines, and the SAME
+/// process answers the next prompt afterwards.
+#[test]
+fn gate933_slash_restart_opens_on_not_now_and_a_bare_enter_declines() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing(vec![text_turn_body("NOTRESTART_TURN_DONE")]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("/restart");
+
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Not now") && t.contains("Enter to confirm")
+        }),
+        "`/restart` never opened the restart confirmation (#398):\n{}",
+        sess.grid_text()
+    );
+
+    // The cursor is drawn on the DECLINE row, and not on the approval row.
+    let text = sess.grid_text();
+    assert!(
+        text.contains("\u{276f} 1. Not now"),
+        "the restart dialog did not open on `Not now` (#398 MEDIUM):\n{text}"
+    );
+    assert!(
+        !text.contains("\u{276f} 2. Restart now"),
+        "the restart dialog opened with the cursor on `Restart now` (#398 MEDIUM):\n{text}"
+    );
+
+    // ONE bare Enter, no cursor movement: the dialog closes and the process is still ours.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("Restart Jack?")),
+        "a bare Enter did not close the restart confirmation (#398 MEDIUM):\n{}",
+        sess.grid_text()
+    );
+
+    // Same process, same session: the next prompt is answered here.
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("NOTRESTART_TURN_DONE")),
+        "the session did not survive a declined `/restart` (#398 MEDIUM):\n{}",
+        sess.grid_text()
+    );
+
+    // And nothing on the wire claimed an approval.
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.contains("Restart approved by the human")),
+        "a bare Enter on the opening row approved a restart (#398 MEDIUM); captured {} request(s):\n{}",
+        bodies.len(),
+        bodies.join("\n---\n")
+    );
+    sess.quit();
+}
+
+/// GATE 934 (#398 HIGH-2) — an APPROVED restart is CONSUMED: the session re-execs onto the
+/// installed build with `--resume <this session id>`, and says so.
+///
+/// `restartApproved: true` has no consumer today: the approval closes the dialog, the model is
+/// told, and the old process keeps running forever. The observable here is the one the operator
+/// reads after the keypress: once the dialog is answered with the approval, the terminal must
+/// name the restart OUTCOME — either the new build resuming this session, or (this test host has
+/// no installed build) a plain report that the re-exec could not happen and why. What must NEVER
+/// happen is the silent third case: the dialog closes, nothing is said, and the old process
+/// carries on as if the human had declined.
+#[test]
+fn gate934_an_approved_restart_is_consumed_by_the_reexec_path() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, _seen) = serve_seq_capturing(vec![text_turn_body("RESTART932_UNUSED")]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("/restart");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Enter to confirm")
+        }),
+        "`/restart` never opened the restart confirmation (#398):\n{}",
+        sess.grid_text()
+    );
+
+    // The human approves: move to option 2 (`Restart now`) and confirm.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+
+    // The approval must be CONSUMED by a re-exec, not dropped on the floor: after the dialog
+    // closes the session says what happened to the restart.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("Restart Jack?")),
+        "the restart confirmation never closed:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text().to_lowercase();
+            // The honest outcome here — this gate plants no installed build — is a plain report
+            // that the restart could not happen and why. The pre-wiring stub ("nothing was
+            // restarted (the re-exec onto the installed build is not wired here yet)") satisfied
+            // the old `contains("restarted")` arm, so it is forbidden outright below and the
+            // outcome is asserted on the attempt's own terms.
+            t.contains("could not restart")
+                || t.contains("cannot restart")
+                || t.contains("could not re-exec")
+                || t.contains("cannot re-exec")
+                || t.contains("no installed build")
+                || t.contains("failed to restart")
+        }),
+        "the approved restart reported no OUTCOME — with no installed build to run, the terminal \
+         owes a plain report of the failed re-exec (#398 HIGH-2):\n{}",
+        sess.grid_text()
+    );
+    let settled = sess.grid_text();
+    assert!(
+        !settled.contains("not wired"),
+        "the approved restart still answers with the pre-wiring stub (#398 HIGH-2):\n{settled}"
+    );
+    sess.quit();
+}
+
+// ---- #398 remainder: the RE-EXEC PATH ------------------------------------------------------
+//
+// An approval reaches the driver (`InputEvent::RestartResolved { accepted }`, and
+// `restart_approved(outcome)` for the model's `RequestRestart`), and the driver is the only code
+// that may ACT on it: give the terminal back, then exec the INSTALLED build with this session's
+// argv, env and cwd plus `--resume <this session id>` (never `/proc/self/exe`, which may be a
+// deleted inode). The gates below plant a stand-in "installed build" and read what it was handed.
+// It is a shell script, not Jack, so the record's existence IS the exec — no assertion here
+// depends on how the new build renders, because it is not Jack.
+
+/// Plant a stand-in **installed build** under `home` and return the path it records itself to.
+///
+/// The stand-in dumps the argv it was given, its cwd and its whole env into the record, prints
+/// `INSTALLED_BUILD_EXEC398` on the terminal, then sleeps so the harness's teardown still has a
+/// live pid to reap. Every path the re-exec could plausibly resolve is planted, so these gates
+/// pin the CONTRACT (the installed build ran, with `--resume <id>` and this session's
+/// argv/env/cwd) rather than which of the three paths an implementation picks.
+fn plant_installed_build(home: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let record = home.join("installed-build-reexec.record");
+    // The record is published ATOMICALLY (write a sibling, then `mv`): the gates wait on
+    // `record.exists()` and then read it, so a reader that raced a plain `>` redirect could see
+    // the argv/cwd lines before `env` had landed and read a missing variable as a dropped one
+    // (#398 — `JACK_MODEL` came back `None` on a re-exec that had in fact kept its env).
+    let staging = home.join("installed-build-reexec.record.partial");
+    let script = format!(
+        "#!/bin/sh\n\
+         {{ printf 'argv:'; for a in \"$@\"; do printf ' %s' \"$a\"; done; printf '\\n'; \
+         printf 'cwd: %s\\n' \"$(pwd)\"; env; }} > '{staging}'\n\
+         mv '{staging}' '{record}'\n\
+         printf 'INSTALLED_BUILD_EXEC398\\n'\n\
+         sleep 10\n",
+        staging = staging.display(),
+        record = record.display()
+    );
+    for rel in [
+        // the versioned layout `jack update` writes (`current -> versions/<v>`),
+        ".local/opt/jack/current/bin/jack",
+        // a flat prefix (pre-migration), and
+        ".local/opt/jack/bin/jack",
+        // the launcher the operator types.
+        ".local/bin/jack",
+    ] {
+        let path = home.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("plant the installed build's directory");
+        }
+        std::fs::write(&path, &script).expect("plant the stand-in installed build");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in installed build executable");
+    }
+    record
+}
+
+/// The value `--resume` carries in a planted build's recorded argv, in either spelling.
+fn recorded_resume_id(record: &str) -> Option<String> {
+    let argv = record.lines().find_map(|l| l.strip_prefix("argv:"))?;
+    let mut toks = argv.split_whitespace();
+    while let Some(tok) = toks.next() {
+        if tok == "--resume" {
+            return toks.next().map(str::to_owned);
+        }
+        if let Some(v) = tok.strip_prefix("--resume=") {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
+/// The planted build's recorded argv as tokens, so a gate can name a flag to carry across.
+fn recorded_argv(record: &str) -> Vec<String> {
+    record
+        .lines()
+        .find_map(|l| l.strip_prefix("argv:"))
+        .map(|a| a.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// One `KEY` value out of the planted build's recorded env (`env` output).
+fn recorded_env(record: &str, key: &str) -> Option<String> {
+    record
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .map(str::to_owned)
+}
+
+/// GATE 935 (#398 HIGH-2) — an APPROVED `/restart` EXECS THE INSTALLED BUILD with this session's
+/// argv, env and cwd plus `--resume <this session id>`, after giving the terminal back.
+///
+/// This is the issue's own acceptance row — "`/restart` resumes the same session id on the
+/// installed binary, same argv/env, guards loaded" — and the whole of what #398 still owes: today
+/// the approval closes the dialog and the old process keeps running, so no installed build is ever
+/// handed the session. The observables are the stand-in build's own record (did it run, and with
+/// what) and the pty stream's ORDER: the alternate screen is left BEFORE the installed build
+/// writes, or the resumed session paints onto the old screen's frame.
+#[test]
+fn gate935_an_approved_restart_execs_the_installed_build_with_resume() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let record = plant_installed_build(&home);
+    let (base, _seen) = serve_seq_capturing(vec![text_turn_body("PRERESTART_TURN_DONE")]);
+    // `guardrails = true` keeps `--no-guardrails` in THIS process's argv, so "the same argv" has
+    // a flag to lose: a re-exec that adds only `--resume` silently drops the guards.
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // One turn first: a restart resumes a session that is on disk, and `--resume <id>` has to name
+    // the id Jack itself persisted.
+    sess.submit_prompt("hello");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PRERESTART_TURN_DONE")),
+        "the first turn never landed, so there is no persisted session to resume:\n{}",
+        sess.grid_text()
+    );
+    let session_id = sole_session_id(&home);
+
+    sess.submit_prompt("/restart");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Enter to confirm")
+        }),
+        "`/restart` never opened the restart confirmation (#398):\n{}",
+        sess.grid_text()
+    );
+    // The human approves: `Down` to option 2 (`Restart now`), then confirm.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+
+    await_or_block!(
+        sess.wait_until(|_| record.exists()),
+        "the approved restart never exec'd the installed build — nothing consumed the approval \
+         (#398 HIGH-2): record {} absent.\ngrid:\n{}",
+        record.display(),
+        sess.grid_text()
+    );
+
+    let text = std::fs::read_to_string(&record).expect("the installed build's record");
+    let argv = recorded_argv(&text);
+    assert_eq!(
+        recorded_resume_id(&text).as_deref(),
+        Some(session_id.as_str()),
+        "the re-exec did not pass `--resume <this session id>` (#398): argv={argv:?}, session id \
+         expected={session_id}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--no-guardrails"),
+        "the re-exec dropped a flag this process was launched with — the guards are gone (#398): \
+         argv={argv:?}"
+    );
+    for (key, want) in [
+        ("JACK_MODEL", "org/DeepSeek-V4.1-Flash".to_owned()),
+        ("JACK_THEME", "dark".to_owned()),
+        ("JACK_CONFIG_DIR", home.display().to_string()),
+    ] {
+        assert_eq!(
+            recorded_env(&text, key).as_deref(),
+            Some(want.as_str()),
+            "the re-exec did not keep this session's `{key}` (#398): argv={argv:?}\nrecord:\n{text}"
+        );
+    }
+    let cwd = text
+        .lines()
+        .find_map(|l| l.strip_prefix("cwd: "))
+        .unwrap_or_default();
+    assert_eq!(
+        std::path::Path::new(cwd),
+        std::env::current_dir()
+            .expect("the test runner's cwd")
+            .as_path(),
+        "the re-exec did not keep this session's working directory (#398)\nrecord:\n{text}"
+    );
+
+    // The terminal was given back BEFORE the new process wrote to it: leaving the alternate screen
+    // must appear in the stream ahead of the installed build's own output, or the resumed session
+    // starts painting onto the old screen.
+    let raw = sess.raw_bytes();
+    let marker = raw
+        .windows(b"INSTALLED_BUILD_EXEC398".len())
+        .position(|w| w == b"INSTALLED_BUILD_EXEC398")
+        .unwrap_or_else(|| {
+            panic!(
+                "the installed build ran but its output never reached the session's terminal \
+                 (#398): raw tail {:?}",
+                String::from_utf8_lossy(&raw[raw.len().saturating_sub(400)..])
+            )
+        });
+    let left = raw
+        .windows(8)
+        .position(|w| w == b"\x1b[?1049l")
+        .unwrap_or_else(|| {
+            panic!(
+                "the terminal was never restored out of the alternate screen before the installed \
+                 build started (#398) — the re-exec did not drop the screen.\ngrid:\n{}",
+                sess.grid_text()
+            )
+        });
+    assert!(
+        left < marker,
+        "the installed build wrote to the terminal BEFORE the alternate screen was left (#398): \
+         leave_alt_screen_at={left} installed_build_output_at={marker}"
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("not wired"),
+        "an approved restart still answers with the pre-wiring stub (#398 HIGH-2):\n{grid}"
+    );
+    sess.quit();
+}
+
+/// GATE 936 (#398) — a DECLINED `/restart` never execs the installed build, and the same process
+/// answers the next prompt.
+///
+/// The pair to gate935: same planted installed build, same session, and the ONE difference is the
+/// keypress — a bare `Enter` on the row the dialog opens on (`Not now`). Nothing may exec, and the
+/// next prompt must still be answered here, or a decline cannot be told apart from an approval
+/// that merely had no build to run.
+#[test]
+fn gate936_a_declined_restart_never_execs_the_installed_build() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let record = plant_installed_build(&home);
+    let (base, _seen) = serve_seq_capturing(vec![text_turn_body("DECLINED_TURN_DONE")]);
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("/restart");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Enter to confirm")
+        }),
+        "`/restart` never opened the restart confirmation (#398):\n{}",
+        sess.grid_text()
+    );
+
+    // ONE bare `Enter` on `1. Not now`: the human declined.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("Restart Jack?")),
+        "a bare Enter did not close the restart confirmation (#398):\n{}",
+        sess.grid_text()
+    );
+    // A re-exec that ran on a decline would already have replaced this process; the next prompt
+    // is what proves the session is still OURS.
+    std::thread::sleep(Duration::from_millis(400));
+    sess.submit_prompt("still here?");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("DECLINED_TURN_DONE")),
+        "the session did not answer a prompt after a declined `/restart` (#398):\n{}",
+        sess.grid_text()
+    );
+
+    assert!(
+        !record.exists(),
+        "a DECLINED `/restart` exec'd the installed build (#398) — the human's answer is not what \
+         gates the re-exec; record at {}:\n{}",
+        record.display(),
+        std::fs::read_to_string(&record).unwrap_or_default()
+    );
+    sess.quit();
+}
+
+/// GATE 937 (#398 HIGH-2, model-initiated) — a `RequestRestart` the human APPROVED by keypress
+/// reaches the model, and then execs the installed build with `--resume <this session id>`.
+///
+/// The issue's second acceptance row ("a `RequestRestart` approved by keypress restarts"). The two
+/// observables together pin the ORDER the issue asks for: the tool's answer reaches the provider
+/// (the model is told the human approved, and the turn ends), and only THEN does the installed
+/// build run. A re-exec inside the tool would cut the turn off before the approval was ever
+/// written to the wire, and the captured approval would never appear.
+#[test]
+fn gate937_an_approved_request_restart_execs_the_installed_build_after_the_turn() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let record = plant_installed_build(&home);
+    let args = serde_json::json!({ "reason": "RRPROBE398 installed" }).to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        text_turn_body("PREFIX_TURN_DONE"),
+        tool_use_turn_body("call_rr398", "RequestRestart", &args),
+        text_turn_body("RRPROBE398_TURN_DONE"),
+    ]);
+    // The shipped default engine (`guardrails = false`), as gate929 drives the same tool.
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // A turn first, so the session id `--resume` must carry is one Jack persisted itself.
+    sess.submit_prompt("hello");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PREFIX_TURN_DONE")),
+        "the first turn never landed, so there is no persisted session to resume:\n{}",
+        sess.grid_text()
+    );
+    let session_id = sole_session_id(&home);
+
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now")
+                && t.contains("Not now")
+                && t.contains("RRPROBE398")
+                && t.contains("Enter to select")
+        }),
+        "the RequestRestart dialog never rendered (#398):\n{}",
+        sess.grid_text()
+    );
+    // Approve with the keypress: `Down` to `Restart now`, select, then submit.
+    sess.send(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+
+    await_or_block!(
+        sess.wait_until(|_| record.exists()),
+        "a `RequestRestart` the human approved never exec'd the installed build (#398 HIGH-2): \
+         record {} absent.\ngrid:\n{}",
+        record.display(),
+        sess.grid_text()
+    );
+
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("Restart approved by the human")),
+        "the turn was cut off before the model was told the human approved — the re-exec fired \
+         inside the tool instead of after the turn (#398); captured {} request(s):\n{}",
+        bodies.len(),
+        bodies.join("\n---\n")
+    );
+
+    let text = std::fs::read_to_string(&record).expect("the installed build's record");
+    assert_eq!(
+        recorded_resume_id(&text).as_deref(),
+        Some(session_id.as_str()),
+        "the re-exec did not pass `--resume <this session id>` (#398): argv={:?}, session id \
+         expected={session_id}",
+        recorded_argv(&text)
     );
     sess.quit();
 }
