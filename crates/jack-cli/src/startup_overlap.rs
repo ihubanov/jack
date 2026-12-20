@@ -234,6 +234,8 @@ mod tests {
         // #428 follow-up: `composer-live`, `setup-tail`, `session-open`, `agent-build`,
         // `startup-settle`, `startup-notices` and the three `reasoning-window-*` sub-steps are the
         // lines that attribute the spans the original eight names could not.
+        // #428 (store sub-steps): the three `reasoning-window-store-*` names split that last one
+        // step — the vocabulary it opened — so a slow store open names the part that was slow.
         let one_ms = Some(std::time::Duration::from_millis(1));
         for step in [
             "hunch-smoke",
@@ -249,6 +251,9 @@ mod tests {
             "reasoning-window-gate",
             "reasoning-window-node",
             "reasoning-window-store",
+            "reasoning-window-store-file-open",
+            "reasoning-window-store-node-build",
+            "reasoning-window-store-migrate",
         ] {
             let start_named = step_line(step, "start", None);
             assert!(start_named.contains(&format!("step={step}")));
