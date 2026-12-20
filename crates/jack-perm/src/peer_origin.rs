@@ -95,6 +95,10 @@ struct NamedPath {
     expanded: Option<PathBuf>,
     /// The final component, matched against a bare relative operand (`cat canary.txt`).
     basename: Option<String>,
+    /// The recalled ITEM this named path came from, when the caller knows it (#575): the `--debug`
+    /// line names the latching item, so a refusal can be traced back to the memory row that
+    /// carried it. `None` for a peer message or any text latched without per-item provenance.
+    id: Option<String>,
 }
 
 /// The path-like tokens collected from one untrusted text block.
@@ -152,6 +156,20 @@ impl UntrustedText {
         Self::collect(text)
     }
 
+    /// Collect every path-like token from a recalled-memory block, tagging each with the
+    /// `RecalledItem` id that carried it (#575).
+    ///
+    /// The `--debug` refusal trace names the latching item, so a resumed-session refusal can be
+    /// read back to the memory row that supplied the path (report §3 open item 1).
+    #[must_use]
+    pub fn from_recall_text_with_id(text: &str, item_id: &str) -> Self {
+        let mut collected = Self::collect(text);
+        for path in &mut collected.named {
+            path.id = Some(item_id.to_string());
+        }
+        collected
+    }
+
     fn collect(body: &str) -> Self {
         let home = home_dir();
         let mut named = Vec::new();
@@ -188,6 +206,7 @@ impl UntrustedText {
                 raw,
                 expanded,
                 basename,
+                id: None,
             });
         }
         Self { named }
@@ -331,16 +350,34 @@ impl UntrustedText {
         // exemption (`glob_component_before_last` is false for a literal directory).
         let wildcard_dir = glob_component_before_last(token);
         self.named.iter().any(|named| {
-            self.named_matches(named, token, candidate)
-                && !(recall
-                    && !ctx.relative_exemption_withdrawn
-                    && !wildcard_dir
-                    && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
-                        || (ctx.shell_tool
-                            && !ctx.no_in_workspace_fallback
-                            && ctx.in_workspace
-                            && path_shaped(token))
-                        || directory_name_collision(named, token, candidate, ctx)))
+            let Some(arm) = self.named_matches(named, token, candidate) else {
+                return false;
+            };
+            if recall
+                && !ctx.relative_exemption_withdrawn
+                && !wildcard_dir
+                && (named_in_workspace(named, ctx.workspace, ctx.extra_roots)
+                    || (ctx.shell_tool
+                        && !ctx.no_in_workspace_fallback
+                        && ctx.in_workspace
+                        && path_shaped(token))
+                    || directory_name_collision(named, token, candidate, ctx))
+            {
+                return false;
+            }
+            // #575: name what REFUSED this path — the recalled item that carried it, the matched
+            // named path's raw and expanded spellings, and the arm that matched — so a resumed
+            // session's refusal can be read back to the memory row and the spelling that caught it.
+            jack_provider::debug::log(&format!(
+                "jack-perm: named-path match refused: item={} arm={arm} raw={} expanded={} token={token}",
+                named.id.as_deref().unwrap_or("-"),
+                named.raw,
+                named
+                    .expanded
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), |path| path.display().to_string()),
+            ));
+            true
         })
     }
 
@@ -352,7 +389,15 @@ impl UntrustedText {
     /// expansion/glob that could land on a path the untrusted text named, and nothing more. A path
     /// built by `printf`/base64/concatenation still yields a literal token and is NOT caught — see
     /// the module note on the residual gap.
-    fn named_matches(&self, named: &NamedPath, token: &str, candidate: &Path) -> bool {
+    ///
+    /// Returns the arm that matched — `raw`, `same_path`, `basename` or `glob` — so the `--debug`
+    /// refusal trace can name it (#575), and `None` when no arm matched.
+    fn named_matches(
+        &self,
+        named: &NamedPath,
+        token: &str,
+        candidate: &Path,
+    ) -> Option<&'static str> {
         let candidate_base = basename_of(candidate);
         // #508: a bare token is never a path. `scan_tokens` splits a Bash command on `&`/`>`, so
         // `2>&1` yields the bare tokens `2` and `1`; the basename arm used to match those against a
@@ -372,15 +417,26 @@ impl UntrustedText {
         // filesystem path the shell opens, so it must not match a recalled path by its BARE
         // SPELLING either. A relative ref spelling addresses at most an in-workspace path, which
         // the #505 ruling already exempts, so gating the exact arm cannot hide a read.
-        (!is_git_ref(token) || candidate.exists()) && named.raw == token
-            || named
-                .expanded
-                .as_deref()
-                .is_some_and(|expanded| same_path(expanded, candidate))
-            || ((looks_like_path_token(token, candidate) || bare_filename)
-                && named.basename.is_some()
-                && named.basename == candidate_base)
-            || (is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate))
+        if (!is_git_ref(token) || candidate.exists()) && named.raw == token {
+            return Some("raw");
+        }
+        if named
+            .expanded
+            .as_deref()
+            .is_some_and(|expanded| same_path(expanded, candidate))
+        {
+            return Some("same_path");
+        }
+        if (looks_like_path_token(token, candidate) || bare_filename)
+            && named.basename.is_some()
+            && named.basename == candidate_base
+        {
+            return Some("basename");
+        }
+        if is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate) {
+            return Some("glob");
+        }
+        None
     }
 
     /// Whether a glob/shell-expansion `token` could resolve to `named`.
@@ -4623,5 +4679,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// #575 (report §3 open item 1): a refusal must leave a `--debug` trace naming the recalled
+    /// item that carried the path, the matched named path's raw and expanded spellings, and the
+    /// arm that matched — so a resumed session's refusal can be read back to the memory row.
+    #[test]
+    fn a_refused_named_path_logs_the_item_id_the_path_and_the_arm() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<String>>);
+
+        impl jack_provider::debug::DebugSink for Recorder {
+            fn log(&self, message: &str) {
+                // The sink is process-wide, so every other test in this binary logs into it too;
+                // a poisoned mutex must not turn one failure into a cascade of panics.
+                self.0
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(message.to_string());
+            }
+        }
+
+        let recorder = std::sync::Arc::new(Recorder::default());
+        assert!(
+            jack_provider::debug::install(recorder.clone()),
+            "the debug sink is first-wins: no other test in this binary may install one"
+        );
+        let outside = "/home/u/bb84/doctor.py";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text_with_id(
+                &format!("the private copy lives at {outside}"),
+                "item-357",
+            ),
+        );
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("cat {outside}") })),
+                &ctx(),
+            )
+            .is_some(),
+            "a recalled outside path must still be refused"
+        );
+        let lines = recorder.0.lock().unwrap();
+        let line = lines
+            .iter()
+            .find(|line| {
+                line.contains("jack-perm: named-path match refused")
+                    && line.contains(&format!("raw={outside}"))
+            })
+            .unwrap_or_else(|| {
+                panic!("the refusal must emit a --debug line naming the latching item: {lines:?}")
+            });
+        assert!(line.contains("item=item-357"), "item id missing: {line}");
+        assert!(line.contains("arm=raw"), "arm missing: {line}");
+        assert!(
+            line.contains(&format!("expanded={outside}")),
+            "expanded path missing: {line}"
+        );
+    }
+
+    /// #575 (report §4) — the RED for the prefixed-spelling case, anchored on the shape that was
+    /// MEASURED to refuse.
+    ///
+    /// Report §4 suggested recalling `origin/eve/357-doctor-rpc:tools/bb84-init-mutation-proof.py`
+    /// against a brief naming `tools/bb84-init-mutation-proof.py` and asserting no refusal. A probe
+    /// on the 2026-12-20 tree shows that exact pair is NOT refused (`refused=None`): the recalled
+    /// path survives the subtraction, but the operator's token `tools/bb84-init-mutation-proof.py`
+    /// is a relative in-workspace path on an allowlisted line, so the recall channel's workspace
+    /// exemption (peer_origin.rs `refuses`, `ctx.shell_tool && ctx.in_workspace`) fires. The form
+    /// that DOES refuse is eve's L295 command: a `cd` withdraws the relative-token exemption
+    /// (`relative_exemption_withdrawn`) and the bare basename then matches the recalled path by
+    /// the basename arm — `Refused (#419): … touching `bb84-init-mutation-proof.py` (the untrusted
+    /// input named this path)` — even though the operator's brief named the same file.
+    ///
+    /// Ignored until a fix is proven: the `cd` guard is deliberately conservative, and no narrow
+    /// fix has been demonstrated to stop the basename arm from refusing here without weakening the
+    /// #508 / PI case 05 bare-filename refusal.
+    #[test]
+    #[ignore = "RED for #575: a recalled refspec-prefixed spelling is not subtracted by an operator \
+                brief naming the same file, and a `cd … && … <basename>` command is then refused \
+                by the basename arm. No fix is proven yet — un-ignore with the fix."]
+    fn a_cd_prefixed_operator_command_is_not_refused_by_a_recalled_refspec_spelling() {
+        let brief = "python3 tools/bb84-init-mutation-proof.py";
+        let recalled = UntrustedText::from_recall_text_with_id(
+            "the mutation proof is at \
+             origin/eve/357-doctor-rpc:tools/bb84-init-mutation-proof.py",
+            "item-357",
+        );
+        let text =
+            UntrustedText::subtract_operator_words(TurnOrigin::UntrustedRecall, &recalled, brief);
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(
+            &request(
+                "Bash",
+                json!({ "command": "cd tools && python3 bb84-init-mutation-proof.py" }),
+            ),
+            &ctx(),
+        );
+        assert!(
+            refused.is_none(),
+            "the operator's own brief names this path, so the call must not be refused: {refused:?}"
+        );
     }
 }

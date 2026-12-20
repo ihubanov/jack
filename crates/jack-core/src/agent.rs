@@ -17692,14 +17692,18 @@ impl Agent {
 
     /// #466 / #469: every path-like token the recalled items name, before the #575 shape-1
     /// subtraction. This is what a fold's stable prefix latches while that prefix is cached (#482).
+    /// Each named path carries the id of the recalled item it came from, so the #575 `--debug`
+    /// refusal line can name the latching item.
     fn recall_text_of(
         items: &[jack_dynmem::RecalledItem],
     ) -> jack_perm::peer_origin::UntrustedText {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
-            text.merge(jack_perm::peer_origin::UntrustedText::from_recall_text(
-                &item.text,
-            ));
+            text.merge(
+                jack_perm::peer_origin::UntrustedText::from_recall_text_with_id(
+                    &item.text, &item.id,
+                ),
+            );
         }
         text
     }
