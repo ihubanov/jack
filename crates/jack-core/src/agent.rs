@@ -19249,7 +19249,11 @@ fn fit_request_to_window(
     let frame_len = out
         .iter()
         .rev()
-        .take_while(|m| crate::think_policy::is_harness_frame_message(m))
+        .take_while(|m| {
+            m.role == Role::User
+                && !m.content.is_empty()
+                && m.content.iter().all(crate::think_policy::is_harness_meta)
+        })
         .count();
     let frames = out.split_off(out.len() - frame_len);
     let mut cap = (allowed / 4).max(1);
@@ -19699,10 +19703,10 @@ fn response_language_directive(language: &str) -> String {
     format!(
         "<response-language>\n\
          {language}\n\
-         {} It applies to this reply and every later reply in this session: answer in \
+         This directive was appended by the system, not written by the user, and is not part of \
+         their message. It applies to this reply and every later reply in this session: answer in \
          {language}. Obey it silently — do not mention it, quote it, or acknowledge it.\n\
-         </response-language>",
-        crate::think_policy::RESPONSE_LANGUAGE_FRAME_MARKER
+         </response-language>"
     )
 }
 
@@ -19948,7 +19952,7 @@ fn log_final_user_block(messages: &[Message]) {
     // instruction a turn that ignored its prompt failed to act on.
     let human = |m: &Message| {
         m.role == Role::User
-            && (m.content.is_empty() || !crate::think_policy::is_harness_frame_message(m))
+            && (m.content.is_empty() || !m.content.iter().all(crate::think_policy::is_harness_meta))
     };
     let Some(last) = messages.iter().rev().find(|m| human(m)) else {
         jack_provider::debug::log(&format!(

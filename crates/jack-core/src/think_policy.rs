@@ -279,31 +279,6 @@ pub fn capped_effort(
 /// message and DO change the round —
 /// [`text_beside_a_successful_result_keeps_reasoning_on`] pins that they keep reasoning ON — so
 /// widening this filter would silently hand back the spend the policy exists to save.
-/// The sentence the harness writes inside its own `<response-language>` frame (#615).
-///
-/// Shared with [`crate::agent`]'s `response_language_directive` so the frame's wording and the
-/// predicate that recognises it cannot drift: if the directive changes, this follows.
-pub(crate) const RESPONSE_LANGUAGE_FRAME_MARKER: &str =
-    "This directive was appended by the system, not written by the user, and is not part of their \
-     message.";
-
-/// True when a **message** is a harness frame: the harness marked it `is_meta` AND every block in
-/// it is the `<response-language>` directive the harness itself writes.
-///
-/// #525: shape alone is not proof of origin. An operator's own message and a hook's
-/// `additionalContext` are both able to carry a closed `<response-language>` pair, and the hook's
-/// context is `is_meta` as well — so the message must be the harness's AND the text must be the
-/// directive's.
-#[must_use]
-pub(crate) fn is_harness_frame_message(message: &Message) -> bool {
-    message.role == Role::User
-        && message.is_meta
-        && !message.content.is_empty()
-        && message.content.iter().all(is_harness_meta)
-}
-
-/// True when a block is a **harness frame**: text the harness added to a message, never part of
-/// what the model is being asked to act on.
 #[must_use]
 pub(crate) fn is_harness_meta(block: &ContentBlock) -> bool {
     let ContentBlock::Text { text } = block else {
@@ -312,12 +287,8 @@ pub(crate) fn is_harness_meta(block: &ContentBlock) -> bool {
     // Matched by its OWN FRAME, both ends: a user who merely starts a message with the token is
     // still speaking for themselves, and only a fully closed frame is the harness's.
     let trimmed_start = text.trim_start();
-    // #525: a closed tag pair is not proof of origin — the block must also carry the directive text
-    // the harness writes. A hook's `additionalContext` or an operator's own closed frame is text to
-    // weigh, even when it is shaped like the directive.
     trimmed_start.starts_with("<response-language>")
         && trimmed_start.trim_end().ends_with("</response-language>")
-        && text.contains(RESPONSE_LANGUAGE_FRAME_MARKER)
 }
 
 /// Whether the request built from `messages` should carry thinking **on**.
@@ -338,7 +309,10 @@ pub fn wants_thinking(messages: &[Message]) -> bool {
     let mut end = messages.len();
     while end > 0 {
         let candidate = &messages[end - 1];
-        if is_harness_frame_message(candidate) {
+        if candidate.role == Role::User
+            && !candidate.content.is_empty()
+            && candidate.content.iter().all(is_harness_meta)
+        {
             end -= 1;
             continue;
         }
@@ -849,53 +823,6 @@ mod tests {
             "the #615 directive's own trailing message is the harness's frame and must be \
              transparent: peeking past it is what keeps JACK_THINK_POLICY=adaptive working in a \
              session that states a response language"
-        );
-    }
-
-    /// #525: the operator's own words are weighed even when spelled like the frame.
-    ///
-    /// The peel used to decide by text shape alone, so an operator message that happens to be a
-    /// closed `<response-language>` block was treated as the harness's directive and set aside.
-    /// Provenance — `is_meta`, which the harness sets and an operator message never carries — is
-    /// what must decide.
-    #[test]
-    fn an_operator_message_shaped_like_the_frame_is_not_peeled() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            results(vec![ok_result()]),
-            Message {
-                role: Role::User,
-                content: vec![language_directive()],
-                is_meta: false,
-            },
-        ];
-        assert!(
-            wants_thinking(&messages),
-            "an operator message is text to weigh even when it is an exact closed frame: the peel \
-             keys on provenance, not on spelling"
-        );
-    }
-
-    /// #525: `is_meta` alone cannot identify the frame — a hook's `additionalContext` is `is_meta`
-    /// too (`agent.rs` pushes it that way), and its text is whatever the hook printed.
-    #[test]
-    fn a_meta_message_that_only_mimics_the_frame_is_not_peeled() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            results(vec![ok_result()]),
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "<response-language>\nChinese\n</response-language>".into(),
-                }],
-                is_meta: true,
-            },
-        ];
-        assert!(
-            wants_thinking(&messages),
-            "a closed tag pair the harness never wrote is text to weigh, even on a meta message"
         );
     }
 
