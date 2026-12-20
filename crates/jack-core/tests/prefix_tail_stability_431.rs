@@ -434,3 +434,249 @@ async fn consecutive_requests_share_the_shaped_prefix_bytes() {
             .collect::<Vec<_>>()
     );
 }
+
+/// #431 head flip (msg0/msg1): the folded head must stay byte-stable across consecutive requests of
+/// one turn, on both arms that used to flip it.
+///
+/// Measured in four 0.2.4656 debug logs (29 warm→cold pairs, comment 7882640753): the FIRST block
+/// whose hash changed was `msg0` in 3 pairs and `msg1` in 4. The stable prefix hash never changed —
+/// it only MOVED between slot 0, 1 and 2. Two writers in `assemble_folded` did it:
+///
+/// 1. the #337 pin hoisted the live ask to index 0 (`out.insert(0, ask)`), and then
+///    `reseat_live_ask` either re-seated that ask to the tail (#416/#434) or returned early once the
+///    ask was answered (#402 `ask-reseat-skipped reason=answered`) — so consecutive requests of one
+///    turn went `[ask, prefix, tail…]` ↔ `[prefix, tail…, ask]` and the cache broke at index 0;
+/// 2. the #458/#490 answer insert at a fixed index 1 slid the stable prefix from index 1 to 2.
+///
+/// THE CONTRACT: for two consecutive requests of one turn the shaped head — the recalled prefix
+/// block the fold emits at index 0 of every folded request — must be byte-identical and stay at
+/// index 0. This fixture drives a real turn through both arms: round 1's ask is unanswered (#416
+/// re-seat), round 1's reply answers it, so round 2+ takes #402 `reason=answered` and the #458
+/// insert fires (the ACK row is evicted from the tail window by the round-2 payloads).
+#[tokio::test]
+async fn consecutive_requests_keep_the_folded_head_byte_stable() {
+    const WINDOW: usize = 16_000;
+    const ACK: &str = "Acknowledged: reading wire.rs in chunks now (ACK-431-HEAD)";
+    const BRIEF: &str =
+        "read wire.rs in chunks and write the map once — live ask of this turn (ASK-431-HEAD)";
+
+    let filler = "filler line that stands in for a large file read\n".repeat(300);
+
+    // A long earlier transcript (so the fold budget is already exceeded at the turn's first
+    // request), then the live ask as the newest text-bearing user turn.
+    let mut history: Vec<Message> = vec![
+        user("an earlier ask"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "an earlier answer".into(),
+            }],
+            is_meta: false,
+        },
+    ];
+    for i in 0..6 {
+        let id = format!("pre-{i}");
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: "read_file".into(),
+                input: json!({ "file_path": "/w/wire.rs" }),
+            }],
+            is_meta: false,
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: serde_json::Value::String(filler.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+    }
+    history.push(user(BRIEF));
+
+    // Round 1 replies with TEXT + a tool call: the text makes the ask "answered" from round 2 on
+    // (the #402 arm), while round 1 itself is still the unanswered #416 opening request.
+    let mut provider = StubProvider::new(Quirks::VANILLA);
+    for n in 0..8 {
+        let mut round = Vec::new();
+        if n == 0 {
+            round.push(Event::TextDelta { text: ACK.into() });
+        }
+        round.push(Event::ToolCallDelta {
+            id: format!("read-{n}"),
+            name: Some("read_file".into()),
+            arguments_json: format!(
+                "{{\"file_path\":\"/w/wire.rs\",\"offset\":{},\"limit\":45}}",
+                n * 45 + 1
+            ),
+        });
+        round.push(Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        });
+        provider = provider.with_script(round);
+    }
+    provider = provider.with_script(final_answer("the map is written"));
+    let provider = SharedStub::new(provider);
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(40),
+            session_id: Some("sess-431-head".into()),
+            context_window: Some(WINDOW),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool(), write_file_tool()],
+        Box::new(ReportRunner),
+    )
+    .with_dynmem(Box::new(FixedRecall))
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
+
+    let result = agent.run(history).await.expect("stub turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 4,
+        "the turn must issue a run of requests for consecutive pairs to exist, got {}",
+        requests.len()
+    );
+
+    // Anti-vacuity 1: every request of the turn carries the fold's recalled prefix at index 0, so
+    // the head assertion below is about the folded head and not about some unrelated message.
+    // This IS the contract too: if the prefix sat at index 1 in every request with the ask hoisted
+    // above it, the pair comparison below would hold byte-for-byte and still miss the defect.
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            !request.messages.is_empty(),
+            "request[{index}] is empty"
+        );
+        let head = message_preview(&request.messages[0]);
+        let text = request.messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("<recalled-memory>"),
+            "request[{index}]: the folded prefix must own index 0 on every request of the turn — \
+             the live ask must not be hoisted above it (#431 head flip) and the #458 answer insert \
+             must not slide it off index 0. Head was {head}"
+        );
+    }
+
+    // Anti-vacuity 2: the #458 answer insert actually fired on a later request — a text-only
+    // assistant copy of the ACK (the original ACK row rides with a tool_use and is evicted from the
+    // tail window, so only the INSERTED copy is text-only).
+    let answer_inserted = requests.iter().any(|request| {
+        request.messages.iter().any(|message| {
+            message.role == Role::Assistant
+                && !message.is_meta
+                && message
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::Text { .. }))
+                && message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("ACK-431-HEAD")
+        })
+    });
+    assert!(
+        answer_inserted,
+        "the #458/#490 answer insert must have fired on some request of the turn — otherwise the \
+         answer-insert arm of this gate is not exercised and the assertion below is about nothing \
+         (heads={:?})",
+        requests
+            .iter()
+            .map(|request| message_preview(&request.messages[0]))
+            .collect::<Vec<_>>()
+    );
+
+    // THE CONTRACT. Consecutive requests of one continued fold must keep the folded head (index 0)
+    // byte-identical: the ask must not be hoisted above the prefix, and the #458 answer must land
+    // after the ask, never above the prefix.
+    let shaped: Vec<String> = requests.iter().map(serialized_shaped).collect();
+    let mut failures: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    let mut recuts = 0usize;
+    for index in 0..requests.len().saturating_sub(1) {
+        // The ONE allowed break: a re-cut. The fold's hysteresis steps its head forward when the
+        // anchored tail outgrows its regrow allowance, so the later request is shorter — a new
+        // fold, not a rewritten round (same allowance the test above makes).
+        if shaped[index + 1].len() < shaped[index].len() {
+            recuts += 1;
+            continue;
+        }
+        checked += 1;
+        let prev_head = &requests[index].messages[0];
+        let next_head = &requests[index + 1].messages[0];
+        if prev_head == next_head {
+            continue;
+        }
+        let before = serialized_messages(&jack_provider::Request {
+            messages: vec![prev_head.clone()],
+            ..requests[index].clone()
+        });
+        let after = serialized_messages(&jack_provider::Request {
+            messages: vec![next_head.clone()],
+            ..requests[index + 1].clone()
+        });
+        let diverge = first_divergence(&before, &after);
+        failures.push(format!(
+            "pair #{index}→#{}: the folded head moved between consecutive requests — first \
+             divergence at byte {diverge} of the head.\n  prev[0]={}\n  next[0]={}\n  before: {:?}\n  after:  {:?}",
+            index + 1,
+            message_preview(prev_head),
+            message_preview(next_head),
+            &before[diverge.saturating_sub(40)..(diverge + 120).min(before.len())],
+            &after[diverge.saturating_sub(40)..(diverge + 120).min(after.len())],
+        ));
+    }
+
+    for (index, request) in requests.iter().enumerate() {
+        println!(
+            "WITNESS #431-head request[{index}] first={} messages={}",
+            message_preview(&request.messages[0]),
+            request.messages.len()
+        );
+    }
+
+    assert!(
+        checked > 0,
+        "no consecutive pair of requests to compare (requests={}, recuts={recuts})",
+        requests.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "consecutive requests of one continued fold must keep the folded head (index 0) \
+         byte-identical — the ask must not be hoisted above the prefix, and the #458 answer must \
+         not slide it off index 0:\n{}",
+        failures.join("\n")
+    );
+    println!(
+        "WITNESS #431-head pairs_checked={checked} recuts={recuts} requests={}",
+        requests.len()
+    );
+}
