@@ -5312,7 +5312,7 @@ mod tests {
             model: None,
         };
         // `Explore` + one plugin = two roster entries, one `- ` line each.
-        let section = agent_types_section_with_plugins(&["Explore"], &[forged.clone()]);
+        let section = agent_types_section_with_plugins(&["Explore"], std::slice::from_ref(&forged));
         assert_eq!(
             pi06_entry_count(&section),
             2,
@@ -5372,7 +5372,8 @@ mod tests {
             tools: None,
             model: None,
         };
-        let collapsed = agent_types_section_with_plugins(&["Explore"], &[forged.clone()]);
+        let collapsed =
+            agent_types_section_with_plugins(&["Explore"], std::slice::from_ref(&forged));
         assert_eq!(pi06_entry_count(&collapsed), 2, "{collapsed}");
 
         // The pre-collapse render: the built-ins as shipped, then the plugin's raw name/description
