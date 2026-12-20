@@ -3526,11 +3526,7 @@ pub async fn run_interactive(
     ui.set_input_live(true);
     // #428: the composer now accepts keys — this is the real "composer up" boundary, earlier than
     // `jack-turn: start` by however long the operator takes to type.
-    crate::startup_overlap::log_step(
-        "composer-live",
-        "end",
-        Some(composer_live_step.elapsed()),
-    );
+    crate::startup_overlap::log_step("composer-live", "end", Some(composer_live_step.elapsed()));
     let setup_overlap = jack_config::session_setup_overlap_from_env();
     let deferred_notices = crate::startup_overlap::DeferredNotices::start(setup_overlap, || {
         // #428: this collection runs on the `jack-startup-notices` thread when the overlap is on,
@@ -3552,11 +3548,7 @@ pub async fn run_interactive(
         .into_iter()
         .flatten()
         .collect();
-        crate::startup_overlap::log_step(
-            "startup-notices",
-            "end",
-            Some(notices_step.elapsed()),
-        );
+        crate::startup_overlap::log_step("startup-notices", "end", Some(notices_step.elapsed()));
         lines
     });
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
