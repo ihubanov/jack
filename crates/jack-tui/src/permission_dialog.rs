@@ -153,6 +153,50 @@ impl PermissionDialog {
         }
     }
 
+    /// The **1-based** option index of the restart dialog's DECLINE row (`1. Not now`), which is
+    /// also the row [`Self::restart_confirm`] opens on, so a bare `Enter` answers no (#398).
+    pub const RESTART_DECLINE_INDEX: usize = 1;
+
+    /// The **1-based** option index of the restart dialog's APPROVAL row (`2. Restart now`).
+    ///
+    /// #398 MEDIUM: the approval is deliberately NOT option `1`. The dialog opens on option 1, and
+    /// `Enter` selects the highlighted row, so an approval on option 1 would let a stray (or
+    /// doubled) `Enter` re-exec the process. Approving must take a deliberate cursor move first;
+    /// the `restart_confirm_dialog_is_a_two_option_yes_no` test pins these numbers to the strings
+    /// the dialog actually draws, so renumbering the rows without them fails a test.
+    pub const RESTART_APPROVE_INDEX: usize = 2;
+
+    /// Build the **restart** confirmation (#398): the one question put in front of a human before
+    /// the process re-execs onto the installed build with `--resume`.
+    ///
+    /// Like the trust and mode-opt-in dialogs, **every string here is Jack's own voice** — no
+    /// capture exists — and the framing and `❯` selector reuse [`Self::workspace_trust`]'s shape.
+    ///
+    /// #398 MEDIUM: option `1` is the DECLINE (`Not now`) and option `2` is the approval
+    /// (`Restart now`). The dialog opens on option 1, so a stray `Enter` — or a double-`Enter` —
+    /// answers No; approving takes a deliberate cursor move first. `Esc` cancels and is a **no**
+    /// too. Nothing here re-execs anything: the session's restart path is the only code that acts
+    /// on the answer.
+    pub fn restart_confirm() -> Self {
+        Self {
+            header: "Restart Jack?".to_string(),
+            title: String::new(),
+            body: vec![
+                "Jack stops this process and starts the installed build again, resuming this \
+                 session where it left off."
+                    .to_string(),
+                String::new(),
+                "A restart is needed for a newly installed build to take effect.".to_string(),
+            ],
+            question: String::new(),
+            options: vec![
+                "1. Not now, keep this process".to_string(),
+                "2. Restart now".to_string(),
+            ],
+            footer: "Enter to confirm \u{b7} Esc to cancel".to_string(),
+        }
+    }
+
     /// §5 — the `Write`/`Edit` "create file" dialog.
     ///
     /// `NotebookEdit` shares this shape because it writes a file, but its path lives in
@@ -757,6 +801,51 @@ mod tests {
         );
         assert_eq!(d.resolve(1), PermissionDecision::Allow);
         assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #398: the restart confirmation is a framed two-option yes/no — keep this process (index 1)
+    /// or restart (index 2) — with the shared Enter/Esc footer. Index 1 is the DECLINE so a bare
+    /// `Enter` on the highlighted row can never approve a restart. No capture exists, so the
+    /// content is **Jack's own voice**, and it carries no vendor product name (#146/#154).
+    ///
+    /// The two index constants are pinned HERE, against the option strings, so the answer logic in
+    /// `TuiUi::apply_restart_key` can never drift from what the dialog actually draws: renumbering
+    /// the rows without moving the constants fails this test.
+    #[test]
+    fn restart_confirm_dialog_is_a_two_option_yes_no() {
+        let d = PermissionDialog::restart_confirm();
+        assert_eq!(d.options.len(), 2);
+        assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to cancel");
+        assert!(
+            d.options[0].starts_with("1. Not now"),
+            "option 1 keeps this process: {:?}",
+            d.options
+        );
+        assert!(
+            d.options[1].starts_with("2. Restart now"),
+            "option 2 restarts: {:?}",
+            d.options
+        );
+        // The constants the answer path uses name the rows the dialog actually draws, 1-based.
+        let decline = PermissionDialog::RESTART_DECLINE_INDEX;
+        let approve = PermissionDialog::RESTART_APPROVE_INDEX;
+        assert_eq!(decline, 1, "the decline row must stay the one opened on");
+        assert_eq!(approve, 2, "the approval row must not be option 1");
+        assert!(
+            d.options[decline - 1].starts_with("1. Not now"),
+            "RESTART_DECLINE_INDEX pointed at {:?}",
+            d.options[decline - 1]
+        );
+        assert!(
+            d.options[approve - 1].starts_with("2. Restart now"),
+            "RESTART_APPROVE_INDEX pointed at {:?}",
+            d.options[approve - 1]
+        );
+        let all = format!("{} {:?} {:?}", d.header, d.body, d.options);
+        assert!(
+            all.contains("installed build"),
+            "the body names what a restart gets you: {all}"
+        );
     }
 
     /// #202: the workspace-trust dialog carries the OBSERVED shape (framed selector, two numbered

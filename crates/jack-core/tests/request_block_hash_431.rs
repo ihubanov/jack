@@ -10,16 +10,48 @@
 //! that component's hash (otherwise the probe cannot see the break it exists to find). This test
 //! drives the real agent loop twice with the same ask and once with a changed ask, and reads the
 //! emitted lines off the installed debug sink.
+//!
+//! #431 follow-up: one `system=` hash cannot say WHICH section of the system prompt moved, and the
+//! largest remaining cache-tail bucket is the system prompt itself (it moves on 38.6% of the calls
+//! that still create >60k cache tokens, and the proven cause is the clock the teammates block
+//! pushes per live child). The line therefore also carries one `sec_<name>=` hash per system-prompt
+//! section — NAMES AND HASHES ONLY, never a byte of the section text — and this test asserts the
+//! three properties that make those fields usable: they are present for the sections that exist,
+//! they are stable across identical requests, and changing ONE section moves that section's hash
+//! and no other.
 
 use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider};
-use jack_core::{Agent, AgentConfig, TurnOutcome};
+use jack_core::{Agent, AgentConfig, TaskEntry, TaskStatus, TurnOutcome};
 use jack_provider::debug::DebugSink;
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
 
 const ASK: &str = "the release archive gate rejects our bundle every time; work out why";
 const CHANGED_ASK: &str = "a different question entirely: name the default log level";
+
+/// An ask carrying no alphabetic script, so the response-language pin resolves NOTHING and the
+/// language section is the configured anchor verbatim — which makes the anchor body itself
+/// watchable in the "no section text is ever logged" row below.
+const SCRIPTLESS_ASK: &str = "431 646 658 663 54000 61000";
+
+/// Distinctive bodies for the three system-prompt sections this test configures directly. Each is
+/// a string that appears ONLY in a section body, so any occurrence in a debug line is a leak.
+const PROMPT_BODY: &str = "PROMPT-BODY-9f3a-do-not-log-me";
+const ANCHOR_BODY: &str = "ANCHOR-BODY-7c1e-do-not-log-me";
+const ACTIVITY_A: &str = "ACTIVITY-A-5d2b-do-not-log-me";
+const ACTIVITY_B: &str = "ACTIVITY-B-1e77-do-not-log-me";
+
+/// The seven section names the builder pushes, in push order.
+const SECTION_FIELDS: [&str; 7] = [
+    "sec_prompt",
+    "sec_memory",
+    "sec_stubs",
+    "sec_teammates",
+    "sec_directive",
+    "sec_route",
+    "sec_language",
+];
 
 fn user(text: &str) -> Message {
     Message {
@@ -59,6 +91,17 @@ impl LineRecorder {
             .len()
     }
 
+    /// Every line emitted since `from`, in emission order.
+    fn lines_since(&self, from: usize) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .skip(from)
+            .cloned()
+            .collect()
+    }
+
     /// The `request block-hash` lines emitted since `from`, in emission order.
     fn block_hash_lines_since(&self, from: usize) -> Vec<String> {
         self.0
@@ -92,6 +135,59 @@ async fn first_block_hash_line(sink: &LineRecorder, ask: &str) -> String {
     lines.into_iter().next().expect("one line")
 }
 
+/// Run one turn with a system prompt and a language anchor this test owns, optionally with one
+/// LIVE teammate registered on the agent's own registry, and return the `request block-hash` line
+/// plus every line the turn emitted.
+async fn sectioned_block_hash_line(
+    sink: &LineRecorder,
+    activity: Option<&str>,
+) -> (String, Vec<String>) {
+    let before = sink.len();
+    let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
+    let agent = Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            system: Some(PROMPT_BODY.into()),
+            language_anchor: Some(ANCHOR_BODY.into()),
+            ..Default::default()
+        },
+    );
+    if let Some(activity) = activity {
+        // #431's proven suspect: the teammates block renders one line per LIVE child into the
+        // lead's system prompt, and that line carries a clock (`elapsed_secs`) — so a live child
+        // makes the whole system block move, which is the bucket this probe has to be able to see.
+        agent.tasks().register(TaskEntry {
+            id: "section-probe-1".into(),
+            brief: "watch the archive gate".into(),
+            description: Some("gate-watcher".into()),
+            agent_type: Some("Explore".into()),
+            background: false,
+            status: TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: activity.into(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+    }
+    let result = agent
+        .run(vec![user(SCRIPTLESS_ASK)])
+        .await
+        .expect("the turn completes");
+    if activity.is_none() {
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    let all = sink.lines_since(before);
+    let lines = sink.block_hash_lines_since(before);
+    assert_eq!(
+        lines.len(),
+        1,
+        "one block-hash line per model call; got {lines:?}"
+    );
+    (lines.into_iter().next().expect("one line"), all)
+}
+
 /// Turn a line into `(field-name, value)` pairs after the leading `request block-hash ` prefix.
 fn fields(line: &str) -> Vec<(String, String)> {
     line.strip_prefix("request block-hash ")
@@ -110,6 +206,42 @@ fn field<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
         .unwrap_or_else(|| panic!("missing field {key}"))
+}
+
+fn has_field(fields: &[(String, String)], key: &str) -> bool {
+    fields.iter().any(|(k, _)| k == key)
+}
+
+/// Every `sec_` field on the line, as `(name, value)` in emission order.
+fn section_fields(fields: &[(String, String)]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .filter(|(k, _)| k.starts_with("sec_"))
+        .cloned()
+        .collect()
+}
+
+/// Assert `key` is a short hex hash on this line.
+fn assert_short_hex(fields: &[(String, String)], key: &str) {
+    let value = field(fields, key);
+    assert_eq!(
+        value.len(),
+        8,
+        "field {key} must be a short hex hash, got {value:?}"
+    );
+    assert!(
+        value.chars().all(|c| c.is_ascii_hexdigit()),
+        "field {key} must be hex, got {value:?}"
+    );
+}
+
+fn assert_absent<'a>(lines: impl IntoIterator<Item = &'a String>, needle: &str, where_: &str) {
+    for line in lines {
+        assert!(
+            !line.contains(needle),
+            "{where_}: the section body {needle:?} must never reach a debug line; got {line:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -131,16 +263,7 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
     // The line must carry all seven named blocks plus `n=`, with short hex values.
     let parsed = fields(&first);
     for key in ["system", "tools", "msg0", "msg1", "msg2", "msg3"] {
-        let value = field(&parsed, key);
-        assert_eq!(
-            value.len(),
-            8,
-            "field {key} must be a short hex hash, got {value:?}"
-        );
-        assert!(
-            value.chars().all(|c| c.is_ascii_hexdigit()),
-            "field {key} must be hex, got {value:?}"
-        );
+        assert_short_hex(&parsed, key);
     }
     let n: usize = field(&parsed, "n")
         .parse()
@@ -181,4 +304,123 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
             );
         }
     }
+
+    // ---- #431 follow-up: the per-section hashes of the system prompt ----
+
+    // Row 1 — the sections that EXIST carry a hash field, and the ones that do not are absent.
+    // A default `AgentConfig` configures a system prompt and arms auto-dispatch (`DispatchMode::
+    // Always`, so the directive is pushed), and this helper also sets a language anchor. With no
+    // memory capture, no tool selector, no live teammate and no route, exactly `sec_prompt`,
+    // `sec_directive` and `sec_language` are pushed, so exactly those three are named.
+    let (sectioned, all_lines) = sectioned_block_hash_line(&sink, None).await;
+    let sectioned_fields = fields(&sectioned);
+    for key in ["sec_prompt", "sec_directive", "sec_language"] {
+        assert!(
+            has_field(&sectioned_fields, key),
+            "the block-hash line must name the section {key}: {sectioned}"
+        );
+        assert_short_hex(&sectioned_fields, key);
+    }
+    for key in ["sec_memory", "sec_stubs", "sec_teammates", "sec_route"] {
+        assert!(
+            !has_field(&sectioned_fields, key),
+            "no {key} section is pushed on this request, so the line must not carry one: \
+             {sectioned}"
+        );
+    }
+
+    // The pre-existing fields keep their names AND their order, and every per-section hash rides
+    // AFTER `n=`, so the whole old line is still a prefix of the new one and a reader that parses
+    // `system= tools= msg0..msg3= n=` is unaffected.
+    let keys: Vec<&str> = sectioned_fields
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let legacy = ["system", "tools", "msg0", "msg1", "msg2", "msg3", "n"];
+    assert_eq!(
+        &keys[..legacy.len()],
+        &legacy[..],
+        "the pre-#431 fields must keep their names and their order: {sectioned}"
+    );
+    assert!(
+        keys[legacy.len()..]
+            .iter()
+            .all(|key| SECTION_FIELDS.contains(key)),
+        "only named section fields may follow n=, got {:?}: {sectioned}",
+        &keys[legacy.len()..]
+    );
+
+    // Row 2 — STABILITY: two identical requests print identical SECTION hashes too. A per-section
+    // probe whose sections jitter on an unchanged request would be noise, not evidence.
+    let (sectioned_again, _) = sectioned_block_hash_line(&sink, None).await;
+    assert_eq!(
+        section_fields(&sectioned_fields),
+        section_fields(&fields(&sectioned_again)),
+        "identical requests must print identical per-section hashes: {sectioned} vs \
+         {sectioned_again}"
+    );
+
+    // Row 3 — LOAD-BEARING: changing ONE component moves THAT section's hash and NOT the others.
+    // The teams block is the proven suspect (one line per live teammate, carrying a clock), so the
+    // change is the live teammate's activity: `sec_teammates` must move, every other section must
+    // hold, and the whole-system hash must move with it.
+    let (with_teammate_a, teammate_a_lines) =
+        sectioned_block_hash_line(&sink, Some(ACTIVITY_A)).await;
+    let (with_teammate_b, teammate_b_lines) =
+        sectioned_block_hash_line(&sink, Some(ACTIVITY_B)).await;
+    let a = fields(&with_teammate_a);
+    let b = fields(&with_teammate_b);
+    assert!(
+        has_field(&a, "sec_teammates") && has_field(&b, "sec_teammates"),
+        "a live teammate pushes a section, so the line must name it: {with_teammate_a} vs \
+         {with_teammate_b}"
+    );
+    assert_short_hex(&a, "sec_teammates");
+    assert_ne!(
+        field(&a, "sec_teammates"),
+        field(&b, "sec_teammates"),
+        "changing the live teammate must move the sec_teammates hash: {with_teammate_a} vs \
+         {with_teammate_b}"
+    );
+    for (key, value) in section_fields(&a) {
+        if key == "sec_teammates" {
+            continue;
+        }
+        assert_eq!(
+            value,
+            field(&b, &key),
+            "changing the live teammate must NOT move {key}: {with_teammate_a} vs \
+             {with_teammate_b}"
+        );
+    }
+    assert_ne!(
+        field(&a, "system"),
+        field(&b, "system"),
+        "the whole-system hash must move with the section that moved: {with_teammate_a} vs \
+         {with_teammate_b}"
+    );
+
+    // Row 4 — NAMES AND HASHES ONLY. No section body reaches ANY line this process emits, and the
+    // block-hash line in particular carries no fragment of the prompt, the anchor or the teams
+    // block — a `--debug` file is a document that gets pasted into reports.
+    assert_absent(&all_lines, PROMPT_BODY, "the configured system prompt body");
+    assert_absent(
+        &all_lines,
+        ANCHOR_BODY,
+        "the configured language anchor body",
+    );
+    assert_absent(&all_lines, "<teammates>", "the rendered teams block");
+    assert_absent(&all_lines, ACTIVITY_A, "the live teammate's activity");
+    assert_absent(&all_lines, ACTIVITY_B, "the live teammate's activity");
+    assert_absent(
+        &teammate_a_lines,
+        ACTIVITY_A,
+        "the live teammate's activity",
+    );
+    assert_absent(
+        &teammate_b_lines,
+        ACTIVITY_B,
+        "the live teammate's activity",
+    );
+    assert_absent(&teammate_a_lines, "<teammates>", "the rendered teams block");
 }

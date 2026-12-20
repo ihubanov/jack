@@ -107,8 +107,8 @@ impl FixedOverhead {
 ///
 /// - `system` — the **composed** prompt, skills section included. The skills bytes are split back
 ///   out into term 3 here, so passing the composed prompt is both required and sufficient. A caller
-///   that passes only `Agent::system_for_request`'s output will miss skills entirely, which spec §1
-///   calls the single most likely implementation error.
+///   that passes only the joined output of `Agent::system_sections_for_request` will miss skills
+///   entirely, which spec §1 calls the single most likely implementation error.
 /// - `tools` — the definitions actually advertised this request. **Not the registry:** deferred
 ///   tools exist so the request carries stubs instead of schemas, so pricing the catalogue would
 ///   over-state the overhead and make the preflight fire early and pointlessly.
