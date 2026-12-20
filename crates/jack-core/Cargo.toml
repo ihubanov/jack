@@ -26,9 +26,14 @@ jack-hooks = { path = "../jack-hooks" }
 # dep-light crate so jack-tools and jack-core name the SAME types. Stage 2's planner split reads
 # the frontier and the evidence count off it.
 jack-graph = { path = "../jack-graph" }
-# #764 item 5: the poll-loop nudge. `jack-perm` is a LEAF (async-trait/serde/serde_json/libc, plus
-# `jack-config`, itself serde-only, for the config-home rule — see crates/jack-perm/Cargo.toml), so
-# this edge is acyclic, and the nudge can ask the SAME `refused_rule`
+# #764 item 5: the poll-loop nudge. `jack-perm` is near-leaf: async-trait/serde/serde_json (plus
+# libc, unix-only), `jack-config` (itself serde-only) for the config-home rule, and since #575
+# `jack-provider` for the refused-named-path `--debug` seam — see crates/jack-perm/Cargo.toml.
+# `jack-provider` brings in `jack-config` and `jack-sandbox`, the latter a pure decision crate
+# (serde only) whose heavy native backend (landlock + seccompiler) stays behind its own
+# `linux-sandbox` feature, so no OS-specific dependency enters the default build. Neither
+# `jack-config`, `jack-sandbox` nor `jack-provider` depends on `jack-perm`, so this edge is
+# acyclic, and the nudge can ask the SAME `refused_rule`
 # matcher the permission floor uses instead of growing a second one that would drift from it.
 jack-perm = { path = "../jack-perm" }
 # #168: the self-location section names the sibling tool's store by the loader's own directory
