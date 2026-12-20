@@ -174,6 +174,16 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: None,
     },
+    // #398: `/restart` re-execs onto the INSTALLED build, resuming this session, and only a
+    // human keypress can approve it. It is a plain row — no alias, no arguments — so the menu,
+    // `/help` and the dispatcher name the one command a human reaches for, and the approval
+    // stays a keystroke at the dialog rather than anything a command line can assert.
+    Command {
+        name: "/restart",
+        description: "restart Jack onto the installed build and resume this session",
+        usage: None,
+        alias_of: None,
+    },
     // #739: the four listings of what the session actually loads, each row with its source layer
     // and file path. They belong in the registry for the same reason `/vitals` does — they are
     // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
@@ -612,6 +622,10 @@ mod tests {
                 // matcher to offer. Seven characters like `/rename`, `/resume` and `/rewind`, so
                 // it sorts into that group, after all three.
                 "/server",
+                // #398 added `/restart` (r-`e`-s-t-a-r-t), which the same #512 rule obliges the
+                // matcher to offer. Eight characters like `/version`, and it sorts ahead of it
+                // alphabetically, after the seven-character group above.
+                "/restart",
                 // #546 added `/version` (v-`e`-r-s-i-o-n), which the same #512 rule obliges the
                 // matcher to offer. Eight characters, so it sorts after the seven-character group
                 // above and before `/takeover` (9).
