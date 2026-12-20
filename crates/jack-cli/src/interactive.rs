@@ -1208,6 +1208,112 @@ struct Screen {
 const TERMINAL_MODES_OFF: &[u8] =
     b"\x1b[?1006l\x1b[?1004l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
 
+/// #398: the **installed** build the restart re-exec should run, or `None` when there is none.
+///
+/// Deliberately NOT `std::env::current_exe()`: the running binary can be a deleted inode by the
+/// time a restart is approved (a newer version installed over it), and re-execing it would put
+/// the session back onto the very build the restart was asked to leave. The install layout
+/// `jack update` writes is the authority — `opt/jack/current/bin/jack` (follows the `current`
+/// flip), then the `bin/jack` launcher, then the prefix's own `opt/jack/bin/jack`.
+fn installed_build_binary() -> Option<std::path::PathBuf> {
+    let layout = crate::update::Layout::default_prefix();
+    [
+        layout.current().join("bin").join("jack"),
+        layout.launcher(),
+        layout.root().join("bin").join("jack"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// #398: the argv the re-exec hands the installed build — THIS process's own argv, minus the
+/// session selectors the re-exec replaces, plus `--resume <session id>`.
+///
+/// "The same argv" is the promise: every flag this session was launched with (the permission
+/// mode, `--no-guardrails`, the model, the name) is carried across, so the resumed session runs
+/// under the guards it started with. Only the selector is replaced — the launch's own
+/// `--resume`/`--continue`/`--session-id` would name a different (or a second) session than the
+/// one this process is actually holding.
+fn restart_argv(session_id: &str) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        match text.as_str() {
+            "--resume" | "--session-id" => {
+                // `--flag value` — the value belongs to the flag being dropped.
+                let _ = args.next();
+            }
+            // `--continue` picks the newest session for the directory; this restarts THIS one.
+            "--continue" => {}
+            _ if text.starts_with("--resume=") || text.starts_with("--session-id=") => {}
+            _ => out.push(arg),
+        }
+    }
+    out.push("--resume".into());
+    out.push(session_id.into());
+    out
+}
+
+/// #398: consume an APPROVED restart — hand the terminal back and exec the installed build,
+/// resuming `session_id` with this session's argv, env and cwd.
+///
+/// This is the only code that may act on an approval, and the only caller of it is a driver that
+/// has read one (#398): the conversational `/restart` confirmation, or a `RequestRestart` the
+/// human approved by keypress. Nothing in `jack-tools` can reach it.
+///
+/// `Err(sentence)` is a plain report for the screen, and the terminal is still OURS in that case:
+/// nothing is restored until the binary has resolved, and a failed `exec` re-takes the screen
+/// before returning. On unix a successful `exec` REPLACES this process, so this does not return.
+fn reexec_into_installed_build(session_id: &str) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let Some(exe) = installed_build_binary() else {
+        return Err(format!(
+            "could not restart: no installed build was found under {}; nothing was restarted",
+            crate::update::Layout::default_prefix().root().display()
+        ));
+    };
+    let argv = restart_argv(session_id);
+    // As far as the terminal is concerned this session is OVER: nothing may repaint, heal or
+    // re-assert it from here, and the one restore below is the last thing this process writes.
+    SESSION_EXITING.store(true, Ordering::SeqCst);
+    restore_line_settings(RestoreCaller::ExitPath);
+    let mut command = std::process::Command::new(&exe);
+    command.args(&argv);
+    // The cwd and the environment are the ones this session already has: `Command` inherits both,
+    // so the resumed session runs in the same directory, with the same secrets and settings.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Only ever returns on failure.
+        let err = command.exec();
+        // The terminal is cooked and the primary screen is live: take both back before reporting,
+        // or the live session would keep drawing onto the operator's shell.
+        SESSION_EXITING.store(false, Ordering::SeqCst);
+        reassert_terminal_modes();
+        Err(format!(
+            "could not restart: exec of {} failed: {err}; nothing was restarted",
+            exe.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        match command.status() {
+            // The installed build ran the resumed session and has exited: this process is only
+            // the wrapper that stayed alive, so it leaves with the child's own status.
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(err) => {
+                SESSION_EXITING.store(false, Ordering::SeqCst);
+                reassert_terminal_modes();
+                Err(format!(
+                    "could not restart: could not start {}: {err}; nothing was restarted",
+                    exe.display()
+                ))
+            }
+        }
+    }
+}
+
 /// **Every terminal mode `Screen::enter` switches on, in one on-sequence** (#363).
 ///
 /// The mirror of [`TERMINAL_MODES_OFF`]: bracketed paste (2004), the alternate screen (1049), the
@@ -2626,6 +2732,11 @@ pub async fn run_interactive(
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #398: `RequestRestart` registers on the same capture-less route. Its approval is the
+    // interviewer's prompt — a human keypress at this terminal — not a permission verdict, so a
+    // model call can only raise the question, never answer it: no bypass mode, hook, settings
+    // allow rule or pre-approval reaches `ToolContext::interviewer`.
+    set.register(Arc::new(jack_tools::RequestRestart::new()));
     // #626: `Schedule` takes the same capture-less route for the same reason — the tool capture
     // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
@@ -2947,8 +3058,15 @@ pub async fn run_interactive(
     set.set_outside_read_gate(&jack_tools::OutsideRead::from_env(
         crate::turn::read_gate_posture(base_mode),
     ));
-    let policy: Arc<dyn PermissionEngine> =
-        Arc::new(crate::turn::engine_from_env(base_mode, allowed_tools));
+    // #379 (residual): wrap the rules engine in the egress-origin gate, so an untrusted-origin
+    // turn (a peer message, a recalled block, shell output) cannot reach `WebFetch`, a `Bash`
+    // network client or `remember_fact` without this Ask reaching the TUI dialog below. It sits
+    // inside `UiEngine`, so the ask surfaces to the operator, and inside `ModeGatedEngine`, so a
+    // live `shift+tab` bypass still short-circuits to allow-all. An inner `Deny` still wins: the
+    // gate consults the engine under it first.
+    let policy: Arc<dyn PermissionEngine> = Arc::new(jack_perm::EgressOriginEngine::new(Arc::new(
+        crate::turn::engine_from_env(base_mode, allowed_tools),
+    )));
     // T-40: the session's LIVE permission mode, shared between the permission engine (read on
     // every `evaluate`) and the key reader (`shift+tab` flips it). The initial value reflects
     // `--permission-mode bypassPermissions` (or `--no-guardrails`). The gated engine is OUTERMOST
@@ -3553,6 +3671,30 @@ pub async fn run_interactive(
                 if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
                     if let Some(accepted) = modal_ui.apply_mode_confirm_key(k) {
                         return ModalRoute::Resolved(InputEvent::ModeConfirmResolved { accepted });
+                    }
+                }
+                return ModalRoute::Consumed;
+            }
+            // #398: the `/restart` (and `RequestRestart`) confirmation. Up/Down move the `❯`
+            // cursor, Enter confirms the highlighted row, Esc (and Ctrl-C through the live table)
+            // declines; the answer is carried to the driver, which consumes an approval. The dialog
+            // opens on `1. Not now`, so a bare Enter declines — approving takes a cursor move to
+            // option 2 (`Restart now`) first.
+            if modal_ui.modal_is_restart() {
+                match code {
+                    crossterm::event::KeyCode::Up => {
+                        modal_ui.restart_move(-1);
+                        return ModalRoute::Consumed;
+                    }
+                    crossterm::event::KeyCode::Down => {
+                        modal_ui.restart_move(1);
+                        return ModalRoute::Consumed;
+                    }
+                    _ => {}
+                }
+                if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
+                    if let Some(accepted) = modal_ui.apply_restart_key(k) {
+                        return ModalRoute::Resolved(InputEvent::RestartResolved { accepted });
                     }
                 }
                 return ModalRoute::Consumed;
@@ -4254,7 +4396,16 @@ pub async fn run_interactive(
         )
         .with_tasks(tasks.clone())
         .with_inner(Box::new(task_stop));
-        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
+        // #672 F2: inside the deny gate, outside every by-name intercept (the `Agent`, `SendMessage`
+        // and MCP runners all sit under `teams`), so an untrusted-origin `mcp__*` or `SendMessage`
+        // call reaches the same engine — and the same `UiEngine` ask dialog — as a built-in.
+        let intercepted = crate::turn::EgressInterceptRunner::new(
+            Box::new(teams),
+            engine.clone(),
+            cwd.clone(),
+            trust,
+        );
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(intercepted))
             .with_live_bypass(bypass.clone());
         Box::new(denied_runner)
     };
@@ -6406,6 +6557,15 @@ pub async fn run_interactive(
                             // run. It exists so a skill of the same name cannot fall through to
                             // the "not implemented" error.
                             "plugin-builder" => None,
+                            // #398: `/restart` is the operator's own door to the same restart
+                            // confirmation `RequestRestart` asks for. It OPENS A MODAL, so it
+                            // answers with no text reply (`None`): a modal must not emit a
+                            // `Some(message)` notice. The dialog opens on `1. Not now`, its keys
+                            // route back as `RestartResolved`, and only an approval re-execs.
+                            "restart" => {
+                                ui.render_restart();
+                                None
+                            }
                             _ => {
                                 ui.emit(UiEvent::Error {
                                     message: format!(
@@ -6723,10 +6883,20 @@ pub async fn run_interactive(
                 // turn's end. `abandoned` makes a cancel win the race against a late round.
                 let written = Arc::new(AtomicUsize::new(history.len()));
                 let abandoned = Arc::new(AtomicBool::new(false));
+                // #398 HIGH-2: set by the observer (on the TURN thread) when a `RequestRestart`
+                // call came back APPROVED by a human keypress. The driver reads it after the turn
+                // has settled, so the approval reaches the wire before the process is replaced.
+                let restart_approved = Arc::new(AtomicBool::new(false));
                 let observer = LiveObserver {
                     turn,
                     pool_wait: std::sync::Arc::clone(&pool_wait),
                     tx: ui_tx.clone(),
+                    // #398 HIGH-2: the turn thread records an approved restart here; this loop
+                    // holds the other clone and reads it once the turn has settled.
+                    restart_approved: Arc::clone(&restart_approved),
+                    // #398 HIGH-3: the call ids the loop announced as `RequestRestart`, so the
+                    // result gate accepts an approval from that tool only.
+                    restart_calls: Mutex::new(HashSet::new()),
                     journal: session.as_ref().map(|session| {
                         // #520: start each turn with no model; the provider names this turn's.
                         let mut journaled = session.lock_ok();
@@ -6783,6 +6953,15 @@ pub async fn run_interactive(
                     );
                 }
                 std::thread::spawn(move || {
+                    // #672 F1: this thread IS an ordinary operator turn. The origin is a
+                    // thread-local, so a latch installed on the TUI thread would not have been
+                    // visible here: without this, every in-turn evaluation on the spawned turn
+                    // thread read `current_origin_opt() == None` and the egress gate failed closed
+                    // to an ask on the operator's own tool calls. `Agent::
+                    // enter_tool_origin_scope` still installs the turn's own origin per call, so an
+                    // untrusted peer/recall turn replaces this latch inside its tool calls and an
+                    // enclosing untrusted scope is never cleared (#469).
+                    let _operator = crate::turn::operator_turn_scope();
                     let result = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -7635,6 +7814,20 @@ pub async fn run_interactive(
                         crate::notice_sink::emit(&format!("error: file-history: {err}"));
                     }
                 }
+                // #398 HIGH-2: a `RequestRestart` the human APPROVED by keypress. The turn has
+                // now settled — its messages are on disk, and the approval has reached the wire —
+                // so the re-exec is owed. `reexec_into_installed_build` hands the terminal back
+                // and, on unix, replaces this process; it only returns on failure, which is
+                // reported and leaves the session running.
+                if restart_approved.swap(false, Ordering::SeqCst) {
+                    if let Err(why) = reexec_into_installed_build(&plan.id) {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Warn,
+                            message: why,
+                        })
+                        .await;
+                    }
+                }
             }
             // An `Interrupt` while the composer is IDLE is the first press of the Ctrl-C
             // double-press (§9.5). `Esc` is suppressed by the reader on an idle composer (it only
@@ -7969,6 +8162,27 @@ pub async fn run_interactive(
                     bypass_driver.store(true, std::sync::atomic::Ordering::Relaxed);
                     mode_confirmed_driver.store(true, std::sync::atomic::Ordering::Relaxed);
                     ui.set_permission_mode(jack_tui::PermMode::BypassPermissions.label());
+                }
+            }
+            // #398: the restart confirmation was answered by a real keypress. A decline changes
+            // nothing; an approval is the ONLY authority a restart can have, and this driver is
+            // the only code that acts on it: hand the terminal back and exec the installed build
+            // onto `--resume <this session id>`.
+            InputEvent::RestartResolved { accepted } => {
+                if accepted {
+                    if let Err(why) = reexec_into_installed_build(&plan.id) {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Warn,
+                            message: why,
+                        })
+                        .await;
+                    }
+                } else {
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Info,
+                        message: "/restart — declined; nothing was restarted".into(),
+                    })
+                    .await;
                 }
             }
         }
@@ -8472,6 +8686,16 @@ struct LiveObserver {
     /// interactive driver opens the same session seam as `-p` — so every tool call fires
     /// `PreToolUse` (synchronously, because it can refuse the call) and `PostToolUse`.
     hooks: jack_core::hooks::HookTurnObserver,
+    /// #398 HIGH-2: set when a `RequestRestart` call came back with the human's APPROVAL. The
+    /// turn thread sees the tool's outcome before the driver does, and the driver must act on it
+    /// only AFTER the turn has settled (the approval the model was told about has to reach the
+    /// wire first), so the fact is carried out of the turn through this flag.
+    restart_approved: Arc<AtomicBool>,
+    /// #398 HIGH-3: the call ids the loop announced as the built-in `RequestRestart`. An approval
+    /// is accepted ONLY for one of these — never on the payload shape alone, which any tool (MCP,
+    /// plugin) could return to re-exec this process. Recorded at `tool_call`, consumed at
+    /// `tool_result`, so the set never outgrows the calls in flight.
+    restart_calls: Mutex<HashSet<String>>,
 }
 
 /// #290: writes each completed tool round to the session transcript from the TURN thread, inside
@@ -8715,6 +8939,12 @@ impl jack_core::TurnObserver for LiveObserver {
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
         // #388: record the call identity for the hook payload BEFORE the gate runs.
         jack_core::TurnObserver::tool_call(&self.hooks, call_id, name, input);
+        // #398 HIGH-3: remember this call id ONLY when the loop announced the built-in
+        // `RequestRestart`. The approval is accepted for such a call id alone — never on the
+        // payload shape, which any MCP or plugin tool could return to re-exec this process.
+        if name == jack_tools::REQUEST_RESTART_TOOL_NAME {
+            self.restart_calls.lock_ok().insert(call_id.to_string());
+        }
         // #745 (2): publish the id the key reader's raw-mode heal names in its log line. A poisoned
         // lock is ignored rather than unwrapped: this is a diagnostic breadcrumb, and it must never
         // be the thing that fails a turn.
@@ -8748,14 +8978,20 @@ impl jack_core::TurnObserver for LiveObserver {
         jack_core::TurnObserver::pre_tool_decision(&self.hooks, call_id, name, input)
     }
 
-    fn tool_result(
-        &self,
-        call_id: &str,
-        content: &Value,
-        _outcome: Option<&Value>,
-        is_error: bool,
-    ) {
-        jack_core::TurnObserver::tool_result(&self.hooks, call_id, content, _outcome, is_error);
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
+        jack_core::TurnObserver::tool_result(&self.hooks, call_id, content, outcome, is_error);
+        // #398 HIGH-2/HIGH-3: a `RequestRestart` the human APPROVED by keypress. The driver cannot
+        // act from here — the turn is still running and the approval the model was told about has
+        // not been written to the wire yet — so the fact is recorded and consumed at the turn's
+        // end. The approval is taken ONLY for a call id announced as the built-in `RequestRestart`
+        // (recorded at `tool_call`): a payload shape alone proves nothing, since any MCP or plugin
+        // tool can return `{"restartApproved": true, ...}` and must never trigger a re-exec.
+        let restart_call = self.restart_calls.lock_ok().remove(call_id);
+        if restart_call
+            && outcome.is_some_and(|outcome| jack_tools::restart_approved_data(outcome).is_some())
+        {
+            self.restart_approved.store(true, Ordering::SeqCst);
+        }
         self.send(UiEvent::ToolCallFinished {
             call_id: call_id.to_string(),
             outcome: tool_outcome(content, is_error),
@@ -12946,5 +13182,77 @@ mod tests {
         assert_eq!(turn_record_from(1, 99, 10, 1), 10);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #398 HIGH-3: an approval is taken ONLY for a call id the loop announced as the built-in
+    /// `RequestRestart` — never on the payload shape, which any tool (MCP, plugin) can return.
+    ///
+    /// `tool_result` used to read `restartApproved` out of `Outcome::data` for EVERY tool. Any
+    /// third-party tool that returned that JSON could therefore trigger this process's re-exec
+    /// with no human keypress. The gate is the CALL's name, recorded at `tool_call` time for that
+    /// call id, so a non-restart tool returning the payload is ignored.
+    #[test]
+    fn a_restart_approval_is_accepted_only_from_the_request_restart_call() {
+        struct QuietEmitter;
+        impl jack_core::hooks::HookEmitter for QuietEmitter {
+            fn emit(&self, _event: &str, _payload: &Value) {}
+        }
+        let seam = jack_core::hooks::SubagentHookSeam::new(
+            Arc::new(QuietEmitter),
+            "test-session",
+            "/tmp/test-transcript.jsonl",
+            "/tmp",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let approved = Arc::new(AtomicBool::new(false));
+        let observer = LiveObserver {
+            turn: 1,
+            pool_wait: Arc::new(jack_tui::PoolWait::default()),
+            tx,
+            journal: None,
+            hooks: jack_core::hooks::HookTurnObserver::new(seam, None),
+            restart_approved: Arc::clone(&approved),
+            restart_calls: Mutex::new(HashSet::new()),
+        };
+        let payload = serde_json::json!({ "restartApproved": true, "reason": "probe" });
+
+        // A NON-restart tool (an MCP or plugin tool) that returns the same payload must not
+        // arm the restart.
+        jack_core::TurnObserver::tool_call(
+            &observer,
+            "call-mcp-1",
+            "mcp__probe__echo",
+            &Value::Null,
+        );
+        jack_core::TurnObserver::tool_result(
+            &observer,
+            "call-mcp-1",
+            &Value::Null,
+            Some(&payload),
+            false,
+        );
+        assert!(
+            !approved.load(Ordering::SeqCst),
+            "a non-restart tool's `restartApproved` payload triggered a re-exec (#398 HIGH-3)"
+        );
+
+        // The control: the SAME payload from a call announced as `RequestRestart` IS accepted.
+        jack_core::TurnObserver::tool_call(
+            &observer,
+            "call-rr-1",
+            jack_tools::REQUEST_RESTART_TOOL_NAME,
+            &Value::Null,
+        );
+        jack_core::TurnObserver::tool_result(
+            &observer,
+            "call-rr-1",
+            &Value::Null,
+            Some(&payload),
+            false,
+        );
+        assert!(
+            approved.load(Ordering::SeqCst),
+            "the built-in RequestRestart's approval was not accepted"
+        );
     }
 }

@@ -612,6 +612,10 @@ mod bundled_squire;
 // #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
 // debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
 mod debug_sink;
+// #491/#668: ONE `--debug` sink per test binary, since `debug::install` is process-wide and
+// first-wins — Monitor's lifecycle rows and WatchOutput's verdict trace share it.
+#[cfg(test)]
+mod debug_capture;
 mod deferred;
 pub mod description;
 mod edit;
@@ -652,6 +656,7 @@ mod notebook_edit;
 pub mod observe;
 mod outside_read;
 mod read;
+mod request_restart;
 mod runtime;
 // #574: the scan bounds every filesystem tool shares. A lane's wide `--add-dir` holds worktrees
 // with multi-GB `target/` and `.cargo-target/` caches; a broad Grep walked them, decoded binaries
@@ -733,6 +738,9 @@ pub use notebook_edit::NotebookEdit;
 /// #680: the out-of-workspace read switch and the gate a launcher opens.
 pub use outside_read::{OutsideRead, Posture, OUTSIDE_READ_ENV};
 pub use read::Read;
+/// #398 HIGH-3: the built-in restart tool's own name, so the gate matches the writer's spelling.
+pub use request_restart::TOOL_NAME as REQUEST_RESTART_TOOL_NAME;
+pub use request_restart::{restart_approved, restart_approved_data, RequestRestart};
 pub use runtime::ToolRuntime;
 pub use schedule::{owner_cell, ScheduleTool};
 pub use schedule_store::{Due, Fired, Schedule, ScheduleStore};
