@@ -2024,6 +2024,14 @@ pub async fn run_interactive(
     resume_name: Option<&str>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // #428: the composer is ready when `set_input_live(true)` runs below, NOT when the first turn
+    // starts (`jack-turn: start`), which additionally includes the operator's own typing delay.
+    // Bracket this function's entry to composer-ready so a debug log can tell the two apart and
+    // attribute the reported "78 s before the composer appears" to code rather than to the operator.
+    // The elapsed_ms here covers from `run_interactive`'s entry (after arg parsing, config load and
+    // the TUI's first frame) to the composer accepting keys — not from process launch.
+    let composer_live_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("composer-live", "start", None);
 
     // #870 item 4: `--resume <name>`. A UUID was already resolved (and refused when unknown) by
     // `session_plan`, so only a NAME reaches here. It resumes through the SAME `resume_target` the
@@ -3516,9 +3524,18 @@ pub async fn run_interactive(
     // type (the 180 s cold start). The splash is deliberately NOT frozen here — it belongs to the
     // load that follows, so `splash_loaded` is called at the end of it (#839/#870, gate158).
     ui.set_input_live(true);
+    // #428: the composer now accepts keys — this is the real "composer up" boundary, earlier than
+    // `jack-turn: start` by however long the operator takes to type.
+    crate::startup_overlap::log_step("composer-live", "end", Some(composer_live_step.elapsed()));
     let setup_overlap = jack_config::session_setup_overlap_from_env();
     let deferred_notices = crate::startup_overlap::DeferredNotices::start(setup_overlap, || {
-        [
+        // #428: this collection runs on the `jack-startup-notices` thread when the overlap is on,
+        // and the settle hook (`startup-settle`) is what waits for it. Bracket it so the wait is
+        // attributable to the notices rather than only visible as a total. Both phases are
+        // emitted from whichever thread runs the collection.
+        let notices_step = std::time::Instant::now();
+        crate::startup_overlap::log_step("startup-notices", "start", None);
+        let lines: Vec<String> = [
             crate::sage::startup_notice(),
             crate::sage::review_notice(),
             crate::sage_node::first_setup_notice(),
@@ -3530,7 +3547,9 @@ pub async fn run_interactive(
         ]
         .into_iter()
         .flatten()
-        .collect()
+        .collect();
+        crate::startup_overlap::log_step("startup-notices", "end", Some(notices_step.elapsed()));
+        lines
     });
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
@@ -4193,6 +4212,12 @@ pub async fn run_interactive(
     }
     // #794: routing travels as LOCALS, not through `AgentConfig` — `agent_config` is moved into
     // `Agent::new` below and `with_route` runs after it. Armed only when the switch resolved ON.
+    // #428: what follows the reasoning window and precedes the session open is the `Agent` builder
+    // chain (the tool set, the judges, the decision tier and the memory capture). Bracket it so
+    // the measured gap between the `reasoning-window phase=end` and `session-open phase=start`
+    // lines has a name on both sides rather than being read off timestamp coincidence.
+    let agent_build_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("agent-build", "start", None);
     let route_enforce = route_settings.enforce;
     let route_candidates = if route_enforce {
         route_candidates
@@ -4335,6 +4360,7 @@ pub async fn run_interactive(
         None => agent,
     };
     let agent = Arc::new(agent);
+    crate::startup_overlap::log_step("agent-build", "end", Some(agent_build_step.elapsed()));
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
     // #290: the transcript handle is shared with the turn's observer, which journals each completed
@@ -4343,6 +4369,13 @@ pub async fn run_interactive(
     // #693: `mut` because `/resume` REBINDS this to the session it switches into. Everything
     // downstream already reads it per turn (`session.as_ref()` at the journal seam below), so the
     // rebinding takes effect on the next turn with no other wiring.
+    // #428: what sits between `reasoning-window phase=end` and `resume-transcript-load phase=start`
+    // is (among the `Agent` builder's moves) this session open — a resume reads and parses the
+    // transcript file, which on the reported lane is tens of megabytes. Bracket it so the span is
+    // attributable rather than inferred from the gap between the two neighbouring step lines. Named
+    // `session-open`, not `resume-open`: the same block also creates and forks.
+    let session_open_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("session-open", "start", None);
     let mut session: Option<Arc<Mutex<Session>>> = if plan.persist {
         // The session being opened, which is the one a refusal has to name: the parent on a
         // resume/fork, the new id on a create.
@@ -4379,6 +4412,7 @@ pub async fn run_interactive(
     } else {
         None
     };
+    crate::startup_overlap::log_step("session-open", "end", Some(session_open_step.elapsed()));
     let transcript_step = std::time::Instant::now();
     crate::startup_overlap::log_step("resume-transcript-load", "start", None);
     let mut history = match session.as_ref() {
@@ -4725,6 +4759,13 @@ pub async fn run_interactive(
     // `JoinHandle::join` consumes the handle, so the hook takes it out through the lock.
     let vitals_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
         std::sync::Mutex::new(vitals_handle);
+    // #428: the tail of setup — the notice delivery arm, the slash-command tables read from disk,
+    // the loop's own bindings and the `--resume` picker — ran after the `vitals` thread was
+    // spawned with no step line of its own, so the span between `vitals phase=end` and the first
+    // `relay-91 guard` line (logged from the turn-loop head) was unattributed. This step brackets
+    // it: `phase=start` here, `phase=end` immediately before the loop is entered.
+    let setup_tail_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("setup-tail", "start", None);
     // #299 part C: the once-a-day update check, on its own thread so nothing about it delays the
     // session. It only ever READS the signed manifest and compares versions — the install is
     // deferred to the next launch — so its answer is a standing footer reminder, not an action.
@@ -4783,6 +4824,13 @@ pub async fn run_interactive(
         // On by default because it is one row and that boundary is useful outside the harness too.
         // The wordmark theme makes it `-!- jack ready` where the default gives `[note] jack ready`;
         // a gate must look for `jack ready`, not for either prefix.
+        // #428: `jack ready` (the row a pty gate waits for before it types) is emitted from the
+        // settle hook below, and that hook waits for the notice collection AND the joined vitals
+        // thread. Bracket the whole wait from here so its cost is attributable: on the overlap path
+        // `deliver_then` returns at once and the closure runs on the notice-sink thread, so the
+        // `start` line is written on setup's own thread and the `end` line on the sink thread.
+        let settle_step = std::time::Instant::now();
+        crate::startup_overlap::log_step("startup-settle", "start", None);
         deferred_notices.deliver_then(deliver, move || {
             ui.set_memory_health(crate::vitals::memory_health_line());
             // #428: the vitals thread is joined HERE, inside the settle hook, so the `jack ready`
@@ -4805,6 +4853,9 @@ pub async fn run_interactive(
                     message: READY_ROW.to_string(),
                 });
             }
+            // #428: the settle is over — the notices are delivered, the vitals thread is joined
+            // and the ready row (if owed) has been sent. This is the last line of the hook.
+            crate::startup_overlap::log_step("startup-settle", "end", Some(settle_step.elapsed()));
         });
     }
 
@@ -4965,6 +5016,9 @@ pub async fn run_interactive(
     let armed_schedules = AtomicUsize::new(0);
     // #819/#820: the held schedules already announced, so a row that stays due is named once.
     let announced_held = std::sync::Mutex::new(Vec::new());
+    // #428: the setup tail is over — the loop below is the first place the composer is read, so
+    // this is the boundary between setup and the running session.
+    crate::startup_overlap::log_step("setup-tail", "end", Some(setup_tail_step.elapsed()));
     loop {
         // #799: the peer that woke THIS turn, and the body it is attributed with. `None` for every
         // operator submit and every report relay, so the two can never be confused downstream.

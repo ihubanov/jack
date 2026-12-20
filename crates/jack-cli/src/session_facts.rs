@@ -14,7 +14,7 @@
 //! | P-14 language | `JACK_LANGUAGE`, else setting `language` |
 //! | P-15 output style | setting `output_style`, else `JACK_OUTPUT_STYLE`, else `default` |
 //! | P-16 MCP instructions | the **connection result** passed in by the caller (a failed server is never passed) |
-//! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad` |
+//! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad/<session-id>` (`default` when no id is resolvable) |
 //! | P-18 result clearing | `JACK_FUNCTION_RESULT_CLEARING` (kept count), else setting `functionResultClearing` |
 //! | P-13 knowledge cutoff | `JACK_KNOWLEDGE_CUTOFF` (direct), else setting `knowledge_cutoffs` = a **model→cutoff map** looked up by the resolved model id |
 //!
@@ -226,20 +226,38 @@ fn is_plain_style_name(name: &str) -> bool {
 }
 
 /// The per-session scratchpad directory (P-17), or empty when disabled.
-fn scratchpad(layers: &SettingsLayers, config_home: &Path) -> String {
+///
+/// `JACK_SCRATCHPAD_DIR` wins when set. Otherwise, when the `scratchpad` setting is on, the
+/// directory is **per session**: `<config-home>/scratchpad/<session-id>`, so two concurrent
+/// sessions on one config home cannot clobber each other's files (#542). `session_id` is the same
+/// id [`self_transcript`] resolved — the caller's plan id when it has one, else the store's newest
+/// transcript. A session with no resolvable id gets the `default` component rather than the bare
+/// shared directory: an enabled scratchpad is never shared.
+fn scratchpad(layers: &SettingsLayers, config_home: &Path, session_id: &str) -> String {
     if let Some(dir) = jack_config::env_first_set(SCRATCHPAD_KEYS) {
-        dir
-    } else {
-        let enabled = resolved_setting(layers, "scratchpad")
-            .as_ref()
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if enabled {
-            config_home.join("scratchpad").display().to_string()
-        } else {
-            String::new()
-        }
+        return dir;
     }
+    let enabled = resolved_setting(layers, "scratchpad")
+        .as_ref()
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return String::new();
+    }
+    // The id is joined as ONE path component under `scratchpad/`, so anything that is not a single
+    // plain name (a separator, `..`, empty) must not escape the config home: fall back to `default`.
+    let component = if is_plain_style_name(session_id) {
+        session_id
+    } else {
+        "default"
+    };
+    let dir = config_home.join("scratchpad").join(component);
+    // #542: create the leaf owner-only HERE, before the prompt hands the path to the model — the
+    // model's tools would otherwise mkdir it at the ambient umask (~0755), leaving intermediate
+    // results readable by other local users (security MEDIUM on #645). Best-effort like every
+    // other `create_private_dir_all` caller: a permission fix, never a gate on the run.
+    let _ = jack_config::create_private_dir_all(&dir);
+    dir.display().to_string()
 }
 
 /// How many most-recent tool results are always kept (P-18), or `None` when clearing is off.
@@ -336,6 +354,9 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
     // first and must not settle on. Both are named EXPLICITLY in the prompt so "read your history"
     // resolves on the first tool call instead of a `find` (the observed 2-minute detour).
     let (session_id, transcript_path) = self_transcript(cfg);
+    // #542: the scratchpad directory is per session — reuse the SAME id the transcript fact used,
+    // so the two never disagree about which session they name.
+    let scratchpad_dir = scratchpad(&cfg.layers, &cfg.config_home, &session_id);
     Facts {
         cwd: cfg.cwd.display().to_string(),
         is_git: is_git(&cfg.cwd),
@@ -351,7 +372,7 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         output_style,
         output_style_prompt,
         mcp_servers: cfg.connected_mcp.clone(),
-        scratchpad: scratchpad(&cfg.layers, &cfg.config_home),
+        scratchpad: scratchpad_dir,
         clearing_kept: clearing_kept(&cfg.layers),
         // #405: the tier is the session's live SAGE transport (the same wire the SAGE tools use),
         // carried in by the caller — never a settings key, which the issue rules out: a config claim
@@ -658,8 +679,99 @@ mod tests {
         let facts = build_facts(&cfg);
         assert_eq!(facts.language, "French");
         assert_eq!(facts.output_style, "Explanatory");
-        assert!(facts.scratchpad.ends_with("scratchpad"));
+        // #542: the enabled scratchpad is per session; with no id resolvable (no plan id, no
+        // transcript in this fresh store) it falls back to the `default` component, never the
+        // bare shared `<config-home>/scratchpad`.
+        assert!(
+            facts.scratchpad.ends_with("scratchpad/default"),
+            "got: {}",
+            facts.scratchpad
+        );
         assert_eq!(facts.clearing_kept, Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #542: with the `scratchpad` setting on and `JACK_SCRATCHPAD_DIR` unset, each session gets
+    /// its **own** directory under the config home — `<config-home>/scratchpad/<session-id>` — not
+    /// the one shared `<config-home>/scratchpad` that every concurrent session would otherwise
+    /// clobber. Two sessions that differ only in their session id must therefore get different
+    /// paths, each carrying its own id, and neither the bare shared directory.
+    #[test]
+    fn an_enabled_scratchpad_is_per_session_not_the_one_shared_directory() {
+        // The premise is "no JACK_SCRATCHPAD_DIR": clear an inherited pin so the assertion is about
+        // the setting-derived default, not the launcher's env override.
+        std::env::remove_var("JACK_SCRATCHPAD_DIR");
+        let dir = std::env::temp_dir().join(format!("jack-542-scratchpad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = dir.join("settings.json");
+        std::fs::write(&user, r#"{"scratchpad":true}"#).unwrap();
+        let layers = SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user,
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+        let cfg_for = |id: &str| SessionConfig {
+            cwd: dir.join("cwd"),
+            config_home: dir.clone(),
+            layers: layers.clone(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: false,
+            session_id: Some(id.to_string()),
+        };
+        let first = "11111111-1111-4111-8111-111111111111";
+        let second = "22222222-2222-4222-8222-222222222222";
+        let a = build_facts(&cfg_for(first)).scratchpad;
+        let b = build_facts(&cfg_for(second)).scratchpad;
+        assert_ne!(
+            a, b,
+            "two sessions must not resolve to one shared scratchpad directory"
+        );
+        assert!(
+            a.ends_with(&format!("scratchpad/{first}")),
+            "session A's dir must carry its own id, got: {a}"
+        );
+        assert!(
+            b.ends_with(&format!("scratchpad/{second}")),
+            "session B's dir must carry its own id, got: {b}"
+        );
+        let shared = dir.join("scratchpad").display().to_string();
+        assert_ne!(
+            a, shared,
+            "an enabled scratchpad is never the bare shared dir"
+        );
+        assert_ne!(
+            b, shared,
+            "an enabled scratchpad is never the bare shared dir"
+        );
+        assert!(
+            a.starts_with(&dir.display().to_string()),
+            "the per-session dir lives under the config home, got: {a}"
+        );
+        // #542 / security MEDIUM on #645: the leaf is created owner-only before the prompt hands
+        // the path to the model, so it is never left at the ambient umask's ~0755.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the per-session scratchpad must be 0700");
+        }
+        // #542 / security LOW on #645: a session id that is not ONE plain path component must not
+        // escape the config home — it falls back to `default`, still under `<config-home>/`.
+        for escape in ["../secret", "../../secret", "/etc/passwd", ".", ""] {
+            let got = build_facts(&cfg_for(escape)).scratchpad;
+            assert!(
+                got.starts_with(&dir.display().to_string()),
+                "id {escape:?} must stay contained under the config home, got: {got}"
+            );
+            assert!(
+                got.ends_with("scratchpad/default"),
+                "id {escape:?} must fall back to `default`, got: {got}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
