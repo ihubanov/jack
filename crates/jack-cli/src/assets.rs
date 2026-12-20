@@ -145,9 +145,9 @@ pub(crate) fn menu_rows_for(
             };
             let rows = rows_for(kind, config_home, cwd, plugin_dirs);
             // #902: an installed plugin's agents are discovered TWICE — once through the plugin
-            // root (`plugin:squire`) and once through the Squire package (`squire-plugin:0.9.18`)
-            // — so the same agent listed under two sources drew two rows and counted twice. Keep
-            // one row per agent per plugin (skills genuinely differ by layer and stay as they are).
+            // root and once through the Squire package — so the same agent listed under two
+            // sources drew two rows and counted twice. Keep one row per agent per plugin (skills
+            // genuinely differ by layer and stay as they are).
             let rows = if tab == Tab::Agents {
                 dedupe_same_agent(rows)
             } else {
@@ -443,6 +443,11 @@ impl Row {
     }
 }
 
+/// #357: Squire ships BUILT IN (#315) — the operator never installed it as a plugin — so every
+/// Squire row is labelled this, whichever door it arrived through (the `squire:` prefix, the
+/// `SkillSource::Squire` layer, or the resolver's package).
+const SQUIRE_SOURCE_LABEL: &str = "built-in \u{00b7} squire";
+
 /// The operator-facing label for a skill layer. A plugin skill is namespaced `<plugin>:<skill>`,
 /// so the plugin's own name is read back off the prefix the loader put there.
 #[must_use]
@@ -451,15 +456,15 @@ fn skill_source_label(source: jack_skills::SkillSource, name: &str) -> String {
         // "built-in" is the spelling the issue asks for; the loader calls this layer `bundled`
         // because it is compiled in, and that internal name stays in `--dump-skills`.
         jack_skills::SkillSource::Bundled => "built-in".to_string(),
-        // #797: the installed Squire's own layer, labelled by its origin so the operator can see
-        // the asset came from Squire rather than from Jack or from their own config.
-        jack_skills::SkillSource::Squire => "squire".to_string(),
+        // #357: Squire ships built in (#315), so its layer reads as built in — the namespaced
+        // names (`squire:web-driving`) already say which built-in it is.
+        jack_skills::SkillSource::Squire => SQUIRE_SOURCE_LABEL.to_string(),
         // #882: the source install's own root, labelled by the directory it is read from so the
         // operator can see the row lives outside Jack's tree (and is therefore not frozen in it).
         jack_skills::SkillSource::Source => "source".to_string(),
         other => match other.as_str() {
             "plugin" => match name.split_once(':') {
-                Some((plugin, _)) => format!("plugin:{plugin}"),
+                Some((plugin, _)) => plugin_label(Some(plugin)),
                 None => "plugin".to_string(),
             },
             label => label.to_string(),
@@ -566,15 +571,16 @@ pub(crate) fn agents_rows(plugin_dirs: &[PathBuf], cwd: &Path) -> Vec<Row> {
             disabled_in_project,
         });
     }
-    // #797: the installed Squire's own agents, each with the file it was actually read from and
-    // the origin/version that supplied it.
+    // #797/#357: the installed Squire's own agents, each with the file it was actually read
+    // from. Squire ships built in (#315), so the source label says so — never the package or
+    // cache origin string, which read as a plugin the operator installed.
     if let Some(source) =
         crate::squire_assets::home().and_then(|home| crate::squire_assets::resolve(&home))
     {
         for agent in source.agents() {
             rows.push(Row {
                 name: format!("squire:{}", agent.name),
-                source: source.origin(),
+                source: SQUIRE_SOURCE_LABEL.to_string(),
                 path: source
                     .root()
                     .join("agents")
@@ -727,9 +733,17 @@ fn split_plugin_name(name: &str) -> (Option<String>, String) {
 }
 
 /// The source label for a plugin-owned row.
+///
+/// #357: Squire is BUILT IN (#315) and reaches this seam through the `squire:` prefix — the
+/// package door and a `--plugin-dir` root both produce it — so it is never labelled a plugin the
+/// operator added.
 #[must_use]
 fn plugin_label(plugin: Option<&str>) -> String {
-    plugin.map_or_else(|| "plugin".to_string(), |p| format!("plugin:{p}"))
+    match plugin {
+        Some("squire") => SQUIRE_SOURCE_LABEL.to_string(),
+        Some(p) => format!("plugin:{p}"),
+        None => "plugin".to_string(),
+    }
 }
 
 /// The `--plugin-dir` root whose manifest names `plugin`. `None` when no root matches (an
@@ -1253,6 +1267,56 @@ mod tests {
         assert!(
             text.contains("solo-one") && !text.contains("acme:solo-one"),
             "a unique name stays short:\n{text}"
+        );
+    }
+
+    /// #357: Squire ships BUILT IN (`builtin_mcp.rs`, #315) — the operator never installed it as
+    /// a plugin — so its assets are labelled `built-in · squire`, never `plugin:squire`, while
+    /// the namespaced names (`squire:web-driving`, `squire:browser-driver`) stay as they are.
+    #[test]
+    fn squire_assets_are_labelled_built_in_not_a_plugin() {
+        assert_eq!(
+            skill_source_label(jack_skills::SkillSource::Squire, "squire:web-driving"),
+            "built-in \u{00b7} squire",
+            "a Squire-layer skill is built in, not a plugin the operator added"
+        );
+        assert_eq!(
+            plugin_label(Some("squire")),
+            "built-in \u{00b7} squire",
+            "a Squire agent reached through the squire: prefix is still built in"
+        );
+        assert_eq!(
+            plugin_label(Some("acme")),
+            "plugin:acme",
+            "a plugin the operator added keeps its plugin: label"
+        );
+    }
+
+    /// #357: the /agents tab draws one heading per source, so a `built-in · squire` row sits in
+    /// the built-in block (the heading reads `built-in · squire (N):`) and is never headed
+    /// `plugin:squire`.
+    #[test]
+    fn the_agents_listing_heads_squire_under_built_in() {
+        let mk = |name: &str, source: &str| Row {
+            name: name.to_string(),
+            source: source.to_string(),
+            path: PathBuf::from("<built-in>").join(name),
+            shadowed_by: None,
+            description: "d".to_string(),
+            disabled_in_project: false,
+        };
+        let rows = vec![
+            mk("Explore", "built-in"),
+            mk("squire:presenter", "built-in \u{00b7} squire"),
+        ];
+        let text = render(Kind::Agents, &rows, 80);
+        assert!(
+            text.contains("built-in (1):") && text.contains("built-in \u{00b7} squire (1):"),
+            "Squire is headed as built in:\n{text}"
+        );
+        assert!(
+            !text.contains("plugin:squire"),
+            "Squire is never labelled a plugin:\n{text}"
         );
     }
 
