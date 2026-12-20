@@ -9566,8 +9566,12 @@ mod peer_turn_context_tests {
         )
     }
 
-    /// #464: queued inbound peer bodies become non-meta user text messages in arrival order, and
+    /// #464: queued inbound peer bodies become user-role text messages in arrival order, and
     /// the drain empties the queue so a later turn cannot replay the same message.
+    ///
+    /// #374: they are `is_meta: true` — a peer body is injected content, not the operator's ask.
+    /// With `false` the drained body was the newest non-meta text-bearing user turn on a peer-wake
+    /// turn, so `live_ask_index` made it the live ask and `record_tier` pinned it as the objective.
     #[test]
     fn queued_peer_bodies_fold_into_the_next_turn_once() {
         let state = jack_core::peer_inbox::PeerInboxState::new();
@@ -9579,8 +9583,8 @@ mod peer_turn_context_tests {
         for message in &folded {
             assert_eq!(message.role, Role::User);
             assert!(
-                !message.is_meta,
-                "a peer message is a user turn, not a meta turn"
+                message.is_meta,
+                "a peer message is injected content, never the operator's ask (#374)"
             );
         }
         assert_eq!(

@@ -82,7 +82,7 @@ So the request shape can only be measured by capturing what the binary puts on t
   text-bearing, non-meta user turn), but the cue is used to query recall; it is not rendered into
   the request.
 * `agent.rs:3667-3695` — the attachment renders recall hits as `- <text>` bullets under
-  `<recalled-memory>` + `TRUSTED_CONTINUITY`, with no per-item past marker at this sha.
+  `<recalled-memory>` + `RECALLED_MEMORY_FRAME` (#376), with no per-item past marker at this sha.
 * `agent.rs:2811-2833` — `record_transcript` writes every text-bearing user turn (including the
   current ask) into the recall store **before** the fold reads it, so the ask can return as a
   recalled bullet after being evicted from the verbatim tail.
