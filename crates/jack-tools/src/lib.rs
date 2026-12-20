@@ -653,6 +653,10 @@ mod bundled_squire;
 // #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
 // debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
 mod debug_sink;
+// #491/#668: ONE `--debug` sink per test binary, since `debug::install` is process-wide and
+// first-wins — Monitor's lifecycle rows and WatchOutput's verdict trace share it.
+#[cfg(test)]
+mod debug_capture;
 mod deferred;
 pub mod description;
 mod edit;

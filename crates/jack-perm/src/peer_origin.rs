@@ -2035,8 +2035,11 @@ impl Drop for Scope {
 
 /// Enter the untrusted-origin scope for one turn's tool calls.
 ///
-/// An `Operator` origin installs no untrusted scope of its own, so a top-level operator turn is
-/// byte-identical to the pre-#419 behaviour (`Scope(None)` in and out, the thread-local untouched).
+/// #672 F1: an `Operator` origin installs a POSITIVE operator latch. Before this, `Operator`
+/// installed nothing at all, so "the operator prompted this turn" and "no origin was ever
+/// latched" were the same `None` state, and a gate could not fail closed on the second without
+/// breaking the first. `current_origin()` is unchanged for every pre-#419 reader (a `None` still
+/// spells `Operator`), and the latch drops back to whatever was there before.
 ///
 /// **It also never clears an enclosing untrusted scope** (#469 security review on #419). Entering
 /// `Operator` while an untrusted origin is active leaves that origin (and its named paths) in place
@@ -2045,12 +2048,18 @@ impl Drop for Scope {
 #[must_use]
 pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
     if !origin.is_untrusted() {
-        // Keep whatever is already installed. On a top-level operator turn that is `None`, so
-        // entry and drop are both no-ops; inside an untrusted scope it is that scope, so the
-        // enclosing refusal still applies while the nested call runs.
+        // #469: an enclosing untrusted scope is NEVER cleared. Keep it installed for the whole
+        // nested call, so the enclosing refusal still applies while the nested call runs.
         let enclosing = CURRENT.with(|current| current.borrow().clone());
-        return Scope(enclosing);
+        if enclosing.as_ref().is_some_and(|a| a.origin.is_untrusted()) {
+            return Scope(enclosing);
+        }
     }
+    // #672 F1: an `Operator` origin now latches POSITIVELY. Before this the non-untrusted arm
+    // installed nothing, so "an operator prompted this turn" and "no origin was ever latched"
+    // were one `None` state and a gate could not fail closed on the second without breaking the
+    // first. UNTRUSTED_ORIGIN_REFUSAL_PREFIX's readers are unchanged: `current_origin()` still
+    // spells `None` as `Operator`.
     let active = Some(ActiveOrigin { origin, text });
     let previous = CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), active));
     Scope(previous)
@@ -2059,18 +2068,36 @@ pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
 /// The origin active for the tool call on this thread, if any.
 #[must_use]
 pub fn current_origin() -> TurnOrigin {
+    current_origin_opt().unwrap_or(TurnOrigin::Operator)
+}
+
+/// The origin active for the tool call on this thread, or **`None` when no origin scope is
+/// installed at all** (#672 F1).
+///
+/// This is deliberately NOT the same as `current_origin()`: that one spells "no scope" as
+/// `TurnOrigin::Operator` for the pre-#419 spelling, and a gate that reads it cannot tell an
+/// operator-driven turn from a turn that never latched an origin. A caller that must fail closed
+/// on an unknown origin — [`crate::EgressOriginEngine`] — reads this and asks on `None`.
+#[must_use]
+pub fn current_origin_opt() -> Option<TurnOrigin> {
+    CURRENT.with(|current| current.borrow().as_ref().map(|active| active.origin))
+}
+
+/// The untrusted text's named paths active for the tool call on this thread, if any.
+///
+/// `None` when no scope is installed AND on a positively-latched `Operator` scope (#672 F1): an
+/// operator turn carries no untrusted text, so every pre-#419 reader of this (the named-path rule
+/// in [`untrusted_denies_in`], a subagent's inherited text) still sees the `None` it saw before
+/// the operator latch became a real state.
+#[must_use]
+pub fn current_text() -> Option<UntrustedText> {
     CURRENT.with(|current| {
         current
             .borrow()
             .as_ref()
-            .map_or(TurnOrigin::Operator, |active| active.origin)
+            .filter(|active| active.origin.is_untrusted())
+            .map(|active| active.text.clone())
     })
-}
-
-/// The untrusted text's named paths active for the tool call on this thread, if any.
-#[must_use]
-pub fn current_text() -> Option<UntrustedText> {
-    CURRENT.with(|current| current.borrow().as_ref().map(|active| active.text.clone()))
 }
 
 #[cfg(test)]
