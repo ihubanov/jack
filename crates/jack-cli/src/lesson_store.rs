@@ -224,43 +224,87 @@ impl NodeLessonStore {
     /// Copy every generation (and its trial/status) and then the pointer from the file store to
     /// the node, once.
     ///
-    /// Idempotent: skipped entirely when the node already has a pointer for `scope`; skipped per
-    /// generation number otherwise. A failure part-way leaves the written generations inert (no
-    /// pointer has moved, §6.3 A.8), so the next run resumes from the missing numbers.
+    /// Idempotent: skipped entirely when the node already names a pointer and holds every local
+    /// generation; skipped per generation number otherwise. A failure part-way still publishes a
+    /// pointer naming the generations that committed (§6.3 A.8), written to the node only so the
+    /// file pointer the next run resumes towards is left intact.
     ///
     /// # Errors
     ///
     /// [`StoreError::Io`] if the node or the file store could not be read or written; a malformed
     /// record is returned as such.
     pub fn migrate_from_file(&self, scope: &LessonScope) -> Result<usize, StoreError> {
-        if self.node_pointer(scope)?.is_some() {
-            return Ok(0);
-        }
         let Some(pointer) = self.fallback.pointer(scope)? else {
             return Ok(0);
         };
         let file_generations = self.fallback.generations(scope)?;
         let node_generations = self.node_generations(scope)?;
-        let mut migrated = 0usize;
-        for generation in file_generations {
+        // #397: the migration is complete only when the node names a pointer AND holds every
+        // local generation. A partial pointer published after a failed generation therefore still
+        // resumes on the next run instead of latching the lane on the partial set for good.
+        let mut committed: Vec<u64> = Vec::new();
+        let mut pending: Vec<&Generation> = Vec::new();
+        for generation in &file_generations {
             if node_generations
                 .iter()
                 .any(|stored| stored.gen == generation.gen)
             {
-                continue;
+                committed.push(generation.gen);
+            } else {
+                pending.push(generation);
             }
-            self.write_generation_to_node(scope, &generation)?;
-            // Trials and statuses are carried too, so a migrated generation keeps its score.
-            let trial = self.fallback.trial_of(scope, generation.gen)?;
-            if trial != Trial::default() {
-                self.put_trial(scope, generation.gen, trial)?;
+        }
+        if pending.is_empty() && self.node_pointer(scope)?.is_some() {
+            return Ok(0);
+        }
+        let mut migrated = 0usize;
+        let mut failed: Option<StoreError> = None;
+        for generation in pending {
+            let carried = (|| -> Result<(), StoreError> {
+                self.write_generation_to_node(scope, generation)?;
+                // Trials and statuses are carried too, so a migrated generation keeps its score.
+                let trial = self.fallback.trial_of(scope, generation.gen)?;
+                if trial != Trial::default() {
+                    self.put_trial(scope, generation.gen, trial)?;
+                }
+                let status = self.fallback.status_of(scope, generation.gen)?;
+                let paired = self.fallback.paired_of(scope, generation.gen)?;
+                if status != GenerationStatus::Candidate || paired.is_some() {
+                    self.put_status(scope, generation.gen, status, paired)?;
+                }
+                Ok(())
+            })();
+            match carried {
+                Ok(()) => {
+                    committed.push(generation.gen);
+                    migrated += 1;
+                }
+                // #397: a node answer that is not a refusal must not abort the whole migration
+                // and leave every lane on `no-live-lessons`. The generations already written are
+                // inert on their own (§6.3 A.8), so the pointer below publishes what committed.
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
             }
-            let status = self.fallback.status_of(scope, generation.gen)?;
-            let paired = self.fallback.paired_of(scope, generation.gen)?;
-            if status != GenerationStatus::Candidate || paired.is_some() {
-                self.put_status(scope, generation.gen, status, paired)?;
+        }
+        if let Some(err) = failed {
+            // #397: publish what committed even when a later generation did not. The pointer may
+            // only name a generation the node holds, so when the file pointer's live generation
+            // did not migrate the highest committed one is published instead: a lane with some
+            // lessons beats `no-live-lessons` on every lane.
+            if !committed.is_empty() {
+                let gen = committed.iter().max().copied().unwrap_or(pointer.live);
+                let publish = LessonPointer {
+                    scope: scope.clone(),
+                    live: gen,
+                    best: gen,
+                };
+                // Node only: mirroring this into the file store would overwrite the pointer the
+                // next run resumes towards.
+                self.write_record(scope, &publish.to_value())?;
             }
-            migrated += 1;
+            return Err(err);
         }
         self.put_pointer(&pointer)?;
         Ok(migrated)
@@ -689,6 +733,10 @@ mod tests {
         NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
     }
 
+    fn store_flaky(node: Arc<FlakyNode>, dir: &std::path::Path) -> NodeLessonStore {
+        NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
+    }
+
     #[test]
     fn a_generation_round_trips_with_node_memory_ids() {
         let dir = tempdir::TempDir::new("lessons-node-roundtrip").unwrap();
@@ -923,5 +971,91 @@ mod tests {
             vec![(id.clone(), "helped".to_string())],
             "the accepted report must land as a memory_outcomes row"
         );
+    }
+
+    /// #397: a node that refuses the Nth write, so a migration that fails part-way can be driven.
+    struct FlakyNode {
+        inner: MemoryLessonNode,
+        writes: AtomicU64,
+        /// Fail on the write with this 1-based index; 0 lets every write through.
+        fail_at: AtomicU64,
+    }
+
+    impl FlakyNode {
+        fn new(fail_at: u64) -> Self {
+            Self {
+                inner: MemoryLessonNode::new(),
+                writes: AtomicU64::new(0),
+                fail_at: AtomicU64::new(fail_at),
+            }
+        }
+
+        fn allow_all(&self) {
+            self.fail_at.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl LessonNode for FlakyNode {
+        fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_at.load(Ordering::SeqCst) {
+                return Err(StoreError::Io("503 fenced (simulated)".into()));
+            }
+            self.inner.write_memory(domain, content)
+        }
+
+        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+            self.inner.list_memories(domain)
+        }
+    }
+
+    /// #397 RED: a 503 on the second generation used to return `Err` before the pointer was
+    /// written, leaving every lane on `no-live-lessons`. A partial failure must still publish a
+    /// pointer naming what committed, and the next run must resume and complete the migration.
+    #[test]
+    fn a_partial_migration_publishes_what_committed_and_resumes() {
+        let dir = tempdir::TempDir::new("lessons-node-partial-migrate").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let g1 = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        let g2 = Generation::new(2, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &g1).unwrap();
+        file_only.put_generation(&scope, &g2).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 2,
+                best: 2,
+            })
+            .unwrap();
+
+        // Generation 1 takes two writes (its lesson, then its generation record), so the 3rd
+        // write is generation 2's lesson — the failure a fenced 503 produces mid-migration.
+        let node = Arc::new(FlakyNode::new(3));
+        let store = store_flaky(Arc::clone(&node), dir.path());
+        assert!(
+            store.migrate_from_file(&scope).is_err(),
+            "the refused generation must still be reported"
+        );
+
+        let pointer = store
+            .pointer(&scope)
+            .unwrap()
+            .expect("a partial migration must still publish a pointer for what committed");
+        assert_eq!(
+            pointer.live, 1,
+            "the published pointer may only name the generation the node holds"
+        );
+        assert_eq!(store.generations(&scope).unwrap().len(), 1);
+
+        // The next run resumes the missing generation and finishes the migration.
+        node.allow_all();
+        assert_eq!(
+            store.migrate_from_file(&scope).unwrap(),
+            1,
+            "the resumed run must migrate the generation the failed one left behind"
+        );
+        assert_eq!(store.generations(&scope).unwrap().len(), 2);
+        assert_eq!(store.pointer(&scope).unwrap().map(|p| p.live), Some(2));
     }
 }
