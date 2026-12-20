@@ -149,6 +149,13 @@ pub struct RecallProvenance {
     pub workspace: Option<String>,
     /// The agent that submitted the record (a SAGE memory carries `submitting_agent`).
     pub agent: Option<String>,
+    /// #656: the write seam recorded this text as the OPERATOR's own words — no harness-injected
+    /// block (a `<peer-message>`, a `[peer inbox]`, a monitor digest) carried by the same turn.
+    ///
+    /// An inbound peer message is a non-meta user turn (#464), so it is stored under this session
+    /// exactly like the operator's ask; only this flag tells the two apart. `false` for every
+    /// chunk written before the flag existed, which is the fail-closed direction: no exemption.
+    pub operator_origin: bool,
 }
 
 impl RecallProvenance {
