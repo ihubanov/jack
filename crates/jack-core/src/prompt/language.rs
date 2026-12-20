@@ -31,8 +31,8 @@ pub fn render(f: &Facts) -> String {
 
 /// The same anchor for a language **name** already resolved elsewhere (#710).
 ///
-/// The per-call re-assert in `Agent::system_for_request` sits on the live request path, where no
-/// [`Facts`] is in hand — the name comes from the session pin or the configuration. Rendering it
+/// The per-call re-assert in `Agent::system_sections_for_request` sits on the live request path,
+/// where no [`Facts`] is in hand — the name comes from the session pin or the configuration. Rendering it
 /// through [`render`] there would mean rebuilding a whole `Facts` per model call, and a second
 /// `format!` would let the two copies of the sentence drift. So this is the one body both entry
 /// points use, and the heading stays exactly as pinned.
