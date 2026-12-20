@@ -5738,10 +5738,22 @@ impl HttpSageTransport {
     /// Goes through the audited submit (read-back confirmed), so an id is only returned when the
     /// store actually holds the record.
     ///
+    /// #397: two node answers that are not refusals used to abort the lesson migration:
+    ///
+    /// * **503 fenced** — the node held the signing key. The submit was graded `Held`, and with
+    ///   the empty retry schedule this call passed, it spooled the write and returned `Rejected`,
+    ///   so `migrate_from_file` aborted before the generation pointer was written and every lane
+    ///   stayed on `no-live-lessons`. It now waits on the ordinary held-retry schedule.
+    /// * **202 `status:"indeterminate"`** — the node accepted the write and has not returned an id
+    ///   yet. A missing `memory_id` is therefore not a malformed answer: the id is resolved by
+    ///   reading the lesson domain back, and only a read-back that never finds the record is an
+    ///   error.
+    ///
     /// # Errors
     ///
     /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] when the
-    /// node refuses the write, [`SageError::Malformed`] when the submit carries no id.
+    /// node refuses the write, [`SageError::Malformed`] when the submit carried no id AND the
+    /// read-back never found the record.
     pub fn write_domain_memory(&self, domain: &str, content: &str) -> Result<String, SageError> {
         let mut request = RememberRequest::new(content);
         // #397: the spec's lesson namespace has no ancestor the companion owns, so the write is
@@ -5750,15 +5762,50 @@ impl HttpSageTransport {
         // A lesson record is written by Jack itself, not asserted by a model turn, so it is not
         // subject to the #919 grounding split.
         request.grounded = true;
-        let (accepted, _readback) = self.submit_audited("sage_lessons", &request, &[])?;
-        accepted
-            .get("memory_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| SageError::Malformed {
-                tool: "sage_lessons".into(),
-                detail: "the lesson submit returned no memory_id".into(),
-            })
+        // #397: the ordinary held-retry schedule. An empty schedule made every 503 (the node's
+        // signing-key fence) a hard failure, which aborted the lesson migration before its
+        // generation pointer was written — so no lane ever got its lessons.
+        let schedule = self.held_schedule();
+        let (accepted, _readback) = self.submit_audited("sage_lessons", &request, &schedule)?;
+        if let Some(id) = accepted.get("memory_id").and_then(Value::as_str) {
+            return Ok(id.to_owned());
+        }
+        self.lesson_id_by_readback(domain, content)
+    }
+
+    /// #397: the node's id for a lesson write it accepted without returning one (HTTP 202 /
+    /// `status:"indeterminate"` — the signer fence still holds the tx).
+    ///
+    /// Reads the lesson domain back and takes the newest row whose content is this record. The
+    /// list route answers newest-first, so the last match in the reversed list is the write that
+    /// just landed; the content is the record's own JSON, which is unique per lesson.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] / [`SageError::Rejected`] from the list read, or
+    /// [`SageError::Malformed`] when the record never shows up in the lesson domain.
+    fn lesson_id_by_readback(&self, domain: &str, content: &str) -> Result<String, SageError> {
+        let mut waits = LESSON_ID_READBACK_DELAYS_MS.iter();
+        loop {
+            let rows = self.list_domain_memories(domain)?;
+            if let Some((id, _)) = rows
+                .iter()
+                .rev()
+                .find(|(_, stored)| stored.trim() == content.trim())
+            {
+                return Ok(id.clone());
+            }
+            let Some(delay) = waits.next() else {
+                return Err(SageError::Malformed {
+                    tool: "sage_lessons".into(),
+                    detail:
+                        "the lesson submit returned no memory_id and the record was not in the \
+                             lesson domain on read-back"
+                            .into(),
+                });
+            };
+            std::thread::sleep(Duration::from_millis(*delay));
+        }
     }
 
     /// #397: every memory in `domain`, in **storage order** (oldest first), as
@@ -5819,6 +5866,12 @@ impl HttpSageTransport {
 /// #397: how many lesson-domain rows one read asks the node for. A scope's lesson domain holds a
 /// handful of generations plus a few records each, so this is well above any real scope.
 const LESSON_LIST_LIMIT: u32 = 200;
+
+/// #397: how long a lesson write that the node accepted without returning a `memory_id` (HTTP
+/// 202 / `status:"indeterminate"` — the signer fence is still holding the tx) waits between
+/// read-backs before giving up. Total wait is ~5 s: long enough for a normal fence to clear, short
+/// enough that a migration of many lessons does not stall a session startup.
+const LESSON_ID_READBACK_DELAYS_MS: [u64; 4] = [250, 750, 1500, 2500];
 
 #[cfg(test)]
 mod egress_tests {
@@ -5949,6 +6002,142 @@ mod egress_tests {
             "the outcome report must name the node id, saw {seen:?}"
         );
         drop(seen);
+        let _ = server.join();
+    }
+
+    /// #397: a lesson write the node answers with the signing-key fence (503) and then accepts
+    /// without returning an id (202 `status:"indeterminate"`) must still yield the node's lesson id.
+    ///
+    /// Before the fix the empty retry schedule turned the 503 into a hard error and the missing
+    /// `memory_id` on the 202 into a `Malformed` one, so `migrate_from_file` aborted before its
+    /// generation pointer was written and every lane stayed on `no-live-lessons`.
+    #[test]
+    fn a_fenced_then_empty_lesson_submit_still_yields_the_node_id() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
+        let addr = listener.local_addr().expect("stub node addr");
+        listener
+            .set_nonblocking(true)
+            .expect("stub node accepts without blocking");
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_writer = Arc::clone(&done);
+
+        let server = std::thread::spawn(move || {
+            // The held-retry sleep alone is ~2 s (HELD_RETRY_BACKOFF_SECS), so an idle timeout
+            // would close the stub before the retry arrives: serve until the test is finished.
+            let mut submits = 0u8;
+            loop {
+                if done_writer.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                sock.set_nonblocking(false).ok();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
+                        let need = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= sep + 4 + need {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let request_line = text.lines().next().unwrap_or_default().to_string();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                seen_writer.lock().unwrap().push((method, path.clone()));
+
+                let response = if path.contains("/memory/submit") {
+                    submits += 1;
+                    if submits == 1 {
+                        http_response(
+                            "503 Service Unavailable",
+                            r#"{"title":"Signing key temporarily held"}"#,
+                        )
+                    } else {
+                        http_response("202 Accepted", r#"{"status":"indeterminate"}"#)
+                    }
+                } else if path.contains("/embed") {
+                    http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
+                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
+                    http_response("200 OK", r#"{"results":[],"total_count":0,"filtered":{}}"#)
+                } else if path.contains("/memory/list") {
+                    http_response(
+                        "200 OK",
+                        r#"{"memories":[{"memory_id":"mem-97","content":"{\"record\":\"lesson\"}"}],"total":1,"has_more":false}"#,
+                    )
+                } else {
+                    http_response("200 OK", r#"{"ok":true}"#)
+                };
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+
+        let cfg = HttpSageConfig {
+            endpoint: format!("http://{addr}"),
+            embed_endpoint: format!("http://{addr}"),
+            embed_model: "test-model".into(),
+            embedder_configured: false,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+            replaces: false,
+            evidence: false,
+            federation: RecallScope::Local,
+            write_audit_path: None,
+            embed_api_key: None,
+            recall_timeout: Duration::from_secs(60),
+            outbox_path: None,
+        };
+        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
+
+        let id = transport
+            .write_domain_memory("jack-lessons/jack/dev/recovery", r#"{"record":"lesson"}"#)
+            .expect("a fenced-then-indeterminate lesson submit must still yield the node's id");
+        assert_eq!(id, "mem-97", "the id must come from the lesson read-back");
+
+        let seen = seen.lock().unwrap();
+        let submits = seen
+            .iter()
+            .filter(|(m, p)| m == "POST" && p.contains("/memory/submit"))
+            .count();
+        assert_eq!(
+            submits, 2,
+            "the fenced submit must be retried once before the node accepts it, saw {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(m, p)| m == "GET" && p.contains("/memory/list")),
+            "the id must be resolved by reading the lesson domain back, saw {seen:?}"
+        );
+        drop(seen);
+        done.store(true, Ordering::SeqCst);
         let _ = server.join();
     }
 
