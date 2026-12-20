@@ -663,6 +663,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #542: with the `scratchpad` setting on and `JACK_SCRATCHPAD_DIR` unset, each session gets
+    /// its **own** directory under the config home — `<config-home>/scratchpad/<session-id>` — not
+    /// the one shared `<config-home>/scratchpad` that every concurrent session would otherwise
+    /// clobber. Two sessions that differ only in their session id must therefore get different
+    /// paths, each carrying its own id, and neither the bare shared directory.
+    #[test]
+    fn an_enabled_scratchpad_is_per_session_not_the_one_shared_directory() {
+        // The premise is "no JACK_SCRATCHPAD_DIR": clear an inherited pin so the assertion is about
+        // the setting-derived default, not the launcher's env override.
+        std::env::remove_var("JACK_SCRATCHPAD_DIR");
+        let dir = std::env::temp_dir().join(format!("jack-542-scratchpad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = dir.join("settings.json");
+        std::fs::write(&user, r#"{"scratchpad":true}"#).unwrap();
+        let layers = SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user,
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+        let cfg_for = |id: &str| SessionConfig {
+            cwd: dir.join("cwd"),
+            config_home: dir.clone(),
+            layers: layers.clone(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: false,
+            session_id: Some(id.to_string()),
+        };
+        let first = "11111111-1111-4111-8111-111111111111";
+        let second = "22222222-2222-4222-8222-222222222222";
+        let a = build_facts(&cfg_for(first)).scratchpad;
+        let b = build_facts(&cfg_for(second)).scratchpad;
+        assert_ne!(
+            a, b,
+            "two sessions must not resolve to one shared scratchpad directory"
+        );
+        assert!(
+            a.ends_with(&format!("scratchpad/{first}")),
+            "session A's dir must carry its own id, got: {a}"
+        );
+        assert!(
+            b.ends_with(&format!("scratchpad/{second}")),
+            "session B's dir must carry its own id, got: {b}"
+        );
+        let shared = dir.join("scratchpad").display().to_string();
+        assert_ne!(a, shared, "an enabled scratchpad is never the bare shared dir");
+        assert_ne!(b, shared, "an enabled scratchpad is never the bare shared dir");
+        assert!(
+            a.starts_with(&dir.display().to_string()),
+            "the per-session dir lives under the config home, got: {a}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #390: the trial config turns the enforcement gate on without any environment variable —
     /// the exact seam the measured run lacked. Project outranks user through the established
     /// precedence, and the resolved value really reaches `DispatchSettings::resolve`.
