@@ -9599,9 +9599,12 @@ impl Agent {
                     // never appended to the `tool_result` above — the observed reference left the
                     // result byte-identical and the model saw a separate hook-context message.
                     for text in obs.take_hook_context() {
+                        // #377: the model sees a visible provenance frame, not raw text.
                         messages.push(Message {
                             role: Role::User,
-                            content: vec![ContentBlock::Text { text }],
+                            content: vec![ContentBlock::Text {
+                                text: crate::hooks::hook_context_frame(&text),
+                            }],
                             is_meta: true,
                         });
                     }
