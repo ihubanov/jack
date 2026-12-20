@@ -768,12 +768,12 @@ pub struct FoldCache<T> {
     cues: HashMap<ThreadKey, String>,
     /// How many folds this thread has performed — the `#<n>` in the debug FOLD line (#225).
     folds: HashMap<ThreadKey, usize>,
-    /// The **fold boundary** this thread is anchored to (#434): the index in the live transcript
-    /// where the verbatim tail starts, and the transcript length when it was set. The boundary is
-    /// reused while the tail it defines stays under the fold budget, so a long tool loop folds far
-    /// rarer than it steps and consecutive requests share one prefix. A transcript that shrank
+    /// The **fold boundary** this thread is anchored to (#434, #431): the history span(s) the
+    /// emitted tail is drawn from, and the transcript length when the anchor was set. The boundary
+    /// is reused while the tail it defines stays under the fold budget, so a long tool loop folds
+    /// far rarer than it steps and consecutive requests share one prefix. A transcript that shrank
     /// below the recorded length (a rewrite, never an append) invalidates the anchor.
-    tail_anchors: HashMap<ThreadKey, (usize, usize)>,
+    tail_anchors: HashMap<ThreadKey, TailAnchor>,
     /// The ids of the pin-sourced items rendered into `prefixes` (#303 S4). The same-turn pin
     /// delta is `current pins − this set`, so the delta is derived from the same prefix build.
     pin_ids: HashMap<ThreadKey, Vec<String>>,
@@ -816,18 +816,16 @@ impl<T> FoldCache<T> {
         true
     }
 
-    /// The fold boundary anchored for `thread` (#434): `(cut, history_len)`, where `cut` is the
-    /// index in the live transcript where the verbatim tail starts. `None` for a thread that has
-    /// not folded.
+    /// The fold boundary anchored for `thread` (#434, #431). `None` for a thread that has not
+    /// folded.
     #[must_use]
-    pub fn tail_anchor(&self, thread: &ThreadKey) -> Option<(usize, usize)> {
+    pub fn tail_anchor(&self, thread: &ThreadKey) -> Option<TailAnchor> {
         self.tail_anchors.get(thread).copied()
     }
 
-    /// Anchor `thread`'s fold boundary at `cut` in a transcript of `history_len` messages (#434).
-    /// Returns `true` once the entry is stored.
-    pub fn set_tail_anchor(&mut self, thread: &ThreadKey, cut: usize, history_len: usize) -> bool {
-        self.tail_anchors.insert(thread.clone(), (cut, history_len));
+    /// Anchor `thread`'s fold boundary. Returns `true` once the entry is stored.
+    pub fn set_tail_anchor(&mut self, thread: &ThreadKey, anchor: TailAnchor) -> bool {
+        self.tail_anchors.insert(thread.clone(), anchor);
         true
     }
 
@@ -1044,8 +1042,21 @@ pub fn dedup_tool_outputs<T: HistoryItem>(tail: &mut Vec<T>) -> usize {
 /// back to the original tail — [`fold_history`]'s anchor needs that to name a history index rather
 /// than count list positions (#483).
 fn dedup_tool_outputs_ranges<T: HistoryItem>(tail: &mut Vec<T>) -> Vec<(usize, usize)> {
-    // Fewer than three items is one round at most — nothing can be a repeat of nothing.
-    if tail.len() < 3 {
+    dedup_tool_outputs_ranges_after(&[], tail)
+}
+
+/// [`dedup_tool_outputs_ranges`] with the payloads of `head` treated as **already seen** (#431).
+/// The continued arm promotes a stable head ahead of the dedup so the cap trim cannot rewrite the
+/// bytes right behind the cached prefix — and a repeat whose first copy now sits in that head must
+/// still be dropped, or the promoted head hides the repeat from #834 and the duplicate rides the
+/// request forever.
+fn dedup_tool_outputs_ranges_after<T: HistoryItem>(
+    head: &[T],
+    tail: &mut Vec<T>,
+) -> Vec<(usize, usize)> {
+    // Fewer than three items is one round at most — nothing can be a repeat of nothing. An earlier
+    // copy in `head` is a valid answer to "repeat of what?", so the guard applies only without one.
+    if tail.len() < 3 && head.is_empty() {
         return Vec::new();
     }
     // An item's content key: its payloads joined in block order. Empty for anything that is not a
@@ -1067,6 +1078,14 @@ fn dedup_tool_outputs_ranges<T: HistoryItem>(tail: &mut Vec<T>) -> Vec<(usize, u
     // set the decision is a function of the slice alone: a round is dropped whenever an earlier
     // copy of its payload is in the tail, and it stays dropped for as long as that copy is there.
     let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // #431: a payload whose first copy already sits in the promoted `head` is a repeat, not a fresh
+    // round — seed the set from the head so the duplicate is dropped on this request rather than
+    // riding the tail forever.
+    for item in head {
+        if let Some(key) = key(item) {
+            kept.insert(key);
+        }
+    }
     // Marked ranges, ascending; removed from the back so the indices stay valid.
     let mut doomed: Vec<(usize, usize)> = Vec::new();
     let mut index = 0;
@@ -1311,30 +1330,10 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
         let protect_from = live_step_start(&tail[..])
             .unwrap_or(tail.len())
             .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
-        let use_ids = tail[0].tool_use_ids();
         // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
         // contiguous run of following items that answer it.
-        let unit = if use_ids.is_empty() {
-            1
-        } else {
-            let mut end = 1;
-            while end < tail.len()
-                && tail[end]
-                    .tool_result_ids()
-                    .iter()
-                    .any(|id| use_ids.contains(id))
-            {
-                end += 1;
-            }
-            // An answer further down (non-contiguous) cannot be evicted as one unit without also
-            // dropping unrelated history, so keep the pair-safe refusal for that shape.
-            let answered_below = tail[end..]
-                .iter()
-                .any(|m| m.tool_result_ids().iter().any(|id| use_ids.contains(id)));
-            if answered_below {
-                break;
-            }
-            end
+        let Some(unit) = front_evictable_unit(&tail) else {
+            break;
         };
         // Never consume the whole tail: the final item (the user's turn) always survives, and
         // never consume anything the step in flight still needs.
@@ -1348,6 +1347,36 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
         }
     }
     trimmed
+}
+
+/// The size of the front **eviction unit** of `tail` (#431/#834): the head alone when it carries no
+/// `tool_use`, else the head plus the contiguous run of following items that answer it. `None` when
+/// the head's answer sits further down the tail — evicting it as one unit would drop unrelated
+/// history, so the pair-safe refusal stands.
+fn front_evictable_unit<T: HistoryItem>(tail: &[T]) -> Option<usize> {
+    if tail.is_empty() {
+        return None;
+    }
+    let use_ids = tail[0].tool_use_ids();
+    if use_ids.is_empty() {
+        return Some(1);
+    }
+    let mut end = 1;
+    while end < tail.len()
+        && tail[end]
+            .tool_result_ids()
+            .iter()
+            .any(|id| use_ids.contains(id))
+    {
+        end += 1;
+    }
+    let answered_below = tail[end..]
+        .iter()
+        .any(|m| m.tool_result_ids().iter().any(|id| use_ids.contains(id)));
+    if answered_below {
+        return None;
+    }
+    Some(end)
 }
 
 /// The token count of the verbatim tail a fold would keep — measured with the caller's ruler, on
@@ -1468,6 +1497,60 @@ pub enum FoldOutcome<T> {
 /// The fold decision a caller can take **before** rebuilding recall (#434): the boundary this
 /// request will fold at and whether that is a new fold. [`fold_history`] takes the same decision,
 /// so the recall the caller builds and the fold that consumes it cannot disagree.
+/// #434/#431: the fold boundary a thread is anchored to — the **spans** of the live transcript the
+/// emitted tail is drawn from.
+///
+/// Before #431 this was a single `(cut, history_len)` pair, and the emitted tail was
+/// `history[cut..]`. That shape can only express a **front** eviction: the cap trim released the
+/// oldest item behind the cached prefix and the anchor advanced with it, so the head of the next
+/// request was rewritten and the provider's prompt cache (a byte-prefix match) missed — measured on
+/// the fleet logs as `cached_tokens` falling from ~76k to ~19k on every trimmed request.
+///
+/// The anchor now names three spans, so the trim can evict a **middle** run and leave the head
+/// byte-stable:
+///
+/// * `head .. head + head_len` — the **stable head**, kept verbatim (never trimmed, never deduped);
+/// * `head + head_len .. tail_start` — the **evicted middle**, re-admitted by nothing;
+/// * `tail_start ..` — the **kept tail**, the part the cap trim still bounds.
+///
+/// The emitted tail is `history[head .. head + head_len]` followed by `history[tail_start ..]`, so
+/// with `head_len == 0` and `tail_start == head` it is exactly the pre-#431 `history[cut..]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailAnchor {
+    /// History index where the emitted tail begins — the stable head's first item.
+    pub head: usize,
+    /// How many history items from `head` stay in the emitted tail verbatim.
+    pub head_len: usize,
+    /// History index where the kept tail resumes after the evicted middle.
+    pub tail_start: usize,
+    /// Transcript length when the anchor was set; a transcript that shrank invalidates it.
+    pub history_len: usize,
+}
+
+impl TailAnchor {
+    /// The pre-#431 single-index anchor: one contiguous span from `cut`, nothing evicted.
+    #[must_use]
+    pub fn from_cut(cut: usize, history_len: usize) -> Self {
+        Self {
+            head: cut,
+            head_len: 0,
+            tail_start: cut,
+            history_len,
+        }
+    }
+
+    /// The history indices the emitted tail is drawn from, in emitted order: the stable head, then
+    /// the kept tail (the evicted middle is the gap between them).
+    #[must_use]
+    pub fn tail_indices(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        (
+            self.head..self.head + self.head_len,
+            self.tail_start..self.history_len,
+        )
+    }
+}
+
+/// A fold decision: where the tail starts, whether to rebuild recall, and how big the kept tail is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldPlan {
     /// Index in the live transcript where the verbatim tail starts.
@@ -1497,12 +1580,24 @@ fn compute_plan<T: HistoryItem>(
     // prefix, the read ledger and the memory blocks — so the emitted request stays under the budget
     // while the fold still runs far rarer than the steps do.
     let regrow_limit = limits.budget - limits.budget / 4;
-    if let Some((cut, len)) = cache.tail_anchor(thread) {
-        if len <= n && cut <= n && cache.stable_prefix(thread).is_some() {
-            let tail_tokens: usize = history[cut..].iter().map(&estimate).sum();
+    if let Some(anchor) = cache.tail_anchor(thread) {
+        // #431: the tail is the anchored **head** plus the kept tail; the evicted middle between
+        // them is counted by neither, so it cannot be re-admitted by this plan.
+        let head_end = anchor.head.saturating_add(anchor.head_len);
+        if anchor.history_len <= n
+            && head_end <= n
+            && anchor.tail_start <= n
+            && anchor.tail_start >= head_end
+            && cache.stable_prefix(thread).is_some()
+        {
+            let tail_tokens: usize = history[anchor.head..head_end]
+                .iter()
+                .chain(history[anchor.tail_start..].iter())
+                .map(&estimate)
+                .sum();
             if tail_tokens <= regrow_limit {
                 return FoldPlan {
-                    cut,
+                    cut: anchor.head,
                     engage: false,
                     continued: true,
                     tail_tokens,
@@ -1599,15 +1694,66 @@ pub fn fold_history<T: HistoryItem + Clone>(
         // left by the same token cap, or "continued" becomes the unbounded path the operator's
         // 15,899-message session took. Nothing else about the arm changes: no re-cut, no recall, the
         // anchored boundary and the prefix bytes stay put.
-        let mut tail = history[plan.cut..].to_vec();
-        let doomed = dedup_tool_outputs_ranges(&mut tail);
+        // #431: the emitted tail is the anchored **head** (its bytes stay put across the run) plus
+        // the kept tail, with the cap releasing a **middle** run after the head instead of the
+        // oldest item behind the cached prefix. A front eviction rewrote the first message after the
+        // prefix — msg2/msg3 on the wire — and the provider's byte-prefix prompt cache missed on
+        // every trimmed request (`cached_tokens` ~76k → ~19k on the fleet logs).
+        let anchor = cache
+            .tail_anchor(thread)
+            .unwrap_or_else(|| TailAnchor::from_cut(plan.cut, history.len()));
+        let head_end = anchor
+            .head
+            .saturating_add(anchor.head_len)
+            .min(history.len());
+        let mut head: Vec<T> = history[anchor.head..head_end].to_vec();
+        let mut head_tokens: usize = head.iter().map(&estimate).sum();
+        let mut tail = history[anchor.tail_start.min(history.len())..].to_vec();
+        // Promote a stable head on the run's **first** trim: the front units the trim would have
+        // released keep their place — they are the same items the previous request carried right
+        // after the prefix — and the cap releases a **middle** run from behind them instead, so
+        // every byte up to the end of the head stays put and the provider's cache still matches
+        // there. Promoted once, the head never moves again for the rest of the run. It is bounded
+        // by a quarter of the cap and by the same live-step/read-window floor the trim respects.
+        let mut promoted = 0usize;
+        if anchor.head_len == 0 && limits.tail_token_cap > 0 {
+            let tail_tokens: usize = tail.iter().map(&estimate).sum();
+            if head_tokens.saturating_add(tail_tokens) > limits.tail_token_cap {
+                let head_budget = limits.tail_token_cap / 4;
+                while let Some(unit) = front_evictable_unit(&tail) {
+                    let protect_from = live_step_start(&tail[..])
+                        .unwrap_or(tail.len())
+                        .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
+                    if unit >= tail.len() || unit > protect_from {
+                        break;
+                    }
+                    let unit_tokens: usize = tail[..unit].iter().map(&estimate).sum();
+                    if head_tokens.saturating_add(unit_tokens) > head_budget {
+                        break;
+                    }
+                    let moved: Vec<T> = tail.drain(..unit).collect();
+                    head_tokens = head_tokens.saturating_add(unit_tokens);
+                    head.extend(moved);
+                    promoted += unit;
+                    let rest: usize = tail.iter().map(&estimate).sum();
+                    if head_tokens.saturating_add(rest) <= limits.tail_token_cap {
+                        break;
+                    }
+                }
+            }
+        }
+        let doomed = dedup_tool_outputs_ranges_after(&head, &mut tail);
         let deduped: usize = doomed.iter().map(|(start, end)| end - start).sum();
-        let trimmed = trim_tail_to_cap(&mut tail, limits.tail_token_cap, &estimate);
+        let trimmed = trim_tail_to_cap(
+            &mut tail,
+            limits.tail_token_cap.saturating_sub(head_tokens),
+            &estimate,
+        );
         // #407/#431: re-anchor the boundary at the **post-trim** head. `trim_tail_to_cap` (with the
         // hysteresis above) evicts a whole run of rounds down to the low-water mark, and the anchor
-        // has to move with it: left at the old boundary, the next request would slice `history` from
-        // the pre-trim cut and pull the evicted rounds straight back into the tail — the head would
-        // jitter back and forth instead of standing still.
+        // has to move with it: left at the old boundary, the next request would read the evicted
+        // rounds straight back into the tail — the head would jitter back and forth instead of
+        // standing still.
         //
         // #483: the anchor is a **history index**, not a list position. `trim_tail_to_cap` evicts
         // from the front of the post-dedup tail, and `dedup_tool_outputs` may have removed rounds
@@ -1617,10 +1763,15 @@ pub fn fold_history<T: HistoryItem + Clone>(
         // short by the deduped count, so the next slice re-admitted the released round.
         cache.set_tail_anchor(
             thread,
-            plan.cut + pre_dedup_index(&doomed, trimmed),
-            history.len(),
+            TailAnchor {
+                head: anchor.head,
+                head_len: anchor.head_len + promoted,
+                tail_start: anchor.tail_start + promoted + pre_dedup_index(&doomed, trimmed),
+                history_len: history.len(),
+            },
         );
-        let tail = pin_live_ask(history, tail);
+        head.extend(tail);
+        let tail = pin_live_ask(history, head);
         return FoldOutcome::Continued {
             prefix: chosen,
             tail,
@@ -1686,8 +1837,10 @@ pub fn fold_history<T: HistoryItem + Clone>(
     // a position in the pre-dedup tail and `trimmed` counts post-dedup front evictions.
     cache.set_tail_anchor(
         thread,
-        older.len() + pre_dedup_index(&doomed, trimmed),
-        history.len(),
+        TailAnchor::from_cut(
+            older.len() + pre_dedup_index(&doomed, trimmed),
+            history.len(),
+        ),
     );
     // #225: count the fold so the debug FOLD line can number it.
     cache.note_fold(thread);
@@ -2803,7 +2956,7 @@ mod tests {
         let n = history.len();
         let mut cache = FoldCache::default();
         cache.set_stable_prefix(&thread, TItem::AssistantText("recalled attachment"));
-        cache.set_tail_anchor(&thread, cut, n);
+        cache.set_tail_anchor(&thread, TailAnchor::from_cut(cut, n));
         let tokens: usize = history.iter().map(&estimate).sum();
         assert!(
             tokens > limits.budget,
@@ -2840,15 +2993,16 @@ mod tests {
             .iter()
             .position(|m| *m == head)
             .expect("the head is a history item");
-        let (anchor, anchor_len) = cache
+        let anchor = cache
             .tail_anchor(&thread)
             .expect("the fold anchors the thread");
-        assert_eq!(anchor_len, n);
+        assert_eq!(anchor.history_len, n);
         assert_eq!(
-            anchor, head_index,
+            anchor.head, head_index,
             "the anchor must be the HISTORY index of the emitted tail's head ({head_index}), not \
-             a list position ({anchor}): with dedup={deduped} and trimmed={trimmed} both fired, \
-             `plan.cut + trimmed` lands short by the deduped count"
+             a list position ({}): with dedup={deduped} and trimmed={trimmed} both fired, \
+             `plan.cut + trimmed` lands short by the deduped count",
+            anchor.head
         );
         // Append one round and fold again: the boundary the anchor names must hold, so the head
         // stands still and the round the trim released does not come back.
@@ -2955,10 +3109,10 @@ mod tests {
             .iter()
             .position(|m| *m == head)
             .expect("the head is a history item");
-        let (anchor, anchor_len) = cache
+        let anchor = cache
             .tail_anchor(&thread)
             .expect("the fold anchors the thread");
-        assert_eq!(anchor_len, n);
+        assert_eq!(anchor.history_len, n);
         assert_eq!(
             head_index, 31,
             "the trim releases the two rounds before the head (history indices 25..31 once the \
@@ -2966,11 +3120,12 @@ mod tests {
              index 31"
         );
         assert_eq!(
-            anchor, head_index,
+            anchor.head, head_index,
             "the anchor must be the HISTORY index of the emitted tail's head ({head_index}), not \
-             a list position ({anchor}): with dedup={deduped} and the trim both fired, \
+             a list position ({}): with dedup={deduped} and the trim both fired, \
              `older.len() + trimmed` lands short by the deduped count (29, not 31) and the next \
-             slice re-admits the round the trim released"
+             slice re-admits the round the trim released",
+            anchor.head
         );
         // Append one round and fold again: the boundary the anchor names must hold, so the slice's
         // head stands still and the round the trim released does not come back.
@@ -3005,6 +3160,102 @@ mod tests {
             "the head must stand still across the continuation — the anchor re-admitted the \
              round the trim released"
         );
+    }
+
+    /// #431: a **mid-turn trim** must not rewrite the messages right behind the cached prefix.
+    ///
+    /// The provider's prompt cache matches a byte prefix of the serialized request, so the request
+    /// the model sees must keep its leading messages byte-identical from one continued fold to the
+    /// next — even on the request where the cap trim fires. With the pre-#431 single-index anchor
+    /// the trim evicted from the **front** of the tail, which is exactly msg2/msg3 of the outgoing
+    /// request (msg0/msg1 being the system/tools slots and the stable prefix), and every trimmed
+    /// request missed the cache (~76k cached tokens falling to ~19k on the fleet logs).
+    ///
+    /// The assertion is on the **observable request**: the leading run after the prefix must be
+    /// byte-identical across consecutive folds, including the fold that trims.
+    #[test]
+    fn a_mid_turn_trim_does_not_rewrite_the_messages_behind_the_prefix() {
+        const CAP: usize = 8_000;
+        let estimate = |m: &TItem| match m {
+            TItem::ToolResult(_, _) => 1_000,
+            _ => 1,
+        };
+        let limits = FoldLimits {
+            budget: 16_000,
+            tail_count: 16,
+            tail_token_cap: CAP,
+        };
+        let ids = ids();
+        let thread = main_thread();
+        let mut cache = FoldCache::default();
+        let mut history = vec![TItem::UserText("read the reports, then write the summary")];
+        for &id in ids.iter().take(20) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id, id));
+        }
+        let mut requests: Vec<Vec<TItem>> = Vec::new();
+        let mut trims: Vec<usize> = Vec::new();
+        let mut continued: Vec<bool> = Vec::new();
+        for &id in ids.iter().skip(20).take(9) {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id, id));
+            let tokens: usize = history.iter().map(&estimate).sum();
+            let prefix = Some(TItem::AssistantText("recalled attachment"));
+            let outcome = fold_history(
+                &thread, &history, tokens, limits, estimate, prefix, &mut cache,
+            );
+            let (chosen, tail, trimmed, cont) = match outcome {
+                FoldOutcome::Folded { prefix, tail, .. } => (prefix, tail, 0, false),
+                FoldOutcome::Continued {
+                    prefix,
+                    tail,
+                    trimmed,
+                    ..
+                } => (prefix, tail, trimmed, true),
+                FoldOutcome::Unchanged(messages) => {
+                    panic!(
+                        "expected a fold, got Unchanged({} messages)",
+                        messages.len()
+                    )
+                }
+            };
+            let mut request = vec![chosen];
+            request.extend(tail);
+            requests.push(request);
+            trims.push(trimmed);
+            continued.push(cont);
+        }
+        // A mid-turn trim = a continued fold whose cap trim fired. Only those pairs are asserted on:
+        // a re-cut (`Folded`) is a new fold and may legitimately place the tail's head elsewhere.
+        let mut trim_pairs = 0;
+        for (i, pair) in requests.windows(2).enumerate() {
+            if !continued[i + 1] || trims[i + 1] == 0 {
+                continue;
+            }
+            trim_pairs += 1;
+            // The request on the wire is `[prefix, pinned ask, ...tail]`, so msg2/msg3 are the next
+            // two items behind the cached prefix.
+            let common = pair[0]
+                .iter()
+                .zip(pair[1].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(
+                common >= 4,
+                "request {} → {} shares only {common} leading message(s) with the previous one \
+                 (trimmed={}): a mid-turn trim rewrote msg2/msg3 behind the cached prefix instead \
+                 of releasing a middle run",
+                i,
+                i + 1,
+                trims[i + 1]
+            );
+        }
+        assert!(
+            trim_pairs >= 1,
+            "the fixture must trim at least once on a continued fold: trims={trims:?} \
+             continued={continued:?}"
+        );
+        eprintln!("WITNESS #431 trims={trims:?} continued={continued:?} trim_pairs={trim_pairs}");
     }
 
     /// #407/#431: hysteresis may not raise the cap. Whatever the trim releases, it does so to a
