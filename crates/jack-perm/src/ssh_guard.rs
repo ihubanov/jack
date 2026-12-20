@@ -864,6 +864,7 @@ fn skip_wrapper_args(words: &[String], mut i: usize, wrapper: &str) -> usize {
         "sudo" | "doas" => &["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U"],
         _ => &[],
     };
+    let mut duration_skipped = false;
     while i < words.len() {
         let word = &words[i];
         if is_assignment(word) {
@@ -878,8 +879,9 @@ fn skip_wrapper_args(words: &[String], mut i: usize, wrapper: &str) -> usize {
             }
             continue;
         }
-        if wrapper == "timeout" {
+        if wrapper == "timeout" && !duration_skipped {
             // The first operand is the duration, not the command.
+            duration_skipped = true;
             i += 1;
             continue;
         }
