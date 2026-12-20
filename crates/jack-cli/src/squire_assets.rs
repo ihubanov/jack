@@ -21,10 +21,8 @@
 //!
 //! The two sources report different version numbers (the plugin manifest says
 //! 0.9.16, the package says 1.34.17) because the checkout is versioned apart
-//! from the package. `version()` reports whichever source won, so the tests
-//! here can pin it; the operator-facing listings do not show it, because
-//! Squire ships built in (#357) and is labelled `built-in · squire` whichever
-//! door the assets arrived through.
+//! from the package. `version()` reports whichever source won, so the origin
+//! shown to the operator always names the thing that was actually read.
 
 use std::path::{Path, PathBuf};
 
@@ -73,20 +71,28 @@ impl SquireSource {
     }
 
     /// The version of the source that won, if it declares one.
-    ///
-    /// Test-only since #357: the listings label Squire `built-in · squire` whatever source won, so
-    /// nothing in the binary reads this. Kept because the tests pin which source was picked.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
     /// Whether this source is the resolved package rather than the checkout.
-    ///
-    /// Test-only since #357, for the same reason as [`Self::version`].
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_from_cache(&self) -> bool {
         self.from_cache
+    }
+
+    /// The operator-facing origin of these assets: which of the two sources won, and the version
+    /// it declares. Never a bare `squire`, so a listing says where the thing was really read from
+    /// instead of implying Jack carries it.
+    pub(crate) fn origin(&self) -> String {
+        let kind = if self.is_from_cache() {
+            "squire-cache"
+        } else {
+            "squire-plugin"
+        };
+        match self.version() {
+            Some(version) => format!("{kind}:{version}"),
+            None => kind.to_string(),
+        }
     }
 
     /// Read every skill this source ships, sorted by name.

@@ -132,7 +132,7 @@ mod tests {
         let lines = lines_naming(spawn_id);
         let expected = format!("subagent-bg-poll spawn_id={spawn_id} outcome=pending");
         assert!(
-            lines.contains(&expected),
+            lines.iter().any(|line| *line == expected),
             "the first poll of the adopted task must be named, keyed on the spawn id: {lines:?}"
         );
     }
@@ -145,7 +145,7 @@ mod tests {
         let lines = lines_naming(spawn_id);
         let expected = format!("subagent-bg-drop spawn_id={spawn_id} polled=no landed=no");
         assert!(
-            lines.contains(&expected),
+            lines.iter().any(|line| *line == expected),
             "a task dropped before its first poll must say so: {lines:?}"
         );
     }
@@ -162,12 +162,12 @@ mod tests {
         let lines = lines_naming(spawn_id);
         let expected_poll = format!("subagent-bg-poll spawn_id={spawn_id} outcome=ready");
         assert!(
-            lines.contains(&expected_poll),
+            lines.iter().any(|line| *line == expected_poll),
             "a run that finishes on its first poll says so: {lines:?}"
         );
         let expected_drop = format!("subagent-bg-drop spawn_id={spawn_id} polled=yes landed=yes");
         assert!(
-            lines.contains(&expected_drop),
+            lines.iter().any(|line| *line == expected_drop),
             "a landed run's drop says polled and landed: {lines:?}"
         );
     }
