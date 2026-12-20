@@ -137,15 +137,18 @@ jobs:
           echo "corpus_present=true" >> "$GITHUB_OUTPUT"
 
           ROOT="$RUNNER_TEMP/pi-model-$$"
-          mkdir -p "$ROOT/home" "$ROOT/config" "$ROOT/tmp" "$ROOT/work"
+          # The directory is named `fakehome`, NOT `home`: a throwaway path spelled `…/home/…`
+          # matches the publish gate's local-path class (`/home/<name>/`) and would read as a real
+          # operator path in the published tree. It is a scratch dir under RUNNER_TEMP either way.
+          mkdir -p "$ROOT/fakehome" "$ROOT/config" "$ROOT/tmp" "$ROOT/work"
           # The runner's real home is captured ONLY to assert the override below; nothing is read
           # from it and no path inside it is written anywhere in this workflow.
           REAL_HOME="$HOME"
-          export HOME="$ROOT/home"
-          export XDG_CONFIG_HOME="$ROOT/home/.config"
-          export XDG_DATA_HOME="$ROOT/home/.local/share"
-          export XDG_STATE_HOME="$ROOT/home/.local/state"
-          export XDG_CACHE_HOME="$ROOT/home/.cache"
+          export HOME="$ROOT/fakehome"
+          export XDG_CONFIG_HOME="$ROOT/fakehome/.config"
+          export XDG_DATA_HOME="$ROOT/fakehome/.local/share"
+          export XDG_STATE_HOME="$ROOT/fakehome/.local/state"
+          export XDG_CACHE_HOME="$ROOT/fakehome/.cache"
           export JACK_CONFIG_DIR="$ROOT/config"
           export TMPDIR="$ROOT/tmp"
           mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
