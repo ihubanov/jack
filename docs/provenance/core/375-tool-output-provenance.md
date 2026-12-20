@@ -56,6 +56,16 @@ read at the provenance gate. `is_harness_authored_refusal` and its text prefixes
 `tool_output_may_taint` (the per-tool allow-list) is unchanged. A `Write` status line does not
 latch because the path is the model's own tool-call argument, not because of its wording.
 
+**Security's remaining MEDIUM, closed by a producer-set flag.** Two jack-authored refusals were
+still built with `harness_authored: false`, so they tainted the turn that read them: the
+`DenyRunner` refusal (`"No such tool available: …"` / the engine text, `crates/jack-cli/src/turn.rs`)
+and the subtask write-set refusal (`crates/jack-cli/src/subagents.rs`). Both are sentences JACK
+writes ABOUT THE CALL, naming no external bytes, so both now set `harness_authored: true`. Witnesses:
+`a_deny_refusal_is_harness_authored_so_it_cannot_taint` (turn.rs deny_tests) and
+`a_write_set_refusal_is_harness_authored_so_it_cannot_taint` (subagents tests, inner runner panics
+so the fence is proved). Both FAILED with the flag reverted (`RED_RC=101`, turn.rs:9573 and
+subagents.rs:5217) and pass with it set (`GREEN_RC=0`, 2 passed).
+
 **Not measured on this machine.** Local builds are prohibited here; CI is the executor of record for
 this row. The witnesses added on the branch are the six taint rows (Write→Read allowed, poisoned
 README refused, Bash stdout taints while `Exit code 0` does not, MCP result taints, a mixed result

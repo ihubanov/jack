@@ -6876,7 +6876,9 @@ impl ToolRunner for DenyRunner {
             .is_some_and(|bypass| bypass.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(reason) = self.denied.refusal(tool, ignore_env) {
             return ToolOutput {
-                harness_authored: false,
+                // #375 security review: a refusal JACK wrote about the call is harness-authored
+                // bytes — it names no external content, so it must not taint the turn.
+                harness_authored: true,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -9555,6 +9557,26 @@ mod deny_tests {
             gate.run("c", "Agent", &json!({})).await.is_error,
             "a launch removal survives the live bypass"
         );
+    }
+
+    /// #375 security review: a refusal a `DenyRunner` writes about the call is harness-authored
+    /// bytes — JACK's own sentence, naming no external content — so it must be stamped as such and
+    /// must not taint the turn that reads it. Both arms are checked: a launch removal and an env
+    /// denial, since both answer from the same `refusal` branch.
+    #[tokio::test]
+    async fn a_deny_refusal_is_harness_authored_so_it_cannot_taint() {
+        let gate = DenyRunner::new(
+            denied(&["Agent"], &["SendMessage"]),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
+        );
+        for tool in ["Agent", "SendMessage"] {
+            let out = gate.run("call-4", tool, &json!({})).await;
+            assert!(out.is_error, "{tool} must be refused");
+            assert!(
+                out.harness_authored,
+                "{tool}: a refusal JACK wrote about the call must be harness-authored"
+            );
+        }
     }
 }
 
