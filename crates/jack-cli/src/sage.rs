@@ -978,6 +978,20 @@ impl SageTransport for CliTransport {
         }
     }
 
+    /// #497: the turn-end commit goes to the durable outbox, so the turn does not wait on the
+    /// node. Only the live wire has an outbox; off it, nothing is queued and nothing landed.
+    fn queue_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Ok(jack_sage::StagedCommit::default())
+            }
+        }
+    }
+
     fn drop_staged(&self) -> usize {
         match &*self.mode() {
             TransportMode::Live(t) => t
@@ -2378,6 +2392,31 @@ impl SageSurface {
         staged
     }
 
+    /// **#497**: hand this turn's staged records to the durable outbox and return AT ONCE.
+    ///
+    /// The verified turn end no longer blocks on the node: [`Self::commit_staged`] waits for the
+    /// whole submit, so a slow or fencing node kept the operator's next message behind it. The
+    /// outbox and its backoff retrier (#125/#556) already deliver a spooled record across turns
+    /// and restarts — the turn only stops doing the waiting.
+    ///
+    /// The recall memo is deliberately NOT invalidated here: nothing is durable yet, so a queued
+    /// record must not make recall think the store changed. The detached commit invalidates once
+    /// the retrier has actually landed it (`commit_verified_detached`).
+    ///
+    /// # Errors
+    ///
+    /// A submit failure for a record the outbox could not take (a replacement, or an unarmed
+    /// outbox), so nothing is silently dropped.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn queue_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
+        let counts = self.sage.client().queue_staged();
+        if let Err(err) = &counts {
+            // #909: one session warning on the first ownership refusal; the error is unchanged.
+            announce_domain_refusal(err);
+        }
+        counts
+    }
+
     /// §13.8: commit every fact the model staged this turn, returning how many landed.
     ///
     /// # Errors
@@ -3131,68 +3170,53 @@ impl SageMemorySink {
             // #448: the review queue is device-wide, so THIS turn's held writes can only be
             // attributed by exact content. Snapshot the contents before the commit drains them.
             let submitted = self.surface.staged_contents();
-            self.surface
-                .commit_staged()
-                .map(|counts| {
-                    // #494: the COUNTS are the read-back's, never the review queue's. A record
-                    // the store committed must not be reported held because the queue happened
-                    // to list something, and a record the gate is holding must not be reported
-                    // durable because the submit returned 2xx.
-                    let held = counts.held;
-                    // #831: the rows the node's local judge held are settled HERE through the
-                    // main route — the local judge may only accept, so a row it scored at
-                    // p=0.03-0.25 for a lasting memory is not lost irreversibly. A row the main
-                    // route could not settle stays held and keeps the node's own reason.
-                    //
-                    // #448/#503: the verdict TEXT still comes from the node. Only a row that stays
-                    // held is quoted, so the judge's per-row reason survives; the startup probe is
-                    // the fallback when the queue cannot be read at all.
-                    let (mut held_verdicts, unjudged) =
-                        match self.surface.settle_holds(&submitted, gate_active) {
-                            Some(settle) => {
-                                // Truncate BEFORE classifying: the count must describe the
-                                // verdicts the receipt will actually quote.
-                                let mut verdicts = settle.verdicts;
-                                verdicts.truncate(held);
-                                let unjudged = verdicts
-                                    .iter()
-                                    .filter(|v| jack_sage::is_unjudged_hold(v.as_str()))
-                                    .count();
-                                (verdicts, unjudged)
-                            }
-                            None => match crate::sage_node::judge_unavailable() {
-                                Some(reason) => {
-                                    // #708 layer 3: a judge that cannot be asked is a STATE of this
-                                    // session, and this path runs on every held write — so it is
-                                    // raised through the once-per-cause watch rather than once per
-                                    // record, which is what the `unjudged` count already reports.
-                                    crate::vitals::warn_cause(
-                                        crate::vitals::Cause::JudgeTimeout,
-                                        &reason,
-                                    );
-                                    (vec![format!("judge unavailable: {reason}"); held], held)
-                                }
-                                None => (Vec::new(), 0),
-                            },
-                        };
-                    // Never carry more verdicts than the read-back says are held: each verdict
-                    // is a claim about one held record.
-                    held_verdicts.truncate(held);
-                    TurnCommit {
+            // #497: the end-of-turn commit does NOT run on the turn thread any more.
+            //
+            // It used to: `capture.finish_turn` is called from `run_with_impl` in jack-core
+            // (`agent.rs`) BEFORE the turn's result is delivered, so a node that held the submit
+            // kept the whole turn alive for as long as the hold lasted. An operator message typed
+            // in that window was classified MID-TURN by the driver (`interactive.rs`, the
+            // `input_submit_line("queued", ..)` arm) and only became the next turn once the commit
+            // returned — while the pane had already promised "queued — the model sees it at the
+            // next tool call" with the tool loop over.
+            //
+            // So the staged records are handed to the SAME durable outbox the slow-node path
+            // already spools to (#125/#556), and the backoff retrier delivers them. `queued` is
+            // the count the spool call itself returned — the records that really went into the
+            // outbox — never a `committed` tally this path cannot know yet.
+            match self.surface.queue_staged() {
+                Ok(counts) => {
+                    // #497: the hold evidence (#448/#831/#798) is still read back — but the read
+                    // back of a QUEUED record can only happen once the retrier has delivered it,
+                    // so it runs on a detached thread: the operator is not made to wait for a
+                    // node that is slow, and a hold still settles and raises its streak.
+                    if counts.queued > 0 {
+                        let surface = self.surface.clone();
+                        let submitted = submitted.clone();
+                        std::thread::spawn(move || {
+                            commit_verified_detached(&surface, submitted, gate_active);
+                        });
+                    }
+                    // The counts are what the outbox call actually reported: records queued (or,
+                    // for a record the outbox could not take, submitted and counted by the
+                    // read-back). Never a `committed` tally this path cannot know yet.
+                    let (held_verdicts, unjudged) = if counts.held > 0 {
+                        settle_held_verdicts(&self.surface, &submitted, gate_active, counts.held)
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    Ok(TurnCommit {
                         committed: counts.committed,
                         dropped: 0,
-                        held,
+                        held: counts.held,
                         held_verdicts,
                         unjudged,
                         unverified: counts.unverified,
                         queued: counts.queued,
-                    }
-                })
-                // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
-                // the node's own reason and the live height; the core receipt then says "NOT
-                // stored" and `-p` prints it (see `HookTurnObserver::notice`). Never leave a
-                // dropped fact unexplained.
-                .map_err(|err| commit_failure_reason(&err.to_string()))
+                    })
+                }
+                Err(err) => Err(commit_failure_reason(&err.to_string())),
+            }
         } else {
             // §13.8 (`:530`): an unverified turn used to drop EVERYTHING staged. #919 keeps the
             // half the model actually grounded — the check that ran, the file it read — because
@@ -3215,6 +3239,92 @@ impl SageMemorySink {
             }
         }
     }
+}
+
+/// **#497**: the verified turn end, off the turn thread.
+///
+/// The staged records are already in the durable outbox and the backoff retrier will deliver
+/// them, so nothing here is load-bearing for delivery — the record is safe on disk whether or not
+/// this thread ever runs. What it exists for is the **hold evidence** (#448/#831/#798): a queued
+/// write can still be held by the node's gate, and that read-back can only happen once the node
+/// has seen the record. The turn thread must not wait for a slow node — that is the whole of
+/// #497 — so the read-back runs here instead, and a hold still settles and warns without the
+/// operator waiting for it.
+///
+/// # Errors
+///
+/// A read-back failure, logged by the caller. Never a lost record: the outbox owns delivery.
+#[cfg(feature = "live-transport")]
+fn commit_verified_detached(surface: &SageSurface, submitted: Vec<String>, gate_active: bool) {
+    // One attempt now, on this thread, so the read-back below describes records the node has
+    // actually seen. A node still too slow leaves the record queued and the retrier keeps at it.
+    surface.drain_outbox_on_exit();
+    match surface.settle_holds(&submitted, gate_active) {
+        Some(settle) => {
+            for verdict in settle.verdicts {
+                jack_provider::debug::log(&format!("sage-submit: queued write: {verdict}"));
+            }
+        }
+        // #708 layer 3: a judge that cannot be asked is a STATE of this session; raised through
+        // the once-per-cause watch rather than once per record.
+        None => {
+            if let Some(reason) = crate::sage_node::judge_unavailable() {
+                crate::vitals::warn_cause(crate::vitals::Cause::JudgeTimeout, &reason);
+            }
+        }
+    }
+}
+
+/// The held-verdict text for a turn's submitted records, read back from the node's own review
+/// queue (#448/#831).
+///
+/// Extracted unchanged from the verified turn end so the blocking and #497-detached paths quote
+/// the node the same way. `held` caps the verdicts: each one is a claim about one held record, so
+/// a turn may never carry more verdicts than it has held records.
+#[cfg(feature = "live-transport")]
+fn settle_held_verdicts(
+    surface: &SageSurface,
+    submitted: &[String],
+    gate_active: bool,
+    held: usize,
+) -> (Vec<String>, usize) {
+    if held == 0 {
+        return (Vec::new(), 0);
+    }
+    // #831: the rows the node's local judge held are settled HERE through the main route — the
+    // local judge may only accept, so a row it scored at p=0.03-0.25 for a lasting memory is not
+    // lost irreversibly. A row the main route could not settle stays held and keeps the node's
+    // own reason.
+    //
+    // #448/#503: the verdict TEXT still comes from the node. Only a row that stays held is
+    // quoted, so the judge's per-row reason survives; the startup probe is the fallback when the
+    // queue cannot be read at all.
+    let (mut verdicts, unjudged) = match surface.settle_holds(submitted, gate_active) {
+        Some(settle) => {
+            // Truncate BEFORE classifying: the count must describe the verdicts the receipt will
+            // actually quote.
+            let mut verdicts = settle.verdicts;
+            verdicts.truncate(held);
+            let unjudged = verdicts
+                .iter()
+                .filter(|v| jack_sage::is_unjudged_hold(v.as_str()))
+                .count();
+            (verdicts, unjudged)
+        }
+        None => match crate::sage_node::judge_unavailable() {
+            Some(reason) => {
+                // #708 layer 3: a judge that cannot be asked is a STATE of this session, and this
+                // path runs on every held write — so it is raised through the once-per-cause watch
+                // rather than once per record, which is what the `unjudged` count already reports.
+                crate::vitals::warn_cause(crate::vitals::Cause::JudgeTimeout, &reason);
+                (vec![format!("judge unavailable: {reason}"); held], held)
+            }
+            None => (Vec::new(), 0),
+        },
+    };
+    // Never carry more verdicts than the read-back says are held.
+    verdicts.truncate(held);
+    (verdicts, unjudged)
 }
 
 /// The verified turn end for a single-tool run (`--invoke-tool --invoke-tool-commit`, #364).
@@ -7394,7 +7504,13 @@ mod tests {
         // them (inline, at the next turn, or from a durable outbox); today the buffer is already
         // empty, so this turn sends no submit at all.
         let _ = capture.finish_turn(true, None);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // #497: the verified turn end no longer submits anything — it spools to the durable
+        // outbox and returns, so `finish_turn` no longer sits in the slow node for the 60 s write
+        // deadline. It is the backoff retrier that now walks into the slow connection this stub
+        // puts FIRST, burns that deadline and comes back after its 1 s pause to a node that
+        // answers. The wait therefore has to cover the deadline it used to cover inside
+        // `finish_turn`, not just the delivery that used to follow it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         let mut delivered = false;
         while std::time::Instant::now() < deadline {
             if submits.lock().unwrap().iter().any(|c| c == fact) {

@@ -216,6 +216,30 @@ pub trait SageTransport {
         Ok(StagedCommit::default())
     }
 
+    /// #497: hand everything staged this turn to the **durable outbox** and return AT ONCE.
+    ///
+    /// This is the turn-end commit the CLI uses: [`Self::commit_staged`] blocks the turn thread
+    /// for as long as the node takes (a slow or fencing node is seconds per record, and the
+    /// operator's next message sat behind that — #497). The queue is the SAME #556 outbox the
+    /// slow-node path already spools to, delivered by the same backoff retrier, so nothing is
+    /// invented: the turn only stops doing the waiting.
+    ///
+    /// The counts say what is true at this instant: `queued` records are on disk waiting for the
+    /// retrier, and are never reported as stored; a record the outbox could not take is submitted
+    /// synchronously instead, so its count comes from the read-back exactly as
+    /// [`Self::commit_staged`] counts it and nothing is silently dropped.
+    ///
+    /// The default is the synchronous [`Self::commit_staged`]: a transport with no durable queue
+    /// has nowhere to keep a record it did not submit, so the only honest answer is to submit it
+    /// here rather than report nothing stored.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure, for the records the transport had to submit synchronously.
+    fn queue_staged(&self) -> Result<StagedCommit, SageError> {
+        self.commit_staged()
+    }
+
     /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
     fn drop_staged(&self) -> usize {
         0
@@ -313,6 +337,16 @@ impl<T: SageTransport> SageClient<T> {
     /// The first submit failure; the buffer is drained either way.
     pub fn commit_staged(&self) -> Result<StagedCommit, SageError> {
         self.transport.commit_staged()
+    }
+
+    /// #497: queue every staged fact in the durable outbox and return immediately, so the turn
+    /// end does not wait on the node. The counts are **queued** or read back — never assumed.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] when a record the outbox could not take also failed to submit.
+    pub fn queue_staged(&self) -> Result<StagedCommit, SageError> {
+        self.transport.queue_staged()
     }
 
     /// §13.8 drop of every staged fact (an unverified turn commits nothing).
