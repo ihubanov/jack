@@ -487,6 +487,13 @@ pub(crate) fn reasoning_window(
     config_home: &std::path::Path,
     surface: Option<&crate::sage::SageSurface>,
 ) -> Option<jack_core::reasoning::ReasoningWindow> {
+    // #428: the reasoning window was one opaque step of up to 25.6 s median on a resumed session,
+    // with its cost visible only as the gap between the step's start and end lines. These three
+    // sub-steps attribute it: the gate/scope/lessons-root resolve (cheap), the node resolve, and
+    // the store open (which is where the SAGE round trip lands). Reusing the same
+    // `jack-startup-step` vocabulary so one grep still finds every startup step.
+    let gate_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window-gate", "start", None);
     let settings = jack_core::reasoning::ReasoningSettings::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let scope = reasoning_scope(&cwd, config_home);
@@ -495,6 +502,7 @@ pub(crate) fn reasoning_window(
     // every driver reaches — and only when the debug sink is installed, so the line reports the
     // same value the store is opened with and an ordinary launch stays silent.
     log_lessons_root(&lessons);
+    crate::startup_overlap::log_step("reasoning-window-gate", "end", Some(gate_step.elapsed()));
     // #397: the SAGE-backed store when this session has a live wire, the file store alone
     // otherwise. The file store stays the fallback and the offline mirror inside the node store,
     // so a session with no node (or a node that stops answering) reads exactly what it did before.
@@ -502,6 +510,8 @@ pub(crate) fn reasoning_window(
     // #433: the reasoning gate is answered BEFORE the node is resolved or opened. A gate-off
     // session must make zero SAGE lesson requests — no pointer/generation reads and no
     // migrate_from_file upload — so the node is not even built when `settings.is_on()` is false.
+    let node_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window-node", "start", None);
     let node: Option<Arc<dyn crate::lesson_store::LessonNode>> = if settings.is_on() {
         match surface {
             Some(surface) => crate::lesson_store::lesson_node_for(surface),
@@ -510,6 +520,9 @@ pub(crate) fn reasoning_window(
     } else {
         None
     };
+    crate::startup_overlap::log_step("reasoning-window-node", "end", Some(node_step.elapsed()));
+    let store_step = std::time::Instant::now();
+    crate::startup_overlap::log_step("reasoning-window-store", "start", None);
     let store: Arc<dyn jack_core::reasoning::LessonStorage> =
         crate::lesson_store::open_lesson_store(
             lessons.dir.clone(),
@@ -517,6 +530,7 @@ pub(crate) fn reasoning_window(
             &reasoning_scope(&cwd, config_home),
             settings.is_on(),
         );
+    crate::startup_overlap::log_step("reasoning-window-store", "end", Some(store_step.elapsed()));
     let mut window = jack_core::reasoning::ReasoningWindow::new(
         provider,
         model,
