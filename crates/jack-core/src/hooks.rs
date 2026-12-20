@@ -1123,6 +1123,18 @@ pub fn hook_context_frame(text: &str) -> String {
     format!("<hook_context source=\"{HOOK_CONTEXT_SOURCE}\">\n{text}\n</hook_context>")
 }
 
+/// The ONE shared frame-escape helper, re-exported here under the path the frame call sites in
+/// this crate already use (`crate::hooks::escape_frame_tags`).
+///
+/// The function itself is defined in `jack_provider::event`, because the two wire adapters that
+/// render the `<tool_output>` frame live in the provider crate and `jack-provider` cannot depend on
+/// `jack-core` (`jack-core` depends on `jack-provider`, so the reverse edge would be a cycle). One
+/// definition there, re-exported here, means every frame renderer in the tree — in either crate —
+/// calls the same escape rather than a second copy that could drift (#662/#665/#375). The provider
+/// crate depends only on `jack-config` and `jack-sandbox`, so this re-export adds no dependency
+/// edge; seen from this crate the path is unchanged.
+pub use jack_provider::escape_frame_tags;
+
 /// A **`PreToolUse` verdict** (#388): whether the call may run, plus the plain-language notices
 /// for hooks that could not run.
 ///

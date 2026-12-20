@@ -313,6 +313,33 @@ impl UntrustedText {
         }
     }
 
+    /// #375: subtract the paths the MODEL itself named in its own tool-call argument.
+    ///
+    /// Security's rule for the tool-result channel is "taint follows the provenance of the bytes,
+    /// not the presence of a path in the result". A path that already entered the turn as a
+    /// `ToolUse.input` value — `file_path`, `path`, a `url`, a Bash command operand — is the
+    /// model's own choice, made under the permission gate, and is NOT an instruction from outside.
+    /// So a tool result that merely ECHOES the path the model just asked for (a `Write` status line
+    /// naming the file it wrote, a `Read` of the file the model named) must not latch that path as
+    /// untrusted and then refuse the very next call on it.
+    ///
+    /// Deliberately the same NARROW rule as [`Self::without_paths_named_by`]: the raw/expanded
+    /// named path alone — never the `in_workspace` fallback, never the glob arm, never by basename.
+    /// A result that names an `/outside/secret` ALONGSIDE the model's own `/work/hello.html` keeps
+    /// the external one and refuses it (security's row 5): only a name the model itself supplied is
+    /// subtracted.
+    #[must_use]
+    pub fn subtract_model_arguments(origin: TurnOrigin, text: &Self, model_args: &str) -> Self {
+        // Only the tool-result channel owes this subtraction: a peer message naming a path the
+        // model happens to have typed is still an unverified stranger (`#419`), and a recall block
+        // keeps its own `#575` operator-words rule.
+        if origin == TurnOrigin::UntrustedToolOutput {
+            text.without_paths_named_by(model_args)
+        } else {
+            text.clone()
+        }
+    }
+
     /// The raw tokens the text named, for a debug line or a test.
     #[must_use]
     pub fn named_tokens(&self) -> Vec<&str> {

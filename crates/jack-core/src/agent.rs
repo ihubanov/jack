@@ -9364,6 +9364,12 @@ impl Agent {
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
                     let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    // #375 security review (2026-12-20): snapshot the result's bytes BEFORE the
+                    // result-site notes are merged into `content` below (`wait-convert`, the
+                    // `repeat_note`, the `poll_nudge`). Those notes are bytes JACK wrote about the
+                    // call and may never taint, so the latch reads this snapshot rather than the
+                    // finished model-facing string. `content` is still what the model receives.
+                    let external_text = tool_result_text(&content);
                     // #868 slice 2: the refusal becomes a CONVERSION. Above, the floor refused a
                     // wait that would have held the turn for minutes or hours; here it is armed as
                     // a watcher and this run is ended, so the wait costs no context and the wake
@@ -9520,10 +9526,27 @@ impl Agent {
                     // web page, a command's stderr or an MCP server can carry any text — so the
                     // turn that has read one is untrusted for the tool calls that follow it,
                     // exactly as the recall channel is. Read here, before `content` is moved.
-                    self.note_tool_output(
-                        &tool_result_text(&content),
-                        &latest_user_task(&messages),
-                    );
+                    //
+                    // #375 security review (2026-12-20): and ONLY the bytes that came from outside
+                    // may taint. The latch reads the model-facing `content` string, which is a MIX:
+                    // the tool's own bytes plus the harness's own notes (the `repeat_note` and
+                    // `poll_nudge` appended above, the `loaded_note` prefix, the write status line,
+                    // the `Read N lines of` frame, `[Read truncated: …]`, standins, the image
+                    // note). Reading the whole string tainted on the `Write` status line's own
+                    // path and refused the next call on it — CI red `skip_verified_696`. So the
+                    // latch is gated on the TOOL's provenance ([`tool_output_may_taint`]) and a
+                    // jack-authored refusal is skipped ([`is_harness_authored_refusal`]), and the
+                    // model's own `ToolUse.input` path is subtracted inside
+                    // [`Self::note_tool_output`].
+                    if tool_output_may_taint(&name) {
+                        if !is_harness_authored_refusal(&name, &external_text) {
+                            self.note_tool_output(
+                                &external_text,
+                                &latest_user_task(&messages),
+                                &input,
+                            );
+                        }
+                    }
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
                         content,
@@ -17812,7 +17835,22 @@ impl Agent {
     /// that merely echoes a path the operator's brief already named is not untrusted input about
     /// that path. A result that names no path at all latches nothing — an ordinary
     /// `cargo test` round must leave the turn `Operator`.
-    fn note_tool_output(&self, text: &str, operator_brief: &str) {
+    ///
+    /// #375 security review (2026-12-20): **taint follows the provenance of the bytes, not the
+    /// presence of a path in the result.** `model_args` is the `ToolUse.input` the MODEL authored
+    /// for this call: a path that already entered the turn as the model's own tool-call argument
+    /// (`file_path` / `path` / a command operand / a url) is the model's choice, made under the
+    /// permission gate — not an instruction from outside — so a result that merely echoes it must
+    /// not latch it ([`UntrustedText::subtract_model_arguments`]). A result naming an external path
+    /// ALONGSIDE the model's own keeps the external one.
+    ///
+    /// The CALLER decides whether this result carries external bytes at all: only tools whose
+    /// result comes from outside the harness reach this method ([`tool_output_may_taint`]), and a
+    /// harness-authored refusal is skipped ([`is_harness_authored_refusal`]). The status line a
+    /// `Write` returns, the `Read N lines of` frame, a `[Read truncated: …]` note, hidden-block
+    /// standins, the image note and the notes merged at the result site (`repeat_note`,
+    /// `poll_nudge`) are bytes JACK wrote about the call, and none of them may taint.
+    fn note_tool_output(&self, text: &str, operator_brief: &str, model_args: &Value) {
         if text.is_empty() {
             return;
         }
@@ -17824,6 +17862,11 @@ impl Agent {
             jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
             &raw,
             operator_brief,
+        );
+        let text = jack_perm::peer_origin::UntrustedText::subtract_model_arguments(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            &text,
+            &model_args.to_string(),
         );
         if text.is_empty() {
             return;
@@ -19741,6 +19784,76 @@ fn tool_result_text(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// #375: whether THIS tool's result may carry bytes from outside the harness at all.
+///
+/// Security's rule on PR #669 (2026-12-20) — **"taint follows the provenance of the bytes, not the
+/// presence of a path in the result."** A tool result holds two kinds of bytes and the latch may
+/// read only one:
+///
+/// * **external** — bytes a tool brought in from outside: file contents (`Read`/`Grep`/`Glob`),
+///   command output (`Bash` stdout/stderr), a fetched body (`WebFetch`/`WebSearch`), an MCP tool's
+///   or MCP resource's bytes (`mcp__<server>__<tool>`). These may taint.
+/// * **harness** — bytes jack itself wrote ABOUT the call: the `File created successfully at:
+///   {file_path}` / `The file {file_path} has been updated successfully.` status line, the
+///   `Read N lines of` frame, `[Read truncated: …]`, `<tool_use_error>` strings, omitted-block
+///   standins, the image note, and the nudge notes merged at the result site. These never taint.
+///
+/// The decision is on the tool's IDENTITY, never a string-match over the result text: the #575 /
+/// #846 HARNESS_MARKERS lesson is that stripping harness text in the agent by pattern is the
+/// defect, not the fix — the tool knows whether the bytes it holds came from outside.
+///
+/// Deliberately an allow-list: a tool not named here (Write, Edit, NotebookEdit, Brief, the
+/// harness notes, any future tool) latches nothing, so a new tool cannot start tainting by
+/// accident.
+fn tool_output_may_taint(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Grep" | "Glob" | "Bash" | "WebFetch" | "WebSearch"
+    ) || tool.starts_with("mcp__")
+}
+
+/// #375: whether this result is a JACK-authored refusal rather than bytes a tool brought in.
+///
+/// Security's per-tool table puts these on the harness side, so they latch nothing even for a
+/// tool whose ORDINARY result may taint: the permission engine's refusal, the `#419` untrusted
+/// origin's own refusal, the `#778` built-in-redirect and `#823` local-build floors, the `#388`
+/// hook's deny, the `#441`/`#378`/`#390` pre-run fences, the `<tool_use_error>` sentences the file
+/// tools emit, the `"cancelled"` stub and the runner's own unavailable/invalid-argument replies.
+///
+/// Decided by JACK's own prefixes and by [`crate::tool_failure::classify`]'s closed class list —
+/// never by inspecting the result for prose: a `Bash` result that merely QUOTES one of these
+/// sentences is attacker-controlled output and must still taint.
+fn is_harness_authored_refusal(tool: &str, text: &str) -> bool {
+    // The loop's own fences and the runner's own wording, all of which this crate produces.
+    if text == "cancelled"
+        || text.starts_with("<tool_use_error>")
+        || text.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX)
+        || text.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX)
+        || text.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX)
+    {
+        return true;
+    }
+    // A tool whose ordinary result CANNOT carry external bytes is harness-side whatever it says.
+    if tool == "Bash" {
+        // `Bash`'s nonzero-exit result always leads with `Exit code <N>`, so a refusal class can
+        // only be a fence that answered INSTEAD of running the command.
+        return matches!(
+            crate::tool_failure::classify(text),
+            crate::tool_failure::FailureClass::Permission
+                | crate::tool_failure::FailureClass::Confinement
+                | crate::tool_failure::FailureClass::DispatchRefused
+                | crate::tool_failure::FailureClass::HookBlocked
+                | crate::tool_failure::FailureClass::Unavailable
+                | crate::tool_failure::FailureClass::ChildBound
+                | crate::tool_failure::FailureClass::ReadBudget
+                | crate::tool_failure::FailureClass::VerificationBudget
+                | crate::tool_failure::FailureClass::Cancelled
+                | crate::tool_failure::FailureClass::InvalidArguments
+        );
+    }
+    false
 }
 
 /// The text of a message's text blocks, joined by newlines (the judge/logging view).

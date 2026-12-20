@@ -36,8 +36,8 @@ mod wire;
 pub use cancel::CancelSignal;
 pub use egress::{check_inference, preconnect_notice};
 pub use event::{
-    ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
-    TopLogprob, TranscriptEvent,
+    escape_frame_tags, ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason,
+    ToolDefinition, TopLogprob, TranscriptEvent,
 };
 #[cfg(feature = "live-transport")]
 pub use live::{
