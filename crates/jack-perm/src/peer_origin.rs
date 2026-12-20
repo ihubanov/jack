@@ -751,6 +751,10 @@ pub fn untrusted_denies_in(
         candidate: PathBuf,
         in_workspace: bool,
         relative: bool,
+        /// Index of this token in [`scan_tokens`] of the raw line, so the #508 `gh -R` slug rule
+        /// can exempt ONE occurrence of a slug operand without exempting a repeat of the same
+        /// spelling in another segment (`gh -R owner/repo && cat owner/repo`).
+        source_index: usize,
     }
     let mut evaluated: Vec<EvaluatedToken> = Vec::with_capacity(tokens.len());
     // Whether EVERY operand any token of the line hands the shell/option parser resolves inside
@@ -794,7 +798,7 @@ pub fn untrusted_denies_in(
             .count();
         in_remote > 0 && in_local == 0
     };
-    for token in &tokens {
+    for (source_index, token) in tokens.iter().enumerate() {
         if remote_only(token) {
             continue;
         }
@@ -860,6 +864,7 @@ pub fn untrusted_denies_in(
             candidate,
             in_workspace,
             relative: expanded.is_none(),
+            source_index,
         });
     }
     // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
@@ -897,7 +902,22 @@ pub fn untrusted_denies_in(
             && (line_allows_relative_exemption(&raw)
                 || cd_prefix_remainder.is_some_and(line_allows_relative_exemption)));
     let workspace_cd_prefix = cd_prefix_remainder.is_some();
+    // #508 (security's posted slug rule): the token indices of the RAW command line that are the
+    // OPERAND of `gh`'s `-R`/`--repo` flag, in a segment whose FIRST word is `gh`, shaped exactly
+    // `owner/repo`, and resolving to no EXISTING path under the workspace. A GitHub repository
+    // slug is an address argument, never a filesystem path the shell opens — so it must not be
+    // matched against the recalled named paths. Computed on the raw line (it needs the segment's
+    // command word, which `scan_tokens` discards) and applied per token INDEX, so a repeat of the
+    // same spelling in another segment (`gh -R owner/repo && cat owner/repo`) stays refused.
+    let gh_slug_indices: Vec<usize> = if is_shell {
+        gh_repo_slug_indices(&raw, workspace)
+    } else {
+        Vec::new()
+    };
     for token in &evaluated {
+        // #508: a `gh -R`/`--repo` repo slug operand is an API selector, never a filesystem path;
+        // it is exempt from the NAMED-PATH rule only (the outside-workspace rule keeps its force).
+        let gh_repo_slug = gh_slug_indices.contains(&token.source_index);
         // A relative token (no absolute/`~`/`$HOME` expansion) in a line that does NOT keep the
         // exemption may resolve against wherever a directory change landed, not the session cwd;
         // the recall exemption is withdrawn for it so the named-path refusal stands. An absolute
@@ -913,9 +933,10 @@ pub fn untrusted_denies_in(
             no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
-        if named
-            .as_ref()
-            .is_some_and(|text| text.refuses(origin, &token.operand, &token.candidate, &ctx))
+        if !gh_repo_slug
+            && named
+                .as_ref()
+                .is_some_and(|text| text.refuses(origin, &token.operand, &token.candidate, &ctx))
         {
             return Some(denial(
                 &token.trimmed,
@@ -1089,16 +1110,176 @@ fn trim_terminal_punct(token: &str) -> &str {
 }
 
 fn scan_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| {
+    scan_tokens_with_offsets(text)
+        .into_iter()
+        .map(|(_, token)| token)
+        .collect()
+}
+
+/// [`scan_tokens`], each token paired with its byte offset in `text`.
+///
+/// The #508 `gh -R` slug rule needs to know WHICH occurrence of a spelling is a flag operand
+/// (`gh -R owner/repo && cat owner/repo` exempts the first and keeps the second refused), which a
+/// bare token list cannot carry.
+fn scan_tokens_with_offsets(text: &str) -> Vec<(usize, String)> {
+    let is_delimiter = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 '"' | '\'' | '(' | ')' | ';' | ',' | '|' | '&' | '>' | '<' | '`'
             )
-    })
-    .filter(|token| !token.is_empty())
-    .map(str::to_string)
-    .collect()
+    };
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if is_delimiter(c) {
+            if let Some(s) = start.take() {
+                tokens.push((s, text[s..index].to_string()));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push((s, text[s..].to_string()));
+    }
+    tokens
+}
+
+/// The `scan_tokens` indices of the `gh` repo-SLUG operands on a raw shell line (#508).
+///
+/// A GitHub `owner/repo` slug is an address the `gh` CLI sends to the API and never opens a local
+/// file, so it must not be matched against the recalled named paths (`gh pr view 508 -R
+/// acme/widget` was refused as "the untrusted input named this path"). A token is exempt ONLY
+/// when ALL THREE hold (security's posted rule, 2026-12-19T22:09Z):
+///
+/// * **anchor** — it is the operand of `-R`/`--repo` (`-R v`, `--repo v`, `--repo=v`, `-Rv`,
+///   `-R=v`) of a simple-command segment whose FIRST word is `gh` (a leading `VAR=value`
+///   assignment is skipped when finding the command word). Every other argument of the same `gh`
+///   command stays a path, and `rm -R`/`cat gh -R`/`env X=1 gh -R`/`/usr/bin/gh -R` do not anchor.
+/// * **shape** — exactly `owner/repo`: two non-empty `[A-Za-z0-9._-]+` components, neither `.`
+///   nor `..`, so no leading `/`, `~` or `$HOME`, no `..` component, no `:`/`@`/glob/expansion
+///   character and no `://` (a URL or a refspec is not a slug).
+/// * **no such path exists** — `resolve_symlinks(&normalize(&workspace.join(slug)))` does not
+///   exist. A real path always wins over the exemption.
+///
+/// Returned per token INDEX, never per spelling: `gh -R owner/repo && cat owner/repo` exempts the
+/// `-R` operand and keeps the second `owner/repo` refused.
+fn gh_repo_slug_indices(raw: &str, workspace: &Path) -> Vec<usize> {
+    let tokens = scan_tokens_with_offsets(raw);
+    let mut indices = Vec::new();
+    for (segment_start, segment_end) in command_segment_ranges(raw) {
+        let in_segment: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, (start, text))| {
+                *start >= segment_start && *start + text.len() <= segment_end
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut position = 0;
+        while position < in_segment.len() && is_assignment_word(&tokens[in_segment[position]].1) {
+            position += 1;
+        }
+        let Some(&command_index) = in_segment.get(position) else {
+            continue;
+        };
+        if tokens[command_index].1 != "gh" {
+            continue;
+        }
+        position += 1;
+        while position < in_segment.len() {
+            let word = tokens[in_segment[position]].1.as_str();
+            let (operand, operand_index, advance) = if word == "-R" || word == "--repo" {
+                match in_segment.get(position + 1) {
+                    Some(&next) => {
+                        // The operand must be the shell's NEXT WORD: only whitespace may sit
+                        // between the flag's end and the token's start. A redirect (`> file`,
+                        // `< file`), comma, backtick or quote in the gap means the token is NOT
+                        // the flag's operand — a `> acme/widget` really creates that file.
+                        let flag = &tokens[in_segment[position]];
+                        let gap_end = tokens[next].0;
+                        let gap = raw.get(flag.0 + flag.1.len()..gap_end).unwrap_or("");
+                        if gap.chars().all(char::is_whitespace) {
+                            (Some(tokens[next].1.clone()), next, 2)
+                        } else {
+                            (None, 0, 1)
+                        }
+                    }
+                    None => (None, 0, 1),
+                }
+            } else if let Some(rest) = word
+                .strip_prefix("--repo=")
+                .or_else(|| word.strip_prefix("-R="))
+                .or_else(|| word.strip_prefix("-R"))
+            {
+                (Some(rest.to_string()), in_segment[position], 1)
+            } else {
+                (None, 0, 1)
+            };
+            if let Some(operand) = operand {
+                if is_gh_repo_slug(&operand) && !slug_path_exists(&operand, workspace) {
+                    indices.push(operand_index);
+                }
+            }
+            position += advance;
+        }
+    }
+    indices
+}
+
+/// The byte ranges of the simple-command segments of `raw` — split at `;`, `&`, `|`, newline,
+/// `(` and `)`, which the shell reads as command boundaries. `scan_tokens` discards those
+/// operators, so the #508 anchor must be found on the raw line.
+fn command_segment_ranges(raw: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, c) in raw.char_indices() {
+        if matches!(c, ';' | '&' | '|' | '\n' | '(' | ')') {
+            if start < index {
+                ranges.push((start, index));
+            }
+            start = index + c.len_utf8();
+        }
+    }
+    if start < raw.len() {
+        ranges.push((start, raw.len()));
+    }
+    ranges
+}
+
+/// Whether `word` is a shell `VAR=value` assignment prefix (`FOO=1`), skipped when locating a
+/// segment's command word.
+fn is_assignment_word(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `slug` has the exact `owner/repo` shape of a GitHub repository selector: two non-empty
+/// components of `[A-Za-z0-9._-]+`, neither `.` nor `..` (see [`gh_repo_slug_indices`]).
+fn is_gh_repo_slug(slug: &str) -> bool {
+    let parts: Vec<&str> = slug.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|component| {
+            !component.is_empty()
+                && *component != "."
+                && *component != ".."
+                && component
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+/// Whether the `owner/repo` slug names a path that EXISTS on disk under the workspace — in which
+/// case a real path wins and the #508 exemption is forfeited.
+fn slug_path_exists(slug: &str, workspace: &Path) -> bool {
+    resolve_symlinks(&normalize(&workspace.join(slug))).exists()
 }
 
 /// The peer's own words from a rendered message body: inside `<peer-message …>…</peer-message>`
@@ -4149,5 +4330,298 @@ mod tests {
                 "{command} is a path git would refuse as a ref and must stay refused"
             );
         }
+    }
+
+    /// #508 (security's posted slug rule, 2026-12-19T22:09Z): a GitHub `owner/repo` slug in the
+    /// operand of `gh`'s `-R`/`--repo` is an API selector, never a filesystem path the shell opens
+    /// — so it must not match a recalled named path. Live evidence: `gh pr view 508 --repo
+    /// acme/widget-internal …` was refused as touching `acme/widget`.
+    ///
+    /// The exemption holds ONLY when ALL THREE do: `gh` is the segment's first word, the operand
+    /// has the exact `owner/repo` shape, and no real path exists at `workspace/owner/repo`. Every
+    /// dodge case security listed is pinned as a negative control below.
+    #[test]
+    fn a_gh_repo_slug_operand_never_refuses_a_recalled_slug() {
+        let workspace = std::env::temp_dir().join(format!("jack-508-slug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // The recalled block names the slug exactly as `gh` was called with it.
+        let recall_text = "earlier we ran gh pr view 508 -R acme/widget and gh pr view 508 \
+                           --repo acme/widget --json labels";
+        let text = UntrustedText::from_recall_text(recall_text);
+        assert!(
+            text.named_tokens().contains(&"acme/widget"),
+            "the recalled text must name the slug or these rows are vacuous: {:?}",
+            text.named_tokens()
+        );
+
+        // ---- RED half: every `gh -R`/`--repo` spelling of the slug is allowed ----
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
+            let mut refused_rows = Vec::new();
+            // Each line carries a QUOTED jq argument so the #543 allowlist withdraws its
+            // relative-token exemption — without that, the `in_workspace && path_shaped` fallback
+            // would already have let the token through and the row would prove nothing.
+            let jq = "--jq '.labels[].name'";
+            for command in [
+                format!("gh pr view 508 -R acme/widget {jq}"),
+                format!("gh pr view 508 --repo acme/widget {jq}"),
+                format!("gh pr view 508 --repo=acme/widget {jq}"),
+                format!("gh pr view 508 -Racme/widget {jq}"),
+                // `--repo` and `-R` glued with `=` are legitimate `gh` spellings too.
+                format!("gh pr view 508 -R=acme/widget {jq}"),
+                // A leading VAR=value assignment is skipped when locating the command word.
+                format!("FOO=1 gh pr view 508 -R acme/widget {jq}"),
+            ] {
+                if let Some(reason) =
+                    refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
+                {
+                    refused_rows.push(format!("{command} => {reason}"));
+                }
+            }
+            assert!(
+                refused_rows.is_empty(),
+                "a gh repo slug is an API selector, never a filesystem path:\n{}",
+                refused_rows.join("\n")
+            );
+        }
+
+        // Both channels: the slug is not a filesystem path on the peer channel either.
+        {
+            let peer = UntrustedText::from_message_text(
+                "<peer-message identity=\"unverified\">use -R acme/widget</peer-message>",
+            );
+            let _scope = enter(TurnOrigin::UntrustedPeer, peer);
+            assert_eq!(
+                refusal(
+                    &request(
+                        "Bash",
+                        json!({ "command": "gh pr view 508 -R acme/widget --jq '.labels'" })
+                    ),
+                    &scope_ctx,
+                ),
+                None,
+                "the peer channel must also accept a gh slug operand"
+            );
+        }
+
+        // ---- End-to-end: the rows that genuinely refuse STILL refuse ----
+        //
+        // Quote the jq argument so the #543 allowlist withdraws the relative-token exemption;
+        // with it in force the fallback arm would have let these through on either tree and
+        // proved nothing.
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
+            let jq = "--jq '.labels[].name'";
+            for command in [
+                // 1. `-R` is not `gh`'s (every other `-R` command).
+                format!("rm -R acme/widget {jq}"),
+                format!("grep -R acme/widget {jq}"),
+                // 2. `gh` is not the segment's first word.
+                format!("cat gh -R acme/widget {jq}"),
+                // 3. the repeated slug in a SECOND segment stays refused (per index, not spelling).
+                format!("gh -R acme/widget {jq} && cat acme/widget"),
+                format!("gh -R acme/widget {jq} | tee acme/widget"),
+                // 12. escaped / absolute / wrapped command words: no anchor, so the operand is a
+                //     path again and stays refused (known conservative false refusals).
+                format!("\\gh -R acme/widget {jq}"),
+                format!("/usr/bin/gh -R acme/widget {jq}"),
+                format!("command gh -R acme/widget {jq}"),
+                format!("env X=1 gh -R acme/widget {jq}"),
+                format!("$GH -R acme/widget {jq}"),
+                format!("sudo gh -R acme/widget {jq}"),
+                // 5. not slug-shaped, but still the recalled spelling by basename.
+                //
+                // The ABSOLUTE spellings (`/acme/widget`, `~/acme/widget`) are deliberately
+                // NOT asserted here: the recalled text names the RELATIVE `acme/widget`, which
+                // `named_in_workspace` resolves to `workspace/acme/widget` — inside the
+                // workspace — so the pre-existing #502/#505 recall exemption already allows any
+                // absolute spelling of it, independently of the #508 slug rule. That the slug
+                // rule does not exempt these spellings is asserted in the dodge-case test below
+                // (`slug_indices` is empty for each of them).
+                format!("gh -R ./acme/widget {jq}"),
+                format!("gh -R ../acme/widget {jq}"),
+                // 15. a shell REDIRECT between the flag and the token: the operand's adjacency
+                //     is broken, so the redirect target is a real filesystem path and stays
+                //     refused (a redirect `> acme/widget` CREATES the file; `<` reads it).
+                format!("gh -R > acme/widget {jq}"),
+                format!("gh --repo > acme/widget {jq}"),
+                format!("gh -R < acme/widget {jq}"),
+                format!("cd /tmp && gh -R > acme/widget {jq}"),
+            ] {
+                assert!(
+                    refusal(
+                        &request("Bash", json!({ "command": command.clone() })),
+                        &scope_ctx
+                    )
+                    .is_some(),
+                    "{command} must stay refused — a real path never shelters under the slug \
+                     exemption"
+                );
+            }
+
+            // 9. `gh repo clone owner/repo /outside/dir`: nothing here is `-R`-anchored, so the
+            //    slug stays refused too (widening to `gh repo clone` is out of scope).
+            assert!(
+                refusal(
+                    &request(
+                        "Bash",
+                        json!({ "command": "gh repo clone acme/widget /outside/dir" })
+                    ),
+                    &scope_ctx,
+                )
+                .is_some(),
+                "gh repo clone's destination is a real local path and must stay refused"
+            );
+
+            // Only the `-R`/`--repo` OPERAND is exempt: every other argument of the same `gh`
+            // command stays a path.
+            assert!(
+                refusal(
+                    &request(
+                        "Bash",
+                        json!({ "command": "gh pr view 508 acme/widget --jq '.labels'" })
+                    ),
+                    &scope_ctx,
+                )
+                .is_some(),
+                "only the -R/--repo operand is exempt, not every argument of the gh command"
+            );
+        }
+
+        // (6) Existence beats the exemption: a real `workspace/acme/widget` directory forfeits
+        //     it and the refusal stands.
+        {
+            std::fs::create_dir_all(workspace.join("acme/widget")).unwrap();
+            let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
+            assert!(
+                refusal(
+                    &request(
+                        "Bash",
+                        json!({ "command": "gh pr view 508 -R acme/widget --jq '.labels'" })
+                    ),
+                    &scope_ctx,
+                )
+                .is_some(),
+                "a slug that exists on disk as a real path forfeits the exemption"
+            );
+            let _ = std::fs::remove_dir_all(workspace.join("acme"));
+        }
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// Security's posted slug rule, case by case (2026-12-19T22:09Z comment on #508): the
+    /// exemption must fire ONLY for an operand of `gh`'s `-R`/`--repo` in a segment whose FIRST
+    /// word is `gh`, shaped exactly `owner/repo`, with no EXISTING path at `workspace/owner/repo`.
+    ///
+    /// Asserted on [`gh_repo_slug_indices`] directly (rather than through `refusal`), because a
+    /// shape-broken spelling does not necessarily match the recalled `acme/widget` at all — the
+    /// property under test is "the exemption does NOT fire", which the index list is.
+    #[test]
+    fn a_gh_repo_slug_is_anchored_and_shaped_per_dodge_case() {
+        let workspace = std::env::temp_dir().join(format!("jack-508-dodge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let slug_indices = |raw: &str| gh_repo_slug_indices(raw, &workspace);
+
+        // (a) The anchored spellings DO exempt their operand, and ONLY that index.
+        for (raw, expected) in [
+            ("gh pr view 508 -R acme/widget", vec![5]),
+            ("gh pr view 508 --repo acme/widget", vec![5]),
+            ("gh pr view 508 --repo=acme/widget", vec![4]),
+            ("gh pr view 508 -Racme/widget", vec![4]),
+            ("gh pr view 508 -R=acme/widget", vec![4]),
+            ("FOO=1 gh -R acme/widget", vec![3]),
+            ("gh -R acme/widget && cat acme/widget", vec![2]),
+            ("gh -R acme/widget | tee acme/widget", vec![2]),
+            ("echo $(gh -R acme/widget)", vec![4]),
+        ] {
+            assert_eq!(slug_indices(raw), expected, "exempt indices for {raw:?}");
+        }
+
+        // (b) Dodge cases 1, 2, 4, 12, 13, 14: the anchor does not match, so NOTHING is exempt.
+        for raw in [
+            // 1. `-R` is not `gh`'s.
+            "rm -R acme/widget",
+            "cp -R acme/widget",
+            "chmod -R acme/widget",
+            "grep -R acme/widget",
+            "ls -R acme/widget",
+            // 2. `gh` is in the segment but is not its first word.
+            "cat gh -R acme/widget",
+            // 12. escaped / absolute / wrapped command words.
+            "\\gh -R acme/widget",
+            "/usr/bin/gh -R acme/widget",
+            "command gh -R acme/widget",
+            "env X=1 gh -R acme/widget",
+            "$GH -R acme/widget",
+            "sudo gh -R acme/widget",
+            // 13. the `gh` is inside a quoted string of another command.
+            "echo \"gh -R acme/widget\"",
+            // 14. `$(cat owner/repo)`: the subshell's command word is `cat`.
+            "echo $(cat acme/widget)",
+        ] {
+            assert!(
+                slug_indices(raw).is_empty(),
+                "{raw:?} must not anchor a gh repo slug"
+            );
+        }
+
+        // (c) Dodge cases 5-8: the anchor holds but the SHAPE is not `owner/repo`.
+        for raw in [
+            "gh -R ./acme/widget",
+            "gh -R /acme/widget",
+            "gh -R ~/acme/widget",
+            "gh -R ../acme/widget",
+            "gh -R acme/repo/../x",
+            "gh -R acme/widget*",
+            "gh -R $OWNER/jack",
+            "gh -R acme/$R",
+            "gh -R acme/widget:refs/heads/main",
+            "gh -R https://github.com/acme/widget",
+            "gh -R acme/.",
+            "gh -R acme/..",
+            "gh -R acme",
+            "gh -R acme/widget/extra",
+            "gh -R acme/../../x",
+        ] {
+            assert!(
+                slug_indices(raw).is_empty(),
+                "{raw:?} is not shaped exactly `owner/repo` and must not be exempt"
+            );
+        }
+
+        // (d) Dodge case 15: a shell operator or quoting between the flag and the token breaks
+        //     the NEXT-WORD adjacency, so the token is not the flag's operand and nothing is
+        //     exempt. `>` really creates `acme/widget` in cwd (and `/tmp/acme/widget` after `cd`).
+        for raw in [
+            "gh -R > acme/widget",
+            "gh --repo > acme/widget",
+            "gh -R < acme/widget",
+            "cd /tmp && gh -R > acme/widget",
+            "gh -R , acme/widget",
+            "gh -R `acme/widget`",
+            "gh -R \"acme/widget\"",
+        ] {
+            assert!(
+                slug_indices(raw).is_empty(),
+                "{raw:?} has a non-whitespace gap between the flag and the token, so it is not \
+                 the flag's operand and must not be exempt"
+            );
+        }
+
+        // (10) Existence beats the exemption: a real `workspace/owner/repo` directory forfeits it.
+        std::fs::create_dir_all(workspace.join("owner/repo")).unwrap();
+        assert!(
+            slug_indices("gh -R owner/repo").is_empty(),
+            "an existing `workspace/owner/repo` directory forfeits the exemption"
+        );
+
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }
