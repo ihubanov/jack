@@ -5854,7 +5854,31 @@ pub async fn run_interactive(
                             // never disagree about what a row's source layer is. `agents` is
                             // included here even though it has a CLI arm: in-session it must list
                             // the plugin and built-in sets this session actually resolved.
-                            "agents" | "skills" | "commands" | "hooks" | "tools" | "mcp" => {
+                            "agents" | "skills" | "commands" | "hooks" | "tools" | "mcp"
+                            | "plugins" => {
+                                // #358: `/plugins enable|disable <name> [--project]` ACTS through the
+                                // same `toggle_plugin` routing the `jack plugin` verb uses. A BARE
+                                // `/plugins` opens the Plugins tab, closing the loop the tab cannot
+                                // itself provide (rows carry counts, not toggles).
+                                if coded == "plugins" {
+                                    let rest = cmd.trim_start();
+                                    let args = rest[word.len()..].trim();
+                                    if !args.is_empty() {
+                                        match crate::assets::plugins_command(args, &cwd) {
+                                            Ok(message) => {
+                                                ui.emit(UiEvent::Notice {
+                                                    level: jack_tui::NoticeLevel::Info,
+                                                    message,
+                                                })
+                                                .await;
+                                            }
+                                            Err(err) => {
+                                                ui.emit(UiEvent::Error { message: err }).await;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
                                 // #847: the four MENU tabs open the interactive surface; commands
                                 // and hooks have no tab (they are a flat list with nothing to act
                                 // on), so they keep the block listing below.
