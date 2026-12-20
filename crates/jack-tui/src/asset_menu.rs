@@ -55,12 +55,14 @@ pub enum Tab {
     Tools,
     /// MCP servers, with the reconnect/disable actions.
     Mcp,
+    /// Plugins the session loaded or could load (#358), with where each came from.
+    Plugins,
 }
 
 impl Tab {
     /// Every tab in display order — the source of truth for the header, the key cycle, and the
     /// slash command that opens it.
-    pub const ALL: [Tab; 4] = [Tab::Agents, Tab::Skills, Tab::Tools, Tab::Mcp];
+    pub const ALL: [Tab; 5] = [Tab::Agents, Tab::Skills, Tab::Tools, Tab::Mcp, Tab::Plugins];
 
     /// The tab's own heading, lowercase (the listing voice already used by `assets::Kind`).
     #[must_use]
@@ -70,6 +72,7 @@ impl Tab {
             Tab::Skills => "skills",
             Tab::Tools => "tools",
             Tab::Mcp => "mcp",
+            Tab::Plugins => "plugins",
         }
     }
 
@@ -111,6 +114,7 @@ impl Tab {
             Tab::Skills => &["Name", "Source", "Use it when…", "Shadowed by"],
             Tab::Tools => &["Name", "From", "What it does", "Loaded"],
             Tab::Mcp => &["Server", "Status", "Tools", "Version", "Last error"],
+            Tab::Plugins => &["Plugin", "Source", "Version", "State", "Brings"],
         }
     }
 
@@ -122,7 +126,7 @@ impl Tab {
     pub fn source_column(self) -> Option<usize> {
         match self {
             Tab::Agents | Tab::Skills => Some(1),
-            Tab::Tools | Tab::Mcp => None,
+            Tab::Tools | Tab::Mcp | Tab::Plugins => None,
         }
     }
 
@@ -136,6 +140,7 @@ impl Tab {
         match self {
             Tab::Agents | Tab::Skills | Tab::Tools => 2,
             Tab::Mcp => 4,
+            Tab::Plugins => 4,
         }
     }
 
@@ -1113,8 +1118,8 @@ mod tests {
     #[test]
     fn the_tabs_cycle_both_ways_and_wrap() {
         assert_eq!(Tab::Agents.next(), Tab::Skills);
-        assert_eq!(Tab::Mcp.next(), Tab::Agents);
-        assert_eq!(Tab::Agents.prev(), Tab::Mcp);
+        assert_eq!(Tab::Plugins.next(), Tab::Agents);
+        assert_eq!(Tab::Agents.prev(), Tab::Plugins);
     }
 
     #[test]
