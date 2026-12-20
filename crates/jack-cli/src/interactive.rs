@@ -2947,8 +2947,15 @@ pub async fn run_interactive(
     set.set_outside_read_gate(&jack_tools::OutsideRead::from_env(
         crate::turn::read_gate_posture(base_mode),
     ));
-    let policy: Arc<dyn PermissionEngine> =
-        Arc::new(crate::turn::engine_from_env(base_mode, allowed_tools));
+    // #379 (residual): wrap the rules engine in the egress-origin gate, so an untrusted-origin
+    // turn (a peer message, a recalled block, shell output) cannot reach `WebFetch`, a `Bash`
+    // network client or `remember_fact` without this Ask reaching the TUI dialog below. It sits
+    // inside `UiEngine`, so the ask surfaces to the operator, and inside `ModeGatedEngine`, so a
+    // live `shift+tab` bypass still short-circuits to allow-all. An inner `Deny` still wins: the
+    // gate consults the engine under it first.
+    let policy: Arc<dyn PermissionEngine> = Arc::new(jack_perm::EgressOriginEngine::new(Arc::new(
+        crate::turn::engine_from_env(base_mode, allowed_tools),
+    )));
     // T-40: the session's LIVE permission mode, shared between the permission engine (read on
     // every `evaluate`) and the key reader (`shift+tab` flips it). The initial value reflects
     // `--permission-mode bypassPermissions` (or `--no-guardrails`). The gated engine is OUTERMOST

@@ -503,6 +503,53 @@ enum Token {
     OutRedirect,
 }
 
+/// The program basename of every command segment `command` runs, each shell's inline script and
+/// every command substitution included (#379).
+///
+/// This is the *program list* only — no host, no allowlist, no verdict. The egress origin gate
+/// ([`crate::EgressOriginEngine`]) asks it "does this command run a network client", so it reuses
+/// the one tokenizer in the tree rather than inventing a second, weaker one: quotes are stripped
+/// before the program is read (the shell would strip them too), a wrapper (`env`, `timeout`,
+/// `sudo`) is skipped by `command_index` exactly as it is for the ssh check below, and a
+/// `bash -c '<script>'` or `eval '<script>'` is inspected as a command of its own — otherwise
+/// wrapping a `curl` in a shell would be a one-word bypass of the gate.
+///
+/// The depth bound is the same 8 as [`SshPolicy::check_command_at_depth`]: past it the text is
+/// not inspected, and the caller has nothing to ask about.
+pub(crate) fn command_programs(command: &str) -> Vec<String> {
+    let mut programs = Vec::new();
+    collect_command_programs(command, 0, &mut programs);
+    programs
+}
+
+fn collect_command_programs(command: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 8 {
+        return;
+    }
+    // Command substitution is arbitrary execution: inspect its body as a command too.
+    for body in substitution_bodies(command) {
+        collect_command_programs(&body, depth + 1, out);
+    }
+    for segment in segments(&tokenize(command)) {
+        let Some(index) = command_index(&segment.words) else {
+            continue;
+        };
+        let program = basename(&segment.words[index]);
+        out.push(program.to_string());
+        let args: Vec<String> = segment.words[index + 1..].to_vec();
+        if SHELLS.contains(&program) {
+            if let Some(script) = inline_script(&args) {
+                collect_command_programs(&script, depth + 1, out);
+            }
+        } else if program == "eval" {
+            let script = args.join(" ");
+            if !script.is_empty() {
+                collect_command_programs(&script, depth + 1, out);
+            }
+        }
+    }
+}
+
 /// Split a command into segments on unquoted `;`, `&`, `|`, and newline. Quotes and backslash
 /// escapes are removed (the shell would remove them before running the command); redirects are
 /// lifted out so a target is never mistaken for an operand.

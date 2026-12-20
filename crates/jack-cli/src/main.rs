@@ -3201,7 +3201,10 @@ fn session_plan(
 /// The inner engines are `RulesEngine::allow_all` underneath the two shipped floors: this surface
 /// is a test seam whose job is to show the session's FLOOR, never the user's policy.
 fn single_tool_permission_chain(add_write_dir: &[PathBuf]) -> Arc<dyn jack_perm::PermissionEngine> {
-    use jack_perm::{BuiltinRedirectEngine, CredentialStoreEngine, RulesEngine, WriteScopeEngine};
+    use jack_perm::{
+        BuiltinRedirectEngine, CredentialStoreEngine, EgressOriginEngine, RulesEngine,
+        WriteScopeEngine,
+    };
     // #778: the built-in-redirect floor is part of the shipped policy, so the test surface must
     // show it — a caller asking "what does Jack decide" gets the same answer the session would.
     // `allow_all` underneath keeps any `deny` attributable to a floor rather than to a rule.
@@ -3209,10 +3212,13 @@ fn single_tool_permission_chain(add_write_dir: &[PathBuf]) -> Arc<dyn jack_perm:
     // outside the workspace answers `ask` here exactly as it would in a live session; a deny from
     // the floor under it still wins (the gate checks its inner verdict first), and an
     // `--add-write-dir` root pre-approves the write.
+    // #379 (residual): the egress-origin gate sits in the same place the session chain puts it —
+    // under the write-scope gate and over the credential floor — so a surface asked what Jack
+    // decides for an egress tool on an untrusted-origin turn answers `ask` as a session does.
     Arc::new(WriteScopeEngine::new(
-        Arc::new(CredentialStoreEngine::new(Arc::new(
-            BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all())),
-        ))),
+        Arc::new(EgressOriginEngine::new(Arc::new(CredentialStoreEngine::new(
+            Arc::new(BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all()))),
+        )))),
         add_write_dir.to_vec(),
     ))
 }

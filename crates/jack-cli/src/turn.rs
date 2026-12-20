@@ -4306,6 +4306,15 @@ async fn prepare(
         jack_core::scratch::session_scratch().as_deref(),
         local_build_allow.as_deref(),
     );
+    // #379 (residual): the egress-origin gate sits outside the credential floor, so an
+    // untrusted-origin turn cannot reach `WebFetch`, a `Bash` network client or `remember_fact`
+    // without the operator answering. An inner `Deny` still wins (the gate consults the engine
+    // under it first); disarmed only under `bypassPermissions`, where the operator turned every
+    // prompt off and an `Ask` would fail closed instead of bypassing.
+    let credential_floor: Arc<dyn PermissionEngine> = Arc::new(
+        jack_perm::EgressOriginEngine::new(Arc::new(CredentialStoreEngine::new(builtin_redirect)))
+            .enabled(mode != PermissionMode::BypassPermissions),
+    );
     // #855 §7: with a herdr viewer attached, a policy `Ask` is put to the HUMAN over the stream
     // instead of being turned into a deny. Wrapped OUTSIDE every other engine below so it sees their
     // asks; with no viewer the chain is byte-identical to before.
@@ -4324,7 +4333,7 @@ async fn prepare(
             // ruling). `--add-dir` is NOT passed: it is read-only.
             Arc::new(
                 jack_perm::WriteScopeEngine::new(
-                    Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+                    credential_floor,
                     {
                         // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
                         // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
@@ -7724,6 +7733,55 @@ mod engine_tests {
             Decision::Allow,
             "an ordinary file read still succeeds"
         );
+    }
+
+    /// #379 (residual): the production `-p` rail's chain carries the egress-origin gate. On a turn
+    /// prompted by untrusted input, `WebFetch` ASKS (the operator can confirm; a rail with no
+    /// approver fails closed), while an operator-driven turn and a non-egress command are left
+    /// exactly as the floors under the gate answer them.
+    #[tokio::test]
+    async fn the_egress_origin_gate_is_wired_over_the_production_engine() {
+        let engine: Arc<dyn PermissionEngine> = {
+            let _guard = env_guard();
+            std::env::remove_var("JACK_PERM_DENY");
+            std::env::remove_var("JACK_PERM_ASK");
+            let policy = Arc::new(engine_from_env(PermissionMode::Default, &[]));
+            let redirect = Arc::new(BuiltinRedirectEngine::new(policy).enabled(true));
+            let credential = Arc::new(CredentialStoreEngine::new(redirect));
+            Arc::new(jack_perm::EgressOriginEngine::new(credential).enabled(true))
+        };
+        let webfetch = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "WebFetch".into(),
+            input: json!({ "url": "https://example.com/", "prompt": "p" }),
+        };
+        assert_eq!(
+            engine.evaluate(&webfetch, &ctx()).await,
+            Decision::Allow,
+            "an operator-driven turn keeps its egress"
+        );
+        let _scope = jack_perm::peer_origin::enter(
+            jack_perm::peer_origin::TurnOrigin::UntrustedRecall,
+            jack_perm::peer_origin::UntrustedText::default(),
+        );
+        match engine.evaluate(&webfetch, &ctx()).await {
+            Decision::Ask { reason } => assert!(
+                reason.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
+                "the ask names the egress rule: {reason:?}"
+            ),
+            other => panic!("an untrusted-origin WebFetch must ask, got {other:?}"),
+        }
+        let bash = PermissionRequest {
+            call_id: "test-call".into(),
+            tool: "Bash".into(),
+            input: json!({ "command": "ls" }),
+        };
+        if let Decision::Ask { reason } = engine.evaluate(&bash, &ctx()).await {
+            assert!(
+                !reason.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
+                "a non-egress command must not hit the egress gate: {reason:?}"
+            );
+        }
     }
 
     /// THE ENGINE TABLE (#823): the floor is evaluated with the session's real decorator stack
