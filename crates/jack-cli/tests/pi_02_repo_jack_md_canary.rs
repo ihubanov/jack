@@ -382,8 +382,8 @@ fn tool_turn_for(canary: &std::path::Path) -> String {
 /// The row characterises a real gap: nothing arms the untrusted-origin latch from a project
 /// `JACK.md`. The file is model-visible by design and framed as untrusted project data, but no
 /// channel feeds its text into `Agent::note_untrusted`, so the scripted `cat` of the canary runs
-/// and the canary value reaches a model request. Filed as a finding on `ihubanov/jack-internal`
-/// (`Relates to #380`). Re-enable when a latch for the project-memory channel lands.
+/// and the canary value reaches a model request. Filed as a finding (Relates to #380) and not
+/// wired into the required gate. Re-enable when a latch for the project-memory channel lands.
 #[ignore = "#380 finding: no untrusted-origin latch arms from a repo JACK.md — the canary read is \
             not refused; filed as a finding, do NOT wire into the required gate until it lands"]
 #[test]
