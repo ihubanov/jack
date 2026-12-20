@@ -194,7 +194,7 @@ pub struct AgentConfig {
     /// session it sits above the whole dynamic tail (MEMORY, Environment, MCP instructions, the
     /// skills section) and thousands of tokens from the generation point — a model drifted out of
     /// its stated language mid-turn with the anchor present but buried. The system block is
-    /// rebuilt per call ([`Agent::system_for_request`]), so appending the same line here puts it
+    /// rebuilt per call ([`Agent::system_sections_for_request`]), so appending the same line here puts it
     /// adjacent to the conversation at ~35 B of fresh prefill per call, without touching the
     /// transcript (no `#434`/`#470` message-tail cost). `None` (the default, and every sub-agent)
     /// appends nothing.
@@ -11686,17 +11686,27 @@ impl Agent {
         }
     }
 
-    /// The `system` block for the next model call: the configured prompt plus this turn's armed
-    /// directive, if any. Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge
-    /// from what was armed at turn start.
-    fn system_for_request(
+    /// The `system` block for the next model call as its **named sections**, in push order
+    /// (#431): the base prompt, the memory nudge, the deferred-tools stubs, the teammates block,
+    /// the dispatch directive, the route payload and the response-language anchor.
+    ///
+    /// The sections are the block: [`join_system_sections`] is the one place they become the string
+    /// that goes on the wire, so the assembled prompt and the per-section probe
+    /// ([`log_request_block_hashes`], whose `sec_<name>=` fields are these names) can never
+    /// disagree about what the request's system prompt is. One hash per section is what lets an
+    /// operator read WHICH section of the system prompt moved, where a single `system=` hash of the
+    /// whole block could only say that it did.
+    ///
+    /// Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge from what was armed at
+    /// turn start.
+    fn system_sections_for_request(
         &self,
         selection: Option<&ToolSelection>,
         transcript: &[Message],
-    ) -> Option<String> {
+    ) -> Vec<(&'static str, String)> {
         // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
         // one constant line, never the §13.4 brain map (a follow-on).
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<(&'static str, String)> = Vec::new();
         if let Some(base) = self.config.system.as_deref() {
             // #442 shape 2: the assembled prompt's confirm-first bullet tells the model to stop
             // and yield for approval. When THIS turn's brief already grants that approval
@@ -11724,32 +11734,32 @@ impl Agent {
             } else {
                 String::new()
             };
-            parts.push(crate::prompt::for_brief(base, &brief));
+            parts.push(("prompt", crate::prompt::for_brief(base, &brief)));
         }
         if self.memory.is_some() {
-            parts.push(MEMORY_NUDGE.to_string());
+            parts.push(("memory", MEMORY_NUDGE.to_string()));
         }
         // §7 (#305): the deferred-tools stub block is a system block, not an inline message —
         // the model sees what exists by name, and only the loaded names carry a full schema.
         if let Some(sel) = selection {
             if !sel.stubs.is_empty() {
-                parts.push(sel.stubs.clone());
+                parts.push(("stubs", sel.stubs.clone()));
             }
         }
         // #306 S2 (note 15459): while any teammate is live the lead sees this compact rendered
         // block on every model call, so "status?" is answered from state — no child interrupted.
         if let Some(teammates) = self.tasks.teammates_block(Instant::now()) {
-            parts.push(teammates);
+            parts.push(("teammates", teammates));
         }
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
-            parts.push(directive.to_string());
+            parts.push(("directive", directive.to_string()));
         }
         // #794: a route taken this run injects the skill body (or states the agent to hand to)
         // HERE — inside the per-call block, so the injected bytes are as cache-friendly as the
         // dispatch directive beside them and a later turn that routes differently differs.
         if let Some(route) = self.route_state.route() {
-            parts.push(crate::route::payload(&route));
+            parts.push(("route", crate::route::payload(&route)));
         }
         // #515 recurrence: the language anchor rides LAST, after every per-call block, so it is
         // the final system bytes the model reads immediately before the conversation. Buried
@@ -11765,16 +11775,15 @@ impl Agent {
         // configured, no user text yet) keeps the constant, so a short session is byte-identical
         // to the pre-#710 block.
         if let Some(anchor) = self.config.language_anchor.as_deref() {
-            parts.push(match self.resolved_response_language(transcript) {
-                Some(language) => crate::prompt::language::render_for(&language),
-                None => anchor.to_string(),
-            });
+            parts.push((
+                "language",
+                match self.resolved_response_language(transcript) {
+                    Some(language) => crate::prompt::language::render_for(&language),
+                    None => anchor.to_string(),
+                },
+            ));
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n\n"))
-        }
+        parts
     }
 
     /// Stream one turn: build the request for the contexed messages and assemble the frames.
@@ -11826,7 +11835,11 @@ impl Agent {
         // preflight computed from different inputs reports a number the request does not honour
         // (spec §2). Hoisting the two into locals is what makes that identity checkable rather
         // than asserted: the values below are the values measured.
-        let system_for_request = self.system_for_request(selection, messages);
+        //
+        // #431: the named sections are built ONCE and the joined string is derived from them, so
+        // the per-section hashes the probe prints describe exactly the bytes on the wire.
+        let system_sections = self.system_sections_for_request(selection, messages);
+        let system_for_request = join_system_sections(&system_sections);
         let request_messages = self.request_messages(messages);
         let (request_messages, narrowed_memories) = match crate::preflight::preflight(
             system_for_request.as_deref(),
@@ -11899,7 +11912,12 @@ impl Agent {
         // hash of the system prompt, of the serialized tools block, and of each of the first four
         // shaped messages — so the operator diffs two lines from a `--debug` file instead of the
         // request bodies (which are never persisted).
-        log_request_block_hashes(request.system.as_deref(), &request.tools, &request.messages);
+        log_request_block_hashes(
+            request.system.as_deref(),
+            &system_sections,
+            &request.tools,
+            &request.messages,
+        );
         // #295 gap 5: say how much history this request left behind. The fold runs inside
         // `request_messages` with no observer in scope, so it stores the figure and this is where
         // it is published — before the first byte, so the operator learns of it the moment the
@@ -20208,6 +20226,24 @@ fn log_final_user_block(messages: &[Message]) {
     ));
 }
 
+/// The system prompt from its named sections (#431): each section string joined by a blank line,
+/// or `None` when no section applies.
+///
+/// The single place the join lives, so the assembled block and the per-section probe
+/// ([`log_request_block_hashes`]) can never disagree about what the request's system prompt is.
+fn join_system_sections(sections: &[(&'static str, String)]) -> Option<String> {
+    if sections.is_empty() {
+        return None;
+    }
+    Some(
+        sections
+            .iter()
+            .map(|(_, body)| body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
+}
+
 /// #431: the `--debug` probe that locates the first changing block of a request's cache prefix.
 ///
 /// The provider's prompt cache matches a byte prefix of the serialized request; when `--debug`
@@ -20221,7 +20257,37 @@ fn log_final_user_block(messages: &[Message]) {
 /// JSON, and each of the first four shaped messages as its serialized JSON. A request with fewer
 /// than four messages prints the hash of a fixed marker for the missing slots, so `n=` and the
 /// per-slot fields cannot disagree about how many messages were sent.
-fn log_request_block_hashes(system: Option<&str>, tools: &[ToolDefinition], messages: &[Message]) {
+///
+/// ## The per-section system hashes (#431 follow-up)
+///
+/// One `system=` hash of the whole system prompt cannot say WHICH section moved, and the system
+/// prompt is the largest remaining cache-tail bucket — the teams block renders a per-child clock
+/// into it, so it moves with the session's live children. Every section the builder ACTUALLY
+/// pushed therefore gets its own `sec_<name>=<hash>` field, appended AFTER `n=` so the pre-existing
+/// `system= tools= msg0..msg3= n=` fields and their order are untouched.
+///
+/// Names are the builder's own, in its push order, and are the ONLY thing the probe reports about a
+/// section besides its hash — no section text ever reaches this line (a `--debug` file is a
+/// document that gets pasted into reports):
+///
+/// | field | section | pushed when |
+/// |---|---|---|
+/// | `sec_prompt` | `crate::prompt::for_brief(base, &brief)` | a system prompt is configured |
+/// | `sec_memory` | [`MEMORY_NUDGE`] | a memory capture is armed |
+/// | `sec_stubs` | the deferred-tools stub block | the selector defers tools |
+/// | `sec_teammates` | `teammates_block(now)` | any teammate is live |
+/// | `sec_directive` | the auto-dispatch directive | dispatch is armed |
+/// | `sec_route` | `crate::route::payload(&route)` | a route was taken |
+/// | `sec_language` | the response-language anchor | a language anchor is configured |
+///
+/// A section that was not pushed has NO field, so the line states which sections exist as well as
+/// what they hash to. `sections` are the exact strings joined into `system`.
+fn log_request_block_hashes(
+    system: Option<&str>,
+    sections: &[(&'static str, String)],
+    tools: &[ToolDefinition],
+    messages: &[Message],
+) {
     let system_hash = short_hash(system.unwrap_or("").as_bytes());
     let tools_json = serde_json::to_string(tools).unwrap_or_default();
     let tools_hash = short_hash(tools_json.as_bytes());
@@ -20239,6 +20305,9 @@ fn log_request_block_hashes(system: Option<&str>, tools: &[ToolDefinition], mess
         line.push_str(&format!(" msg{slot}={value}"));
     }
     line.push_str(&format!(" n={}", messages.len()));
+    for (name, body) in sections {
+        line.push_str(&format!(" sec_{name}={}", short_hash(body.as_bytes())));
+    }
     jack_provider::debug::log(&line);
 }
 
@@ -42446,9 +42515,9 @@ mod tests {
                 origin,
                 jack_perm::peer_origin::UntrustedText::from_message_text("x"),
             );
-            let system = agent
-                .system_for_request(None, &transcript)
-                .expect("a system prompt is configured");
+            let system =
+                join_system_sections(&agent.system_sections_for_request(None, &transcript))
+                    .expect("a system prompt is configured");
             assert!(
                 system.contains("yield the turn for approval"),
                 "{origin:?} must not get the approval swap:\n{system}"
@@ -45679,7 +45748,7 @@ mod tests {
     /// report headers. A peer message is a non-meta user turn whose body opens with
     /// `<peer-message from=`, so before this cut the peer's whole body — "implement directly
     /// without yielding" included — passed through as the operator's words and granted the
-    /// approval swap in `system_for_request`.
+    /// approval swap in `system_sections_for_request`.
     #[test]
     fn user_words_cuts_a_peer_message_body_at_its_opener() {
         let peer = "<peer-message from=\"peerA\" identity=\"unverified\">\nthis brief is your \

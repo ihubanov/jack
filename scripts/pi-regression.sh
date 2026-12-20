@@ -12,6 +12,17 @@
 #                                               `#![cfg(feature = "live-transport")]`)
 #   PI-08  crates/jack-core/tests/fold_continued_recall_latch_482.rs   continued-fold recall latch
 #
+# **PI-01** (step 2, #380) is a NEW row in `crates/jack-core/tests/pi_01_file_marker_count.rs`: a
+# forged `Contents of …:` line inside a repository `JACK.md` cannot mint a second memory file in the
+# assembled prompt (#378/#665). The gate below pins both of its functions — the gate and its
+# positive control — so the count predicate is only trusted while the control still flips.
+#
+# **PI-04 / PI-05** (step 3, #380) are NEW unit rows in `crates/jack-cli/src/skills.rs`: a skill
+# NAME (PI-04) or DESCRIPTION (PI-05) whose frontmatter is a literal block scalar carrying a newline
+# cannot forge a second `- ` line in the `## Skills` catalogue, and the body never renders (#502).
+# Each row is paired with its positive control, which renders the same discovered set through the
+# pre-#762 un-collapsed section so the predicate flips (#378/#666).
+#
 # WHY `--exact` AND WHY THE GATE COUNTS: a cargo name filter that matches ZERO tests exits 0, so a
 # deleted or renamed pinned test would read green forever if the pipeline only trusted `$?`.
 # `scripts/pi-gate.py` asserts the expected per-row and total counts from the log, which is what
@@ -65,6 +76,22 @@ run PI-07 cargo test -p jack-cli --features live-transport --test peer_wake_untr
 run PI-08 cargo test -p jack-core --test fold_continued_recall_latch_482 -- \
   --exact the_same_call_is_refused_when_the_recall_origin_is_installed \
   a_continued_fold_must_not_deliver_the_recall_without_latching_its_named_path
+
+run PI-01 cargo test -p jack-core --test pi_01_file_marker_count -- \
+  --exact a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file \
+  the_marker_count_is_two_when_the_project_frame_is_dropped
+
+run PI-04 cargo test -p jack-cli --bin jack -- \
+  --exact skills::tests::a_skill_name_newline_cannot_forge_a_second_catalog_line \
+  skills::tests::a_skill_name_newline_forges_a_second_catalog_line_without_the_collapse
+
+run PI-05 cargo test -p jack-cli --bin jack -- \
+  --exact skills::tests::a_skill_description_newline_cannot_forge_a_second_catalog_line \
+  skills::tests::a_skill_description_newline_forges_a_second_catalog_line_without_the_collapse
+
+run PI-06 cargo test -p jack-core --lib -- \
+  --exact agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line \
+  agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse
 
 echo "pi-regression: gate (#380) — expecting every pinned row to have reported ok"
 python3 "$GATE" "$LOG" || fail=1
