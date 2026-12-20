@@ -25,6 +25,12 @@ serde_json = "1"
 # stayed unlisted. `jack-config` depends only on serde/serde_json, so the edge is acyclic.
 jack-config = { path = "../jack-config" }
 
+# #575: the recalled-latch refusal trace goes to the process-wide `--debug` sink, so a refusal
+# names the latching item id, the matched named path (raw and expanded) and the arm that matched.
+# Only `jack_provider::debug` is used; `jack-provider` depends on `jack-config`/`jack-sandbox`
+# alone, so the edge is acyclic.
+jack-provider = { path = "../jack-provider" }
+
 # #381 (security review H2): the shared `~` expander lives here so the tools and the write-scope
 # gate resolve a home identically. `getpwuid_r` is the account-record fallback for an unusable
 # `$HOME` (#673), and it is unix-only — same shape as `jack-tools`' own `libc` edge.
