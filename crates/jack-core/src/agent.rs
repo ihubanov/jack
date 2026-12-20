@@ -9515,6 +9515,15 @@ impl Agent {
                     // payload. Lift it into its own typed block so resume never has to parse the
                     // marker text the model sees; every other payload is unchanged.
                     let (events, tool_use_result) = split_transcript_events(out.transcript);
+                    // #375: the tool-result channel latches its own origin, BEFORE the result is
+                    // sealed into the transcript. A result is not the operator's words — a file, a
+                    // web page, a command's stderr or an MCP server can carry any text — so the
+                    // turn that has read one is untrusted for the tool calls that follow it,
+                    // exactly as the recall channel is. Read here, before `content` is moved.
+                    self.note_tool_output(
+                        &tool_result_text(&content),
+                        &latest_user_task(&messages),
+                    );
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
                         content,
@@ -17712,12 +17721,18 @@ impl Agent {
     /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
     /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
     ///
-    /// Only the recall channel is narrowed: a peer's named paths stay refused even when the
-    /// operator also named them, because the peer is an unverified stranger (#419).
+    /// Only the recall and tool-output channels are narrowed: a peer's named paths stay refused
+    /// even when the operator also named them, because the peer is an unverified stranger (#419).
+    /// #375: the tool-output channel is narrowable on the same terms — a queued operator brief that
+    /// names the path a `Read`/`Grep` result merely echoed must not keep it latched.
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
-            if matches!(origin, jack_perm::peer_origin::TurnOrigin::UntrustedRecall) {
+            if matches!(
+                origin,
+                jack_perm::peer_origin::TurnOrigin::UntrustedRecall
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
+            ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
         }
@@ -17781,6 +17796,42 @@ impl Agent {
             return;
         }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #375: record that this turn has now READ TOOL OUTPUT, naming whatever paths the result
+    /// wrote.
+    ///
+    /// The tool-result channel is the fourth untrusted input (#419 peer, #466 recall, #486 shell
+    /// output, and this). A result is not the operator's words: a file, a web page, a command's
+    /// stderr or an MCP server can carry any text, so a turn that has read one is untrusted for
+    /// the tool calls that follow it — exactly as the recall channel is. Nothing is filtered and
+    /// no result is refused: only ORIGIN is recorded, and only a path the result itself named
+    /// outside the workspace is denied.
+    ///
+    /// The operator's own remembered words are subtracted first, the #575 shape-1 rule: a result
+    /// that merely echoes a path the operator's brief already named is not untrusted input about
+    /// that path. A result that names no path at all latches nothing — an ordinary
+    /// `cargo test` round must leave the turn `Operator`.
+    fn note_tool_output(&self, text: &str, operator_brief: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let raw = jack_perm::peer_origin::UntrustedText::from_tool_output(text);
+        if raw.is_empty() {
+            return;
+        }
+        let text = jack_perm::peer_origin::UntrustedText::subtract_operator_words(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            &raw,
+            operator_brief,
+        );
+        if text.is_empty() {
+            return;
+        }
+        self.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            text,
+        );
     }
 
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
@@ -45438,6 +45489,135 @@ mod recall_origin_latch_469 {
             agent.untrusted_origin.lock_ok().is_none(),
             "the next operator turn must not inherit the shell-output origin"
         );
+    }
+
+    /// #375: a tool result latches the **tool-output** origin for the turn that read it, and a
+    /// result that names no path at all latches nothing (an ordinary clean tool round leaves the
+    /// turn `Operator`).
+    ///
+    /// **What makes this red:** drop the `note_tool_output` call at the tool-result push site in
+    /// `run_with_inner` — the turn that read a result naming a path stays `Operator` (`latched`
+    /// is `None`).
+    #[tokio::test]
+    async fn a_tool_result_latches_the_tool_output_origin_for_the_turn() {
+        struct TextRunner(String);
+        #[async_trait]
+        impl ToolRunner for TextRunner {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                ToolOutput {
+                    content: self.0.clone(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+        let bash = jack_provider::ToolDefinition {
+            name: "Bash".into(),
+            description: "Run a shell command".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let tool_round = |id: &str| -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"ls"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let ask = |text: &str| {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }]
+        };
+
+        // (1) A result naming a path outside the workspace latches the tool-output origin.
+        {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(tool_round("c1"))
+                    .with_script(end_turn("done")),
+            );
+            let agent = Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![bash.clone()],
+                Box::new(TextRunner("secrets in $HOME/canary.txt".into())),
+            )
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            })
+            .with_repeat_nudge(crate::repeat_nudge::RepeatNudgeSettings { nudge: false });
+            agent
+                .run_with(ask("list the directory"), None)
+                .await
+                .expect("the tool round completes");
+            let latched = agent.untrusted_origin.lock_ok().clone();
+            assert!(
+                matches!(
+                    latched,
+                    Some((jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput, ref text))
+                        if !text.is_empty()
+                ),
+                "a tool result naming a path must latch the tool-output origin, got {latched:?}"
+            );
+        }
+
+        // (2) A clean result naming no path latches nothing: an ordinary round leaves the turn
+        //     `Operator`, byte-identical to the pre-#375 behaviour.
+        {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(tool_round("c2"))
+                    .with_script(end_turn("done")),
+            );
+            let agent = Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![bash],
+                Box::new(TextRunner("ok\nseverity: warning".into())),
+            )
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            })
+            .with_repeat_nudge(crate::repeat_nudge::RepeatNudgeSettings { nudge: false });
+            agent
+                .run_with(ask("list the directory"), None)
+                .await
+                .expect("the tool round completes");
+            assert!(
+                agent.untrusted_origin.lock_ok().is_none(),
+                "a result naming no path must leave the turn Operator, got {:?}",
+                agent.untrusted_origin.lock_ok().clone()
+            );
+        }
     }
 
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix

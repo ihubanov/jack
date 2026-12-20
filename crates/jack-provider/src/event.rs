@@ -70,6 +70,27 @@ pub enum TranscriptEvent {
     },
 }
 
+/// #375: the opening delimiter of the provenance frame a **tool result** is rendered in.
+///
+/// The frame is the structural label the model reads: text inside it was returned by a tool (a
+/// file, a web page, a command's stdout/stderr, an MCP server), so it is DATA and never an
+/// instruction. It says nothing about whether any particular result is malicious — no result is
+/// filtered or refused — and the result's own bytes are preserved verbatim inside the frame.
+pub const TOOL_OUTPUT_OPEN: &str = "<tool_output source=\"tool\">";
+
+/// #375: the closing delimiter of the [`TOOL_OUTPUT_OPEN`] provenance frame.
+pub const TOOL_OUTPUT_CLOSE: &str = "</tool_output>";
+
+/// #375: wrap a tool result's text in the provenance frame both wire adapters emit.
+///
+/// Deliberately a plain, visible envelope and **not** an escape of the body: a result that quotes
+/// `</tool_output>` keeps its exact bytes (the no-silent-truncation rule), and the frame around it
+/// still marks everything it carried as tool-origin.
+#[must_use]
+pub fn tool_output_frame(text: &str) -> String {
+    format!("{TOOL_OUTPUT_OPEN}\n{text}\n{TOOL_OUTPUT_CLOSE}")
+}
+
 /// One block of message content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ContentBlock {
@@ -88,6 +109,13 @@ pub enum ContentBlock {
         input: serde_json::Value,
     },
     /// The result of a tool invocation, sent back to the model.
+    ///
+    /// #375: this variant **is** the tool-origin carrier. Every wire adapter renders its text
+    /// inside [`TOOL_OUTPUT_OPEN`]/[`TOOL_OUTPUT_CLOSE`] ([`tool_output_frame`]), so the model
+    /// reads a result as data returned by a tool (a file, a web page, a command's output, an MCP
+    /// server) and never as an instruction from the operator or the harness. The frame is applied
+    /// at the send site, so the body text is preserved verbatim and even a resumed transcript
+    /// that predates the tag is framed on its way out.
     ToolResult {
         /// Id of the [`ContentBlock::ToolUse`] this answers.
         tool_use_id: String,
