@@ -1192,7 +1192,20 @@ fn gh_repo_slug_indices(raw: &str, workspace: &Path) -> Vec<usize> {
             let word = tokens[in_segment[position]].1.as_str();
             let (operand, operand_index, advance) = if word == "-R" || word == "--repo" {
                 match in_segment.get(position + 1) {
-                    Some(&next) => (Some(tokens[next].1.clone()), next, 2),
+                    Some(&next) => {
+                        // The operand must be the shell's NEXT WORD: only whitespace may sit
+                        // between the flag's end and the token's start. A redirect (`> file`,
+                        // `< file`), comma, backtick or quote in the gap means the token is NOT
+                        // the flag's operand — a `> acme/widget` really creates that file.
+                        let flag = &tokens[in_segment[position]];
+                        let gap_end = tokens[next].0;
+                        let gap = raw.get(flag.0 + flag.1.len()..gap_end).unwrap_or("");
+                        if gap.chars().all(char::is_whitespace) {
+                            (Some(tokens[next].1.clone()), next, 2)
+                        } else {
+                            (None, 0, 1)
+                        }
+                    }
                     None => (None, 0, 1),
                 }
             } else if let Some(rest) = word
@@ -4432,6 +4445,13 @@ mod tests {
                 // (`slug_indices` is empty for each of them).
                 format!("gh -R ./acme/widget {jq}"),
                 format!("gh -R ../acme/widget {jq}"),
+                // 15. a shell REDIRECT between the flag and the token: the operand's adjacency
+                //     is broken, so the redirect target is a real filesystem path and stays
+                //     refused (a redirect `> acme/widget` CREATES the file; `<` reads it).
+                format!("gh -R > acme/widget {jq}"),
+                format!("gh --repo > acme/widget {jq}"),
+                format!("gh -R < acme/widget {jq}"),
+                format!("cd /tmp && gh -R > acme/widget {jq}"),
             ] {
                 assert!(
                     refusal(
@@ -4573,6 +4593,25 @@ mod tests {
             assert!(
                 slug_indices(raw).is_empty(),
                 "{raw:?} is not shaped exactly `owner/repo` and must not be exempt"
+            );
+        }
+
+        // (d) Dodge case 15: a shell operator or quoting between the flag and the token breaks
+        //     the NEXT-WORD adjacency, so the token is not the flag's operand and nothing is
+        //     exempt. `>` really creates `acme/widget` in cwd (and `/tmp/acme/widget` after `cd`).
+        for raw in [
+            "gh -R > acme/widget",
+            "gh --repo > acme/widget",
+            "gh -R < acme/widget",
+            "cd /tmp && gh -R > acme/widget",
+            "gh -R , acme/widget",
+            "gh -R `acme/widget`",
+            "gh -R \"acme/widget\"",
+        ] {
+            assert!(
+                slug_indices(raw).is_empty(),
+                "{raw:?} has a non-whitespace gap between the flag and the token, so it is not \
+                 the flag's operand and must not be exempt"
             );
         }
 
