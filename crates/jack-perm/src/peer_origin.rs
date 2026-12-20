@@ -369,13 +369,21 @@ impl UntrustedText {
             // named path's raw and expanded spellings, and the arm that matched — so a resumed
             // session's refusal can be read back to the memory row and the spelling that caught it.
             jack_provider::debug::log(&format!(
-                "jack-perm: named-path match refused: item={} arm={arm} raw={} expanded={} token={token}",
+                // #575 security review (Finding 1, MEDIUM): the tool token is NOT logged. It is
+                // unconstrained text — `cat` of a URL with an inline password, or a path with a
+                // secret component, puts the credential on the token — and this crate cannot call
+                // `jack_core::redact::redact_for_log` (the edge runs the other way). The trace's
+                // mandate is the item, the arm and the recalled path (both scrubbed above through
+                // the injected redactor), so the token is a constant marker here.
+                "jack-perm: named-path match refused: item={} arm={arm} raw={} expanded={} token=[REDACTED]",
                 named.id.as_deref().unwrap_or("-"),
-                named.raw,
-                named
-                    .expanded
-                    .as_deref()
-                    .map_or_else(|| "-".to_string(), |path| path.display().to_string()),
+                scrubbed_path(&named.raw),
+                scrubbed_path(
+                    &named
+                        .expanded
+                        .as_deref()
+                        .map_or_else(|| "-".to_string(), |path| path.display().to_string())
+                ),
             ));
             true
         })
@@ -712,6 +720,42 @@ pub type UntrustedPeer = UntrustedText;
 
 /// Alias kept for the recalled-memory channel's call sites.
 pub type UntrustedRecall = UntrustedText;
+
+/// The ONE redactor the refused-named-path `--debug` trace scrubs recalled paths through,
+/// installed by the crate that owns the rules (`jack_core::redact::redact_for_log`).
+///
+/// `jack-perm` cannot depend on `jack-core` — `jack-core` depends on `jack-perm` — and the trace is
+/// emitted HERE, on the production path `jack-tools`' `ToolRuntime::invoke` reaches through
+/// [`refusal_in`], and `jack-tools` carries no redactor of its own (it depends on `jack-perm` and
+/// `jack-provider`, never on `jack-core`). Duplicating the rules in this crate was rejected: the
+/// two copies would drift. So the rules stay SINGLE-SOURCED in `jack-core` and are injected as a
+/// function pointer by [`install_log_redactor`], which `jack-core` calls from `Agent::new`.
+///
+/// Fail-closed: with no redactor installed the path fields are emitted as `[REDACTED]` rather than
+/// unscrubbed — a recalled path-shaped token can carry a credential
+/// (`https://user:PASSWORD@host/x`, `?private_token=…`, `/home/u/.jack/secrets/glpat-…`) and the
+/// debug file outlives the session.
+static LOG_REDACTOR: std::sync::OnceLock<fn(&str) -> String> = std::sync::OnceLock::new();
+
+/// Install the redactor the refused-named-path `--debug` trace scrubs recalled paths with.
+///
+/// First-wins and process-wide, like [`jack_provider::debug::install`]. Returns `false` when a
+/// redactor is already installed; the first one stays in force. `jack-core` — the crate that owns
+/// `redact_for_log` — passes its own helper here, so every refusal trace on any call path is
+/// scrubbed by the SAME rules the other debug lines use (#575 security review, Finding 1).
+#[must_use]
+pub fn install_log_redactor(redactor: fn(&str) -> String) -> bool {
+    LOG_REDACTOR.set(redactor).is_ok()
+}
+
+/// Scrub one recalled path for the `--debug` trace, or drop it (fail-closed) when no redactor has
+/// been installed — see [`LOG_REDACTOR`].
+fn scrubbed_path(text: &str) -> String {
+    match LOG_REDACTOR.get() {
+        Some(redact) => redact(text),
+        None => "[REDACTED]".to_string(),
+    }
+}
 
 /// Whether the *outside-the-workspace* rule applies to an untrusted origin.
 ///
@@ -4681,30 +4725,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
+    /// Records every `--debug` line the process emits (installed by [`trace_test_rig`]).
+    #[derive(Default)]
+    struct TraceRecorder(std::sync::Mutex<Vec<String>>);
+
+    impl jack_provider::debug::DebugSink for TraceRecorder {
+        fn log(&self, message: &str) {
+            // The sink is process-wide, so every other test in this binary logs into it too;
+            // a poisoned mutex must not turn one failure into a cascade of panics.
+            self.0
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(message.to_string());
+        }
+    }
+
+    /// The ONE debug sink this test binary installs (the seam is first-wins and process-wide), and
+    /// the fixture stand-in for the injected log redactor, installed once for the whole binary.
+    ///
+    /// The fixture is NOT a redactor: the real rules are `jack_core::redact::redact_for_log`,
+    /// which `Agent::new` installs through [`install_log_redactor`]. This crate cannot depend on
+    /// `jack-core` (the edge runs the other way), so the tests install a stub that masks only the
+    /// sentinel they plant — enough to prove the trace is scrubbed through the seam, while the
+    /// REAL rules are asserted end-to-end in `crates/jack-core` (#575 security review, Finding 1).
+    fn trace_test_rig() -> &'static std::sync::Arc<TraceRecorder> {
+        const SECRET_SENTINEL: &str = "hunter2-latch-trace";
+        static SINK: std::sync::OnceLock<std::sync::Arc<TraceRecorder>> =
+            std::sync::OnceLock::new();
+        SINK.get_or_init(|| {
+            assert!(
+                install_log_redactor(|text| text.replace(SECRET_SENTINEL, "[REDACTED]")),
+                "the log redactor is first-wins: no other test in this binary may install one"
+            );
+            let recorder = std::sync::Arc::new(TraceRecorder::default());
+            assert!(
+                jack_provider::debug::install(recorder.clone()),
+                "the debug sink is first-wins: no other test in this binary may install one"
+            );
+            recorder
+        })
+    }
+
     /// #575 (report §3 open item 1): a refusal must leave a `--debug` trace naming the recalled
     /// item that carried the path, the matched named path's raw and expanded spellings, and the
     /// arm that matched — so a resumed session's refusal can be read back to the memory row.
     #[test]
     fn a_refused_named_path_logs_the_item_id_the_path_and_the_arm() {
-        #[derive(Default)]
-        struct Recorder(std::sync::Mutex<Vec<String>>);
-
-        impl jack_provider::debug::DebugSink for Recorder {
-            fn log(&self, message: &str) {
-                // The sink is process-wide, so every other test in this binary logs into it too;
-                // a poisoned mutex must not turn one failure into a cascade of panics.
-                self.0
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .push(message.to_string());
-            }
-        }
-
-        let recorder = std::sync::Arc::new(Recorder::default());
-        assert!(
-            jack_provider::debug::install(recorder.clone()),
-            "the debug sink is first-wins: no other test in this binary may install one"
-        );
+        let recorder = trace_test_rig();
         let outside = "/home/u/bb84/doctor.py";
         let _scope = enter(
             TurnOrigin::UntrustedRecall,
@@ -4737,6 +4804,69 @@ mod tests {
             line.contains(&format!("expanded={outside}")),
             "expanded path missing: {line}"
         );
+    }
+
+    /// #575 security review (Finding 1, MEDIUM): the `--debug` trace must NOT write a recalled
+    /// path-shaped token unscrubbed.
+    ///
+    /// `UntrustedText::collect` keeps any token containing `/`, so recalled operator memory can
+    /// carry a credential-bearing path — a URL with `user:PASSWORD@host`, a `?private_token=`
+    /// query, or a filesystem path with a secret component. The debug sink writes straight to a
+    /// file the operator and any log shipper can read, and the seam contract
+    /// (`jack_provider::debug`) says callers log status codes and attempt counts, never
+    /// credentials. Every other `--debug` line is scrubbed by `jack_core::redact::redact_for_log`;
+    /// this trace now goes through the SAME redactor, injected through [`install_log_redactor`].
+    ///
+    /// The fixture redactor installed by [`trace_test_rig`] masks only the sentinel this test
+    /// plants, so what is asserted here is the SEAM: the refusal trace is emitted, in full, with
+    /// the credential masked. The real `redact_for_log` RULES are asserted end-to-end in
+    /// `crates/jack-core/tests/refusal_trace_redacts_575.rs`, where the rules live.
+    #[test]
+    fn a_refused_path_carrying_a_credential_emits_the_trace_with_the_credential_masked() {
+        let recorder = trace_test_rig();
+        // A recalled path whose component is a secret — the shape the review named.
+        let cred = "/home/u/.jack/secrets/hunter2-latch-trace/key.pem";
+        let _scope = enter(
+            TurnOrigin::UntrustedRecall,
+            UntrustedText::from_recall_text_with_id(
+                &format!("the deploy key is at {cred}"),
+                "item-575",
+            ),
+        );
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("cat {cred}") })),
+                &ctx(),
+            )
+            .is_some(),
+            "a recalled outside path must still be refused"
+        );
+        let lines = recorder.0.lock().unwrap();
+        let line = lines
+            .iter()
+            .find(|line| {
+                line.contains("jack-perm: named-path match refused")
+                    && line.contains("item=item-575")
+            })
+            .unwrap_or_else(|| {
+                panic!("the refusal must emit a --debug line naming the latching item: {lines:?}")
+            });
+        assert!(
+            !line.contains("hunter2-latch-trace"),
+            "the credential in a recalled path must never reach the debug sink: {line}"
+        );
+        assert!(
+            line.contains("/home/u/.jack/secrets/[REDACTED]/key.pem"),
+            "the trace keeps the path shape with the secret masked: {line}"
+        );
+        // The tool TOKEN is never logged: it is unconstrained text (this very test's operand is
+        // `cat /home/u/.jack/secrets/hunter2-latch-trace/key.pem`), so the field is a constant
+        // marker. This is the assertion that fails if it goes back to interpolating `{token}`.
+        assert!(
+            line.ends_with("token=[REDACTED]"),
+            "the token field must be the constant marker, never the tool operand: {line}"
+        );
+        assert!(line.contains("arm=raw"), "arm missing: {line}");
     }
 
     /// #575 (report §4) — the RED for the prefixed-spelling case, anchored on the shape that was

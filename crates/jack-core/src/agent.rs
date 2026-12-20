@@ -4513,6 +4513,12 @@ struct CompanionState {
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
+        // #575 security review (Finding 1, MEDIUM): `jack-perm` emits the refused-named-path
+        // `--debug` trace but cannot depend on `jack-core`, where the ONE log redactor lives
+        // (`redact_for_log`). Install it here as the injected redactor, so a refusal trace is
+        // scrubbed by the same rules every other `--debug` line uses. First-wins: a second
+        // construction is a no-op, and an uninstalled seam fails closed to `[REDACTED]`.
+        let _ = jack_perm::peer_origin::install_log_redactor(crate::redact::redact_for_log);
         let agent = Self {
             provider,
             config,

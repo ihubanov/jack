@@ -29,11 +29,25 @@ tags every named path with its `RecalledItem.id`, and `recall_text_of`
 `refuses` logs, through `jack_provider::debug::log`:
 
 ```
-jack-perm: named-path match refused: item=<id> arm=<arm> raw=<raw> expanded=<expanded> token=<token>
+jack-perm: named-path match refused: item=<id> arm=<arm> raw=<redacted-raw> expanded=<redacted-expanded> token=[REDACTED]
 ```
 
 `item=-` when the named path carries no id (the non-recall untrusted channels); `expanded=-` when
 the token does not expand. Behaviour is unchanged: the same refusals fire, now with a trace.
+
+**What is and is not redacted.** `token` is always the literal `[REDACTED]` — the token is never
+logged at all. `raw` and `expanded` are the recalled paths, and recalled text can carry a
+credential inside a path-shaped token (`https://user:PASSWORD@host/x`, a URL with
+`?private_token=…`, or `/home/u/.jack/secrets/glpat-…`), so BOTH run through Jack's ONE log
+redactor, `jack_core::redact::redact_for_log` (#575 security review, Finding 1, MEDIUM) — the same
+helper the other `--debug` lines use, never a second copy of the rules. `jack-perm` cannot depend
+on `jack-core` (`jack-core` depends on `jack-perm`), so the redactor is INJECTED as a function
+pointer: `jack_perm::peer_origin::install_log_redactor`, called by `Agent::new`
+(`crates/jack-core/src/agent.rs`). The path SHAPE stays readable, since the guard is useless
+without it (the operator reads the refusal back to the memory row); only the credential inside it
+is masked, in place. Fail-closed: if no redactor has been installed, `raw` and `expanded` are
+emitted as `[REDACTED]` rather than unscrubbed. `item` and `arm` are ids, not credentials, and are
+emitted as-is.
 
 The `#[ignore]`d RED is anchored on the shape that was MEASURED to refuse: report §4's literal
 spelling (`origin/eve/357-doctor-rpc:tools/bb84-init-mutation-proof.py` against a brief naming
@@ -44,4 +58,4 @@ and the basename arm matches the recalled path.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
-| 2026-12-20 | **A refused named path logs the recalled item id, the matched named path (raw and expanded) and the matching arm to `--debug` (#575, report §3 open item 1).** `NamedPath.id` is set by `UntrustedText::from_recall_text_with_id` (wired through `recall_text_of` in `crates/jack-core/src/agent.rs`); `named_matches` returns `Option<&'static str>` naming the arm; `refuses` logs `jack-perm: named-path match refused: item=… arm=… raw=… expanded=… token=…`. Observation-only instrumentation: no refusal changes | **Measured on the Jetson (`jetson-agx-orin`), worktree `by-jack/575-latch-trace` in the `jack-spec` lane (rebased on `origin/main` `8bc06c922`).** `cargo test -p jack-perm --lib peer_origin::` = `test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 167 filtered out` (rc 0); the new test alone `peer_origin::tests::a_refused_named_path_logs_the_item_id_the_path_and_the_arm` = `ok. 1 passed; 0 failed` (rc 0); whole crate `cargo test -p jack-perm --lib` = `test result: ok. 221 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out` (rc 0); the `#[ignore]`d RED `peer_origin::tests::a_cd_prefixed_operator_command_is_not_refused_by_a_recalled_refspec_spelling` under `--ignored` = `FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 221 filtered out` (rc 101), panicking with `Some("Refused (#419): this turn was prompted by untrusted input (recalled memory), which cannot authorise touching `bb84-init-mutation-proof.py` (the untrusted input named this path). Ask the operator to confirm.")`; `cargo fmt --check -p jack-perm` rc 0 and `-p jack-core` rc 0. A temporary probe printed the eight candidate #575 shapes: the report §4 literal pair `refused=None`, the `cd tools && …` form `refused=Some(...)` — the RED is therefore anchored on the `cd` form | `docs/spec/perm/untrusted-origin.md` | `a_refused_named_path_logs_the_item_id_the_path_and_the_arm`, `a_cd_prefixed_operator_command_is_not_refused_by_a_recalled_refspec_spelling` in `crates/jack-perm/src/peer_origin.rs` |
+| 2026-12-20 | **A refused named path logs the recalled item id, the matched named path (raw and expanded) and the matching arm to `--debug` (#575, report §3 open item 1).** `NamedPath.id` is set by `UntrustedText::from_recall_text_with_id` (wired through `recall_text_of` in `crates/jack-core/src/agent.rs`); `named_matches` returns `Option<&'static str>` naming the arm; `refuses` logs `jack-perm: named-path match refused: item=… arm=… raw=… expanded=… token=…`. Observation-only instrumentation: no refusal changes | **Measured on the Jetson (`jetson-agx-orin`), worktree `by-jack/575-latch-trace` in the `jack-spec` lane (rebased on `origin/main` `8bc06c922`).** `cargo test -p jack-perm --lib peer_origin::` = `test result: ok. 55 passed; 0 failed; 1 ignored; 0 measured; 167 filtered out` (rc 0); the new test alone `peer_origin::tests::a_refused_named_path_logs_the_item_id_the_path_and_the_arm` = `ok. 1 passed; 0 failed` (rc 0); whole crate `cargo test -p jack-perm --lib` = `test result: ok. 222 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out` (rc 0); the `#[ignore]`d RED `peer_origin::tests::a_cd_prefixed_operator_command_is_not_refused_by_a_recalled_refspec_spelling` under `--ignored` = `FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 221 filtered out` (rc 101), panicking with `Some("Refused (#419): this turn was prompted by untrusted input (recalled memory), which cannot authorise touching `bb84-init-mutation-proof.py` (the untrusted input named this path). Ask the operator to confirm.")`; `cargo fmt --check -p jack-perm` rc 0 and `-p jack-core` rc 0. A temporary probe printed the eight candidate #575 shapes: the report §4 literal pair `refused=None`, the `cd tools && …` form `refused=Some(...)` — the RED is therefore anchored on the `cd` form | `docs/spec/perm/untrusted-origin.md` | `a_refused_named_path_logs_the_item_id_the_path_and_the_arm`, `a_cd_prefixed_operator_command_is_not_refused_by_a_recalled_refspec_spelling` in `crates/jack-perm/src/peer_origin.rs` |
