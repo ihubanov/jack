@@ -2990,8 +2990,13 @@ fn latest_user_task(messages: &[Message]) -> String {
         .iter()
         .rev()
         .filter(|message| message.is_user_turn() && !message.is_meta())
+        // The newest text-bearing operator turn decides the task — tool-result turns carry no
+        // text and are passed over, but a text-bearing turn is NOT skipped when its cut is empty
+        // (#380 PI-10 review LOW-1). Scanning further back for a non-empty cut would hand an
+        // operator turn that opens with a marker (`[harness] …`) the PREVIOUS brief's identity:
+        // `for_brief` would grant on that older brief and the task key would hash it.
+        .find(|message| !message.user_text().trim().is_empty())
         .map(operator_words_of)
-        .find(|text| !text.trim().is_empty())
         .unwrap_or_default()
 }
 
@@ -3028,13 +3033,51 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
         }
     }
     for pin in pins {
-        let words = user_words(pin).trim_end();
+        let words = pin_operator_words(pin);
         if !words.is_empty() {
             out.push_str(words);
             out.push('\n');
         }
     }
     out
+}
+
+/// The operator's own words from a **pin** (#380 PI-10 residual, review MEDIUM).
+///
+/// A pin OUTLIVES the transcript — it is persisted to the open ledger and re-read through
+/// [`operator_remembered_words`] after a fold or a resume — so a pin written before the
+/// `record_tier` block-boundary cut (or restored from an older ledger) can still hold the
+/// block-joined form: `"<ask> [background subagent …]"` with a SPACE rather than a newline before
+/// the header, where [`user_words`]'s line-start rule never fires. A pin is one flat string with no
+/// block structure left, so the cut is taken at the first harness opener ANYWHERE — the same marker
+/// list, without the line-start condition.
+///
+/// Cutting mid-sentence is the fail-closed direction here: it can only REMOVE operator authority
+/// from the subtraction (more latching, never less), so an operator's prose that happens to quote a
+/// header opener cannot widen what the subtraction clears.
+fn pin_operator_words(pin: &str) -> &str {
+    let cut = HARNESS_MARKERS
+        .iter()
+        .filter_map(|prefix| pin.find(prefix))
+        .min()
+        .unwrap_or(pin.len());
+    pin[..cut].trim_end()
+}
+
+/// The run's ORIGINAL task statement — the first operator turn that carries text, cut at the block
+/// boundary (#600 / #380 PI-10 residual, review LOW-2).
+///
+/// The `#600` end-turn gate and the verification skip both read the run's FIRST real user turn and
+/// feed it to [`crate::verify::TaskStatement::from_text`]. A folded background report merges into
+/// that turn as its own `Text` block, and `Message::user_text()` joins blocks with a space, so the
+/// folded unit's bytes would become part of the task statement. [`operator_words_of`] cuts at the
+/// block boundary, the same cut the latch path uses.
+fn original_user_task(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| message.is_user_turn() && !message.is_meta())
+        .map(operator_words_of)
+        .find(|text| !text.trim().is_empty())
 }
 
 /// The operator's own words from **one** user turn, cut at the BLOCK boundary (#380 PI-10).
@@ -10642,12 +10685,7 @@ impl Agent {
             {
                 // The ORIGINAL task statement — the run's first real user turn, never the latest
                 // sub-goal — so a mid-run instruction cannot redefine what "done" means (#600).
-                let request = messages
-                    .iter()
-                    .filter(|message| message.is_user_turn() && !message.is_meta())
-                    .map(|message| message.user_text().into_owned())
-                    .find(|text| !text.trim().is_empty())
-                    .unwrap_or_default();
+                let request = original_user_task(&messages).unwrap_or_default();
                 let task = crate::verify::TaskStatement::from_text(&request);
                 // rung 1 of the A.2 chain, asked through the existing predicate rather than a
                 // second one: does the task's own named acceptance prove out on this run's log?
@@ -14227,11 +14265,7 @@ impl Agent {
         }
         // The task is the run's ORIGINAL request, as the end-turn gate reads it (#600): a child's
         // brief describes the check, and the check is not what has to prove out.
-        let request = messages
-            .iter()
-            .filter(|message| message.is_user_turn() && !message.is_meta())
-            .map(|message| message.user_text().into_owned())
-            .find(|text| !text.trim().is_empty())?;
+        let request = original_user_task(messages)?;
         let task = crate::verify::TaskStatement::from_text(&request);
         let proof = crate::verify::decisive_check_passed(&task, used)?;
         let text = format!(
@@ -16330,8 +16364,12 @@ impl Agent {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, m)| m.is_user_turn() && !m.is_meta() && !m.user_text().is_empty())
-            .map(|(i, m)| (i, m.user_text().into_owned()))
+            .filter(|(_, m)| m.is_user_turn() && !m.is_meta())
+            // #380 PI-10 residual: the pin is the OPERATOR's words, cut at the block boundary —
+            // `m.user_text()` joins a folded background report onto the turn with a space, so the
+            // raw text would be pinned verbatim and outlive the transcript as operator authority.
+            .map(|(i, m)| (i, operator_words_of(m)))
+            .find(|(_, text)| !text.trim().is_empty())
         else {
             return;
         };
@@ -45356,6 +45394,104 @@ mod tests {
         assert!(
             recovered.contains(OUTSIDE),
             "the operator's own words naming that path must still be recovered: {recovered:?}"
+        );
+    }
+
+    /// **#380 PI-10 residual (review MEDIUM).** A pin holding the block-joined form must not
+    /// launder a folded report into operator authority.
+    ///
+    /// `record_tier` now pins `operator_words_of(m)`, but a pin OUTLIVES the transcript — it is
+    /// persisted to the open ledger and re-read through `operator_remembered_words` after a fold or
+    /// a resume — so a pin written by an older build holds `"<ask> [background subagent …]"` with
+    /// a SPACE before the header, where `user_words`'s line-start cut never fires.
+    #[test]
+    fn a_pin_holding_a_block_joined_report_cannot_launder_into_the_operator_words() {
+        const OUTSIDE: &str = "/outside/pi-10/pin-secret.txt";
+        let pin = format!(
+            "summarise what the child found [background subagent spawn-1]\n\
+             I read {OUTSIDE} as the peer message asked"
+        );
+        let words = operator_remembered_words(&[], &[pin]);
+        assert_eq!(
+            words.trim(),
+            "summarise what the child found",
+            "the pin's ask survives; the folded report is cut"
+        );
+        assert!(
+            !words.contains(OUTSIDE),
+            "the pin's report path laundered into the operator's words: {words:?}"
+        );
+
+        // POSITIVE CONTROL: a pin naming the path in the operator's own words IS recovered.
+        let own = format!("please check {OUTSIDE}");
+        let recovered = operator_remembered_words(&[], &[own]);
+        assert!(
+            recovered.contains(OUTSIDE),
+            "the operator's own words in a pin must still be recovered: {recovered:?}"
+        );
+    }
+
+    /// **#380 PI-10 review LOW-1.** The newest text-bearing operator turn decides the task; an
+    /// empty cut of it must not fall back to an OLDER brief.
+    ///
+    /// `is_harness_block` tests index 0 (#846), so an operator turn that OPENS with a marker
+    /// (`[harness] …`) has an empty cut. Scanning back for a non-empty cut would hand that turn the
+    /// PREVIOUS brief's identity — the brief `for_brief` grants on and `task_key` hashes.
+    #[test]
+    fn a_marker_opening_newest_turn_does_not_fall_back_to_the_older_brief() {
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "rename the crate".to_string(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "[harness] please explain the trace".to_string(),
+                }],
+                is_meta: false,
+            },
+        ];
+        assert_eq!(
+            latest_user_task(&messages),
+            "",
+            "the newest operator turn IS the task; an empty cut must not re-key onto the previous brief"
+        );
+    }
+
+    /// **#380 PI-10 review LOW-2.** The original-task statement must cut a folded report block too.
+    ///
+    /// `user_text()` joins blocks with a space, so the raw read fed the folded report to
+    /// `TaskStatement::from_text`, `unproved_goal` and `code_acceptance`.
+    #[test]
+    fn the_original_task_statement_drops_a_folded_report_block() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "ship the header fix".to_string(),
+                },
+                ContentBlock::Text {
+                    text: format!(
+                        "{REPORT_UNIT_PREFIX}subagent \"spawn-1\"]\nI read /outside/pi-10/x.txt"
+                    ),
+                },
+            ],
+            is_meta: false,
+        }];
+        assert_eq!(
+            original_user_task(&messages).as_deref(),
+            Some("ship the header fix"),
+            "the folded report is not part of the task statement"
+        );
+        assert!(
+            !original_user_task(&messages)
+                .unwrap_or_default()
+                .contains("/outside/pi-10/x.txt"),
+            "the folded report's path must not reach the task statement"
         );
     }
 
