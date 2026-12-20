@@ -6739,7 +6739,10 @@ pub async fn run_interactive(
                         .into_iter()
                         .map(|text| Message {
                             role: Role::User,
-                            content: vec![ContentBlock::Text { text }],
+                            // #377: the model sees a visible provenance frame, not raw text.
+                            content: vec![ContentBlock::Text {
+                                text: jack_core::hooks::hook_context_frame(&text),
+                            }],
                             is_meta: true,
                         }),
                 );
