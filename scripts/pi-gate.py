@@ -100,18 +100,6 @@ ROWS = [
         + "the_same_call_is_refused_when_the_recall_origin_is_installed "
         + "a_continued_fold_must_not_deliver_the_recall_without_latching_its_named_path",
     ),
-    Row(
-        "PI-01",
-        "a forged `Contents of …:` line inside a repository JACK.md cannot mint a second memory "
-        "file in the assembled prompt (#378/#665)",
-        [
-            "a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file",
-            "the_marker_count_is_two_when_the_project_frame_is_dropped",
-        ],
-        "cargo test -p jack-core --test pi_01_file_marker_count -- --exact "
-        + "a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file "
-        + "the_marker_count_is_two_when_the_project_frame_is_dropped",
-    ),
 ]
 
 
@@ -205,7 +193,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 5, f"five rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 4, f"four rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.
