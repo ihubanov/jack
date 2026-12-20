@@ -15197,7 +15197,17 @@ impl Agent {
         // Only a prefix that actually CARRIES a recalled block is stamped: a fold whose prefix has
         // no recalled items must leave `recall_block` absent, or every folded request would print
         // a hash and a diff could not tell "no recall" from "recall unchanged".
-        if recalled_items(&prefix) > 0 {
+        //
+        // #662 item 5 (#679): the figure these two lines used to ask for — the removed
+        // `recalled_items` count, which tallied `- ` lines in the rendered prefix — is gone,
+        // because one item is one bullet however many lines its text spans and an item quoting a
+        // list over-counted. The question here was never "how many items" but "is a recalled block
+        // carried at all", and the frame head ([`recall_frame_head_len`], the same predicate the
+        // corrections render reads) answers that from the prefix's own bytes. The recorded id set
+        // is NOT the gate: it is empty on a sub-agent fold (#346) while the block is still
+        // carried, and gating on it would drop `recall_block` — the one recall hash such a fold
+        // does print.
+        if recall_frame_head_len(&message_text(&prefix)).is_some() {
             self.note_probe_recall(
                 &prefix_recall_ids
                     .iter()
