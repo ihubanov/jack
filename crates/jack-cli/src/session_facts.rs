@@ -335,6 +335,11 @@ fn memory_files(config_home: &Path, cwd: &Path) -> Vec<MemoryFile> {
 ///
 /// `None` when no untrusted memory file is present or none of them names a path, so a session with
 /// no repo `JACK.md` — or one that mentions no path — stays byte-identical to before.
+///
+/// Gated with its only callers (the two live launches, which seed the latch onto the lead, and the
+/// child factory that seeds a spawned child): the ungated `--dump-system-prompt` and `--dump-self-map`
+/// paths do not send a turn, so under default features this is deliberately absent rather than dead.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
 pub(crate) fn untrusted_project_memory(
     facts: &Facts,
 ) -> Option<(
@@ -1021,6 +1026,7 @@ mod tests {
             "the operator's own file must not be framed as untrusted"
         );
         // #682: the operator's own file arms nothing — it is the operator speaking.
+        #[cfg(any(feature = "tui", feature = "live-transport"))]
         assert!(
             untrusted_project_memory(&facts).is_none(),
             "the operator's own JACK.md must not arm the untrusted-origin latch"
@@ -1030,6 +1036,7 @@ mod tests {
 
     /// **#682** — a repository `JACK.md` naming a path outside the workspace arms the named-path
     /// latch; one that names no path arms nothing at all (so an ordinary repo note stays inert).
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
     #[test]
     fn a_repo_jack_md_arms_the_latch_only_when_it_names_a_path() {
         let dir = std::env::temp_dir().join(format!("jack-facts-682-{}", std::process::id()));
