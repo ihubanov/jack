@@ -15095,11 +15095,8 @@ impl Agent {
         let mut out = Vec::with_capacity(tail.len() + 2);
         out.push(prefix);
         out.extend(tail);
-        // #337: the live ask goes ABOVE the recalled block. `fold_history` has already re-inserted
-        // it at the head of the tail, verbatim and once; this only moves that one message in front
-        // of the prefix. Moving (not copying) is what keeps the request-wide guarantee: exactly one
-        // copy, whichever side of the fold it came from. A missing ask is left missing — the fold
-        // is not allowed to invent it.
+        // #337: the live ask is re-inserted at the head of the tail by `fold_history`, verbatim and
+        // once, directly under the recalled prefix (see `pin_live_ask`). This arm keeps it there.
         //
         // The ask's text comes from the history, never from `cue`: the cue can be a cached value
         // from an earlier turn (the restore arm of `resolve_cue`), and matching on it would let a
@@ -15116,20 +15113,34 @@ impl Agent {
                 .content
                 .iter()
                 .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
-            let pos = if movable {
+            let ask_at = if movable {
                 out.iter().position(|m| {
                     m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text
                 })
             } else {
                 None
             };
-            if let Some(pos) = pos {
-                let ask = out.remove(pos);
-                out.insert(0, ask);
+            if let Some(ask_at) = ask_at {
+                // #431: the ask is NOT hoisted above the prefix any more. It used to be moved to
+                // index 0 here (`out.remove(pos); out.insert(0, ask)`, the #337 pin), and then
+                // `reseat_live_ask` either re-seated that same ask to the request's tail
+                // (#416/#434, which is what every folded round does) or returned early because the
+                // ask had been answered (#402 `ask-reseat-skipped reason=answered`). The two arms
+                // therefore built OPPOSITE heads for consecutive requests of one turn —
+                // `[ask, prefix, tail…]` ↔ `[prefix, tail…, ask]` — so the provider's byte-prefix
+                // cache broke at index 0 on the one round the ask became answered (measured in
+                // four 0.2.4656 debug logs: the stable prefix hash never changed, it only moved
+                // between slot 0, 1 and 2; first-changed msg0 in 3 of 29 warm→cold pairs).
+                //
+                // Leaving the ask at the seat the fold already gave it (`pin_live_ask` puts it at
+                // the head of the tail, directly under the prefix) keeps the prefix message at
+                // index 0 in BOTH arms, so the shared byte prefix always spans it. #337's
+                // "verbatim, exactly once" is untouched: this arm only ever MOVED that message, and
+                // the single-copy guard is `pin_live_ask`'s retain.
                 // #458: an ask the transcript has ALREADY answered must not be re-presented as a
                 // bare, unanswered opening user turn. The answer sits right after the ask in the
                 // transcript, so the fold evicts it into `older` long before the ask leaves the
-                // request; the folded request then opens on the ask with nothing answering it, and
+                // request; the folded request then shows the ask with nothing answering it, and
                 // the model acknowledges it again every round (measured: `Acknowledged: …` ×5,
                 // work stalled between). Carry the transcript's own answer beside the ask, once.
                 //
@@ -15168,7 +15179,13 @@ impl Agent {
                         .iter()
                         .any(|m| m.role == Role::Assistant && message_text(m) == text)
                     {
-                        out.insert(1, answer);
+                        // #431: insert DIRECTLY after the ask's own seat, not at a fixed index 1.
+                        // Index 1 was "right after the ask" only because the ask had been moved to
+                        // index 0; with the ask left at the fold's seat (index 1, under the prefix)
+                        // a fixed index 1 would put the answer ABOVE the ask — and would slide the
+                        // stable prefix from index 1 to 2, which is what the measured
+                        // `msg1` flip was. Anchoring on `ask_at` keeps the prefix at index 0.
+                        out.insert(ask_at + 1, answer);
                     }
                 }
             }
