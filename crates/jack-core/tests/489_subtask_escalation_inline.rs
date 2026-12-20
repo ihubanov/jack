@@ -92,6 +92,7 @@ impl jack_core::ToolRunner for CountingReadRunner {
     ) -> jack_core::ToolOutput {
         self.0.fetch_add(1, Ordering::SeqCst);
         jack_core::ToolOutput {
+            harness_authored: false,
             content: format!("{tool}: gate 1 rejects a stale lock"),
             blocks: None,
             transcript: None,

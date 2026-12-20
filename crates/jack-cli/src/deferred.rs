@@ -1317,6 +1317,7 @@ pub(crate) mod tests {
         async fn run(&self, _call_id: &str, tool: &str, input: &serde_json::Value) -> ToolOutput {
             let Some(registered) = self.set.get(tool) else {
                 return ToolOutput {
+                    harness_authored: false,
                     content: format!("no such tool: {tool}"),
                     blocks: None,
                     transcript: None,
@@ -1326,13 +1327,15 @@ pub(crate) mod tests {
             };
             let output = match registered.call(input.clone(), &ctx()).await {
                 Outcome::Ok { content, .. } => ToolOutput {
+                    harness_authored: false,
                     content,
                     blocks: None,
                     transcript: None,
                     is_error: false,
                     outcome: None,
                 },
-                Outcome::Error { message } => ToolOutput {
+                Outcome::Error { message, .. } => ToolOutput {
+                    harness_authored: false,
                     content: message,
                     blocks: None,
                     transcript: None,
@@ -1340,6 +1343,7 @@ pub(crate) mod tests {
                     outcome: None,
                 },
                 other => ToolOutput {
+                    harness_authored: false,
                     content: format!("{other:?}"),
                     blocks: None,
                     transcript: None,

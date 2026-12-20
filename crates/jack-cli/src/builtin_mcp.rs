@@ -1301,7 +1301,7 @@ impl Lazy {
                 "no browser session was open; one was created for this call \
                  (platform=web) so it could run now.\n\n{content}"
             )),
-            jack_tools::Outcome::Error { message } => Some(format!(
+            jack_tools::Outcome::Error { message, .. } => Some(format!(
                 "no browser session was open and creating one failed ({message}); \
                  the call below ran without it."
             )),

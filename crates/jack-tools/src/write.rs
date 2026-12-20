@@ -259,7 +259,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
@@ -285,7 +285,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, crate::edit::OUT_OF_SCOPE),
+            Outcome::Error { message, .. } => assert_eq!(message, crate::edit::OUT_OF_SCOPE),
             other => panic!("expected the out-of-scope refusal, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n"); // untouched
@@ -312,7 +312,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert_eq!(message, STALE),
             other => panic!("expected the stale refusal, got {other:?}"),
         }
         // Untouched: the external append survives.
@@ -383,7 +383,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.contains("ops/self-map-regen.sh"), "{message}");
                 assert!(message.contains("#460"), "{message}");
             }
@@ -413,7 +413,7 @@ mod tests {
             .await;
 
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(message.contains("#504"), "{message}");
                 assert!(message.contains("READING it is allowed"), "{message}");
@@ -517,7 +517,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(
                     message.contains(".."),

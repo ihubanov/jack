@@ -503,7 +503,7 @@ mod tests {
 
         let out = tool.call(json!({ "server": "nope" }), &ctx()).await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("no connected MCP server named `nope`"),
                     "{message}"
