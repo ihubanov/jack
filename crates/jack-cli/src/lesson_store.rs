@@ -760,6 +760,31 @@ mod tests {
         }
     }
 
+    /// A second lesson, so a generation's lesson set is not a single row: "the lessons were
+    /// already written" is then not a one-row coincidence.
+    fn second_lesson() -> Lesson {
+        Lesson {
+            id: "l1".into(),
+            cue: "when the file read is large".into(),
+            instruction: "PREFER chunked reads".into(),
+            prefer: Some("chunked".into()),
+            avoid: None,
+            stored_rank: 1,
+        }
+    }
+
+    /// The parsed JSON records of a node's domain rows, in storage order.
+    fn node_records(rows: &[(String, String)]) -> Vec<Value> {
+        rows.iter()
+            .filter_map(|(_id, content)| serde_json::from_str(content).ok())
+            .collect()
+    }
+
+    /// The `record` tag of a parsed node record.
+    fn record_of(value: &Value) -> Option<&str> {
+        value.get("record").and_then(Value::as_str)
+    }
+
     fn store(node: Arc<MemoryLessonNode>, dir: &std::path::Path) -> NodeLessonStore {
         NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
     }
@@ -1088,6 +1113,222 @@ mod tests {
         );
         assert_eq!(store.generations(&scope).unwrap().len(), 2);
         assert_eq!(store.pointer(&scope).unwrap().map(|p| p.live), Some(2));
+    }
+
+    /// #428 RED: a failed generation re-uploads its already-written lessons as NEW memories, so the
+    /// domain accumulates orphan rows that count against the node's 200-row LIST cap.
+    ///
+    /// `write_generation_to_node` writes each lesson as its own memory FIRST and the generation
+    /// record LAST; the generation record is the ONLY completion witness `migrate_from_file` has.
+    /// If the write fails after the lessons but before the generation record (here: `FlakyNode`
+    /// fails on write 3, the generation record, after the two lesson rows of the set), the next
+    /// `migrate_from_file` sees the generation as `pending` (no record -> its `gen` is not in
+    /// `node_generations`) and re-uploads the set's lessons as brand-new memories, while the first
+    /// attempt's lesson rows stay behind in the lesson domain as unreferenced orphans. The node's
+    /// `GET /v1/memory/list` for the domain is capped at 200 rows (`LESSON_LIST_LIMIT`,
+    /// `crates/jack-sage/src/wire.rs:6007`, with no pagination) and those orphans are counted
+    /// against it — so a repeatedly failed migration can crowd the very list that decides "done"
+    /// out of its own completion witness. (The cap itself is NOT tested here; that trace is still
+    /// pending.)
+    ///
+    /// RED assertion: after a failed first run and a resumed run, the node's lesson-domain rows
+    /// must contain exactly ONE copy of each lesson of the generation. Today there are TWO.
+    ///
+    /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
+    /// fails on today's code (proven on the Jetson). Un-ignore it with the fix.
+    #[test]
+    #[ignore = "RED for #428: a resumed migration uploads a second copy of the lessons the failed \
+                attempt already wrote (orphan rows). Un-ignore with the fix."]
+    fn a_resumed_migration_does_not_upload_a_second_copy_of_the_lessons_it_already_wrote() {
+        let dir = tempdir::TempDir::new("lessons-node-orphan-lessons").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let g1 = Generation::new(1, vec![lesson(), second_lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &g1).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        // Writes 1 and 2 are generation 1's two lesson rows; write 3 is its generation record. Failing
+        // on 3 is exactly "the lessons landed, the completion witness did not" — a fenced 503 in the
+        // window between them.
+        let node = Arc::new(FlakyNode::new(3));
+        let store = store_flaky(Arc::clone(&node), dir.path());
+        assert!(
+            store.migrate_from_file(&scope).is_err(),
+            "the refused generation record must still be reported"
+        );
+        let lesson_rows_after_failure = node_records(&node.inner.rows())
+            .iter()
+            .filter(|value| record_of(value) == Some("lesson"))
+            .count();
+        assert_eq!(
+            lesson_rows_after_failure, 2,
+            "the two lesson rows must have landed before the record write failed, got \
+             {lesson_rows_after_failure}"
+        );
+
+        // The next start resumes the missing generation.
+        node.allow_all();
+        store
+            .migrate_from_file(&scope)
+            .expect("the resumed run must complete the generation the failed one left behind");
+
+        let rows = node_records(&node.inner.rows());
+        for cue in [lesson().cue, second_lesson().cue] {
+            let copies = rows
+                .iter()
+                .filter(|value| {
+                    record_of(value) == Some("lesson")
+                        && value.get("when").and_then(Value::as_str) == Some(cue.as_str())
+                })
+                .count();
+            assert_eq!(
+                copies, 1,
+                "#428: a resumed migration must leave exactly ONE copy of lesson {cue:?} in the \
+                 node's lesson domain — today the first attempt's row stays as an orphan and the \
+                 resumed run uploads a second copy (got {copies})"
+            );
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|value| record_of(value) == Some("lesson"))
+                .count(),
+            2,
+            "#428: the lesson domain must hold one row per lesson of the generation, got {rows:#?}"
+        );
+    }
+
+    /// #428 RED: a generation whose record committed but whose trial/status carry failed is never
+    /// retried, so its score identity silently degrades to the all-zero default / `Candidate`.
+    ///
+    /// The trial and status carry runs INSIDE the pending-generation closure of
+    /// `migrate_from_file`. If `put_trial` fails after `write_generation_to_node` succeeded, the
+    /// closure returns `Err`, the generation is not pushed to `committed` and the whole call returns
+    /// `Err` — but the generation record IS on the node. On the next run the committed/pending split
+    /// marks that generation `committed` on the record alone, so it is never in `pending`, so its
+    /// trial and status are never carried again. The generation was measured (`Trial` non-default,
+    /// status `Adopted` with a `PairedOutcome`) and the node holds neither.
+    ///
+    /// RED assertion: after a resumed `migrate_from_file`, the node holds the generation's trial —
+    /// a `record: "trial"` row for that gen with the same values — and its status. Today it does
+    /// not: the carry is skipped because the generation reads as `committed`.
+    ///
+    /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
+    /// fails on today's code (proven on the Jetson). Un-ignore it with the fix.
+    #[test]
+    #[ignore = "RED for #428: a generation record that committed while its trial/status carry \
+                failed is never retried, so its score degrades to the all-zero default. \
+                Un-ignore with the fix."]
+    fn a_committed_generation_whose_trial_and_status_carry_failed_is_retried() {
+        let dir = tempdir::TempDir::new("lessons-node-lost-carry").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let g1 = Generation::new(1, vec![lesson(), second_lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &g1).unwrap();
+        let trial = Trial {
+            successes: 2,
+            tasks: 5,
+            matched_tasks: 3,
+        };
+        file_only.put_trial(&scope, 1, trial).unwrap();
+        let paired = PairedOutcome {
+            incumbent_gen: None,
+            incumbent: None,
+            candidate: jack_core::reasoning::Attempt {
+                outcome: jack_graph::choice::Outcome::Completed,
+                steps: 4,
+            },
+        };
+        file_only
+            .put_status(&scope, 1, GenerationStatus::Adopted, Some(paired))
+            .unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        // Writes 1 and 2 are the two lesson rows, 3 the generation record, and 4 the trial carry:
+        // failing on 4 leaves the generation record committed with its score carry lost.
+        let node = Arc::new(FlakyNode::new(4));
+        let store = store_flaky(Arc::clone(&node), dir.path());
+        assert!(
+            store.migrate_from_file(&scope).is_err(),
+            "the refused trial carry must still be reported"
+        );
+        assert!(
+            node_records(&node.inner.rows()).iter().any(|value| {
+                record_of(value) == Some("generation")
+                    && value.get("gen").and_then(Value::as_u64) == Some(1)
+            }),
+            "the generation record must already be on the node — premise of the defect"
+        );
+
+        // The next start resumes. The record is present, so the split calls the generation
+        // `committed` and never re-enters the closure that carries its trial and status.
+        node.allow_all();
+        store
+            .migrate_from_file(&scope)
+            .expect("the resumed run must not fail");
+
+        let rows = node_records(&node.inner.rows());
+        let trial_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|value| {
+                record_of(value) == Some("trial")
+                    && value.get("gen").and_then(Value::as_u64) == Some(1)
+            })
+            .collect();
+        assert!(
+            !trial_rows.is_empty(),
+            "#428: a generation whose record committed but whose trial carry failed must have its \
+             trial carried on the resumed run; today no `record: \"trial\"` row for gen 1 exists \
+             and the score degrades to the all-zero default — rows: {rows:#?}"
+        );
+        let carried = trial_rows.last().copied().unwrap();
+        assert_eq!(
+            carried.get("successes").and_then(Value::as_u64),
+            Some(trial.successes),
+            "#428: the carried trial must keep its successes"
+        );
+        assert_eq!(
+            carried.get("tasks").and_then(Value::as_u64),
+            Some(trial.tasks),
+            "#428: the carried trial must keep its tasks"
+        );
+        assert_eq!(
+            carried.get("matched_tasks").and_then(Value::as_u64),
+            Some(trial.matched_tasks),
+            "#428: the carried trial must keep its matched_tasks"
+        );
+
+        let status_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|value| {
+                record_of(value) == Some("status")
+                    && value.get("gen").and_then(Value::as_u64) == Some(1)
+            })
+            .collect();
+        assert!(
+            !status_rows.is_empty(),
+            "#428: the generation's status carry failed after its record committed, so the resumed \
+             run must carry it too; today no `record: \"status\"` row for gen 1 exists and the \
+             generation reads back as Candidate — rows: {rows:#?}"
+        );
+        assert_eq!(
+            status_rows
+                .last()
+                .and_then(|value| value.get("status").and_then(Value::as_str)),
+            Some(GenerationStatus::Adopted.as_str()),
+            "#428: the carried status must be the generation's own"
+        );
     }
 
     /// #428: the store open emits its three sub-steps to the `--debug` sink with a matching
