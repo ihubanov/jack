@@ -511,6 +511,19 @@ fn chunk_workspace(chunk: &Chunk) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// Whether the write seam recorded this chunk as the OPERATOR's own words (#656).
+///
+/// Fail-closed: a chunk with no flag — every chunk written before #656 — is NOT operator-origin,
+/// so it can never earn the #575 own-session exemption and its relative named paths still latch.
+fn chunk_operator_origin(chunk: &Chunk) -> bool {
+    chunk
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("operatorOrigin"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path and a
 /// [`RecallScope`] — **fused with the dense tier when one is armed** (#706).
 #[derive(Debug, Clone)]
@@ -763,6 +776,9 @@ impl RecallDeps for StoreRecall {
                         session: chunk_session_id(chunk).map(str::to_string),
                         workspace: chunk_workspace(chunk).map(str::to_string),
                         agent: None,
+                        // #656: read back the authorship the write seam stamped. Fail-closed:
+                        // an untagged chunk is not operator-origin.
+                        operator_origin: chunk_operator_origin(chunk),
                     },
                     links,
                 }
@@ -1061,7 +1077,12 @@ impl DynmemStore {
     /// never the network. The heuristic never mints `supersedes` (that needs the §13.7 judge), and
     /// an empty edge list leaves `meta` exactly as before. **Fail-open**: a write error is
     /// swallowed, never failing the turn.
-    pub fn record(&self, session: &str, id: &str, text: &str) {
+    /// `operator_origin` is `true` only when the stored text is the OPERATOR's own words (#656).
+    /// The write seam ([`crate::agent::Agent::record_transcript`]) computes it from the turn, and
+    /// it is stamped into `meta.operatorOrigin` so the #575 own-session latch exemption can require
+    /// it: an own-session chunk carrying a peer's or the harness's text must never drop its
+    /// relative named paths.
+    pub fn record(&self, session: &str, id: &str, text: &str, operator_origin: bool) {
         let Some((id, text)) = chunk_candidate(id, text) else {
             return;
         };
@@ -1105,6 +1126,10 @@ impl DynmemStore {
             )
         };
         let mut meta = serde_json::json!({ "sessionId": session });
+        // #656: the turn's AUTHORSHIP, not just its session. Stamped on every write, so a chunk
+        // carrying a peer's or harness's words is recorded as NOT operator-origin and can never
+        // earn the #575 own-session exemption.
+        meta["operatorOrigin"] = serde_json::Value::from(operator_origin);
         if let Some(workspace) = self.workspace.as_deref() {
             meta["workspace"] = serde_json::Value::from(workspace);
         }
@@ -2443,9 +2468,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jack-dynmem-edges-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = DynmemStore::open(&dir);
-        store.record("sess-e", "a", "the deploy port is 8080");
-        store.record("sess-e", "b", "the deploy port is 9090");
-        store.record("sess-e", "c", "please water the plants tomorrow");
+        store.record("sess-e", "a", "the deploy port is 8080", true);
+        store.record("sess-e", "b", "the deploy port is 9090", true);
+        store.record("sess-e", "c", "please water the plants tomorrow", true);
 
         let reopened = open_vector_store(store.dir());
         let b = reopened
@@ -2485,7 +2510,7 @@ mod tests {
         let armed = std::env::temp_dir().join(format!("jack-dynmem-ws-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&armed);
         let store = DynmemStore::open(&armed).with_workspace("/srv/alpha");
-        store.record("sess-w", "w1", "the alpha deploy port is 8080");
+        store.record("sess-w", "w1", "the alpha deploy port is 8080", true);
         let items = store.recall_deps(RecallScope::project()).search_transcript(
             None,
             "alpha deploy port",
@@ -2505,7 +2530,7 @@ mod tests {
         let unarmed = std::env::temp_dir().join(format!("jack-dynmem-nows-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&unarmed);
         let store = DynmemStore::open(&unarmed);
-        store.record("sess-u", "u1", "the beta deploy port is 9090");
+        store.record("sess-u", "u1", "the beta deploy port is 9090", true);
         let items = store.recall_deps(RecallScope::project()).search_transcript(
             None,
             "beta deploy port",
@@ -2542,9 +2567,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jack-dynmem-badges-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = DynmemStore::open(&dir);
-        store.record("sess-badge", "a", "the deploy port is 8080");
-        store.record("sess-badge", "b", "the deploy port is 9090");
-        store.record("sess-badge", "c", "please water the plants tomorrow");
+        store.record("sess-badge", "a", "the deploy port is 8080", true);
+        store.record("sess-badge", "b", "the deploy port is 9090", true);
+        store.record("sess-badge", "c", "please water the plants tomorrow", true);
 
         // Arm 1 — both endpoints recalled: the store's edge becomes the item's link and renders.
         let items = store
@@ -2568,8 +2593,8 @@ mod tests {
             "the badge renders from stored data: {with_badge}"
         );
         assert!(
-            with_badge.contains("trusted continuity"),
-            "the trusted header rides the same block: {with_badge}"
+            with_badge.contains("retrieved from a memory store"),
+            "the recalled-memory frame rides the same block: {with_badge}"
         );
 
         // Arm 1b — ⚠ on BOTH members: the store row lives on `b` only, so `a`'s annotation is the
@@ -4164,7 +4189,12 @@ mod tests {
             std::sync::Arc::new(AlwaysEmbed),
         ));
         let store = DynmemStore::open(&dir).with_dense(tier);
-        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        store.record(
+            "sess",
+            "sess:u0",
+            "a chunk long enough to be a real one",
+            true,
+        );
         assert_eq!(store.flush(), 1, "the vector reaches disk");
         std::env::remove_var(jack_config::DYN_MEM_DEBUG_FILE_KEYS[0]);
         let logged = std::fs::read_to_string(&sink).expect("sink written");
@@ -4203,7 +4233,12 @@ mod tests {
 
         // The replay: the row exists but is sparse, so `record` takes the dedupe return — which
         // must offer it again rather than walking past it.
-        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        store.record(
+            "sess",
+            "sess:u0",
+            "a chunk long enough to be a real one",
+            true,
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut offered = false;
         while std::time::Instant::now() < deadline {
@@ -4235,7 +4270,12 @@ mod tests {
 
         // Once it is dense, the same replay is a true no-op: nothing is queued for it.
         store.queued.lock_ok().clear();
-        store.record("sess", "sess:u0", "a chunk long enough to be a real one");
+        store.record(
+            "sess",
+            "sess:u0",
+            "a chunk long enough to be a real one",
+            true,
+        );
         assert!(
             store.queued.lock_ok().is_empty(),
             "a dense row costs no further embed"
@@ -4267,7 +4307,12 @@ mod tests {
 
         // Unarmed: no tier and no switch — no line.
         let unarmed = DynmemStore::open(&dir);
-        unarmed.record("sess", "sess:a", "a chunk long enough to be a real one");
+        unarmed.record(
+            "sess",
+            "sess:a",
+            "a chunk long enough to be a real one",
+            true,
+        );
         assert!(
             !sink.exists()
                 || !std::fs::read_to_string(&sink)
@@ -4278,8 +4323,18 @@ mod tests {
 
         // Armed with no embedder: one line, and only one however many writes follow.
         let armed = DynmemStore::open(&dir).with_dense_armed(true);
-        armed.record("sess", "sess:b", "a chunk long enough to be a real one");
-        armed.record("sess", "sess:c", "another chunk long enough to be real");
+        armed.record(
+            "sess",
+            "sess:b",
+            "a chunk long enough to be a real one",
+            true,
+        );
+        armed.record(
+            "sess",
+            "sess:c",
+            "another chunk long enough to be real",
+            true,
+        );
         // Restore the environment BEFORE asserting, so a failing assertion cannot leak the cleared
         // keys into another test.
         for (key, value) in jack_config::EMBED_URL_KEYS.iter().zip(saved) {
