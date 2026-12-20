@@ -4332,21 +4332,18 @@ async fn prepare(
             // verdict, a declared limit (PR #574 review M5, kept by the operator's no-refusal
             // ruling). `--add-dir` is NOT passed: it is read-only.
             Arc::new(
-                jack_perm::WriteScopeEngine::new(
-                    credential_floor,
-                    {
-                        // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
-                        // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
-                        // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
-                        // workspace root, so the two lists coincide today; spelling it here keeps
-                        // them equal by construction if a launch ever separates the two, and
-                        // `write_roots_of` folds the duplicate away.
-                        let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
-                        roots.push(cwd.clone());
-                        roots.extend(add_write_dir.iter().cloned());
-                        roots
-                    },
-                )
+                jack_perm::WriteScopeEngine::new(credential_floor, {
+                    // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
+                    // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
+                    // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
+                    // workspace root, so the two lists coincide today; spelling it here keeps
+                    // them equal by construction if a launch ever separates the two, and
+                    // `write_roots_of` folds the duplicate away.
+                    let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+                    roots.push(cwd.clone());
+                    roots.extend(add_write_dir.iter().cloned());
+                    roots
+                })
                 .enabled(mode != PermissionMode::BypassPermissions),
             ),
             local_build_forbidden,

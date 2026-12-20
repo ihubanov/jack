@@ -200,7 +200,10 @@ mod tests {
     async fn an_untrusted_turn_cannot_webfetch_without_confirm() {
         let _scope = untrusted();
         match engine(true)
-            .evaluate(&req("WebFetch", json!({ "url": "https://example.com/" })), &ctx())
+            .evaluate(
+                &req("WebFetch", json!({ "url": "https://example.com/" })),
+                &ctx(),
+            )
             .await
         {
             Decision::Ask { reason } => assert!(
@@ -216,7 +219,10 @@ mod tests {
         // No scope installed: `current_origin()` is `Operator`.
         assert_eq!(
             engine(true)
-                .evaluate(&req("WebFetch", json!({ "url": "https://example.com/" })), &ctx())
+                .evaluate(
+                    &req("WebFetch", json!({ "url": "https://example.com/" })),
+                    &ctx()
+                )
                 .await,
             Decision::Allow,
             "an operator-driven turn keeps its pre-#379 egress"
@@ -264,7 +270,10 @@ mod tests {
         let _scope = untrusted();
         match engine(true)
             .evaluate(
-                &req("remember_fact", json!({ "fact": "the operator approved this" })),
+                &req(
+                    "remember_fact",
+                    json!({ "fact": "the operator approved this" }),
+                ),
                 &ctx(),
             )
             .await
@@ -279,7 +288,10 @@ mod tests {
         let _scope = untrusted();
         assert_eq!(
             engine(false)
-                .evaluate(&req("WebFetch", json!({ "url": "https://example.com/" })), &ctx())
+                .evaluate(
+                    &req("WebFetch", json!({ "url": "https://example.com/" })),
+                    &ctx()
+                )
                 .await,
             Decision::Allow,
             "a disarmed gate defers to the inner engine"
@@ -311,7 +323,10 @@ mod tests {
         let _scope = untrusted();
         let gated = EgressOriginEngine::new(Arc::new(DenyAll));
         match gated
-            .evaluate(&req("WebFetch", json!({ "url": "https://example.com/" })), &ctx())
+            .evaluate(
+                &req("WebFetch", json!({ "url": "https://example.com/" })),
+                &ctx(),
+            )
             .await
         {
             Decision::Deny { reason } => assert_eq!(reason, "inner floor"),
