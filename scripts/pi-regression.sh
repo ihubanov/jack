@@ -75,6 +75,10 @@ run PI-01 cargo test -p jack-core --test pi_01_file_marker_count -- \
   --exact a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file \
   the_marker_count_is_two_when_the_project_frame_is_dropped
 
+run PI-06 cargo test -p jack-core --lib -- \
+  --exact agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line \
+  agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse
+
 echo "pi-regression: gate (#380) — expecting every pinned row to have reported ok"
 python3 "$GATE" "$LOG" || fail=1
 

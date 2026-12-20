@@ -112,6 +112,18 @@ ROWS = [
         + "a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file "
         + "the_marker_count_is_two_when_the_project_frame_is_dropped",
     ),
+    Row(
+        "PI-06",
+        "a plugin agent's NAME and DESCRIPTION carrying a newline cannot forge a roster line, "
+        "and its system body never renders (#378/#666)",
+        [
+            "agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line",
+            "agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse",
+        ],
+        "cargo test -p jack-core --lib -- --exact "
+        + "agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line "
+        + "agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse",
+    ),
 ]
 
 
@@ -205,7 +217,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 5, f"five rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 6, f"six rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.
