@@ -101,13 +101,18 @@ fn parse_url(url: &str) -> Result<Url, String> {
 ///
 /// A human-readable transport error (connect/read/write/framing). The caller maps it onto the
 /// SAGE error taxonomy.
+/// The production socket deadline for one request (#556): 60 s, unless a caller passes its own
+/// deadline to [`request_timeout`]. The write path takes it from
+/// [`crate::HttpSageConfig::commit_timeout`] so a stub can prove the timeout without waiting it.
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(crate) fn request(
     url: &str,
     method: &str,
     extra_headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    request_timeout(url, method, extra_headers, body, Duration::from_secs(60))
+    request_timeout(url, method, extra_headers, body, DEFAULT_REQUEST_TIMEOUT)
 }
 
 /// #556: whether a transport error says the node was **slow**, not gone.
