@@ -1897,6 +1897,52 @@ fn a_managed_node_with_a_dead_address_fails_naming_it() {
     );
 }
 
+/// A CONFIGURED endpoint (`JACK_SAGE_URL`) with no `SAGE_AGENT_KEY` exported must still PASS.
+///
+/// The companion key lives at the managed path and `SAGE_AGENT_KEY` is left unset by `env_clear()`,
+/// and NO `jack-node.json` sentinel is written — so the run takes the `Configured` arm, not the
+/// `Managed` one. That arm used to skip `publish_managed_agent_key` entirely, so every shell that
+/// exported `JACK_SAGE_URL` saw `node-reachable` FAIL with "no SAGE agent key" even though the key
+/// sits at `sage/agents/jack/agent.key` and the node answers. The evidence still names
+/// `JACK_SAGE_URL`, which is what proves the `Configured` arm was exercised.
+#[test]
+fn a_configured_node_signs_with_the_companion_key_and_passes() {
+    let scratch = Scratch::new("configured-agent-key");
+    scratch.managed_agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let stub = stack(DIM);
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    // `JACK_SAGE_URL` is the only node knob: no `managed_node(...)` sentinel, so `node_target`
+    // resolves the `Configured` arm and NOT `Managed`.
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(code, Some(0), "a configured node must not gate: {report}");
+
+    assert_eq!(
+        level(&report, "node-reachable"),
+        "PASS",
+        "the configured arm must publish the companion key, not FAIL as unusable: {report}"
+    );
+    let node_evidence = evidence(&report, "node-reachable");
+    assert!(
+        node_evidence.contains("JACK_SAGE_URL"),
+        "the evidence must say WHICH node answered (the configured one): {node_evidence}"
+    );
+    // The recall path rides the same transport, so it signs with the same published key.
+    assert_eq!(
+        level(&report, "recall-path"),
+        "PASS",
+        "recall-path must sign through the configured arm too: {report}"
+    );
+}
+
 // ---- 6. the dense-off fix names the real cause (#708 gap 2) ----------------------------------
 
 /// A vector-less store with the dense tier OFF must name `JACK_TRANSCRIPT_DENSE` as the cause.
