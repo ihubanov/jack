@@ -365,6 +365,71 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
     }
 }
 
+/// #349: the schedule-store error, rate-limited so a persistent failure cannot flood the screen.
+///
+/// The tick retries the store on every pass and the pass is [`TEAM_INBOX_POLL`] (500 ms), so a
+/// store that could not be locked — or could not be read — reported its error on EVERY pass: the
+/// operator's `-!- error: schedule:` screen flood. The error is shown once per backoff window now,
+/// the window doubling while the failure persists (30 s, 60 s, 120 s … to a 10 minute ceiling, so a
+/// store wedged for an hour still says so rather than going quiet), and the FIRST failing pass is
+/// shown at once — the operator learns of the fault on the tick it starts, not after a window.
+///
+/// The first window is deliberately well above the 500 ms tick: the operator needs to see the
+/// fault once, promptly, and then once per window — not a screen of it.
+///
+/// A successful pass clears the whole state, so a store that recovers and fails again reports at
+/// once rather than waiting out a window earned by the earlier illness.
+#[derive(Debug, Default)]
+struct ScheduleErrorBackoff {
+    /// The window the last notice was drawn in, milliseconds; zero before the first error.
+    window_ms: u64,
+    /// The monotonic instant the last notice was drawn, `None` before the first error.
+    last_notice: Option<std::time::Instant>,
+    /// Failing ticks folded since the last notice, so the debug record can name the whole run.
+    folded: u64,
+}
+
+impl ScheduleErrorBackoff {
+    /// The first window: short enough that the next report is prompt once a fault persists.
+    const FIRST_WINDOW_MS: u64 = 30_000;
+    /// The ceiling, so a wedged store still reports periodically instead of going silent.
+    const MAX_WINDOW_MS: u64 = 600_000;
+
+    /// Record one failing tick. `Some(folded)` answers that a notice is DUE on this tick, naming
+    /// how many failing ticks were folded since the last one; `None` keeps this tick off the
+    /// screen.
+    fn error_tick(&mut self, now: std::time::Instant) -> Option<u64> {
+        // The first failure: shown at once, and it earns the first window.
+        let elapsed = self.last_notice.map(|last| now.duration_since(last));
+        match elapsed {
+            None => {
+                self.last_notice = Some(now);
+                self.window_ms = Self::FIRST_WINDOW_MS;
+                let folded = std::mem::take(&mut self.folded);
+                Some(folded)
+            }
+            Some(elapsed) => {
+                if elapsed >= std::time::Duration::from_millis(self.window_ms) {
+                    self.last_notice = Some(now);
+                    // The window doubles only once it has been served, so the second report is
+                    // 30 s after the first, the third 60 s after that, and so on.
+                    self.window_ms = self.window_ms.saturating_mul(2).min(Self::MAX_WINDOW_MS);
+                    let folded = std::mem::take(&mut self.folded);
+                    Some(folded)
+                } else {
+                    self.folded = self.folded.saturating_add(1);
+                    None
+                }
+            }
+        }
+    }
+
+    /// A successful pass: forget the window and the folded count, so the next failure is news.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// #626: fire the schedules that are due into the queued-prompt channel.
 ///
 /// This is where a promise stops being a promise: the tick calls the store's pure `fire`, and every
@@ -389,6 +454,10 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
 /// in a model turn, firing here and cancelling in a slash command, so the tick is the one place all
 /// three pass through. It is emitted only when it CHANGES, so an idle second costs a read and no
 /// frame.
+// #349: the tick now carries its own error-backoff state and the notice emitter alongside the
+// six arguments it already had. Each is a distinct piece of per-session state the caller owns, so
+// grouping them into a context struct would only move the argument list one layer down.
+#[allow(clippy::too_many_arguments)]
 async fn fire_due_schedules<B: Backend + Send>(
     config_home: &std::path::Path,
     queue: &jack_core::PromptQueue,
@@ -396,14 +465,25 @@ async fn fire_due_schedules<B: Backend + Send>(
     ui: &TuiUi<B>,
     armed: &std::sync::atomic::AtomicUsize,
     announced: &std::sync::Mutex<Vec<String>>,
+    backoff: &mut ScheduleErrorBackoff,
+    // #349: the emitter is a parameter so a test can count the notices through a closure instead
+    // of the process-wide, first-wins `notice_sink` slot (which a sibling test may have filled);
+    // the production caller passes [`crate::notice_sink::emit`], the same house seam as
+    // `sage::warn_domain_refusal_once_with`.
+    emit: &dyn Fn(&str),
 ) {
     match jack_tools::schedule_store::fire_owned(
         config_home,
         jack_tools::schedule_store::now_ms(),
         Some(session),
     ) {
-        Ok(fired) if fired.due.is_empty() && fired.held.is_empty() => {}
+        Ok(fired) if fired.due.is_empty() && fired.held.is_empty() => {
+            // #349: a good pass forgets the backoff — the next failure is news again, reported at
+            // once rather than being held behind a window earned by an earlier illness.
+            backoff.clear();
+        }
         Ok(fired) => {
+            backoff.clear();
             if !fired.due.is_empty() {
                 let text = fired
                     .due
@@ -459,7 +539,26 @@ async fn fire_due_schedules<B: Backend + Send>(
             }
             publish_armed_schedules(armed, fired.remaining, ui).await;
         }
-        Err(err) => eprintln!("error: schedule: {err}"),
+        Err(err) => {
+            // #349: one notice per backoff window, not one per tick. The tick runs every
+            // `TEAM_INBOX_POLL` (500 ms), so a store that stays locked used to print `-!- error:
+            // schedule:` twice a second until it freed — the reported screen flood. The message
+            // wording the operator saw is unchanged; only its cadence is.
+            //
+            // The error is written to the debug sink on EVERY failing tick, whatever the screen
+            // shows, so `~/.jack/debug/jack-*.txt` carries the whole failure rather than only the
+            // ticks that happened to earn a notice (an `eprintln!` under the TUI only became a
+            // notice through `stderr_capture`, and was invisible in the debug log).
+            jack_provider::debug::log(&format!("schedule-tick error: {err}"));
+            if let Some(folded) = backoff.error_tick(std::time::Instant::now()) {
+                let line = if folded == 0 {
+                    format!("error: schedule: {err}")
+                } else {
+                    format!("error: schedule: {err} ({folded} more failing ticks)")
+                };
+                emit(&line);
+            }
+        }
     }
 }
 
@@ -5019,6 +5118,9 @@ pub async fn run_interactive(
     // #428: the setup tail is over — the loop below is the first place the composer is read, so
     // this is the boundary between setup and the running session.
     crate::startup_overlap::log_step("setup-tail", "end", Some(setup_tail_step.elapsed()));
+    // #349: the schedule-store error backoff, so a persistent failure is one notice per window
+    // rather than one per 500 ms tick. Held across turns so it survives the whole session.
+    let mut schedule_error_backoff = ScheduleErrorBackoff::default();
     loop {
         // #799: the peer that woke THIS turn, and the body it is attributed with. `None` for every
         // operator submit and every report relay, so the two can never be confused downstream.
@@ -5337,6 +5439,8 @@ pub async fn run_interactive(
                         &ui,
                         &armed_schedules,
                         &announced_held,
+                        &mut schedule_error_backoff,
+                        &crate::notice_sink::emit,
                     )
                     .await;
                     // #772 §2: an open background row's tail follows a file NO event in this process
@@ -10864,6 +10968,114 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #349 RED: a persistent schedule-store failure must not flood the screen.
+    ///
+    /// The tick runs once per `TEAM_INBOX_POLL` (500 ms), and before the fix its error arm was a
+    /// bare `eprintln!("error: schedule: {err}")` with no dedupe and no backoff. A store whose lock
+    /// could not be taken therefore printed one `error: schedule:` line per tick for as long as the
+    /// fault lasted — the operator's `-!- error: schedule:` screen flood.
+    ///
+    /// This holds the store's OWN lock (the exact path `Lock::take` flocks) and drives
+    /// `fire_due_schedules` for several consecutive ticks. Every tick fails, so the defect emits
+    /// one notice per tick; with the backoff the whole window yields ONE.
+    #[tokio::test]
+    async fn a_locked_schedule_store_reports_one_notice_per_backoff_window() {
+        let home = std::env::temp_dir().join(format!(
+            "jack-349-schedule-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).expect("the scratch config home can be made");
+        // Hold the lock `fire_owned` takes: `Lock::take` polls this path for `LOCK_WAIT` (2 s) and
+        // then answers the lock error the issue reported. `flock` rides the open file description,
+        // so this holder and the store's own opener are different descriptions in one process and
+        // the second one IS refused — the same refusal a second Jack process would get.
+        let _held =
+            jack_tools::advisory_lock::try_lock(jack_tools::schedule_store::lock_path(&home))
+                .expect("the lock file can be opened")
+                .expect("the scratch lock is free before the ticks run");
+
+        let ui = TuiUi::new(jack_tui::TestBackend::new(80, 24));
+        let queue = jack_core::PromptQueue::new();
+        let armed = std::sync::atomic::AtomicUsize::new(0);
+        let announced = std::sync::Mutex::new(Vec::new());
+        let mut backoff = ScheduleErrorBackoff::default();
+        let before = ui.transcript_len();
+        let seen: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // The emitter IS the screen path: `push_notice` is what `notice_sink::emit`'s sink calls,
+        // so the rows this test counts are rows an operator would have seen. Behind a closure so
+        // the count cannot race the process-wide, first-wins `notice_sink` slot.
+        let emit = |line: &str| {
+            ui.push_notice(line);
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_string());
+        };
+
+        // Three consecutive ticks inside one backoff window (the first window is well above the
+        // 500 ms tick), so the defect yields three notices and the fix yields one.
+        const TICKS: usize = 3;
+        for _ in 0..TICKS {
+            fire_due_schedules(
+                &home,
+                &queue,
+                "session-349",
+                &ui,
+                &armed,
+                &announced,
+                &mut backoff,
+                &emit,
+            )
+            .await;
+        }
+
+        let lines = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let schedule_errors: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("error: schedule"))
+            .collect();
+        assert!(
+            schedule_errors.len() <= 1,
+            "{} consecutive failing ticks emitted {} `error: schedule` notices, want at most 1 \
+             for the whole backoff window — a locked store must not print once per 500 ms tick:\n{}",
+            TICKS,
+            schedule_errors.len(),
+            lines.join("\n")
+        );
+        assert_eq!(
+            schedule_errors.len(),
+            1,
+            "the FIRST failing tick must still say so, through the notice seam: {lines:?}"
+        );
+        assert!(
+            schedule_errors[0].contains("schedule store is locked"),
+            "the notice must carry the store's own lock error, not a rewrite:\n{}",
+            schedule_errors[0]
+        );
+        assert!(
+            queue.peek().is_empty(),
+            "a failing store must not queue a turn: {:?}",
+            queue.peek()
+        );
+        // The rows that actually reached the transcript must be bounded the same way: this is the
+        // screen the operator sees, not just a counter.
+        let added = ui.transcript_len().saturating_sub(before);
+        assert!(
+            added <= 1,
+            "{TICKS} consecutive failing ticks added {added} transcript rows, want at most 1 — a \
+             locked store must not add a row per 500 ms tick:\n{}",
+            lines.join("\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// #555 RED: the in-turn ticker must not wake the renderer at 60 Hz for a model wait.
     ///
