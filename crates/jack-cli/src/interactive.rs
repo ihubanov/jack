@@ -6544,9 +6544,8 @@ pub async fn run_interactive(
                             // #398: `/restart` is the operator's own door to the same restart
                             // confirmation `RequestRestart` asks for. It OPENS A MODAL, so it
                             // answers with no text reply (`None`): a modal must not emit a
-                            // `Some(message)` notice. Routing the dialog's keys and acting on the
-                            // human's answer (the re-exec onto the installed build) is still to
-                            // be wired — nothing here restarts anything.
+                            // `Some(message)` notice. The dialog opens on `1. Not now`, its keys
+                            // route back as `RestartResolved`, and only an approval re-execs.
                             "restart" => {
                                 ui.render_restart();
                                 None
