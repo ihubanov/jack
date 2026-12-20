@@ -1332,7 +1332,7 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
             .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
         // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
         // contiguous run of following items that answer it.
-        let Some(unit) = front_evictable_unit(&tail) else {
+        let Some(unit) = front_evictable_unit(tail) else {
             break;
         };
         // Never consume the whole tail: the final item (the user's turn) always survives, and
