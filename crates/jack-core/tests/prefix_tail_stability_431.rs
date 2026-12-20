@@ -558,10 +558,7 @@ async fn consecutive_requests_keep_the_folded_head_byte_stable() {
     // This IS the contract too: if the prefix sat at index 1 in every request with the ask hoisted
     // above it, the pair comparison below would hold byte-for-byte and still miss the defect.
     for (index, request) in requests.iter().enumerate() {
-        assert!(
-            !request.messages.is_empty(),
-            "request[{index}] is empty"
-        );
+        assert!(!request.messages.is_empty(), "request[{index}] is empty");
         let head = message_preview(&request.messages[0]);
         let text = request.messages[0]
             .content
