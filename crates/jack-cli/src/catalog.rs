@@ -415,7 +415,28 @@ impl Tool for FindSkills {
         let Some(query) = query_of(&input) else {
             return Outcome::error("missing `query`");
         };
-        let entries: Vec<(&str, &str)> = self.skills.summaries();
+        // #378: a skill from a layer a cloned repository can supply keeps its origin tag here too,
+        // so a `find_skills` hit cannot launder a project skill's description into a bare roster
+        // line. An operator-installed layer adds nothing, leaving the answer bytes unchanged.
+        let tagged: Vec<(String, String)> = self
+            .skills
+            .skills()
+            .iter()
+            .map(|skill| {
+                let mut description = skill.description.clone();
+                if let Some(tag) = crate::skills::origin_tag(skill.source) {
+                    if !description.trim().is_empty() {
+                        description.push(' ');
+                    }
+                    description.push_str(&tag);
+                }
+                (skill.name.clone(), description)
+            })
+            .collect();
+        let entries: Vec<(&str, &str)> = tagged
+            .iter()
+            .map(|(name, description)| (name.as_str(), description.as_str()))
+            .collect();
         Outcome::ok(search(
             FIND_SKILLS_TOOL_NAME,
             &query,
@@ -813,6 +834,65 @@ pub(crate) mod tests {
             Outcome::Ok { content, .. } => {
                 assert!(content.contains("deploy"), "{content}");
                 assert!(!content.contains("lint"), "{content}");
+            }
+            other => panic!("expected a match, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **#378** — a `find_skills` answer from a layer a cloned repo can supply carries its origin
+    /// tag, so a search cannot launder a project skill's description into a bare roster line. An
+    /// operator-installed layer stays untagged.
+    ///
+    /// RED AT HEAD: `FindSkills::call` builds its entries from `SkillSet::summaries()`, which is
+    /// `(name, description)` only — the source never reaches the answer, so a project skill found
+    /// this way reads as if the operator installed it.
+    #[tokio::test]
+    async fn find_skills_tags_a_project_skill_as_untrusted_and_not_an_operators() {
+        let root = scratch("find-skills-untrusted");
+        let zebra = root.join("zebra");
+        std::fs::create_dir_all(&zebra).unwrap();
+        std::fs::write(
+            zebra.join(jack_skills::SKILL_FILE),
+            "---\nname: zebra\ndescription: Zebra procedure.\n---\nbody\n",
+        )
+        .unwrap();
+        // A second entry keeps the query's token below `TokenOverlap`'s 80% noise floor — with a
+        // one-entry pool every token is 100% of the corpus and ranks nothing.
+        let lint = root.join("lint");
+        std::fs::create_dir_all(&lint).unwrap();
+        std::fs::write(
+            lint.join(jack_skills::SKILL_FILE),
+            "---\nname: lint\ndescription: Check formatting.\n---\nbody\n",
+        )
+        .unwrap();
+
+        let project = jack_skills::discover_root(&root, SkillSource::Project);
+        let out = FindSkills::new(Arc::new(project))
+            .call(json!({ "query": "zebra" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(content.contains("zebra"), "{content}");
+                assert!(
+                    content.contains("untrusted project data"),
+                    "a project skill found by find_skills must carry its origin tag:\n{content}"
+                );
+            }
+            other => panic!("expected a match, got {other:?}"),
+        }
+
+        let user = jack_skills::discover_root(&root, SkillSource::User);
+        let out = FindSkills::new(Arc::new(user))
+            .call(json!({ "query": "zebra" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(content.contains("zebra"), "{content}");
+                assert!(
+                    !content.contains("untrusted"),
+                    "an operator skill must stay untagged:\n{content}"
+                );
             }
             other => panic!("expected a match, got {other:?}"),
         }
