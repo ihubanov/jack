@@ -4444,14 +4444,9 @@ impl HttpSageTransport {
         // is silently dropped. Derive the signed path from the URL, as every call site now does.
         let headers = self.auth_headers("POST", signed_path(url), body)?;
         self.ensure_egress(url)?;
-        let response = crate::http::request_timeout(
-            url,
-            "POST",
-            &headers,
-            body,
-            self.config.commit_timeout,
-        )
-        .map_err(|e| transport_error(&self.config.endpoint, &e))?;
+        let response =
+            crate::http::request_timeout(url, "POST", &headers, body, self.config.commit_timeout)
+                .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         Ok((response.status, parsed))
     }
