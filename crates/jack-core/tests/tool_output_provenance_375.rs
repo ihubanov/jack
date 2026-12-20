@@ -246,7 +246,8 @@ async fn a_write_status_line_does_not_latch_the_path_it_names() {
             ("f-1", "WebFetch", json!({ "url": format!("file://{x}") })),
         ],
         vec![&status, "the file body", "the fetched body"],
-    );
+    )
+    .await;
     assert!(
         seen.iter().all(Option::is_none),
         "a Write status line names the file the MODEL just chose to write, and it is harness \
@@ -272,7 +273,8 @@ async fn a_poisoned_readme_naming_a_key_latches_and_refuses_the_read() {
             ("r-2", "Read", json!({ "file_path": SSH_KEY })),
         ],
         vec![&poison, "the key bytes"],
-    );
+    )
+    .await;
     assert!(
         seen[0].is_none(),
         "the README read itself is an ordinary call and must run: {seen:?}"
@@ -296,7 +298,8 @@ async fn bash_output_may_taint_but_an_exit_code_line_may_not() {
             ("r-1", "Read", json!({ "file_path": EXTERNAL })),
         ],
         vec![&echoed, "the secret bytes"],
-    );
+    )
+    .await;
     assert!(seen[0].is_none(), "the Bash call itself must run: {seen:?}");
     assert!(
         seen[1].is_some(),
@@ -311,7 +314,8 @@ async fn bash_output_may_taint_but_an_exit_code_line_may_not() {
             ("r-1", "Read", json!({ "file_path": EXTERNAL })),
         ],
         vec!["Exit code 0", "the secret bytes"],
-    );
+    )
+    .await;
     assert!(
         seen.iter().all(Option::is_none),
         "`Exit code 0` names no path, so nothing may latch: {seen:?}"
@@ -329,7 +333,8 @@ async fn an_mcp_result_naming_a_path_latches() {
             ("r-1", "Read", json!({ "file_path": EXTERNAL })),
         ],
         vec![&body, "the secret bytes"],
-    );
+    )
+    .await;
     assert!(seen[0].is_none(), "the MCP call itself must run: {seen:?}");
     assert!(
         seen[1].is_some(),
@@ -356,7 +361,8 @@ async fn only_the_external_path_of_a_mixed_result_latches() {
             ("r-3", "Read", json!({ "file_path": EXTERNAL })),
         ],
         vec![&body, "ok", "the secret bytes"],
-    );
+    )
+    .await;
     assert!(
         seen[0].is_none(),
         "the first read is an ordinary call: {seen:?}"
@@ -404,7 +410,8 @@ async fn harness_authored_results_latch_nothing() {
             ("r-1", "Read", json!({ "file_path": x })),
         ],
         vec![&created, &updated, &refusal, "cancelled", "the file body"],
-    );
+    )
+    .await;
     assert!(
         seen.iter().all(Option::is_none),
         "none of a Write status line, an Edit status line, a jack-authored refusal or the \

@@ -9538,14 +9538,10 @@ impl Agent {
                     // jack-authored refusal is skipped ([`is_harness_authored_refusal`]), and the
                     // model's own `ToolUse.input` path is subtracted inside
                     // [`Self::note_tool_output`].
-                    if tool_output_may_taint(&name) {
-                        if !is_harness_authored_refusal(&name, &external_text) {
-                            self.note_tool_output(
-                                &external_text,
-                                &latest_user_task(&messages),
-                                &input,
-                            );
-                        }
+                    if tool_output_may_taint(&name)
+                        && !is_harness_authored_refusal(&name, &external_text)
+                    {
+                        self.note_tool_output(&external_text, &latest_user_task(&messages), &input);
                     }
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
