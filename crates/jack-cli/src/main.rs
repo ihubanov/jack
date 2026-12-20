@@ -169,11 +169,9 @@ mod turn;
 mod stall_watch;
 // #696 item 1: the one primitive that takes a group of startup notices off the first request's
 // path, and the only place that joins them back. Both live launches use it (`tui` implies
-// `live-transport`), but `log_step` is also called from the ungated `lesson_store`, so the module
-// compiles in every target (#674): gating it on `live-transport` left `crate::startup_overlap`
-// unresolvable in a default-feature build. The overlap primitive itself is what is dead without
-// the feature, hence the cfg'd allow rather than the cfg'd module.
-#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+// `live-transport`), so it is gated with them: a default-feature build compiles neither caller and
+// an ungated module would be dead code there under `-D warnings`.
+#[cfg(feature = "live-transport")]
 mod startup_overlap;
 // #431: the `Monitor` tool's session sink — where a monitored script's output becomes a wake. Both
 // live launches share it, so gated with them, not with the terminal.
