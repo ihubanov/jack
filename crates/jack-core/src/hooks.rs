@@ -1110,6 +1110,53 @@ impl SubagentHookSeam {
 /// hook the operator never wrote.
 pub const HOOK_CONTEXT_SOURCE: &str = "hooks";
 
+/// #662: neutralise any tag marker inside **untrusted** text that is about to be wrapped in a
+/// provenance frame.
+///
+/// A frame is only a boundary if nothing inside the body can re-open or close it. Both framed
+/// bodies are untrusted: recalled entries may be model-authored or derived from external text
+/// (#376/#657), and a hook's stdout can be derived from arbitrary input — a file it read, a
+/// command's output (#377/#659). A `</recalled-memory>` or `</hook_context>` inside the body
+/// would close the frame early, and everything after it would read as ordinary message text able
+/// to carry forged frame prose of its own.
+///
+/// Escaping `<`, `>` and `&` closes the closing-tag, the opening-tag and the entity-decode breakout
+/// in one place: no body text can emit a tag of any name — the frame's own or a forged one.
+///
+/// **The one shared rule.** Every renderer in the tree that wraps untrusted text in a frame calls
+/// THIS function: `hook_context_frame` (below), the recall attachment
+/// (`agent::attachment_with_context`, tags `recalled-memory` / `mid-turn-recall` / `memory`, plus
+/// the `origin_tag` provenance label), `session::peer_message_text` (`<peer-message>`),
+/// `tasks::teammates_block` (`<teammates>`, which lands in the lead's **system** prompt), and the
+/// three ledgers (`progress_ledger::render`, `read_ledger::render`, `findings_ledger::render`).
+/// A new frame renderer wraps untrusted text through this function too — do not write a second
+/// escape.
+///
+/// The escaping is visible (`&lt;` / `&gt;` / `&amp;`), so the model still sees that the body
+/// contained a tag-like sequence and the reminder that it was neutralised, rather than text
+/// silently mutating.
+///
+/// The function itself is defined in `jack_provider::event`, because the two wire adapters that
+/// render the `<tool_output>` frame live in the provider crate and `jack-provider` cannot depend on
+/// `jack-core` (`jack-core` depends on `jack-provider`, so the reverse edge would be a cycle). One
+/// definition there, re-exported here, means every frame renderer in the tree — in either crate —
+/// calls the same escape rather than a second copy that could drift (#662/#665/#375). Seen from
+/// this crate the path is unchanged: `crate::hooks::escape_frame_tags`.
+pub use jack_provider::escape_frame_tags;
+
+/// #662 item 5 (c3) / #378 LOW: escape a value interpolated into a **quoted frame attribute**
+/// (`skill="…"`, `agent="…"`, `identity="…"`).
+///
+/// [`escape_frame_tags`] alone does not close this hole: a `"` ends the attribute and a newline
+/// starts a line the model reads as prose, so a name carrying either breaks out of the tag. This
+/// adds the quote forms and the line breaks to the same one-pass escape. An ordinary name
+/// (`helper`, `Explore`, a nick) contains none of them and comes back byte-identical, which is
+/// what keeps every existing frame assertion unchanged.
+///
+/// The attribute twin of [`escape_frame_tags`] — defined beside it in `jack-provider` and
+/// re-exported here so every frame renderer in the tree reaches one implementation.
+pub use jack_provider::escape_frame_attribute;
+
 /// #377: wrap a hook's `additionalContext` in a **visible provenance frame** before it reaches the
 /// model.
 ///
@@ -1129,18 +1176,6 @@ pub fn hook_context_frame(text: &str) -> String {
         escape_frame_tags(text)
     )
 }
-
-/// The ONE shared frame-escape helper, re-exported here under the path the frame call sites in
-/// this crate already use (`crate::hooks::escape_frame_tags`).
-///
-/// The function itself is defined in `jack_provider::event`, because the two wire adapters that
-/// render the `<tool_output>` frame live in the provider crate and `jack-provider` cannot depend on
-/// `jack-core` (`jack-core` depends on `jack-provider`, so the reverse edge would be a cycle). One
-/// definition there, re-exported here, means every frame renderer in the tree — in either crate —
-/// calls the same escape rather than a second copy that could drift (#662/#665/#375). The provider
-/// crate depends only on `jack-config` and `jack-sandbox`, so this re-export adds no dependency
-/// edge; seen from this crate the path is unchanged.
-pub use jack_provider::escape_frame_tags;
 
 /// A **`PreToolUse` verdict** (#388): whether the call may run, plus the plain-language notices
 /// for hooks that could not run.

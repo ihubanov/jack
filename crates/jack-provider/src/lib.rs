@@ -57,6 +57,31 @@ pub use wire::{
     AnthropicWire, ReplayTransport, SseDecoder, SseStream, Transport, WireRequest, THINKING_KEYS,
 };
 
+/// Escape a value interpolated into a **quoted attribute** (`skill="…"`, `agent="…"`,
+/// `identity="…"`) — `#662` item 5 (c3) and the `#378` LOW residual.
+///
+/// [`escape_frame_tags`] alone is not enough here: a `"` closes the attribute and a newline
+/// starts a new line the model reads as prose, so an ordinary name could still break out of
+/// the tag. This adds the two quote forms and the line breaks to the same one-pass escape.
+/// A plain name (`helper`, `Explore`) contains none of them and comes back byte-identical.
+#[must_use]
+pub fn escape_frame_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The stable adapter name for the Messages wire (the default).
 pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";
 /// The stable adapter name for the OpenAI Chat Completions wire (#206 MR2).
