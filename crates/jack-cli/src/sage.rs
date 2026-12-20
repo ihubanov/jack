@@ -6826,6 +6826,7 @@ mod tests {
             // #475: no embedder key in the fixture.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            commit_timeout: std::time::Duration::from_secs(60),
             // #125: no outbox I/O in this fixture.
             outbox_path: None,
         }
@@ -7364,20 +7365,28 @@ mod tests {
         // What the SLOW connection received: proof the node ACCEPTED the connection and read the
         // commit request, and merely held its answer past the client deadline.
         let slow_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        // #556: delivery is event-driven — the node announces the moment it accepts `fact`, so
+        // the test never polls on a wall-clock budget.
+        let (delivered, delivered_rx) = std::sync::mpsc::channel::<()>();
         let record = Arc::clone(&submits);
         let slow_record = Arc::clone(&slow_seen);
+        // Move the only Sender into the node thread, so if the node dies the wait ends at once
+        // with `Disconnected` rather than sitting out the ceiling.
+        let notify = delivered;
         std::thread::spawn(move || {
             // The FIRST connection is the slow node: it accepts, reads the request, and says
-            // nothing inside the client's deadline. Later connections answer normally (the node
-            // was up the whole time — it had merely been slow), so a retry can succeed.
+            // nothing until the CLIENT drops the connection on its deadline. Later connections
+            // answer normally (the node was up the whole time — it had merely been slow), so a
+            // retry can succeed.
             let mut first = true;
             for stream in listener.incoming() {
                 let Ok(mut sock) = stream else { return };
                 let slow = std::mem::replace(&mut first, false);
                 let seen = Arc::clone(&record);
                 let slow_seen = Arc::clone(&slow_record);
+                let notify = notify.clone();
                 std::thread::spawn(move || {
-                    use std::io::Write;
+                    use std::io::{Read, Write};
                     let request = read_full_request(&mut sock);
                     if slow {
                         let path = request
@@ -7390,8 +7399,11 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(format!("{path} {}", request_body(&request)));
-                        // 90 s > the 60 s write deadline, so the client, never the node, ends it.
-                        std::thread::sleep(std::time::Duration::from_secs(90));
+                        // #556: hold the answer open until the client gives up on its own
+                        // deadline (the test sets a short `commit_timeout`), so the test never
+                        // waits a wall-clock 90 s. The read returns 0 when the client closes.
+                        let mut byte = [0u8; 1];
+                        let _ = sock.read(&mut byte);
                         return;
                     }
                     let path = request
@@ -7402,12 +7414,16 @@ mod tests {
                         .to_string();
                     let body = request_body(&request);
                     let answered = if path == jack_sage::SUBMIT_PATH {
-                        seen.lock().unwrap().push(
-                            body.get("content")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                        );
+                        let content = body
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        seen.lock().unwrap().push(content.clone());
+                        if content == fact {
+                            // The fact landed: wake the test's wait instead of polling.
+                            let _ = notify.send(());
+                        }
                         http_json(r#"{"status":"committed","memory_id":"mem-slow"}"#)
                     } else if path == jack_sage::EMBED_PATH {
                         http_json(r#"{"embedding":[0.1,0.2,0.3]}"#)
@@ -7456,6 +7472,11 @@ mod tests {
         let outbox = scratch_dir("556-outbox");
         let mut config = observed_wire_config(&base);
         config.outbox_path = Some(outbox.clone());
+        // #556: the write deadline is a seam, so the slow connection costs ~1 s rather than the
+        // production 60 s (which put this test at 90.36 s against its 90 s CI deadline). One
+        // second is still far more than a loopback round trip needs on a loaded machine, so the
+        // DELIVERING connections never trip it.
+        config.commit_timeout = std::time::Duration::from_secs(1);
         let live = HttpSageTransport::new(config).unwrap();
         let surface = SageSurface::wrap(CliTransport::new(TransportMode::live(live)));
         let sink = Arc::new(SageMemorySink {
@@ -7478,7 +7499,7 @@ mod tests {
             "exactly the turn's staged fact is buffered before the commit"
         );
 
-        // The turn verifies. The commit hits the slow node and burns the 60 s write deadline.
+        // The turn verifies. The commit hits the slow node and burns the test write deadline.
         let started = std::time::Instant::now();
         let commit = capture.finish_turn(true, None);
         let elapsed = started.elapsed();
@@ -7505,20 +7526,15 @@ mod tests {
         // empty, so this turn sends no submit at all.
         let _ = capture.finish_turn(true, None);
         // #497: the verified turn end no longer submits anything — it spools to the durable
-        // outbox and returns, so `finish_turn` no longer sits in the slow node for the 60 s write
-        // deadline. It is the backoff retrier that now walks into the slow connection this stub
-        // puts FIRST, burns that deadline and comes back after its 1 s pause to a node that
-        // answers. The wait therefore has to cover the deadline it used to cover inside
-        // `finish_turn`, not just the delivery that used to follow it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-        let mut delivered = false;
-        while std::time::Instant::now() < deadline {
-            if submits.lock().unwrap().iter().any(|c| c == fact) {
-                delivered = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        // outbox and returns. It is the backoff retrier that walks into the slow connection this
+        // stub puts FIRST and comes back after its 1 s pause to a node that answers. Delivery is
+        // announced over the channel by the node itself, so the wait is event-driven: the retrier
+        // delivers about 2 s in (one 1 s write deadline, one 1 s backoff pause) and the wait ends
+        // the instant it does. The ceiling is only the failure path — a broken retrier fails here
+        // after 20 s instead of hanging the binary.
+        let delivered = delivered_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok();
         let seen = submits.lock().unwrap().clone();
         eprintln!("WITNESS #556 submits_seen={seen:?}");
 
@@ -9573,6 +9589,7 @@ mod tests {
             // #475: the mock endpoint needs no key.
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            commit_timeout: std::time::Duration::from_secs(60),
             // #125: no outbox I/O in this fixture.
             outbox_path: None,
         };
@@ -9666,6 +9683,7 @@ mod tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: std::time::Duration::from_secs(60),
+            commit_timeout: std::time::Duration::from_secs(60),
             outbox_path: None,
         })
         .unwrap();
