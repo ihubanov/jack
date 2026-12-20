@@ -367,10 +367,7 @@ impl Session497 {
             ("JACK_API_KEY".into(), "test-key-497".into()),
             ("JACK_CONFIG_DIR".into(), home.as_os_str().to_owned()),
             ("HOME".into(), home.as_os_str().to_owned()),
-            (
-                "PATH".into(),
-                std::env::var_os("PATH").unwrap_or_default().into(),
-            ),
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
             ("JACK_SAGE_BIN".into(), node_stub.as_os_str().to_owned()),
             (
                 "STUB497_SUBMIT_MARKER".into(),
