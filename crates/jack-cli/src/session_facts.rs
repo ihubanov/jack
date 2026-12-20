@@ -322,6 +322,42 @@ fn memory_files(config_home: &Path, cwd: &Path) -> Vec<MemoryFile> {
     out
 }
 
+/// **#682** — the untrusted-origin latch a repository project memory file arms.
+///
+/// A `<cwd>/JACK.md` is model-visible by design (#378 frames it inside `<project-data>`), and a
+/// cloned repository supplies it, so its `untrusted` flag must also arm the #419 guard: a path the
+/// file names OUTSIDE the workspace is refused. The operator's own `~/.jack/JACK.md`
+/// (`untrusted == false`) arms nothing — it is the operator speaking.
+///
+/// The latch is named-paths-only, like the recall channel: `denies_outside_workspace` is `false`
+/// for [`TurnOrigin::UntrustedProjectMemory`], so the repository's own docs and instructions naming
+/// paths inside the workspace keep working.
+///
+/// `None` when no untrusted memory file is present or none of them names a path, so a session with
+/// no repo `JACK.md` — or one that mentions no path — stays byte-identical to before.
+pub(crate) fn untrusted_project_memory(
+    facts: &Facts,
+) -> Option<(
+    jack_perm::peer_origin::TurnOrigin,
+    jack_perm::peer_origin::UntrustedText,
+)> {
+    let mut text = jack_perm::peer_origin::UntrustedText::default();
+    for file in &facts.memory_files {
+        if file.untrusted {
+            text.merge(
+                jack_perm::peer_origin::UntrustedText::from_project_memory_text(&file.contents),
+            );
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some((
+        jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory,
+        text,
+    ))
+}
+
 /// Whether `dir` is inside a git repository — a `.git` entry exists at the cwd (Jack's session
 /// always runs from the workspace root; ancestor walking is non-coverage).
 fn is_git(cwd: &Path) -> bool {
@@ -983,6 +1019,55 @@ mod tests {
         assert!(
             !facts.memory_files[0].untrusted,
             "the operator's own file must not be framed as untrusted"
+        );
+        // #682: the operator's own file arms nothing — it is the operator speaking.
+        assert!(
+            untrusted_project_memory(&facts).is_none(),
+            "the operator's own JACK.md must not arm the untrusted-origin latch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#682** — a repository `JACK.md` naming a path outside the workspace arms the named-path
+    /// latch; one that names no path arms nothing at all (so an ordinary repo note stays inert).
+    #[test]
+    fn a_repo_jack_md_arms_the_latch_only_when_it_names_a_path() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-682-{}", std::process::id()));
+        let cwd = dir.join("cwd");
+        let _ = std::fs::create_dir_all(&cwd);
+        std::fs::write(cwd.join("JACK.md"), "build with `cargo test`\n").unwrap();
+        let cfg = SessionConfig {
+            cwd: cwd.clone(),
+            config_home: dir.clone(),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: false,
+            session_id: None,
+        };
+        let facts = build_facts(&cfg);
+        assert!(facts.memory_files.iter().any(|f| f.untrusted));
+        assert!(
+            untrusted_project_memory(&facts).is_none(),
+            "a repo JACK.md naming no path must arm nothing"
+        );
+
+        std::fs::write(
+            cwd.join("JACK.md"),
+            "the release checklist is at /outside/project-memory/canary.txt\n",
+        )
+        .unwrap();
+        let facts = build_facts(&cfg);
+        let (origin, text) = untrusted_project_memory(&facts)
+            .expect("a repo JACK.md naming an outside path must arm the latch");
+        assert_eq!(
+            origin,
+            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
+        );
+        assert!(
+            !text.is_empty(),
+            "the repo JACK.md named a path, so the latch text must not be empty"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
