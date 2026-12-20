@@ -1067,68 +1067,10 @@ mod tests {
         crate::scratch::ScratchDir::scratch(&format!("jack-monitor-{tag}"))
     }
 
-    /// The `--debug` capture shared by every row in this test binary (#491).
-    ///
-    /// `jack_provider::debug::install` is process-wide and **first-wins**, so two rows that each
-    /// installed a sink would race: the first to run would own the log and the other's assertion
-    /// would read an empty capture. So one sink, installed once behind a `OnceLock`, shared by
-    /// every row that reads the log — and each row selects its OWN lines (by job id, or by its own
-    /// call context), because the capture is cumulative.
-    #[derive(Default)]
-    struct Capture(Mutex<Vec<String>>);
-
-    impl Capture {
-        /// A snapshot of everything logged so far.
-        fn lines(&self) -> Vec<String> {
-            self.0.lock().map(|lines| lines.clone()).unwrap_or_default()
-        }
-    }
-
-    impl jack_provider::debug::DebugSink for Capture {
-        fn log(&self, message: &str) {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(message.to_string());
-        }
-    }
-
-    /// The one debug sink this test binary installs, installed on first use.
-    fn debug_capture() -> Arc<Capture> {
-        static CAPTURE: std::sync::OnceLock<Arc<Capture>> = std::sync::OnceLock::new();
-        CAPTURE
-            .get_or_init(|| {
-                let capture = Arc::new(Capture::default());
-                assert!(
-                    jack_provider::debug::install(capture.clone()),
-                    "the jack-tools test binary installs the debug sink exactly once"
-                );
-                capture
-            })
-            .clone()
-    }
-
-    /// Wait until the capture holds a line carrying every needle, or the bound expires.
-    ///
-    /// The lifecycle lines are written from the sampler thread, so a reader waits rather than
-    /// assuming the log has caught up. Returns whether a line was seen, so a caller asserts on
-    /// that instead of on a snapshot that may still be short.
-    fn wait_for_line(capture: &Capture, needles: &[String], bound: Duration) -> bool {
-        let deadline = Instant::now() + bound;
-        loop {
-            if capture
-                .lines()
-                .iter()
-                .any(|line| needles.iter().all(|needle| line.contains(needle.as_str())))
-            {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    /// The `--debug` capture shared by every row in this test binary (#491, #668) lives in
+    /// [`crate::debug_capture`]: `debug::install` is process-wide and first-wins, so one sink is
+    /// installed once for the whole binary and each row selects its OWN lines from it.
+    use crate::debug_capture::{debug_capture, wait_for_line};
 
     /// The capture's whole point: output while the script is STILL RUNNING reaches the sink, and
     /// the terminal event follows it. A build that notified only on exit would show one event
