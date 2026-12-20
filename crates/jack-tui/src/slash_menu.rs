@@ -532,6 +532,10 @@ mod tests {
     fn an_irc_alias_resolves_to_the_command_it_renames() {
         assert_eq!(canonical("/join"), Some("/resume"));
         assert_eq!(canonical("/list"), Some("/agents"));
+        // #358: `/plugin` is an alias of `/plugins` in both spellings the dispatcher uses.
+        assert_eq!(canonical("/plugin"), Some("/plugins"));
+        assert_eq!(canonical("plugin"), Some("/plugins"));
+        assert_eq!(canonical("plugins"), Some("/plugins"));
         assert_eq!(canonical("/resume"), Some("/resume"));
         assert_eq!(canonical("/help"), Some("/help"));
         assert_eq!(canonical("/notacommand"), None);
