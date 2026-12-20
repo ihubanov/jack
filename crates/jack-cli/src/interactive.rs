@@ -6799,6 +6799,15 @@ pub async fn run_interactive(
                     );
                 }
                 std::thread::spawn(move || {
+                    // #672 F1: this thread IS an ordinary operator turn. The origin is a
+                    // thread-local, so a latch installed on the TUI thread would not have been
+                    // visible here: without this, every in-turn evaluation on the spawned turn
+                    // thread read `current_origin_opt() == None` and the egress gate failed closed
+                    // to an ask on the operator's own tool calls. `Agent::
+                    // enter_tool_origin_scope` still installs the turn's own origin per call, so an
+                    // untrusted peer/recall turn replaces this latch inside its tool calls and an
+                    // enclosing untrusted scope is never cleared (#469).
+                    let _operator = crate::turn::operator_turn_scope();
                     let result = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

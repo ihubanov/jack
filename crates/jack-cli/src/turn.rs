@@ -959,6 +959,27 @@ async fn cwd_move_after_turn(
     .flatten()
 }
 
+/// #672 F1: the POSITIVE `Operator` origin latch an operator-driven turn installs for its duration.
+///
+/// Every entry point that starts an ORDINARY operator turn (the `-p` one-shot, the held
+/// `--input-format stream-json` session, the interactive TUI's per-turn driver and the
+/// single-tool surfaces) calls this so that "no origin scope installed at all" only ever happens
+/// on a path we forgot. `Agent::enter_tool_origin_scope` installs the same latch per tool call,
+/// which is what a tool evaluation inside a turn actually reads; this entry-point latch also
+/// covers an evaluation that runs outside that per-call scope (a `--check-permission` decision,
+/// an intercept seam, a background permission check) and makes the origin explicit from the
+/// first instruction of the turn.
+///
+/// It never weakens an untrusted turn: `peer_origin::enter` refuses to clear an enclosing
+/// untrusted scope (#469), and a tool call whose turn carries an untrusted origin replaces this
+/// latch with its own untrusted scope for the duration of the call.
+pub(crate) fn operator_turn_scope() -> jack_perm::peer_origin::Scope {
+    jack_perm::peer_origin::enter(
+        jack_perm::peer_origin::TurnOrigin::Operator,
+        jack_perm::peer_origin::UntrustedText::default(),
+    )
+}
+
 /// Run one turn against the live gateway, printing its transcript.
 ///
 /// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)

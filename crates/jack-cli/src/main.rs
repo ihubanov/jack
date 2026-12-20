@@ -2738,6 +2738,13 @@ async fn run(mut cli: Cli) -> ExitCode {
         #[cfg(feature = "live-transport")]
         {
             let _ = (cli.print, cli.verbose, cli.replay_user_messages);
+            // #672 F1: a held session's turns are operator-driven too (each stdin frame is the
+            // operator's prompt, unless a peer wake latches `UntrustedPeer` for that turn), so the
+            // same POSITIVE `Operator` origin is installed for the driver's lifetime. An untrusted
+            // per-turn scope replaces it for its turn; `enter` never clears an enclosing unscoped
+            // untrusted scope (#469). Inside a turn `Agent::enter_tool_origin_scope` re-installs
+            // the per-call scope anyway; this makes the held rail explicit from the entry point.
+            let _operator = turn::operator_turn_scope();
             return turn::run_held(
                 &format,
                 turn::Launch {
@@ -2913,6 +2920,12 @@ async fn run(mut cli: Cli) -> ExitCode {
     #[cfg(feature = "live-transport")]
     {
         let _ = (cli.print, &permission_mode);
+        // #672 F1: an ordinary `-p` turn is operator-driven, so latch the POSITIVE `Operator`
+        // origin for the turn. Every tool evaluation inside it is already covered by
+        // `Agent::enter_tool_origin_scope`, which installs the same latch per call; this makes the
+        // turn's provenance explicit from the entry point so "no scope at all" only ever happens
+        // on a path we forgot to wire.
+        let _operator = turn::operator_turn_scope();
         turn::run_turn(
             &prompt,
             &format,
@@ -3258,6 +3271,17 @@ async fn check_permission(
             }
         },
     };
+    // #672 F1: this surface IS an operator turn — the operator invoked the binary and named the
+    // tool on argv, so no untrusted input authored it. It never ran through a live turn, though,
+    // so nothing had latched an origin and `egress_gate_question` read the missing latch as
+    // unknown and failed closed to an ask. Install the same POSITIVE `Operator` latch a live
+    // operator turn's tool call carries (`Agent::enter_tool_origin_scope`). `enter` refuses to
+    // clear an enclosing untrusted scope (#469), so an untrusted scope a caller installed ahead
+    // of this keeps its refusal.
+    let _operator = jack_perm::peer_origin::enter(
+        jack_perm::peer_origin::TurnOrigin::Operator,
+        jack_perm::peer_origin::UntrustedText::default(),
+    );
     let engine = single_tool_permission_chain(add_write_dir);
     let request = PermissionRequest {
         call_id: "check-permission".into(),
@@ -3299,6 +3323,16 @@ async fn invoke_tool(
     commit: bool,
     schedule_owner: Option<&str>,
 ) -> ExitCode {
+    // #672 F1: an `--invoke-tool` run is an operator turn — the operator named the tool on argv,
+    // so no untrusted input authored it — but it never passes through a live turn, so nothing had
+    // latched an origin and `egress_gate_question` read the missing latch as unknown and failed
+    // closed to an ask. Install the same POSITIVE `Operator` latch a live operator turn's tool
+    // call carries. `enter` never clears an enclosing untrusted scope, so a caller that installed
+    // one keeps its refusal.
+    let _operator = jack_perm::peer_origin::enter(
+        jack_perm::peer_origin::TurnOrigin::Operator,
+        jack_perm::peer_origin::UntrustedText::default(),
+    );
     let input: Value = match input_json {
         None => json!({}),
         Some(raw) => match serde_json::from_str(raw) {
@@ -3506,6 +3540,14 @@ async fn invoke_tool_script(
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let set = jack_tools::default_set();
+    // #672 F1: an `--invoke-tool-script` run is an operator turn (the operator named the script on
+    // argv), but it never passes through a live turn, so nothing latched an origin and the gate
+    // read the missing latch as unknown. Install the POSITIVE `Operator` latch a live turn's tool
+    // call carries; `enter` never clears an enclosing untrusted scope (#469).
+    let _operator = jack_perm::peer_origin::enter(
+        jack_perm::peer_origin::TurnOrigin::Operator,
+        jack_perm::peer_origin::UntrustedText::default(),
+    );
     let ctx = ToolContext {
         workspace_root: cwd.clone(),
         cwd,
