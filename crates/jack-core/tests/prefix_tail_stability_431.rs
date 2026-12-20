@@ -326,14 +326,8 @@ async fn consecutive_requests_share_the_shaped_prefix_bytes() {
         requests.len()
     );
 
-    let bodies: Vec<String> = requests
-        .iter()
-        .map(|request| serialized_messages(request))
-        .collect();
-    let shaped: Vec<String> = requests
-        .iter()
-        .map(|request| serialized_shaped(request))
-        .collect();
+    let bodies: Vec<String> = requests.iter().map(serialized_messages).collect();
+    let shaped: Vec<String> = requests.iter().map(serialized_shaped).collect();
 
     // Anti-vacuity: the fold must have engaged and a per-round block must have been appended, or
     // there is no rebuilt region and the assertion below is about nothing.
