@@ -775,6 +775,36 @@ Example: /orchestrate find all API endpoints and document their authentication m
         }
     }
 
+    /// #398: `/restart` is on the ONE registry, so the menu, `/help` and the interception table
+    /// all offer it without a second list (the #512 rule). It takes NO arguments and is NOT an
+    /// alias: the approval is a human keypress at the dialog, so there is nothing an argument
+    /// string could ask for and no second name to reach it by.
+    #[test]
+    fn restart_is_in_the_single_command_registry_and_takes_no_arguments() {
+        assert!(
+            jack_tui::slash_menu::names().any(|name| name == "/restart"),
+            "the registry must carry /restart"
+        );
+        assert!(
+            interactive_builtins().any(|name| name == "restart"),
+            "the interception table derives from the registry and must see /restart"
+        );
+        // The menu offers it and `/help` names it — both derived from the one registry.
+        assert!(jack_tui::slash_menu::matches("/").contains(&"/restart"));
+        assert!(help_text(&[]).contains("/restart"));
+        // No arguments: the row carries no `usage`, and its description says what it does.
+        let row = jack_tui::slash_menu::entry("/restart").expect("/restart must be a registry row");
+        assert!(
+            row.usage.is_none(),
+            "/restart advertises a usage it does not parse"
+        );
+        assert!(
+            row.alias_of.is_none(),
+            "/restart must be a plain command, not an alias"
+        );
+        assert!(!row.description.trim().is_empty());
+    }
+
     /// #587 acceptance: `/takeover` is on the ONE registry, so the menu, `/help` and the
     /// interception table all offer it without a second list (the #512 rule).
     #[test]
