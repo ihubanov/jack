@@ -250,26 +250,99 @@ fn read_request(sock: &mut TcpStream) -> (String, String) {
     (target, body)
 }
 
-/// A loopback port that nothing is listening on: bind, take the port, drop the listener.
+/// Descriptors this process keeps BOUND (but never listening) so their ports stay unbindable for
+/// the rest of the run (#671). Held here, not dropped, so the process's own dead address cannot be
+/// stolen while the test runs.
+#[cfg(unix)]
+fn held_dead_fds() -> &'static std::sync::Mutex<Vec<std::os::fd::RawFd>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<Vec<std::os::fd::RawFd>>> =
+        std::sync::OnceLock::new();
+    HELD.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Claim a loopback port and HOLD it BOUND-but-not-listening, returning the port.
 ///
-/// A connection to it is an immediate `ECONNREFUSED`, which is the "unreachable endpoint" case the
-/// probes must report. (`http://127.0.0.1:1` is the repo's other idiom for this; a fresh ephemeral
-/// port is used here so a root-privileged CI runner cannot have something on port 1.)
+/// #671: the old `dead_url` bound 127.0.0.1:0, read the port, then DROPPED the listener and trusted
+/// that the port stayed free. That is only a request: another fixture on the shared runner — a stub
+/// node leaked from an earlier test (#716) — could bind the very port in the window before the run,
+/// turning the "dead" node live and reporting `PASS node-reachable` with nothing to heal.
 ///
-/// #719: `drop(listener)` alone is a REQUEST, not a proof. The port is only chosen-not-held, so
-/// any process on the shared runner can take it in the window between this call and the run — most
-/// likely one of the stub nodes other fixtures leak (#716), which answers the probe and turns the
-/// "dead" node live before `vitals` ever sees it. That is exactly the reported red (`PASS
-/// node-reachable` with nothing to heal). So the port is verified REFUSING before it is handed
-/// back, and a port that was stolen during the drop is abandoned for a fresh one rather than
-/// returned still-live.
+/// The fix is to stop relying on the port being free and instead make it UNBINDABLE: the kernel
+/// assigns a port at `bind` time, and keeping the socket bound (with NO `listen`) reserves it for
+/// this process — any other `bind` to that port fails with `EADDRINUSE`, `SO_REUSEADDR` or not —
+/// while every `connect` is still refused (`ECONNREFUSED`), which is the exact "unreachable
+/// endpoint" the probes must report. The descriptor is parked in [`held_dead_fds`] and lives until
+/// the process exits, so no window exists in which the port is free.
+#[cfg(unix)]
+fn reserve_dead_port() -> Option<u16> {
+    use std::net::Ipv4Addr;
+    use std::os::fd::RawFd;
+    unsafe {
+        let fd: RawFd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        // Never inherit this into the spawned `jack` child (it would still be refused, but the
+        // holder belongs to the test process).
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = 0; // the kernel picks a free ephemeral port
+        addr.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+        };
+        if libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            libc::close(fd);
+            return None;
+        }
+        // Deliberately NO `listen()`: bound without a listener holds the port exclusively while
+        // refusing every connection.
+        let mut bound: libc::sockaddr_in = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        if libc::getsockname(
+            fd,
+            &mut bound as *mut libc::sockaddr_in as *mut libc::sockaddr,
+            &mut len,
+        ) != 0
+        {
+            libc::close(fd);
+            return None;
+        }
+        let port = u16::from_be(bound.sin_port);
+        // Park the descriptor: this is what makes the port unbindable for the run.
+        held_dead_fds().lock().unwrap().push(fd);
+        Some(port)
+    }
+}
+
+/// Non-unix fallback: Windows CI only COMPILES this file (`cargo test --no-run`), and a raw
+/// bound-but-not-listening socket is not portable through the `libc` crate there. Fall back to the
+/// old bind-then-drop probe so the file still builds; the held-port guarantee is unix-only.
+#[cfg(not(unix))]
+fn reserve_dead_port() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+    Some(port)
+}
+
+/// A loopback port that is HELD unbindable by this process and answers nothing (#671): a bound
+/// socket with no listener, so a connection is an immediate `ECONNREFUSED` — the "unreachable
+/// endpoint" case the probes must report.
 fn dead_url() -> String {
     for _ in 0..20 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-        let port = listener.local_addr().expect("probe addr").port();
-        drop(listener);
-        // A connect that REFUSES proves nothing is listening on the port right now. Anything else
-        // (accepted, or a timeout) means something took it — try a different port.
+        let Some(port) = reserve_dead_port() else {
+            continue;
+        };
+        // A connect that REFUSES proves nothing is listening on the port. Anything else (accepted,
+        // or a timeout) means something took it — try a different port. With the socket held bound
+        // this can only be refused, but keep the check as a guard.
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             continue;
