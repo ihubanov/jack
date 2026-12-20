@@ -14,7 +14,7 @@
 //! | P-14 language | `JACK_LANGUAGE`, else setting `language` |
 //! | P-15 output style | setting `output_style`, else `JACK_OUTPUT_STYLE`, else `default` |
 //! | P-16 MCP instructions | the **connection result** passed in by the caller (a failed server is never passed) |
-//! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad` |
+//! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad/<session-id>` (`default` when no id is resolvable) |
 //! | P-18 result clearing | `JACK_FUNCTION_RESULT_CLEARING` (kept count), else setting `functionResultClearing` |
 //! | P-13 knowledge cutoff | `JACK_KNOWLEDGE_CUTOFF` (direct), else setting `knowledge_cutoffs` = a **model→cutoff map** looked up by the resolved model id |
 //!
@@ -226,20 +226,36 @@ fn is_plain_style_name(name: &str) -> bool {
 }
 
 /// The per-session scratchpad directory (P-17), or empty when disabled.
-fn scratchpad(layers: &SettingsLayers, config_home: &Path) -> String {
+///
+/// `JACK_SCRATCHPAD_DIR` wins when set. Otherwise, when the `scratchpad` setting is on, the
+/// directory is **per session**: `<config-home>/scratchpad/<session-id>`, so two concurrent
+/// sessions on one config home cannot clobber each other's files (#542). `session_id` is the same
+/// id [`self_transcript`] resolved — the caller's plan id when it has one, else the store's newest
+/// transcript. A session with no resolvable id gets the `default` component rather than the bare
+/// shared directory: an enabled scratchpad is never shared.
+fn scratchpad(layers: &SettingsLayers, config_home: &Path, session_id: &str) -> String {
     if let Some(dir) = jack_config::env_first_set(SCRATCHPAD_KEYS) {
-        dir
-    } else {
-        let enabled = resolved_setting(layers, "scratchpad")
-            .as_ref()
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if enabled {
-            config_home.join("scratchpad").display().to_string()
-        } else {
-            String::new()
-        }
+        return dir;
     }
+    let enabled = resolved_setting(layers, "scratchpad")
+        .as_ref()
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return String::new();
+    }
+    // The id is joined as ONE path component under `scratchpad/`, so anything that is not a single
+    // plain name (a separator, `..`, empty) must not escape the config home: fall back to `default`.
+    let component = if is_plain_style_name(session_id) {
+        session_id
+    } else {
+        "default"
+    };
+    config_home
+        .join("scratchpad")
+        .join(component)
+        .display()
+        .to_string()
 }
 
 /// How many most-recent tool results are always kept (P-18), or `None` when clearing is off.
@@ -336,6 +352,9 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
     // first and must not settle on. Both are named EXPLICITLY in the prompt so "read your history"
     // resolves on the first tool call instead of a `find` (the observed 2-minute detour).
     let (session_id, transcript_path) = self_transcript(cfg);
+    // #542: the scratchpad directory is per session — reuse the SAME id the transcript fact used,
+    // so the two never disagree about which session they name.
+    let scratchpad_dir = scratchpad(&cfg.layers, &cfg.config_home, &session_id);
     Facts {
         cwd: cfg.cwd.display().to_string(),
         is_git: is_git(&cfg.cwd),
@@ -351,7 +370,7 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         output_style,
         output_style_prompt,
         mcp_servers: cfg.connected_mcp.clone(),
-        scratchpad: scratchpad(&cfg.layers, &cfg.config_home),
+        scratchpad: scratchpad_dir,
         clearing_kept: clearing_kept(&cfg.layers),
         // #405: the tier is the session's live SAGE transport (the same wire the SAGE tools use),
         // carried in by the caller — never a settings key, which the issue rules out: a config claim
@@ -658,7 +677,14 @@ mod tests {
         let facts = build_facts(&cfg);
         assert_eq!(facts.language, "French");
         assert_eq!(facts.output_style, "Explanatory");
-        assert!(facts.scratchpad.ends_with("scratchpad"));
+        // #542: the enabled scratchpad is per session; with no id resolvable (no plan id, no
+        // transcript in this fresh store) it falls back to the `default` component, never the
+        // bare shared `<config-home>/scratchpad`.
+        assert!(
+            facts.scratchpad.ends_with("scratchpad/default"),
+            "got: {}",
+            facts.scratchpad
+        );
         assert_eq!(facts.clearing_kept, Some(7));
         let _ = std::fs::remove_dir_all(&dir);
     }
