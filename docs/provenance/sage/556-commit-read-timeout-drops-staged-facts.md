@@ -159,3 +159,34 @@ Full lib: `cargo test -p jack-sage --lib` →
 `test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.90s`.
 Clippy: `cargo clippy -p jack-sage --all-targets -- -D warnings` → `Finished dev profile`.
 Format: `rustfmt --edition 2021 --check` on the four touched files → `FMT_RC=0`.
+
+## The test's 90 s wall-clock wait (#644 CI observed 90.36 s against a 90 s deadline)
+
+**The observation.** On #644's CI run, `sage::tests::a_commit_read_timeout_must_not_drop_the_turns_staged_facts`
+took `90.36 s` against a `90 s` CI deadline, so the test was flaky on TIME alone — the assertion
+never changed. Two wall-clock constants in the test itself were the whole cost: the mock node's slow
+connection slept `90 s` (`std::thread::sleep(Duration::from_secs(90))`, `sage.rs:7394` before this
+change) and the delivery wait polled `submits` until a `90 s` deadline (`sage.rs:7513`). Both hung
+off the production 60 s write deadline in `http::request` (`http.rs:110`, hard-coded
+`Duration::from_secs(60)`), so proving the slow-node path cost two full production timeouts in a
+single test.
+
+**What made it deterministic — no wall-clock seconds and no polling.**
+
+- `HttpSageConfig::commit_timeout` (new seam, `wire.rs` beside `recall_timeout`, default
+  `http::DEFAULT_REQUEST_TIMEOUT` = 60 s from `http.rs`). `submit_once` now calls
+  `http::request_timeout(url, "POST", &headers, body, self.config.commit_timeout)` instead of
+  `http::request(...)`; the production value is unchanged (60 s).
+- The test sets `config.commit_timeout = Duration::from_secs(1)`, so the slow connection costs about
+  one second instead of sixty.
+- The mock's slow connection now **holds the answer until the client drops it** — a blocking
+  `sock.read(&mut byte)` that returns 0 when the client closes on its deadline — instead of sleeping
+  90 s. The node never sets the clock; the client's own deadline ends the connection.
+- Delivery is **event-driven**: the node sends on an `mpsc::channel` the moment it accepts the
+  staged fact, and the test waits `delivered_rx.recv_timeout(20 s)`. The 20 s ceiling is only the
+  failure path; a working run returns the instant the retrier delivers (~2 s: one 1 s write deadline
+  plus one 1 s backoff pause).
+
+**Verified on the Jetson** (cargo, `target-556`, `--features live-transport`): the test passes in
+seconds, not 90. (See the run log recorded in the MR.)
+
