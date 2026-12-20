@@ -40,18 +40,35 @@ child, and it is the boundary the armed-lead test drives.
   which after the fix is caught by the bounded `handoff_continues` arm in `agent.rs` (armed +
   `EndTurn` + no hand-off + not a plain-text "not work" → re-prompted with
   `read_budget::HAND_OFF_CONTINUE`, at most `narration::MAX_CONTINUATIONS` times).
-- **The arm is SCOPED to the nudge (PR #632 fix).** The first cut fired on *any* armed plain-text
-  ending, on the reasoning that `is_armed()` stays true for the whole armed turn — which re-prompted
-  every legitimate plain-text end of an armed turn and broke 20 existing tests (an interactive
-  question ending, an armed turn that reports its dispatch outcome, the folded-request tests, a
-  multi-step turn writing no task, …). The scope is now the defect's own shape: `armed_nudge_rode_request`
-  is set/cleared in `append_lead_read_nudge` per REQUEST, so the arm fires only when the reply now
-  in hand came from the request that carried the nudge. An armed turn nudged three rounds earlier
-  that kept working and finally answered in plain text is an ordinary ending and ends. "No tool
-  call" is structural (`if !calls.is_empty()` ends in `continue`), not a clause. Pinned by the
-  scoping witness in `an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge` (the
-  re-prompt is the request immediately after the nudge-carrying one) and by
-  `an_armed_turn_reports_its_dispatch_outcome` (un-nudged armed plain-text end still ends).
+- **The arm is SCOPED to the nudge, and to the tool the re-prompt names (PR #632 fix).** The first
+  cut fired on *any* armed plain-text ending, on the reasoning that `is_armed()` stays true for the
+  whole armed turn — which re-prompted every legitimate plain-text end of an armed turn and broke 20
+  existing tests (an interactive question ending, an armed turn that reports its dispatch outcome,
+  the folded-request tests, a multi-step turn writing no task, …). The scope is now the defect's own
+  shape: `armed_nudge_rode_request` is set/cleared in `append_lead_read_nudge` per REQUEST, so the
+  arm fires only when the reply now in hand came from the request that carried the nudge. An armed
+  turn nudged three rounds earlier that kept working and finally answered in plain text is an
+  ordinary ending and ends. "No tool call" is structural (`if !calls.is_empty()` ends in
+  `continue`), not a clause. Pinned by the scoping witness in
+  `an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge` (the re-prompt is the request
+  immediately after the nudge-carrying one) and by `an_armed_turn_reports_its_dispatch_outcome`
+  (un-nudged armed plain-text end still ends).
+- **Observation that forced a second scoping clause (`can_hand_off`).** The per-request witness alone
+  still over-fired on `crates/jack-core/tests/774_planner_replan_replay.rs`:
+  `repeated_branch_events_stop_injecting_after_the_budget` builds an armed agent (default
+  `DispatchSettings` = `DispatchMode::Always`, so `is_armed()` is true) with **one `Read` tool and no
+  `Agent` tool**. It makes exactly `ARMED_INSPECTION_BUDGET` (6) reads, so the nudge rides request 7
+  and the model's plain-text answer ("note 41394 says the gate rejects a stale lock") is the reply to
+  that same request — every prior clause was true (`is_armed()`, `!handed_off()`,
+  `armed_nudge_rode_request`, `handoff_continues == 0`, `!declares_not_work`). The re-prompt then
+  demanded an 8th model turn the 7-script provider could not serve, and the run died
+  `BudgetExhausted { transport failures }` instead of `EndTurn`. The decisive difference from the
+  #625 RED test is that the RED agent is granted `agent_tool_definition()` (the `Agent` tool) while
+  the 774 agent is not: the re-prompt's two exits are "call the `Agent` tool now" and "state plainly
+  this is not work", and an agent with no `Agent` tool in its tool set can make neither. Clause (vi)
+  `can_hand_off` (`self.tools().iter().any(|def| def.name == "Agent")`) gates the arm on the tool the
+  re-prompt names actually being present — the narrow direction: with `Agent` in the set the arm is
+  byte-identical to before, and the RED test (which holds it) still passes.
 - **Jetson verification of the scoped arm** (`CARGO_TARGET_DIR=…/target-632`,
   `CARGO_PROFILE_DEV_DEBUG=0`): `jack-core` `read_budget` 25 passed / 0 failed;
   `an_armed_turn_may_not_end_on_plain_text_after_the_hand_off_nudge` 1 passed / 0 failed;

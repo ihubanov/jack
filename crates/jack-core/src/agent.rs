@@ -10160,14 +10160,24 @@ impl Agent {
             //        nudge got it because the nudge told it to stop reading;
             //  (iv) `!declares_not_work` — the nudge's second honest exit is respected;
             //  (v) bounded by `narration::MAX_CONTINUATIONS`, so a model that never hands off
-            //       and never says "not work" still ends the run instead of spinning.
+            //       and never says "not work" still ends the run instead of spinning;
+            //  (vi) `can_hand_off` — the agent holds the `Agent` tool the re-prompt NAMES. The
+            //        re-prompt's only two exits are "call the `Agent` tool now" and "state plainly
+            //        that this request is not work". An agent whose tool set carries no `Agent` tool
+            //        (`with_tools` never granted it, or the operator denied it via `toolsel`) can
+            //        make neither: the re-prompt would demand a call that cannot be made, and a
+            //        read-and-answer turn — six reads, then the answer the operator asked for —
+            //        would be re-opened forever (#774). Guarding on the tool's presence is the
+            //        narrow direction: with the tool present the arm behaves exactly as before.
             //
             // "No tool call" is structural rather than a clause: the `if !calls.is_empty()` block
             // above ends in `continue`, so every turn that reaches here is tool-free.
+            let can_hand_off = self.tools().iter().any(|def| def.name == "Agent");
             let said = turn_text(&turn.blocks);
             if self.dispatch_state.is_armed()
                 && !self.dispatch_state.handed_off()
                 && self.armed_nudge_rode_request.load(Ordering::Relaxed)
+                && can_hand_off
                 && handoff_continues < crate::narration::MAX_CONTINUATIONS
                 && !crate::read_budget::declares_not_work(&said)
             {
