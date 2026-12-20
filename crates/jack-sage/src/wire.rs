@@ -4143,8 +4143,52 @@ impl HttpSageTransport {
     /// Returns `false` when there is nowhere to queue it (no outbox directory, or the spool
     /// failed) — then the caller must still report the loss, because nothing else will.
     fn queue_slow_write(&self, request: &RememberRequest) -> bool {
+        self.spool_write(request, true, true)
+    }
+
+    /// **#497**: spool a record that was **never submitted** — the verified turn end drained it
+    /// from the staging buffer and did not put it on the wire, so a blind resubmit cannot
+    /// double-write. Unlike [`Self::queue_slow_write`] it says nothing on stderr: a turn end runs
+    /// once per turn under a live TUI, and a raw `eprintln!` there lands in the composer row
+    /// (#746). The caller reports the queued count through the turn receipt instead.
+    ///
+    /// It spools with the **`Held`** intent (#125), not `Unconfirmed`: `Unconfirmed` exists for a
+    /// submit whose answer was lost, and makes the drain read the record back before resubmitting
+    /// (#561 finding 1). Here nothing was ever sent, so there is nothing to look up — and the
+    /// read-back-first rule would be a liability, because a read-back that cannot CLASSIFY (an
+    /// embedder outage) both wastes the attempt budget on a record that needs no read-back at all
+    /// and dead-letters it at `OUTBOX_UNCLASSIFIED_MAX` drains. A record that never left this
+    /// process is safe to hand straight to the wire.
+    ///
+    /// Returns `false` when there is nowhere to keep it (no outbox armed, a replacement that
+    /// cannot be replayed from a submit body, evidence that would not upload) — the caller must
+    /// then submit it synchronously rather than drop it.
+    fn spool_unsubmitted_write(&self, request: &RememberRequest) -> bool {
+        self.spool_write(request, false, false)
+    }
+
+    /// The spool itself, shared by [`Self::queue_slow_write`] and
+    /// [`Self::spool_unsubmitted_write`]. Two things differ between them, and both are parameters
+    /// rather than a duplicated body: `unconfirmed` is the [`crate::outbox::SpoolIntent`], and
+    /// `loud` says where the queue line goes (the existing slow-commit path keeps its stderr line,
+    /// #556; the #497 turn-end path logs to debug instead, because a raw `eprintln!` during a live
+    /// TUI lands in the composer row, #746) —
+    ///
+    /// * `true` (#556): the node WAS handed the write and only its answer was lost, so a
+    ///   non-task submit has no idempotency key and the drain must read the record back by
+    ///   content before resubmitting it (#561 finding 1);
+    /// * `false` (#497): the record was **never submitted**, so there is no in-flight write a
+    ///   blind resubmit could duplicate.
+    fn spool_write(&self, request: &RememberRequest, unconfirmed: bool, loud: bool) -> bool {
+        let say = |line: &str| {
+            if loud {
+                eprintln!("{line}");
+            } else {
+                jack_provider::debug::log(line);
+            }
+        };
         let Some(dir) = self.config.outbox_path.as_deref() else {
-            eprintln!("{}", outbox_queue_log(&None));
+            say(&outbox_queue_log(&None));
             return false;
         };
         // #561 finding 2: a queued write must keep its REPLACEMENT and EVIDENCE intent.
@@ -4156,7 +4200,7 @@ impl HttpSageTransport {
         // the caller reports the loss, and keeping both records stays recoverable.
         match self.replacement_target(request) {
             Ok(Some(old_id)) => {
-                eprintln!("{}", outbox_replacement_log(&old_id));
+                say(&outbox_replacement_log(&old_id));
                 return false;
             }
             Ok(None) => {}
@@ -4177,13 +4221,12 @@ impl HttpSageTransport {
         let Ok(body) = self.submit_body(&armed) else {
             return false;
         };
-        let path = crate::outbox::spool_unconfirmed_as(
-            dir,
-            "sage_remember",
-            self.signer.agent_id(),
-            &body,
-        );
-        eprintln!("{}", outbox_queue_log(&path));
+        let path = if unconfirmed {
+            crate::outbox::spool_unconfirmed_as(dir, "sage_remember", self.signer.agent_id(), &body)
+        } else {
+            crate::outbox::spool_as(dir, "sage_remember", self.signer.agent_id(), &body)
+        };
+        say(&outbox_queue_log(&path));
         if path.is_none() {
             return false;
         }
@@ -4852,6 +4895,65 @@ impl SageTransport for HttpSageTransport {
                 }
                 Err(err)
             }
+        }
+    }
+
+    /// #497: the verified turn end must NOT hold the turn thread on the node.
+    ///
+    /// [`Self::commit_staged`] blocks the turn thread for as long as the node takes:
+    /// `capture.finish_turn` runs BEFORE the turn's result is handed back, so a slow or fencing
+    /// node kept the operator's next message waiting behind the commit while the pane had already
+    /// promised it would be seen "at the next tool call", with the tool loop over. The staged
+    /// records are therefore handed to the SAME durable outbox the slow-node path spools to
+    /// (#125/#556) and this returns at once; the backoff retrier delivers them across turns and
+    /// restarts.
+    ///
+    /// A record the outbox cannot take (no outbox armed, a replacement that cannot be replayed
+    /// from a submit body, evidence that would not upload) is submitted SYNCHRONOUSLY instead, so
+    /// its count comes from the read-back exactly as `commit_staged` counts it and nothing is
+    /// silently dropped. A slow node on that fallback still queues what remains, as before.
+    fn queue_staged(&self) -> Result<crate::client::StagedCommit, SageError> {
+        let pending = self.take_staged();
+        let mut counts = crate::client::StagedCommit::default();
+        let mut first_error: Option<SageError> = None;
+        for (index, request) in pending.iter().enumerate() {
+            if self.spool_unsubmitted_write(request) {
+                counts.queued += 1;
+                continue;
+            }
+            match self.commit_now(request) {
+                Ok(readback) => match readback.confirmation() {
+                    crate::write_audit::Confirmation::Held => counts.held += 1,
+                    crate::write_audit::Confirmation::AcceptedUnverified => counts.unverified += 1,
+                    _ => counts.committed += 1,
+                },
+                Err(err) => {
+                    // #556: a node that is alive but slow delays the write, never drops it.
+                    if err.is_slow_timeout() {
+                        for rest in &pending[index..] {
+                            if self.queue_slow_write(rest) {
+                                counts.queued += 1;
+                            } else if first_error.is_none() {
+                                first_error = Some(err.clone());
+                            }
+                        }
+                        break;
+                    }
+                    let unreachable = err.is_transport() || err.is_embedding_unavailable();
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    // A node that is not there fails every remaining record the same way, so do
+                    // not pay the submit deadline once per staged record at the end of a turn.
+                    if unreachable {
+                        break;
+                    }
+                }
+            }
+        }
+        match first_error {
+            None => Ok(counts),
+            Some(err) => Err(err),
         }
     }
 

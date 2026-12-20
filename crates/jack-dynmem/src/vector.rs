@@ -684,6 +684,22 @@ pub fn open_vector_store_with(
                 jack_provider::diag::emit(&format!("jack: {notice}"));
             }
         }
+    } else if crate::migration::is_verified(&store.dir) {
+        // #631: the backend is a per-PROCESS choice (`JACK_DYNMEM_STORE`) while the store directory
+        // is shared, so a jsonl session and a sqlite session can be writing one directory at the
+        // same time. A verified marker names an index some process already proved, and that index is
+        // the store the sqlite session reads and writes; a jsonl session that appended only its own
+        // line would leave the index without the row and the marker describing a flat store that
+        // had moved past it. So a verified index is held open here too and every write lands in
+        // both stores — through the same dual-write arm the pre-switch sqlite session uses. Reads
+        // stay on the flat store, which is the backend this session was asked for.
+        //
+        // Only a VERIFIED marker is worth keeping in step: on an unverified store there is no index
+        // another session trusts yet, and starting one here would be the jsonl session's own
+        // migration — the migration belongs to the sqlite start (#252).
+        if let crate::sqlite::Open::Ok(db) = crate::sqlite::open(&store.dir) {
+            store.db = Some(db);
+        }
     }
     store.load_from_jsonl();
     store
@@ -4620,6 +4636,83 @@ mod tests {
         );
         let _ = std::fs::remove_file(crate::migration::hold_path(&d));
         assert!(wait_verified(&d), "the rebuild re-verifies");
+    }
+
+    /// #631: the backend is a per-PROCESS choice (`JACK_DYNMEM_STORE`) while the store directory is
+    /// shared, so a JSONL session and a SQLITE session can be writing one directory at the same
+    /// time. The JSONL session appended only to `chunks.jsonl` — its store held no index handle — so
+    /// its rows never reached the index the SQLITE session reads from, and the next start demoted
+    /// the verified marker over the drift. Every write has to land in BOTH stores.
+    #[test]
+    fn two_backends_on_one_store_dir_must_not_diverge() {
+        let d = seeded("two-backends", &["a", "b"]);
+        hold(&d);
+        let _ = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        release_and_wait(&d);
+        assert!(crate::migration::is_verified(&d), "the seed migrated");
+
+        let mut jsonl = open_vector_store_with(&d, crate::sqlite::Backend::Jsonl);
+        let mut sqlite = open_vector_store_with(&d, crate::sqlite::Backend::Sqlite);
+        assert!(
+            sqlite.reads_from_index,
+            "the verified index is the sqlite session's read store"
+        );
+        assert!(
+            !jsonl.reads_from_index,
+            "a jsonl session serves its reads from the flat store"
+        );
+        add_chunk(
+            &mut jsonl,
+            mk("c", "text of c from the jsonl session", vec![1.0, 0.0]),
+        )
+        .unwrap();
+        add_chunk(
+            &mut sqlite,
+            mk("d", "text of d from the sqlite session", vec![1.0, 0.0]),
+        )
+        .unwrap();
+
+        let ids = crate::migration::jsonl_ids(crate::migration::jsonl_path(&d)).unwrap();
+        assert!(
+            ids.iter().any(|id| *id == "c"),
+            "the jsonl session's own row is in the flat store: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| *id == "d"),
+            "and the sqlite session's write stays index-only — the flat store is retired under a \
+             verified marker (#252): {ids:?}"
+        );
+        assert_eq!(
+            index_rows(&d),
+            4,
+            "#631: the jsonl session's row must reach the index as well"
+        );
+        // Both stores hold every row either session wrote — except `d`, which is index-only by the
+        // #252 design asserted above — so a rebuild over `chunks.jsonl` has nothing to re-merge and
+        // nothing is left behind in one store alone.
+        assert_eq!(
+            crate::migration::jsonl_ids(crate::migration::jsonl_path(&d))
+                .unwrap()
+                .len(),
+            3,
+            "the flat store holds the three rows written through the jsonl session"
+        );
+        drop(jsonl);
+        drop(sqlite);
+    }
+
+    /// #631's control: a jsonl session does not START an index. Only a verified marker — an index a
+    /// sibling process has already proved — is worth keeping in step, so an unverified store keeps
+    /// no index handle and the single-store behaviour is unchanged.
+    #[test]
+    fn a_jsonl_session_on_an_unverified_store_keeps_no_index_handle() {
+        let d = seeded("jsonl-unverified", &["a", "b"]);
+        let s = open_vector_store_with(&d, crate::sqlite::Backend::Jsonl);
+        assert!(!crate::migration::is_verified(&d), "nothing migrated here");
+        assert!(
+            s.db.is_none(),
+            "a jsonl session must not start an index of its own"
+        );
     }
 
     /// #534: a drift rebuild must not wipe a memory the index alone holds. Under a verified marker
