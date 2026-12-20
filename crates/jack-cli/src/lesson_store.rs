@@ -77,9 +77,15 @@ pub trait LessonNode: Send + Sync {
 
 /// The lesson record as one node memory payload: the existing `lessons.jsonl` lesson shape plus
 /// the `record` tag so one domain can hold lessons and generations without ambiguity.
-fn lesson_to_value(lesson: &Lesson) -> Value {
+///
+/// #428: `gen` and `position` name the lesson's place in its generation so a resumed migration can
+/// recognise the lesson rows an earlier, failed attempt already wrote instead of uploading them
+/// again.
+fn lesson_to_value(lesson: &Lesson, gen: u64, position: usize) -> Value {
     json!({
         "record": "lesson",
+        "gen": gen,
+        "position": position,
         "id": lesson.id,
         "when": lesson.cue,
         "lesson": lesson.instruction,
@@ -109,64 +115,99 @@ impl NodeLessonStore {
         }
     }
 
-    /// Every record in `scope`'s node domain, parsed.
-    fn rows(&self, scope: &LessonScope) -> Result<Vec<Value>, StoreError> {
+    /// Every row in `scope`'s node domain, parsed, paired with the node's `memory_id`.
+    fn rows_with_ids(&self, scope: &LessonScope) -> Result<Vec<(String, Value)>, StoreError> {
         let rows = self.node.list_memories(&scope.lesson_domain())?;
         let mut values = Vec::with_capacity(rows.len());
-        for (_memory_id, content) in rows {
+        for (memory_id, content) in rows {
             let value: Value = serde_json::from_str(&content).map_err(|err| {
                 StoreError::Malformed(format!("a lesson memory is not JSON: {err}"))
             })?;
-            values.push(value);
+            values.push((memory_id, value));
         }
         Ok(values)
     }
 
-    /// The generations stored on the node, in number order.
-    fn node_generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+    /// Every record in `scope`'s node domain, parsed.
+    fn rows(&self, scope: &LessonScope) -> Result<Vec<Value>, StoreError> {
+        Ok(self
+            .rows_with_ids(scope)?
+            .into_iter()
+            .map(|(_memory_id, value)| value)
+            .collect())
+    }
+
+    /// The generations among `rows`, in number order.
+    fn generations_in(rows: &[Value]) -> Result<Vec<Generation>, StoreError> {
         let mut generations: Vec<Generation> = Vec::new();
-        for value in self.rows(scope)? {
+        for value in rows {
             if value.get("record").and_then(Value::as_str) == Some("generation") {
-                generations.push(Generation::from_value(&value)?);
+                generations.push(Generation::from_value(value)?);
             }
         }
         generations.sort_by_key(|generation| generation.gen);
         Ok(generations)
     }
 
-    /// The last pointer written on the node, if any.
-    fn node_pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+    /// The last pointer among `rows`, if any.
+    fn pointer_in(rows: &[Value]) -> Result<Option<LessonPointer>, StoreError> {
         let mut pointer = None;
-        for value in self.rows(scope)? {
+        for value in rows {
             if value.get("record").and_then(Value::as_str) == Some("pointer") {
-                pointer = Some(LessonPointer::from_value(&value)?);
+                pointer = Some(LessonPointer::from_value(value)?);
             }
         }
         Ok(pointer)
     }
 
-    /// The folded trial for `generation` (last write wins), or an all-zero trial.
-    fn node_trial(&self, scope: &LessonScope, generation: u64) -> Result<Trial, StoreError> {
+    /// The generations stored on the node, in number order.
+    fn node_generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+        Self::generations_in(&self.rows(scope)?)
+    }
+
+    /// The last pointer written on the node, if any.
+    fn node_pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+        Self::pointer_in(&self.rows(scope)?)
+    }
+
+    /// Whether `value` is the node row an earlier attempt wrote for lesson `position` of `gen`.
+    ///
+    /// #428: a resumed migration looks for its own already-written lesson rows by the
+    /// `(gen, position)` pair it stamped on them, and additionally requires the identity fields the
+    /// payload carries to agree — so a hand-edited or foreign row cannot make the store adopt a
+    /// lesson it did not write. The wire adapter's per-write `write_nonce` field is ignored on
+    /// purpose: it is that write's own audit marker, not part of the lesson.
+    fn is_own_lesson_row(value: &Value, gen: u64, position: usize, lesson: &Lesson) -> bool {
+        if value.get("record").and_then(Value::as_str) != Some("lesson") {
+            return false;
+        }
+        value.get("gen").and_then(Value::as_u64) == Some(gen)
+            && value.get("position").and_then(Value::as_u64) == u64::try_from(position).ok()
+            && value.get("when").and_then(Value::as_str) == Some(lesson.cue.as_str())
+            && value.get("lesson").and_then(Value::as_str) == Some(lesson.instruction.as_str())
+    }
+
+    /// Fold the last-wins `trial` records for `generation` out of `rows`, or an all-zero trial.
+    fn trial_in(rows: &[Value], generation: u64) -> Trial {
         let mut trial = Trial::default();
-        for value in self.rows(scope)? {
+        for value in rows {
             if value.get("record").and_then(Value::as_str) == Some("trial")
                 && value.get("gen").and_then(Value::as_u64) == Some(generation)
             {
-                trial = Trial::from_value(&value);
+                trial = Trial::from_value(value);
             }
         }
-        Ok(trial)
+        trial
     }
 
-    /// The folded status and paired outcome for `generation` (last write wins).
-    fn node_status(
-        &self,
-        scope: &LessonScope,
+    /// Fold the last-wins `status` and `paired` records for `generation` out of `rows`.
+    fn status_in(
+        rows: &[Value],
         generation: u64,
     ) -> Result<(GenerationStatus, Option<PairedOutcome>), StoreError> {
         let mut status = GenerationStatus::Candidate;
         let mut paired = None;
-        for value in self.rows(scope)? {
+        for value in rows {
             if value.get("record").and_then(Value::as_str) == Some("status")
                 && value.get("gen").and_then(Value::as_u64) == Some(generation)
             {
@@ -184,20 +225,47 @@ impl NodeLessonStore {
         Ok((status, paired))
     }
 
+    /// The folded trial for `generation` (last write wins), or an all-zero trial.
+    fn node_trial(&self, scope: &LessonScope, generation: u64) -> Result<Trial, StoreError> {
+        Ok(Self::trial_in(&self.rows(scope)?, generation))
+    }
+
+    /// The folded status and paired outcome for `generation` (last write wins).
+    fn node_status(
+        &self,
+        scope: &LessonScope,
+        generation: u64,
+    ) -> Result<(GenerationStatus, Option<PairedOutcome>), StoreError> {
+        Self::status_in(&self.rows(scope)?, generation)
+    }
+
     /// Write each lesson as its own node memory, take the node's real `memory_id` as the lesson's
     /// id, then write the whole generation record carrying those ids. Returns the stored
     /// generation so the caller and the file mirror both see the id-bearing record.
+    ///
+    /// #428: a lesson row an earlier attempt already wrote is adopted with its existing
+    /// `memory_id` instead of being uploaded again — the only completion witness is the generation
+    /// record, so a failure between the lesson rows and the record leaves the rows behind, and
+    /// re-uploading them would accumulate a second copy of every lesson in the domain (and count
+    /// against the node's non-paginated `GET /v1/memory/list` cap).
     fn write_generation_to_node(
         &self,
         scope: &LessonScope,
         generation: &Generation,
     ) -> Result<Generation, StoreError> {
         let domain = scope.lesson_domain();
+        let existing = self.rows_with_ids(scope)?;
         let mut lessons = Vec::with_capacity(generation.lessons.len());
-        for lesson in &generation.lessons {
-            let memory_id = self
-                .node
-                .write_memory(&domain, &lesson_to_value(lesson).to_string())?;
+        for (position, lesson) in generation.lessons.iter().enumerate() {
+            let memory_id = match existing.iter().find(|(_id, value)| {
+                Self::is_own_lesson_row(value, generation.gen, position, lesson)
+            }) {
+                Some((id, _value)) => id.clone(),
+                None => self.node.write_memory(
+                    &domain,
+                    &lesson_to_value(lesson, generation.gen, position).to_string(),
+                )?,
+            };
             let mut stored = lesson.clone();
             stored.id = memory_id;
             lessons.push(stored);
@@ -211,6 +279,43 @@ impl NodeLessonStore {
         self.node
             .write_memory(&domain, &stored.to_value().to_string())?;
         Ok(stored)
+    }
+
+    /// Carry `generation`'s trial and status from the file store to the node, when the node does
+    /// not already hold them.
+    ///
+    /// #428: returns whether anything was written. A generation whose record committed while its
+    /// carry failed reads as `committed` on the next run, so this repair — reached for committed
+    /// generations too — is what retries the carry; without it the score silently degrades to the
+    /// all-zero `Trial` / `GenerationStatus::Candidate` on read-back. A value the node already
+    /// holds is never overwritten: the node is authoritative once it has a score of its own.
+    ///
+    /// `node_rows` is the node domain as the caller read it, so the repair sweep pays one list
+    /// read rather than one per generation.
+    fn carry_score_if_missing(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+        node_rows: &[Value],
+    ) -> Result<bool, StoreError> {
+        let mut wrote = false;
+        let trial = self.fallback.trial_of(scope, generation.gen)?;
+        if trial != Trial::default()
+            && Self::trial_in(node_rows, generation.gen) == Trial::default()
+        {
+            self.put_trial(scope, generation.gen, trial)?;
+            wrote = true;
+        }
+        let status = self.fallback.status_of(scope, generation.gen)?;
+        let paired = self.fallback.paired_of(scope, generation.gen)?;
+        let (node_status, node_paired) = Self::status_in(node_rows, generation.gen)?;
+        let has_carry = status != GenerationStatus::Candidate || paired.is_some();
+        let node_is_empty = node_status == GenerationStatus::Candidate && node_paired.is_none();
+        if has_carry && node_is_empty {
+            self.put_status(scope, generation.gen, status, paired)?;
+            wrote = true;
+        }
+        Ok(wrote)
     }
 
     /// Write a record memory, mirroring it into the file store best-effort (the node is
@@ -238,7 +343,10 @@ impl NodeLessonStore {
             return Ok(0);
         };
         let file_generations = self.fallback.generations(scope)?;
-        let node_generations = self.node_generations(scope)?;
+        // One domain read serves the committed/pending split AND the #428 carry repair below, so a
+        // resumed start pays no extra list request.
+        let node_rows = self.rows(scope)?;
+        let node_generations = Self::generations_in(&node_rows)?;
         // #397: the migration is complete only when the node names a pointer AND holds every
         // local generation. A partial pointer published after a failed generation therefore still
         // resumes on the next run instead of latching the lane on the partial set for good.
@@ -254,37 +362,54 @@ impl NodeLessonStore {
                 pending.push(generation);
             }
         }
-        if pending.is_empty() && self.node_pointer(scope)?.is_some() {
-            return Ok(0);
-        }
         let mut migrated = 0usize;
         let mut failed: Option<StoreError> = None;
-        for generation in pending {
-            let carried = (|| -> Result<(), StoreError> {
-                self.write_generation_to_node(scope, generation)?;
-                // Trials and statuses are carried too, so a migrated generation keeps its score.
-                let trial = self.fallback.trial_of(scope, generation.gen)?;
-                if trial != Trial::default() {
-                    self.put_trial(scope, generation.gen, trial)?;
-                }
-                let status = self.fallback.status_of(scope, generation.gen)?;
-                let paired = self.fallback.paired_of(scope, generation.gen)?;
-                if status != GenerationStatus::Candidate || paired.is_some() {
-                    self.put_status(scope, generation.gen, status, paired)?;
-                }
-                Ok(())
-            })();
-            match carried {
-                Ok(()) => {
-                    committed.push(generation.gen);
-                    migrated += 1;
-                }
-                // #397: a node answer that is not a refusal must not abort the whole migration
-                // and leave every lane on `no-live-lessons`. The generations already written are
-                // inert on their own (§6.3 A.8), so the pointer below publishes what committed.
+        // #428: a generation whose record committed on an earlier run while its trial/status carry
+        // failed reads as `committed` here, so the committed/pending split alone would never
+        // revisit it. Retry the missing carry for every committed generation — inside the same
+        // failure accounting as a pending upload, so a refused repair is reported and the partial
+        // pointer below still names what committed. The one `node_rows` read above serves the
+        // sweep; every write is keyed by generation number, so a record written for one generation
+        // can never mask another's.
+        for generation in &file_generations {
+            if !committed.contains(&generation.gen) {
+                continue;
+            }
+            match self.carry_score_if_missing(scope, generation, &node_rows) {
+                Ok(true) => migrated += 1,
+                Ok(false) => {}
                 Err(err) => {
                     failed = Some(err);
                     break;
+                }
+            }
+        }
+        if failed.is_none() && pending.is_empty() && self.node_pointer(scope)?.is_some() {
+            return Ok(migrated);
+        }
+        if failed.is_none() {
+            for generation in pending {
+                let carried = (|| -> Result<(), StoreError> {
+                    self.write_generation_to_node(scope, generation)?;
+                    // Trials and statuses are carried too, so a migrated generation keeps its
+                    // score.
+                    let rows = self.rows(scope)?;
+                    self.carry_score_if_missing(scope, generation, &rows)?;
+                    Ok(())
+                })();
+                match carried {
+                    Ok(()) => {
+                        committed.push(generation.gen);
+                        migrated += 1;
+                    }
+                    // #397: a node answer that is not a refusal must not abort the whole migration
+                    // and leave every lane on `no-live-lessons`. The generations already written
+                    // are inert on their own (§6.3 A.8), so the pointer below publishes what
+                    // committed.
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
                 }
             }
         }
@@ -1115,7 +1240,7 @@ mod tests {
         assert_eq!(store.pointer(&scope).unwrap().map(|p| p.live), Some(2));
     }
 
-    /// #428 RED: a failed generation re-uploads its already-written lessons as NEW memories, so the
+    /// #428: a failed generation re-uploads its already-written lessons as NEW memories, so the
     /// domain accumulates orphan rows that count against the node's 200-row LIST cap.
     ///
     /// `write_generation_to_node` writes each lesson as its own memory FIRST and the generation
@@ -1131,14 +1256,11 @@ mod tests {
     /// out of its own completion witness. (The cap itself is NOT tested here; that trace is still
     /// pending.)
     ///
-    /// RED assertion: after a failed first run and a resumed run, the node's lesson-domain rows
-    /// must contain exactly ONE copy of each lesson of the generation. Today there are TWO.
-    ///
-    /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
-    /// fails on today's code (verified by a RED run). Un-ignore it with the fix.
+    /// Assertion: after a failed first run and a resumed run, the node's lesson-domain rows must
+    /// contain exactly ONE copy of each lesson of the generation. Before the fix there were TWO;
+    /// the fix keys each lesson row on its `(gen, position)` so the resumed run adopts the rows
+    /// the failed attempt already wrote, ids included.
     #[test]
-    #[ignore = "RED for #428: a resumed migration uploads a second copy of the lessons the failed \
-                attempt already wrote (orphan rows). Un-ignore with the fix."]
     fn a_resumed_migration_does_not_upload_a_second_copy_of_the_lessons_it_already_wrote() {
         let dir = tempdir::TempDir::new("lessons-node-orphan-lessons").unwrap();
         let scope = scope();
@@ -1203,7 +1325,7 @@ mod tests {
         );
     }
 
-    /// #428 RED: a generation whose record committed but whose trial/status carry failed is never
+    /// #428: a generation whose record committed but whose trial/status carry failed is never
     /// retried, so its score identity silently degrades to the all-zero default / `Candidate`.
     ///
     /// The trial and status carry runs INSIDE the pending-generation closure of
@@ -1214,16 +1336,11 @@ mod tests {
     /// trial and status are never carried again. The generation was measured (`Trial` non-default,
     /// status `Adopted` with a `PairedOutcome`) and the node holds neither.
     ///
-    /// RED assertion: after a resumed `migrate_from_file`, the node holds the generation's trial —
-    /// a `record: "trial"` row for that gen with the same values — and its status. Today it does
-    /// not: the carry is skipped because the generation reads as `committed`.
-    ///
-    /// Ignored until the fix lands: the branch is RED-tests-only, so the assertion is live and
-    /// fails on today's code (verified by a RED run). Un-ignore it with the fix.
+    /// Assertion: after a resumed `migrate_from_file`, the node holds the generation's trial —
+    /// a `record: "trial"` row for that gen with the same values — and its status. Before the fix
+    /// it did not: the carry was skipped because the generation read as `committed`; the fix
+    /// retries the missing carry for every committed generation.
     #[test]
-    #[ignore = "RED for #428: a generation record that committed while its trial/status carry \
-                failed is never retried, so its score degrades to the all-zero default. \
-                Un-ignore with the fix."]
     fn a_committed_generation_whose_trial_and_status_carry_failed_is_retried() {
         let dir = tempdir::TempDir::new("lessons-node-lost-carry").unwrap();
         let scope = scope();
