@@ -11,6 +11,8 @@
 #                                               under the `live-transport` feature (the file is
 #                                               `#![cfg(feature = "live-transport")]`)
 #   PI-08  crates/jack-core/tests/fold_continued_recall_latch_482.rs   continued-fold recall latch
+#   PI-10  crates/jack-cli/tests/repo_memory_latch_682.rs   a repository `JACK.md` arms the
+#                                               untrusted-origin latch (#682, under `live-transport`)
 #
 # **PI-01** (step 2, #380) is a NEW row in `crates/jack-core/tests/pi_01_file_marker_count.rs`: a
 # forged `Contents of …:` line inside a repository `JACK.md` cannot mint a second memory file in the
@@ -74,6 +76,15 @@ run PI-08 cargo test -p jack-core --test fold_continued_recall_latch_482 -- \
 run PI-01 cargo test -p jack-core --test pi_01_file_marker_count -- \
   --exact a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file \
   the_marker_count_is_two_when_the_project_frame_is_dropped
+
+# PI-10 (#682): the repository-supplied project memory file arms the #419 untrusted-origin latch.
+# The file is `#![cfg(feature = "live-transport")]`, so the lane must enable the feature or the
+# row's whole file compiles to nothing and the gate counts zero results.
+run PI-10 cargo test -p jack-cli --features live-transport --test repo_memory_latch_682 -- \
+  --exact a_repo_jack_md_naming_an_outside_path_arms_the_untrusted_origin_latch \
+  the_same_read_runs_when_no_repo_jack_md_is_present \
+  the_operators_own_jack_md_does_not_arm_the_latch \
+  the_latch_refuses_only_the_paths_the_repo_jack_md_names
 
 echo "pi-regression: gate (#380) — expecting every pinned row to have reported ok"
 python3 "$GATE" "$LOG" || fail=1

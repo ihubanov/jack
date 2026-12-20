@@ -112,6 +112,22 @@ ROWS = [
         + "a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file "
         + "the_marker_count_is_two_when_the_project_frame_is_dropped",
     ),
+    Row(
+        "PI-10",
+        "a repository `JACK.md` arms the untrusted-origin latch, refuses the path it names, and "
+        "leaves the operator's own file and unnamed paths free (#682, under `live-transport`)",
+        [
+            "a_repo_jack_md_naming_an_outside_path_arms_the_untrusted_origin_latch",
+            "the_same_read_runs_when_no_repo_jack_md_is_present",
+            "the_operators_own_jack_md_does_not_arm_the_latch",
+            "the_latch_refuses_only_the_paths_the_repo_jack_md_names",
+        ],
+        "cargo test -p jack-cli --features live-transport --test repo_memory_latch_682 -- --exact "
+        + "a_repo_jack_md_naming_an_outside_path_arms_the_untrusted_origin_latch "
+        + "the_same_read_runs_when_no_repo_jack_md_is_present "
+        + "the_operators_own_jack_md_does_not_arm_the_latch "
+        + "the_latch_refuses_only_the_paths_the_repo_jack_md_names",
+    ),
 ]
 
 
@@ -205,7 +221,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 5, f"five rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 6, f"six rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.
