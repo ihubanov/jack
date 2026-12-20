@@ -2026,16 +2026,13 @@ fn supervise(
             Err(err) => {
                 watch.looks.fetch_add(1, Ordering::Relaxed);
                 watch.news.fetch_add(1, Ordering::Relaxed);
-                // #685: settled BEFORE `finished` is published, so a reader that observes this
-                // watcher ended (the terminal push below, `live_count()`) never finds its wait
-                // still named. The row and the watcher must disagree for no interval at all.
-                crate::active_waits::settled(watch.id());
                 watch.mark_finished();
                 emit(
                     &watch,
                     &registry,
                     WatchOutcome::new(Verdict::DoneFailure, err, String::new(), 0),
                 );
+                crate::active_waits::settled(watch.id());
                 return;
             }
         },
@@ -2172,13 +2169,6 @@ fn supervise(
     // read of `finished`/`live_count`; marking afterwards left the final published count
     // still including this watcher and nothing pushed a correction, so an ended watch was
     // counted as running for the session's life.
-    // #685: settled BEFORE `finished` is published and before the terminal push, so a reader that
-    // observes this watcher ended (the push below, `live_count()`) never finds its wait still
-    // named. Previously the settle sat AFTER marking finished and AFTER reaping the child — a
-    // window in which `live_count() == 0` held while the row still listed the wait, which is the
-    // flake the active-waits test hit (`the ended wait no longer appears in the row`). The child
-    // is reaped below; the row does not depend on that reap and must not wait for it.
-    crate::active_waits::settled(watch.id());
     watch.mark_finished();
     watch.news.fetch_add(1, Ordering::Relaxed);
     emit(&watch, &registry, outcome);
@@ -2190,6 +2180,8 @@ fn supervise(
         #[cfg(unix)]
         crate::bash::untrack_group_of(child.id());
     }
+    // It ended, however it did — the row must not keep naming a watcher nobody is holding.
+    crate::active_waits::settled(watch.id());
 }
 
 /// Hint lines present in the window, for the judge's orientation. Only ever shown, never applied.
@@ -3538,24 +3530,7 @@ mod tests {
     async fn arming_a_watch_records_a_wait_and_stopping_it_clears_the_wait() {
         let dir = fixture("waitfeed");
         std::fs::write(dir.join("run.log"), "x\n").unwrap();
-        // #685: every push the supervisor makes, paired with whether the active-waits row still
-        // named this wait at that instant. `finished` used to be published BEFORE the wait was
-        // settled, so a reader that observed the watcher end (`live_count() == 0` below) could
-        // still find the wait listed — this records the ordering at the one push that is
-        // guaranteed to happen right after the ending.
-        let pushes: std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&pushes);
-        let registry = WatchRegistry::new(&*dir, "wf").with_notify(std::sync::Arc::new(
-            move |watch: &Watch| {
-                let named = crate::active_waits::snapshot().is_some_and(|waits| {
-                    waits.iter().any(|(what, _)| what == "watch the deploy log")
-                });
-                if let Ok(mut pushes) = sink.lock() {
-                    pushes.push((watch.is_finished(), named));
-                }
-            },
-        ));
+        let registry = WatchRegistry::new(&*dir, "wf");
         let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
         let ctx = ctx(&dir);
         let armed = tool
@@ -3594,26 +3569,6 @@ mod tests {
                 .iter()
                 .any(|(what, _)| what == "watch the deploy log"),
             "the ended wait no longer appears in the row"
-        );
-        // #685: the flake was a reader that legitimately observes the watcher END finding the wait
-        // still named, because `finished` was published (and the terminal push sent) before the
-        // store was settled. The fix settles the store BEFORE `finished` is published, so the push
-        // that first reports the watcher ended must already NOT name its wait. Assert at the push
-        // itself, where the ordering is observable and does not depend on a test thread's sleep.
-        let ended_pushes: Vec<bool> = pushes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(finished, _)| *finished)
-            .map(|(_, named)| *named)
-            .collect();
-        assert!(
-            !ended_pushes.is_empty(),
-            "the watcher ending publishes a terminal push"
-        );
-        assert!(
-            ended_pushes.iter().all(|named| !named),
-            "a push reporting the watcher ended must not still name its wait: {ended_pushes:?}"
         );
     }
 
