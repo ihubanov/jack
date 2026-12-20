@@ -1082,6 +1082,12 @@ pub struct HttpSageConfig {
     /// the node's request context and stops its in-flight rerank; the test seam is this field so
     /// a stub can prove the abort without waiting the production budget.
     pub recall_timeout: Duration,
+    /// Socket deadline for ONE write (`POST /v1/memory/submit`, #556), default 60 s.
+    ///
+    /// The deadline a slow node hits; on expiry the write is queued to the durable outbox and
+    /// retried, never dropped. Like [`Self::recall_timeout`] this is a seam so a test stub can
+    /// prove the slow-node path in milliseconds rather than waiting the production budget.
+    pub commit_timeout: Duration,
     /// Where a write the signing fence never released is spooled (#125), or `None` for no spool.
     ///
     /// Every process of a user signs with the same key and the node allows one in-flight
@@ -1200,6 +1206,7 @@ impl HttpSageConfig {
             write_audit_path: crate::write_audit::audit_path(false),
             embed_api_key: jack_config::Secret::from_env(jack_config::EMBED_API_KEY_KEYS),
             recall_timeout: recall_post_timeout(),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             // #556: unconditional now — a pending write has to survive a slow node whether or not
             // the debug sink is on. `enable_write_audit` re-resolves with the same rule.
             outbox_path: crate::outbox::outbox(),
@@ -4437,8 +4444,9 @@ impl HttpSageTransport {
         // is silently dropped. Derive the signed path from the URL, as every call site now does.
         let headers = self.auth_headers("POST", signed_path(url), body)?;
         self.ensure_egress(url)?;
-        let response = crate::http::request(url, "POST", &headers, body)
-            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
+        let response =
+            crate::http::request_timeout(url, "POST", &headers, body, self.config.commit_timeout)
+                .map_err(|e| transport_error(&self.config.endpoint, &e))?;
         let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         Ok((response.status, parsed))
     }
@@ -6103,6 +6111,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
@@ -6407,6 +6416,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
@@ -7502,6 +7512,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         HttpSageTransport::new(config).unwrap()
@@ -7549,6 +7560,7 @@ mod egress_tests {
             write_audit_path: None,
             embed_api_key: None,
             recall_timeout: Duration::from_secs(60),
+            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
             outbox_path: None,
         };
         HttpSageTransport::new(config).unwrap()

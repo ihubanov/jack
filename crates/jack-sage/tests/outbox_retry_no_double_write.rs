@@ -257,6 +257,7 @@ fn config(endpoint: &str, outbox: &Path) -> HttpSageConfig {
         write_audit_path: None,
         embed_api_key: None,
         recall_timeout: std::time::Duration::from_secs(5),
+        commit_timeout: std::time::Duration::from_secs(5),
         outbox_path: Some(outbox.to_path_buf()),
     }
 }

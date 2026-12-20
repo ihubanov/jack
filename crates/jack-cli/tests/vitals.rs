@@ -1223,6 +1223,202 @@ fn recall_path_fails_and_names_a_node_that_answers_with_an_error() {
     );
 }
 
+/// #643: the vitals canary recall must be a valid, **disclosure-bounded** query on an answering node.
+///
+/// A node holding more committed memories than its disclosure bound refuses an unscoped recall with
+/// HTTP 422 `"Too many candidates require authorization; choose a domain, provider, tag, or tighter
+/// status filter."` — the issue measured that a non-empty `domain_tag` is the only lever that clears
+/// it (`top_k`, `min_confidence`, `provider` and `status_filter=committed` do not). The stub below
+/// models exactly that node: an empty `domain_tag` is refused 422, anything else answers 200.
+///
+/// On the unfixed tree the canary goes out unscoped (`domain_tag: ""`), the node's 422 is swallowed
+/// into the `#345` degrade envelope, and both checks FAIL — `node-reachable` with "the query did not
+/// run" and `recall-path` with "recall could not be read". With the canary scoped they both PASS on
+/// a node that answers.
+#[test]
+fn the_canary_recall_is_domain_scoped_so_an_answering_node_passes() {
+    let scratch = Scratch::new("canary-scoped-422");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let query_body = json!({
+        "results": [],
+        "total_count": 0,
+        "filtered": {
+            "by": ["confidence_floor"],
+            "confidence_floor": 0.7,
+            "hidden_by_confidence_floor": 0,
+        },
+    })
+    .to_string();
+    // The exact 422 body the node answered in the issue.
+    let too_broad = json!({
+        "detail": "Too many candidates require authorization; choose a domain, provider, tag, or \
+                   tighter status filter.",
+        "status": 422,
+        "title": "Recall query too broad",
+        "type": "https://sage.dev/errors/422",
+    })
+    .to_string();
+    let judge_body = json!({
+        // `parse_yes_no_results`: `{results: {id: {p_yes}}}`.
+        "results": { "vitals-canary": { "p_yes": 0.97 } },
+    })
+    .to_string();
+    // The node's real `voter` block, copied from `stack_with_backlog`, so this fixture is the
+    // healthy stack plus ONE difference: the disclosure bound on an unscoped recall.
+    let ready_body = json!({
+        "status": "ready",
+        "voter": {
+            "checked": true,
+            "running": true,
+            "pending_proposed": 0,
+            "oldest_proposed_age_seconds": 0.0,
+        },
+    })
+    .to_string();
+    // Every recall body the node actually received, so the scope is proven on the wire.
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let stub = Stub::serve(move |target, body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/ready") {
+            (200, ready_body.clone())
+        } else if target.contains("/v1/memory/query") {
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            recorded.lock().expect("seen lock").push(parsed.clone());
+            let scoped = parsed["domain_tag"]
+                .as_str()
+                .is_some_and(|domain| !domain.is_empty());
+            if scoped {
+                (200, query_body.clone())
+            } else {
+                (422, too_broad.clone())
+            }
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
+            (200, judge_body.clone())
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (code, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        level(&report, "node-reachable"),
+        "PASS",
+        "the node ANSWERED (200 on a scoped canary), so it is reachable: {report}"
+    );
+    assert_eq!(
+        level(&report, "recall-path"),
+        "PASS",
+        "a scoped canary is answerable, so recall is not degraded: {report}"
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "with a scoped canary the stack is healthy: {report}"
+    );
+
+    // The scope is proven on the bytes the node RECEIVED, not on the request struct.
+    let bodies = seen.lock().expect("seen lock");
+    let canary = bodies
+        .iter()
+        .find(|body| body["query"] == json!("jack vitals canary"))
+        .unwrap_or_else(|| panic!("no recall body carried the canary query; bodies: {bodies:?}"));
+    assert!(
+        canary["domain_tag"]
+            .as_str()
+            .is_some_and(|domain| !domain.is_empty()),
+        "the canary recall must carry a non-empty domain_tag: {canary}"
+    );
+}
+
+/// #643: a node that answers **with a refusal** is reachable; only a node that does not answer is not.
+///
+/// The same answering node, but refusing EVERY recall with 422 (no domain clears its bound). The
+/// degrade envelope hides that 4xx before the transport arm can see it, so `node-reachable` used to
+/// report "node unreachable"/"the query did not run" for a node that plainly answered. It must PASS
+/// and NAME the refusal; `recall-path` keeps failing, because recall genuinely is degraded.
+#[test]
+fn a_node_that_refuses_the_canary_query_is_still_reachable() {
+    let scratch = Scratch::new("canary-refused");
+    scratch.agent_key();
+    scratch.chunks(&[json!({ "id": "c1", "text": "a chunk", "vec": vec![0.5f32; DIM] })]);
+
+    let embed_body = json!({
+        "embedding": vec![0.25f64; DIM],
+        "len": DIM,
+        "data": [{ "embedding": vec![0.25f64; DIM] }],
+    })
+    .to_string();
+    let stub = Stub::serve(move |target, body| {
+        if target.contains("embed") {
+            (200, embed_body.clone())
+        } else if target.contains("/v1/memory/query") || target.contains("/v1/memory/hybrid") {
+            (
+                422,
+                json!({
+                    "detail": "Too many candidates require authorization; choose a domain, \
+                               provider, tag, or tighter status filter.",
+                    "status": 422,
+                    "title": "Recall query too broad",
+                })
+                .to_string(),
+            )
+        } else if common::is_judge_request(format!("{target}\n{body}")) {
+            (
+                200,
+                json!({ "results": { "vitals-canary": { "p_yes": 0.97 } } }).to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    });
+    let embed_url = format!("{}/v1/embeddings", stub.url);
+    let envs = [
+        ("JACK_SAGE_URL", stub.url.as_str()),
+        ("JACK_EMBED_URL", embed_url.as_str()),
+        ("JACK_EMBED_MODEL", EMBED_MODEL),
+        ("JACK_JUDGE_URL", stub.url.as_str()),
+    ];
+
+    let (_, report) = scratch.vitals_json(&envs);
+    assert_eq!(
+        level(&report, "node-reachable"),
+        "PASS",
+        "the node answered with a 422 refusal, so it is NOT unreachable: {report}"
+    );
+    let node_evidence = evidence(&report, "node-reachable");
+    assert!(
+        !node_evidence.contains("node unreachable"),
+        "an answering node must not be reported as unreachable: {node_evidence}"
+    );
+    assert!(
+        node_evidence.contains("answered at") && node_evidence.contains("422"),
+        "the row must say the node answered and name the refusal: {node_evidence}"
+    );
+
+    assert_eq!(
+        level(&report, "recall-path"),
+        "FAIL",
+        "recall genuinely did not run, so recall-path still fails: {report}"
+    );
+}
+
 /// #705, the Oct 18 shape: chunks on disk, none carrying a vector. That is BM25-only recall, and the
 /// message must say so in those terms.
 #[test]

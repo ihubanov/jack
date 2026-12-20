@@ -231,12 +231,24 @@ mod tests {
             "jack-startup-step: step=hunch-smoke phase=end elapsed_ms=19340"
         );
         // The two unlogged gaps from #428 are named steps, so a resume log can be grepped for them.
+        // #428 follow-up: `composer-live`, `setup-tail`, `session-open`, `agent-build`,
+        // `startup-settle`, `startup-notices` and the three `reasoning-window-*` sub-steps are the
+        // lines that attribute the spans the original eight names could not.
         let one_ms = Some(std::time::Duration::from_millis(1));
         for step in [
             "hunch-smoke",
             "vector-store-open",
             "skills-catalog",
             "agents-catalog",
+            "composer-live",
+            "setup-tail",
+            "session-open",
+            "agent-build",
+            "startup-settle",
+            "startup-notices",
+            "reasoning-window-gate",
+            "reasoning-window-node",
+            "reasoning-window-store",
         ] {
             let start_named = step_line(step, "start", None);
             assert!(start_named.contains(&format!("step={step}")));

@@ -1023,10 +1023,12 @@ pub fn tool_round_window_start<T: HistoryItem>(items: &[T]) -> Option<usize> {
 ///   cells are different reads and must both survive. The `HistoryItem` default returns no
 ///   payloads, so an adapter that has not taught [`HistoryItem::tool_result_payloads`] dedups
 ///   nothing and keeps the pre-#834 request byte for byte.
-/// * **The floor is respected as a set, not as an index**: the newer copy is the one dropped (the
-///   first occurrence stays in tail order), and the surviving twin must be on the same side of the
-///   #333/#339 floor as the copy being dropped — otherwise the protected window could end up
-///   holding no copy at all once the trim has run.
+/// * **The first copy is the one kept**, and the newer copy is dropped: the scan carries one set of
+///   payloads already seen in the tail, so a round survives exactly when nothing earlier in the tail
+///   carried its payload. The set is not split by the #333/#339 floor — a floor that slides one
+///   round per request made the same pair a repeat on one request and a fresh round on the next,
+///   which rewrote already-sent bytes (#431). A repeat is dropped on the round it appears, the
+///   newest included: the earlier copy is already in the set, so the tail is never emptied.
 ///
 /// Runs **before** the cap trim, so the rounds it releases are ones the trim no longer has to
 /// evict, and so a request that dedup shrinks still counts as released.
@@ -1046,9 +1048,6 @@ fn dedup_tool_outputs_ranges<T: HistoryItem>(tail: &mut Vec<T>) -> Vec<(usize, u
     if tail.len() < 3 {
         return Vec::new();
     }
-    let floor = live_step_start(&tail[..])
-        .unwrap_or(tail.len())
-        .min(tool_round_window_start(&tail[..]).unwrap_or(tail.len()));
     // An item's content key: its payloads joined in block order. Empty for anything that is not a
     // pure tool result, which is also the "not a candidate" test.
     let key = |item: &T| -> Option<String> {
@@ -1061,12 +1060,13 @@ fn dedup_tool_outputs_ranges<T: HistoryItem>(tail: &mut Vec<T>) -> Vec<(usize, u
         }
         Some(payloads.join("\u{1f}"))
     };
-    // The payloads that already have a surviving copy on each side of the floor. Two sets, not
-    // one: a copy may only be dropped when the window it sits in keeps a copy of its own, so the
-    // protected tail can never be left holding nothing. Seeded from the earlier side as the scan
-    // goes, so the first copy on a side is the one that survives.
-    let mut kept_below: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut kept_from: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The payloads already seen in this slice. ONE set, not one per side of the protected-window
+    // floor: that floor slides one round per request, so a per-side guard let the same pair be a
+    // repeat on one request and a fresh round on the next, and a round the request had already
+    // carried came back or vanished mid-tail — a prompt-cache miss on every round (#431). With one
+    // set the decision is a function of the slice alone: a round is dropped whenever an earlier
+    // copy of its payload is in the tail, and it stays dropped for as long as that copy is there.
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Marked ranges, ascending; removed from the back so the indices stay valid.
     let mut doomed: Vec<(usize, usize)> = Vec::new();
     let mut index = 0;
@@ -1086,37 +1086,30 @@ fn dedup_tool_outputs_ranges<T: HistoryItem>(tail: &mut Vec<T>) -> Vec<(usize, u
         {
             end += 1;
         }
-        // Every answer must be present, pure, and a repeat of a copy that survives on this side of
-        // the floor — the earliers of the run are seeded below, before the round is judged.
+        // Every answer must be present, pure, and a repeat of an earlier copy in this slice — the
+        // earliers of the run are seeded before the round is judged.
         let mut every_answer_is_a_repeat = end > index + 1;
         for item in &tail[index + 1..end] {
             let Some(key) = key(item) else {
                 every_answer_is_a_repeat = false;
                 break;
             };
-            let seen = if index >= floor {
-                &kept_from
-            } else {
-                &kept_below
-            };
-            if !seen.contains(&key) {
+            if !kept.contains(&key) {
                 every_answer_is_a_repeat = false;
                 break;
             }
         }
-        // Never empty the tail: the newest user-side input must survive (#333's final-item rule).
-        if every_answer_is_a_repeat && end < tail.len() {
+        // Drop the repeat on the round it appears, including when it is the newest round. The
+        // surviving copy is already in `kept`, so the tail can never be emptied; deferring the drop
+        // to the round that follows made the duplicate ride one request and then vanish from it,
+        // so the same slot's bytes changed between consecutive requests (#431).
+        if every_answer_is_a_repeat {
             doomed.push((index, end));
             index = end;
         } else {
-            let seen = if index >= floor {
-                &mut kept_from
-            } else {
-                &mut kept_below
-            };
             for item in &tail[index + 1..end] {
                 if let Some(key) = key(item) {
-                    seen.insert(key);
+                    kept.insert(key);
                 }
             }
             index = end.max(index + 1);
