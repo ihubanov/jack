@@ -711,8 +711,14 @@ mod tests {
             "session B's dir must carry its own id, got: {b}"
         );
         let shared = dir.join("scratchpad").display().to_string();
-        assert_ne!(a, shared, "an enabled scratchpad is never the bare shared dir");
-        assert_ne!(b, shared, "an enabled scratchpad is never the bare shared dir");
+        assert_ne!(
+            a, shared,
+            "an enabled scratchpad is never the bare shared dir"
+        );
+        assert_ne!(
+            b, shared,
+            "an enabled scratchpad is never the bare shared dir"
+        );
         assert!(
             a.starts_with(&dir.display().to_string()),
             "the per-session dir lives under the config home, got: {a}"
