@@ -7772,7 +7772,7 @@ pub async fn run_interactive(
                     if let Err(why) = reexec_into_installed_build(&plan.id) {
                         ui.emit(UiEvent::Notice {
                             level: jack_tui::NoticeLevel::Warn,
-                            message: why.into(),
+                            message: why,
                         })
                         .await;
                     }
@@ -8122,7 +8122,7 @@ pub async fn run_interactive(
                     if let Err(why) = reexec_into_installed_build(&plan.id) {
                         ui.emit(UiEvent::Notice {
                             level: jack_tui::NoticeLevel::Warn,
-                            message: why.into(),
+                            message: why,
                         })
                         .await;
                     }
