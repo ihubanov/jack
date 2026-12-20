@@ -2626,6 +2626,11 @@ pub async fn run_interactive(
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #398: `RequestRestart` registers on the same capture-less route. Its approval is the
+    // interviewer's prompt — a human keypress at this terminal — not a permission verdict, so a
+    // model call can only raise the question, never answer it: no bypass mode, hook, settings
+    // allow rule or pre-approval reaches `ToolContext::interviewer`.
+    set.register(Arc::new(jack_tools::RequestRestart::new()));
     // #626: `Schedule` takes the same capture-less route for the same reason — the tool capture
     // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
@@ -5854,31 +5859,7 @@ pub async fn run_interactive(
                             // never disagree about what a row's source layer is. `agents` is
                             // included here even though it has a CLI arm: in-session it must list
                             // the plugin and built-in sets this session actually resolved.
-                            "agents" | "skills" | "commands" | "hooks" | "tools" | "mcp"
-                            | "plugins" => {
-                                // #358: `/plugins enable|disable <name> [--project]` ACTS through the
-                                // same `toggle_plugin` routing the `jack plugin` verb uses. A BARE
-                                // `/plugins` opens the Plugins tab, closing the loop the tab cannot
-                                // itself provide (rows carry counts, not toggles).
-                                if coded == "plugins" {
-                                    let rest = cmd.trim_start();
-                                    let args = rest[word.len()..].trim();
-                                    if !args.is_empty() {
-                                        match crate::assets::plugins_command(args, &cwd) {
-                                            Ok(message) => {
-                                                ui.emit(UiEvent::Notice {
-                                                    level: jack_tui::NoticeLevel::Info,
-                                                    message,
-                                                })
-                                                .await;
-                                            }
-                                            Err(err) => {
-                                                ui.emit(UiEvent::Error { message: err }).await;
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                }
+                            "agents" | "skills" | "commands" | "hooks" | "tools" | "mcp" => {
                                 // #847: the four MENU tabs open the interactive surface; commands
                                 // and hooks have no tab (they are a flat list with nothing to act
                                 // on), so they keep the block listing below.
@@ -12676,13 +12657,11 @@ mod tests {
 
     /// #846, the case the block-0 rule got wrong: an inbound PEER message.
     ///
-    /// `PeerMsg::as_message` builds it as a lone block in its own message. Since #374 that message
-    /// is `is_meta: true` (a peer body is injected content, never the operator's ask), so a fresh
-    /// drain is caught by the `is_meta` check; this fixture keeps the **non-meta** shape a
-    /// transcript persisted before #374 still carries, which is what exercises the marker list:
-    /// block 0 with a `<peer-message from=` body and `is_meta: false`. A predicate that returns
-    /// early at index 0 never consulted the markers, so the peer's words replayed under the
-    /// operator's nick — the very defect #846 is about, just arriving by another door.
+    /// `PeerMsg::as_message` builds it as a lone block in its own message and `is_meta` stays false
+    /// on purpose (#464 — it is a user turn so the adapters accept it, and `queued_peer_bodies_fold_
+    /// into_the_next_turn_once` pins that). So it is block 0, and a predicate that returns early at
+    /// index 0 never consulted the markers: the peer's words replayed under the operator's nick,
+    /// which is the very defect #846 is about, just arriving by another door.
     ///
     /// The peer is not the operator: live it is an inbound `-!-` row, so on resume it is a notice.
     /// The operator's own ask in the same transcript keeps their attribution — index 0 is now

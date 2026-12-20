@@ -174,6 +174,16 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: None,
     },
+    // #398: `/restart` re-execs onto the INSTALLED build, resuming this session, and only a
+    // human keypress can approve it. It is a plain row — no alias, no arguments — so the menu,
+    // `/help` and the dispatcher name the one command a human reaches for, and the approval
+    // stays a keystroke at the dialog rather than anything a command line can assert.
+    Command {
+        name: "/restart",
+        description: "restart Jack onto the installed build and resume this session",
+        usage: None,
+        alias_of: None,
+    },
     // #739: the four listings of what the session actually loads, each row with its source layer
     // and file path. They belong in the registry for the same reason `/vitals` does — they are
     // SERVED, running the same discovery the CLI runs, so the menu never offers a dead entry (T-51).
@@ -221,22 +231,6 @@ pub const COMMANDS: &[Command] = &[
         name: "/mcp",
         description: "list the MCP servers this session resolved, with reconnect and disable",
         usage: None,
-        alias_of: None,
-    },
-    // #358: plugins are managed with `jack plugin` outside a session and their contents were only
-    // visible through /agents and /skills. This opens the same brower as /agents with one row per
-    // plugin — where it came from, its state, and what it brings — and takes
-    // `enable|disable <name> [--project]`.
-    Command {
-        name: "/plugin",
-        description: "see and manage the plugins this session loads (alias of /plugins)",
-        usage: None,
-        alias_of: Some("/plugins"),
-    },
-    Command {
-        name: "/plugins",
-        description: "the plugins this session loaded or could load, with source and state",
-        usage: Some("/plugins [enable|disable <name> [--project]]"),
         alias_of: None,
     },
     // #89: the node's own brain view (with its MRI mode), and the federation connections page
@@ -460,7 +454,6 @@ mod tests {
             "/topic",
             "/schedules",
             "/plugin-builder",
-            "/plugins",
         ];
         for command in COMMANDS {
             assert!(
@@ -532,10 +525,6 @@ mod tests {
     fn an_irc_alias_resolves_to_the_command_it_renames() {
         assert_eq!(canonical("/join"), Some("/resume"));
         assert_eq!(canonical("/list"), Some("/agents"));
-        // #358: `/plugin` is an alias of `/plugins` in both spellings the dispatcher uses.
-        assert_eq!(canonical("/plugin"), Some("/plugins"));
-        assert_eq!(canonical("plugin"), Some("/plugins"));
-        assert_eq!(canonical("plugins"), Some("/plugins"));
         assert_eq!(canonical("/resume"), Some("/resume"));
         assert_eq!(canonical("/help"), Some("/help"));
         assert_eq!(canonical("/notacommand"), None);
@@ -633,6 +622,10 @@ mod tests {
                 // matcher to offer. Seven characters like `/rename`, `/resume` and `/rewind`, so
                 // it sorts into that group, after all three.
                 "/server",
+                // #398 added `/restart` (r-`e`-s-t-a-r-t), which the same #512 rule obliges the
+                // matcher to offer. Eight characters like `/version`, and it sorts ahead of it
+                // alphabetically, after the seven-character group above.
+                "/restart",
                 // #546 added `/version` (v-`e`-r-s-i-o-n), which the same #512 rule obliges the
                 // matcher to offer. Eight characters, so it sorts after the seven-character group
                 // above and before `/takeover` (9).

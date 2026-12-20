@@ -13539,6 +13539,247 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
     );
 }
 
+// #398 — `RequestRestart` THROUGH THE REAL INTERACTIVE PATH. The tool's own unit tests cover the
+// `Asker` seam in isolation; these drive the SHIPPED binary under a pty, so the approval is a real
+// keystroke at a real terminal and the observable is the STRING THE MODEL RECEIVED. The claim under
+// test is the security one: the restart is a HUMAN decision, so no hook, settings rule,
+// pre-approval, bypass mode or model text can answer it — only a keypress, and only at an attended
+// terminal. Three launches, one per way it could have gone wrong: attended (a human answers),
+// bypass (the mode lets the call run and STILL cannot answer), and unattended (a lane is refused
+// rather than parked).
+
+/// GATE 929 (#398) — the model's `RequestRestart` reaches a human, `Enter` on the highlighted
+/// `Restart now` approves it, and the model receives the approval.
+///
+/// Launched WITHOUT `--no-guardrails` (the shipped default engine, `guardrails = false`), so this
+/// is the ordinary attended session. Two observables, neither a rendered claim: before any keypress
+/// the approval string has never been on the wire, and after the keypress it has.
+#[test]
+fn gate929_request_restart_reaches_a_human_and_enter_approves_it() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let args = serde_json::json!({ "reason": "RRPROBE398 installed" }).to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_rr1", "RequestRestart", &args),
+        text_turn_body("RESTARTPROBE_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    // The dialog is drawn from the model's own call: both answers, the footer, and the reason the
+    // model gave — the human is deciding on the model's words, not on an invented prompt.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now")
+                && t.contains("Not now")
+                && t.contains("RRPROBE398")
+                && t.contains("Enter to select")
+        }),
+        "the RequestRestart dialog never rendered (#398):\n{}",
+        sess.grid_text()
+    );
+
+    // Nothing approved itself: with no keypress yet, the approval string has never been on the
+    // wire. A bypass, an allow rule, a hook or a model-authored "yes" would have put it there.
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| String::from_utf8_lossy(r).contains("Restart approved by the human")),
+        "the restart was answered with no human keypress (#398)"
+    );
+
+    // `Enter` selects the highlighted option (`Restart now`, the first), then the confirm.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RESTARTPROBE_TURN_DONE")),
+        "the turn never finished after the human approved the restart (#398):\n{}",
+        sess.grid_text()
+    );
+
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("Restart approved by the human")),
+        "the approved restart never reached the model (#398); captured {} request(s):\n{}",
+        bodies.len(),
+        bodies.join("\n---\n")
+    );
+    sess.quit();
+}
+
+/// GATE 930 (#398) — **bypass mode cannot approve a restart.**
+///
+/// The most permissive launch (`--no-guardrails`, which sets the same `bypass` flag as
+/// `--permission-mode bypassPermissions`: `interactive.rs` builds the atomic from
+/// `skip_permissions || permission_mode == Some("bypassPermissions")`) does everything the
+/// permission engine gated — it lets the call RUN, and that is all it can do. The approval is not
+/// a permission verdict: it lives behind `ToolContext::interviewer`, the seam only a live
+/// keystroke answers. So the badge names bypass (proving the mode is really on), the dialog STILL
+/// renders as the tool's own question — not a permission prompt — and with no keypress the model
+/// receives the DECLINE.
+#[test]
+fn gate930_bypass_mode_cannot_approve_a_restart() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let args = serde_json::json!({ "reason": "RRPROBE398 installed" }).to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_rr2", "RequestRestart", &args),
+        text_turn_body("RESTARTPROBE_TURN_DONE"),
+    ]);
+    // `guardrails = true` passes `--no-guardrails` — bypass ON for this launch.
+    let sess = Session::start_full(&base, &home, &[], true, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // The mode is really bypass, or this gate would prove nothing about bypass.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("bypass")),
+        "the launch did not come up in bypass mode (#398):\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    // Bypass let the call run — and the question is still the human's.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Restart now") && t.contains("Not now") && t.contains("Enter to select")
+        }),
+        "bypass mode answered or skipped the restart question (#398):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| String::from_utf8_lossy(r).contains("Restart approved by the human")),
+        "the restart was approved under bypass with no human keypress (#398)"
+    );
+
+    // `Esc` declines, and a decline is the default answer — the model is told so.
+    sess.send(&[0x1b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("RESTARTPROBE_TURN_DONE")),
+        "the turn never finished after the human declined the restart (#398):\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("The human did not approve a restart")),
+        "the decline never reached the model under bypass (#398); captured {} request(s):\n{}",
+        bodies.len(),
+        bodies.join("\n---\n")
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.contains("Restart approved by the human")),
+        "an approval reached the model with no human keypress (#398)"
+    );
+    sess.quit();
+}
+
+/// GATE 931 (#398) — an UNATTENDED lane never parks on a restart request.
+///
+/// `--name` is what makes a launch a lane (#551): nobody is at the keystroke, so no interviewer is
+/// installed and the call is REFUSED instead of opening a dialog nobody would answer. This is the
+/// same lane that bypass mode covers in gate930 — most permissive mode, still no human — and the
+/// three observables are gate94's, for `RequestRestart`: the turn FINISHES (a lane parked on an
+/// unanswered dialog never sends the follow-up request), the model is SENT the refusal, and the
+/// dialog never renders.
+#[test]
+fn gate931_an_unattended_lane_is_refused_a_restart_and_never_blocks() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let args = serde_json::json!({ "reason": "RRPROBE398 installed" }).to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_rr3", "RequestRestart", &args),
+        text_turn_body("LANE931_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--name", "gate931-lane"],
+        true,
+        &[],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    // (1) the turn FINISHES. A lane parked on the dialog never requests again.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("LANE931_TURN_DONE")),
+        "the lane never finished the turn — it parked on a restart nobody could approve (#398):\n{}",
+        sess.grid_text()
+    );
+
+    // (2) the model is SENT the refusal, naming the missing human and the fact nothing restarted.
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("nobody can approve it at this terminal")),
+        "the lane was never told nobody could approve the restart (#398); captured {} request(s):\n{}",
+        bodies.len(),
+        bodies.join("\n---\n")
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("Nothing was restarted")),
+        "the lane's refusal must say nothing was restarted (#398)"
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.contains("Restart approved by the human")),
+        "a lane approved its own restart with no human at the terminal (#398)"
+    );
+
+    // (3) the dialog never renders — the lane has no one to answer it.
+    assert!(
+        !sess.grid_text().contains("Restart now"),
+        "the lane rendered a restart dialog nobody could answer (#398):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// GATE 94 (#551) — a fleet LANE must never block on a question dialog.
 ///
 /// The issue measured four real `AskUserQuestion` calls in a single day, each one a lane that

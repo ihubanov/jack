@@ -1722,6 +1722,14 @@ pub struct TuiUi<B: Backend> {
     pending_session: Mutex<Option<SessionPicker>>,
     /// The `❯` cursor position on the open session picker, 1-based over the **visible** rows.
     session_selected: Mutex<usize>,
+    /// The **restart** confirmation (#398), if any — drawn as an overlay. It reuses the
+    /// [`PermissionDialog`] frame but keeps its own slot, per the #247 slot discipline: a restart
+    /// the human is deciding can never be mistaken for a permission prompt, a mode opt-in, or a
+    /// picker. Nothing here answers itself; only a keypress resolves it, and the session's restart
+    /// path is the only code that re-execs.
+    pending_restart: Mutex<Option<PermissionDialog>>,
+    /// The `❯` cursor position on the open restart confirmation (1-based).
+    restart_selected: Mutex<usize>,
     /// The open `/agents`-family overlay menu (#847) — its own slot, per the #247 slot discipline:
     /// a listings menu can never be mistaken for a permission prompt, a picker or a question.
     ///
@@ -2184,6 +2192,8 @@ impl<B: Backend> TuiUi<B> {
             model_selected: Mutex::new(1),
             pending_session: Mutex::new(None),
             session_selected: Mutex::new(1),
+            pending_restart: Mutex::new(None),
+            restart_selected: Mutex::new(1),
             pending_menu: Mutex::new(None),
             menu_counts: Mutex::new(Vec::new()),
             composer: Mutex::new(String::new()),
@@ -3845,6 +3855,7 @@ impl<B: Backend> TuiUi<B> {
             || self.pending_rewind.lock().unwrap().is_some()
             || self.pending_question.lock().unwrap().is_some()
             || self.pending_mode_confirm.lock().unwrap().is_some()
+            || self.pending_restart.lock().unwrap().is_some()
             || self.pending_model.lock().unwrap().is_some()
             || self.pending_session.lock().unwrap().is_some()
             || self.pending_menu.lock().unwrap().is_some()
@@ -4082,6 +4093,76 @@ impl<B: Backend> TuiUi<B> {
         }
         let selected = *self.mode_confirm_selected.lock().unwrap();
         let mut pending = self.pending_mode_confirm.lock().unwrap();
+        pending.as_ref()?;
+        let accepted = matches!(intent, DialogKey::Confirm) && selected == 1;
+        *pending = None;
+        drop(pending);
+        self.draw();
+        Some(accepted)
+    }
+
+    /// Show the **restart** confirmation (#398) as the pending overlay, its selection reset to
+    /// option 1 (`Restart now`), matching [`TuiUi::render_mode_confirm`]. The caller drives it with
+    /// real keys ([`TuiUi::restart_move`] / [`TuiUi::apply_restart_key`]) and closes it with
+    /// [`TuiUi::clear_restart`]. The highlight alone restarts nothing: only a keypress resolves the
+    /// dialog, and the session's restart path is the only code that re-execs.
+    pub fn render_restart(&self) {
+        *self.pending_restart.lock().unwrap() = Some(PermissionDialog::restart_confirm());
+        *self.restart_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Whether the **restart** confirmation is the pending overlay right now (#398).
+    #[must_use]
+    pub fn modal_is_restart(&self) -> bool {
+        self.pending_restart.lock().unwrap().is_some()
+    }
+
+    /// Move the open restart confirmation's selection by `delta` rows, clamped to its option count
+    /// (#398).
+    pub fn restart_move(&self, delta: i32) {
+        let n = self
+            .pending_restart
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.options.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut sel = self.restart_selected.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(1, n as i32) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// The open restart confirmation's selected option, **1-based** (#398).
+    #[must_use]
+    pub fn restart_selected(&self) -> usize {
+        *self.restart_selected.lock().unwrap()
+    }
+
+    /// Close the open restart confirmation and redraw (#398).
+    pub fn clear_restart(&self) {
+        *self.pending_restart.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open restart confirmation (#398), mirroring
+    /// [`TuiUi::apply_mode_confirm_key`].
+    ///
+    /// Returns the human's answer — `Some(true)` only when they confirm option 1 (`Restart now`),
+    /// `Some(false)` on a cancel (`Esc`, and `Ctrl-C` through the live table) or the "Not now"
+    /// option — and clears the dialog. `None` when the key has no terminal meaning here or no
+    /// dialog is open. Only this keypress can approve a restart: nothing else answers it.
+    pub fn apply_restart_key(&self, key: crate::Key) -> Option<bool> {
+        use crate::DialogKey;
+        let intent = self.keymap.lock().unwrap().dialog(key)?;
+        // Only confirm/cancel are meaningful for a yes/no restart; `Tab`/`shift+tab`/`ctrl+e` are not.
+        if !matches!(intent, DialogKey::Confirm | DialogKey::Cancel) {
+            return None;
+        }
+        let selected = *self.restart_selected.lock().unwrap();
+        let mut pending = self.pending_restart.lock().unwrap();
         pending.as_ref()?;
         let accepted = matches!(intent, DialogKey::Confirm) && selected == 1;
         *pending = None;
@@ -8073,6 +8154,8 @@ impl<B: Backend> TuiUi<B> {
         let question = self.pending_question.lock().unwrap().clone();
         let mode_confirm = self.pending_mode_confirm.lock().unwrap().clone();
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
+        let restart_confirm = self.pending_restart.lock().unwrap().clone();
+        let restart_selected = *self.restart_selected.lock().unwrap();
         let model_picker = self.pending_model.lock().unwrap().clone();
         let model_selected = *self.model_selected.lock().unwrap();
         let session_picker = self.pending_session.lock().unwrap().clone();
@@ -9401,6 +9484,9 @@ impl<B: Backend> TuiUi<B> {
             }
             if let Some(confirm) = &mode_confirm {
                 render_dialog_overlay(f, confirm, mode_confirm_selected);
+            }
+            if let Some(confirm) = &restart_confirm {
+                render_dialog_overlay(f, confirm, restart_selected);
             }
             // #847: last, because the menu takes the whole frame.
             if let Some(lines) = &menu_lines {
@@ -19351,6 +19437,77 @@ mod tests {
 
         // No dialog open ⇒ no answer.
         assert_eq!(ui.apply_mode_confirm_key(crate::Key::ENTER), None);
+    }
+
+    /// #398: the restart confirmation opens on option 1 (`Restart now`), matching the sibling
+    /// dialogs, and Enter is the ONLY thing that approves. Enter on option 2 (`Not now`) declines,
+    /// and the selection clamps to the option count.
+    #[tokio::test]
+    async fn restart_confirm_enter_on_option_1_approves_and_option_2_declines() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_restart();
+        assert!(ui.modal_is_restart());
+        assert!(
+            ui.modal_open(),
+            "the restart modal must count as an open overlay"
+        );
+        assert_eq!(ui.restart_selected(), 1);
+
+        // Move to option 2 ("Not now"): Enter then declines, not approves.
+        ui.restart_move(1);
+        assert_eq!(ui.restart_selected(), 2);
+        assert_eq!(ui.apply_restart_key(crate::Key::ENTER), Some(false));
+        assert!(!ui.modal_is_restart());
+
+        // Back on option 1 ("Restart now"): Enter approves and closes.
+        ui.render_restart();
+        assert_eq!(ui.restart_selected(), 1);
+        assert_eq!(ui.apply_restart_key(crate::Key::ENTER), Some(true));
+        assert!(!ui.modal_is_restart());
+    }
+
+    /// #398: Esc and Ctrl-C answer **no** (the T-38 rule for an open dialog), only
+    /// confirm/cancel are terminal, and clearing the slot leaves no answer to give.
+    #[tokio::test]
+    async fn restart_confirm_escape_and_ctrl_c_decline_and_other_keys_do_not() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_restart();
+        // On the approving option 1: neither shift+tab nor tab may approve.
+        assert_eq!(ui.restart_selected(), 1);
+        assert_eq!(ui.apply_restart_key(crate::Key::SHIFT_TAB), None);
+        assert_eq!(ui.apply_restart_key(crate::Key::TAB), None);
+        assert!(ui.modal_is_restart());
+        assert_eq!(ui.apply_restart_key(crate::Key::ESC), Some(false));
+        assert!(!ui.modal_is_restart());
+
+        ui.render_restart();
+        assert_eq!(ui.apply_restart_key(crate::Key::CTRL_C), Some(false));
+        assert!(!ui.modal_is_restart());
+
+        // No dialog open ⇒ no answer.
+        assert_eq!(ui.apply_restart_key(crate::Key::ENTER), None);
+    }
+
+    /// #398: the selection clamps to the option count, and the restart slot is its own — opening
+    /// it never touches the mode opt-in, and closing it never closes that.
+    #[tokio::test]
+    async fn restart_slot_is_independent_and_clamps_selection() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_mode_confirm();
+        ui.render_restart();
+        assert!(ui.modal_is_mode_confirm());
+        assert!(ui.modal_is_restart());
+        ui.restart_move(-5);
+        assert_eq!(ui.restart_selected(), 1);
+        ui.restart_move(5);
+        assert_eq!(ui.restart_selected(), 2);
+        ui.clear_restart();
+        assert!(!ui.modal_is_restart());
+        assert!(
+            ui.modal_is_mode_confirm(),
+            "clearing restart closed the mode opt-in"
+        );
+        ui.clear_mode_confirm();
     }
 
     /// #77: queued input is drained in order by `next_input`; an empty queue quits.

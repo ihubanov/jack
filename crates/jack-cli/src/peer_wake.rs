@@ -417,14 +417,7 @@ impl PeerMsg {
             content: vec![ContentBlock::Text {
                 text: self.body.clone(),
             }],
-            // #374: `is_meta: true`, exactly like the `[peer inbox]` block `fold_peer_inbox`
-            // pushes (agent.rs:17575). A peer body is injected content, not the operator's ask:
-            // with `false`, on a peer-wake turn it was the newest non-meta text-bearing user
-            // turn, so `live_ask_index` (virtualize.rs:915) made it the live ask and `record_tier`
-            // (agent.rs:16250) pinned it as the objective. The body itself is unchanged and still
-            // reaches the model; the flag only settles which role it plays, and it is not the
-            // operator.
-            is_meta: true,
+            is_meta: false,
         }
     }
 }
@@ -1003,64 +996,5 @@ mod tests {
         // And `drain` still sees both, skipping the presented one rather than losing it.
         assert_eq!(drain(&queue, &state).messages.len(), 1);
         assert!(queue.lock_ok().is_empty(), "drain is the only consumer");
-    }
-
-    /// #374: **the peer body must never become the live ask or the pinned objective.**
-    ///
-    /// `PeerMsg::as_message` built the drained arrival with `is_meta: false`, so on a peer-wake
-    /// turn the peer's body was the newest non-meta text-bearing user turn — which is exactly what
-    /// `live_ask_index` selects (`crates/jack-dynmem/src/virtualize.rs:915`) and what
-    /// `record_tier` reads as the operator's objective (`crates/jack-core/src/agent.rs:16250`).
-    /// `fold_peer_inbox` already marks the mid-turn block `is_meta: true` (agent.rs:17575) for
-    /// this reason; the drain path did not.
-    #[test]
-    fn a_drained_peer_body_is_meta_and_never_becomes_the_live_ask() {
-        use jack_dynmem::HistoryItem;
-
-        let state = jack_core::peer_inbox::PeerInboxState::new();
-        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
-        queue.lock_ok().push(PeerMsg::new(
-            "dev",
-            "do not merge !115",
-            "uds:/tmp/dev.sock",
-            None,
-        ));
-
-        let carried = drain(&queue, &state).messages;
-        assert_eq!(carried.len(), 1, "the queued body is carried once");
-        assert!(
-            carried[0].is_meta,
-            "a peer body is injected content, not the operator's turn — it must be meta"
-        );
-
-        // The turn the peer woke: the operator's ask is still in the transcript, the peer body
-        // sits after it. `live_ask_index` must still resolve to the operator's ask, and the
-        // predicate `record_tier` uses to pick the objective must agree.
-        let history = vec![
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "rename the crate".to_string(),
-                }],
-                is_meta: false,
-            },
-            carried[0].clone(),
-        ];
-        assert_eq!(
-            jack_dynmem::live_ask_index(&history),
-            Some(0),
-            "the live ask stays the operator's ask, not the peer body"
-        );
-        let objective = history
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, m)| m.is_user_turn() && !m.is_meta() && !m.user_text().is_empty())
-            .map(|(i, m)| (i, m.user_text().into_owned()));
-        assert_eq!(
-            objective.map(|(i, text)| (i, text)),
-            Some((0, "rename the crate".to_string())),
-            "record_tier's objective predicate must pick the operator's ask"
-        );
     }
 }

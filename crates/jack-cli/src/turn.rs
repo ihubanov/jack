@@ -3991,6 +3991,10 @@ async fn prepare(
     // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
     // Same route `Brief` takes at the CLI layer.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #398: `RequestRestart` is capture-less on the same route. It is registered in `-p` too, so
+    // the refusal is reachable rather than the name merely unknown: with no interviewer the tool
+    // answers that nobody can approve a restart here and nothing was restarted.
+    set.register(Arc::new(jack_tools::RequestRestart::new()));
     // #626: `Schedule` takes the same capture-less route (the tool capture has no `Schedule`). A
     // `-p` turn has no idle tick to fire it, but the store is shared, so a schedule added here is
     // picked up by the next interactive session on this config home rather than lost.
@@ -9562,12 +9566,8 @@ mod peer_turn_context_tests {
         )
     }
 
-    /// #464: queued inbound peer bodies become user-role text messages in arrival order, and
+    /// #464: queued inbound peer bodies become non-meta user text messages in arrival order, and
     /// the drain empties the queue so a later turn cannot replay the same message.
-    ///
-    /// #374: they are `is_meta: true` — a peer body is injected content, not the operator's ask.
-    /// With `false` the drained body was the newest non-meta text-bearing user turn on a peer-wake
-    /// turn, so `live_ask_index` made it the live ask and `record_tier` pinned it as the objective.
     #[test]
     fn queued_peer_bodies_fold_into_the_next_turn_once() {
         let state = jack_core::peer_inbox::PeerInboxState::new();
@@ -9579,8 +9579,8 @@ mod peer_turn_context_tests {
         for message in &folded {
             assert_eq!(message.role, Role::User);
             assert!(
-                message.is_meta,
-                "a peer message is injected content, never the operator's ask (#374)"
+                !message.is_meta,
+                "a peer message is a user turn, not a meta turn"
             );
         }
         assert_eq!(

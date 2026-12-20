@@ -239,26 +239,14 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
 /// Anything else is refused by name rather than silently falling back: a typo'd scope that quietly
 /// flipped the OTHER store would leave the operator sure they had changed the one they named.
 fn scoped_store(scope: &str) -> Result<crate::plugin_install::Store, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
-    scoped_store_at(&cwd, scope)
-}
-
-/// The same scope resolution as [`scoped_store`], with the project directory passed in rather than
-/// read from the process cwd.
-///
-/// The CLI resolves `project` from `std::env::current_dir()`; an in-session caller (the `/plugins`
-/// command, #358) already holds the session's `cwd` and must target the SAME tree the toggle writes
-/// into rather than whatever the process cwd happens to be. One rule, two entry points — the paths
-/// cannot disagree.
-pub(crate) fn scoped_store_at(
-    cwd: &std::path::Path,
-    scope: &str,
-) -> Result<crate::plugin_install::Store, String> {
     match scope {
         "user" => Ok(crate::plugin_install::Store::at(&crate::config_home())),
-        "project" => Ok(crate::plugin_install::Store::at(
-            &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
-        )),
+        "project" => {
+            let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
+            Ok(crate::plugin_install::Store::at(
+                &cwd.join(jack_config::PROJECT_SETTINGS_DIR),
+            ))
+        }
         other => Err(format!(
             "unknown scope `{other}`: pass --scope user or --scope project"
         )),
@@ -274,22 +262,7 @@ pub(crate) fn scoped_store_at(
 /// positively enables a user-disabled plugin here (`+<name>`) or undoes a project exclusion. A
 /// name that resolves in neither store keeps the existing store refusal wording.
 fn toggle_plugin(scope: &str, rest: &[String], want: bool) -> Result<String, String> {
-    let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
-    toggle_plugin_in(&cwd, scope, rest, want)
-}
-
-/// The same toggle as [`toggle_plugin`], over an explicit project directory.
-///
-/// Both the `jack plugin enable|disable` verb and the in-session `/plugins enable|disable` command
-/// (#358) come through here, so there is ONE routing rule: the user-wide pin for user scope, the
-/// project store's own pin when it has one, and the project's `exclude-plugins` record otherwise.
-pub(crate) fn toggle_plugin_in(
-    cwd: &std::path::Path,
-    scope: &str,
-    rest: &[String],
-    want: bool,
-) -> Result<String, String> {
-    let store = scoped_store_at(cwd, scope)?;
+    let store = scoped_store(scope)?;
     let raw = one_argument(rest, "plugin")?;
     if scope != "project" {
         return if want {
@@ -307,7 +280,7 @@ pub(crate) fn toggle_plugin_in(
             crate::plugin_install::disable(&store, &raw)
         };
     }
-    let cwd = cwd.to_path_buf();
+    let cwd = std::env::current_dir().map_err(|err| format!("no current directory: {err}"))?;
     let user_store = crate::plugin_install::Store::at(&crate::config_home());
     let user_installed = user_store.installed()?;
     match resolve_entry(&user_installed, &raw)? {
@@ -659,10 +632,7 @@ pub fn dedupe_by_name(roots: &mut Vec<std::path::PathBuf>) {
 }
 
 /// The manifest `version` of a root, or `None` when it carries no readable one.
-///
-/// Crate-visible so the `/plugins` tab (#358) reports the same version the CLI's duplicate-root
-/// note does, rather than reading the manifest a second way.
-pub(crate) fn version_at(root: &std::path::Path) -> Option<String> {
+fn version_at(root: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(
         root.join(crate::plugin_ident::MANIFEST_DIR)
             .join(crate::plugin_ident::PLUGIN_FILE),

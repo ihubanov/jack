@@ -153,6 +153,34 @@ impl PermissionDialog {
         }
     }
 
+    /// Build the **restart** confirmation (#398): the one question put in front of a human before
+    /// the process re-execs onto the installed build with `--resume`.
+    ///
+    /// Like the trust and mode-opt-in dialogs, **every string here is Jack's own voice** — no
+    /// capture exists — and the framing and `❯` selector reuse [`Self::workspace_trust`]'s shape.
+    /// Option `1` accepts (restart now), option `2` declines (keep this process); `Esc` cancels and
+    /// is a **no**. Nothing here re-execs anything: the session's restart path is the only code that
+    /// acts on the answer.
+    pub fn restart_confirm() -> Self {
+        Self {
+            header: "Restart Jack?".to_string(),
+            title: String::new(),
+            body: vec![
+                "Jack stops this process and starts the installed build again, resuming this \
+                 session where it left off."
+                    .to_string(),
+                String::new(),
+                "A restart is needed for a newly installed build to take effect.".to_string(),
+            ],
+            question: String::new(),
+            options: vec![
+                "1. Restart now".to_string(),
+                "2. Not now, keep this process".to_string(),
+            ],
+            footer: "Enter to confirm \u{b7} Esc to cancel".to_string(),
+        }
+    }
+
     /// §5 — the `Write`/`Edit` "create file" dialog.
     ///
     /// `NotebookEdit` shares this shape because it writes a file, but its path lives in
@@ -757,6 +785,31 @@ mod tests {
         );
         assert_eq!(d.resolve(1), PermissionDecision::Allow);
         assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #398: the restart confirmation is a framed two-option yes/no — restart (index 1) or keep
+    /// this process (index 2) — with the shared Enter/Esc footer. No capture exists, so the content
+    /// is **Jack's own voice**, and it carries no vendor product name (#146/#154).
+    #[test]
+    fn restart_confirm_dialog_is_a_two_option_yes_no() {
+        let d = PermissionDialog::restart_confirm();
+        assert_eq!(d.options.len(), 2);
+        assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to cancel");
+        assert!(
+            d.options[0].starts_with("1. Restart now"),
+            "option 1 restarts: {:?}",
+            d.options
+        );
+        assert!(
+            d.options[1].starts_with("2. Not now"),
+            "option 2 keeps this process: {:?}",
+            d.options
+        );
+        let all = format!("{} {:?} {:?}", d.header, d.body, d.options);
+        assert!(
+            all.contains("installed build"),
+            "the body names what a restart gets you: {all}"
+        );
     }
 
     /// #202: the workspace-trust dialog carries the OBSERVED shape (framed selector, two numbered

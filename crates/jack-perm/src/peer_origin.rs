@@ -283,52 +283,6 @@ impl UntrustedText {
         self.named.iter().map(|path| path.raw.as_str()).collect()
     }
 
-    /// How many named paths this text carries (#575). Used by the latch-write `--debug` trace, so
-    /// a latch that recorded nothing can be told apart from one that recorded paths.
-    #[must_use]
-    pub fn named_count(&self) -> usize {
-        self.named.len()
-    }
-
-    /// The distinct `RecalledItem` ids that carried this text's named paths, in first-seen order
-    /// (#575). Empty when the text was latched without per-item provenance (a peer message, or a
-    /// recall block built before #575 tagged the ids).
-    #[must_use]
-    pub fn named_item_ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = Vec::new();
-        for path in &self.named {
-            if let Some(id) = path.id.as_deref() {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-        ids
-    }
-
-    /// Drop every named path spelled RELATIVELY, keeping only the ones the text spelled
-    /// absolutely (`/…`, `~…`, `$HOME…`) — the spelling [`expand_home`] can resolve, so
-    /// `expanded.is_none()` is exactly "relative" (#575).
-    ///
-    /// A relative recalled name is only ever matched against a relative token, and its refusal
-    /// turns on where the SESSION's shell was when it ran the command (see
-    /// `line_allows_relative_exemption`). That is exactly the ambiguity a resumed session hits:
-    /// a 7052-char transcript chunk of the session's own earlier Bash output carries a build-log
-    /// line naming a relative source path, which says nothing about where a later command runs.
-    /// Applied ONLY to the recall channel and ONLY to an item whose provenance is this session
-    /// (#575): an absolute recalled name, a peer message, and any other session's recall keep
-    /// every named path they came with.
-    #[must_use]
-    pub fn without_relative_named_paths(&self) -> Self {
-        let named = self
-            .named
-            .iter()
-            .filter(|path| path.expanded.is_some())
-            .cloned()
-            .collect();
-        Self { named }
-    }
-
     /// Whether any named path this text mentioned refuses this call.
     ///
     /// Beyond the exact/expanded/basename comparisons, a token that is a *glob or shell-expansion
