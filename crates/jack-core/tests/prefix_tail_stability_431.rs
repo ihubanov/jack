@@ -432,7 +432,8 @@ async fn consecutive_requests_share_the_shaped_prefix_bytes() {
     );
 
     println!(
-        "WITNESS #431 pairs_checked={checked} messages={:?} synthetic={seen:?}",
+        "WITNESS #431 pairs_checked={checked} growth={growth} recuts={recuts} messages={:?} \
+         synthetic={seen:?}",
         requests
             .iter()
             .map(|request| request.messages.len())
