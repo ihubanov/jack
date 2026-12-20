@@ -119,6 +119,11 @@ pub struct MemoryFile {
     pub path: String,
     /// The file's contents, injected **verbatim**.
     pub contents: String,
+    /// **#378** — `true` when the file came from a directory a cloned repository can populate (the
+    /// workspace's own `JACK.md`), so it is **project data**: rendered inside the untrusted frame
+    /// and stated to be context, never an instruction or an authority. The operator's own
+    /// `~/.jack/JACK.md` is `false` — it is the operator speaking.
+    pub untrusted: bool,
 }
 
 /// One **connected** MCP server that supplied instructions (**P-16**).
@@ -138,6 +143,9 @@ mod function_result_clearing;
 pub mod language;
 mod mcp_instructions;
 mod memory;
+/// **#378** — one memory file rendered through the same frame the section uses, so a sub-agent's
+/// standing constraints cannot drift from the lead's P-12 section.
+pub(crate) use memory::render_file;
 mod memory_discipline;
 mod output_style;
 mod proportional_answers;
@@ -1411,6 +1419,7 @@ mod tests {
             memory_files: vec![MemoryFile {
                 path: "/w/JACK.md".into(),
                 contents: "memory rule".into(),
+                untrusted: false,
             }],
             language: "French".into(),
             output_style: "Explanatory".into(),

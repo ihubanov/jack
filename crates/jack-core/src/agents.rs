@@ -1971,9 +1971,10 @@ pub fn subagent_standing_constraints(files: &[MemoryFile]) -> String {
         .iter()
         .filter(|file| !file.contents.trim().is_empty())
         .map(|file| {
-            // The same source marker the lead's P-12 section uses, so a rule's provenance survives
-            // the hop and a child can cite the file it came from the way the lead could.
-            format!("Contents of {}:\n\n{}", file.path, file.contents.trim_end())
+            // The same render the lead's P-12 section uses (#378), so a project file carried into a
+            // child keeps its untrusted frame — provenance survives the hop and a child can cite the
+            // file it came from the way the lead could.
+            crate::prompt::render_file(file)
         })
         .collect();
     if rendered.is_empty() {
@@ -8326,6 +8327,7 @@ mod tests {
         let files = [MemoryFile {
             path: "/w/JACK.md".into(),
             contents: "- Never push to main.\n- Label every MR by-jack.".into(),
+            untrusted: true,
         }];
         let constraints = subagent_standing_constraints(&files);
         assert!(constraints.contains("/w/JACK.md"), "{constraints}");
@@ -8383,6 +8385,7 @@ mod tests {
             subagent_standing_constraints(&[MemoryFile {
                 path: "/w/JACK.md".into(),
                 contents: "  \n\n".into(),
+                untrusted: true,
             }]),
             ""
         );
@@ -8400,6 +8403,7 @@ mod tests {
         let files = [MemoryFile {
             path: "/w/JACK.md".into(),
             contents: "- No emojis.".into(),
+            untrusted: true,
         }];
         let prompt = subagent_system_prompt_resolved_for(Some("Explore"), &[], "", true, &files);
         assert!(prompt.contains(LOCAL_BUILD_STANDING_RULE), "{prompt}");
