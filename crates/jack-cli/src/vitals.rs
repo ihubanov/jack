@@ -67,6 +67,44 @@ const JUDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// only needs to be stable across runs.
 const CANARY_QUERY: &str = "jack vitals canary";
 
+/// The vitals canary recall: the fixed query, **scoped to a domain** (#643).
+///
+/// A recall whose caller names no domain goes on the wire as `domain_tag: ""` (see
+/// `recall_body_with` in `jack-sage/src/wire.rs` — recall is unscoped by design, #436 S3). Against a
+/// node holding thousands of committed memories that matches the whole store, and SAGE v11.26
+/// answers it with HTTP 422 `"Too many candidates require authorization; choose a domain, provider,
+/// tag, or tighter status filter."` — its disclosure bound on the candidate set, applied BEFORE
+/// `top_k` and the confidence floor (the issue measured that neither `top_k`, `min_confidence`,
+/// `provider` nor `status_filter=committed` moves it; a non-empty `domain_tag` clears it).
+///
+/// The canary is about *which lane the path reports*, not what is recalled, so scoping it costs the
+/// check nothing and makes the probe answerable on a real node.
+///
+/// The domain comes from [`jack_sage::split_base_domain`] rather than a literal: `JACK_SAGE_DOMAIN`
+/// when the operator set one (the domain their memories actually live under), and Jack's owned home
+/// domain otherwise — the same base the companion's own writes and reads land on, so the two cannot
+/// drift.
+#[must_use]
+fn canary_request() -> jack_sage::RecallRequest {
+    let mut request = jack_sage::RecallRequest::new(CANARY_QUERY);
+    request.domain = Some(jack_sage::split_base_domain());
+    request
+}
+
+/// Whether a `#345` degrade note names a **transport** failure — i.e. the node never answered.
+///
+/// The degrade arm (`wire.rs`) wraps a failed query into an `Ok` envelope carrying `query_failed`
+/// and embeds the error's own `Display` into `filter_note`; that note is the only channel left once
+/// the envelope has swallowed the error. [`jack_sage::SageError::Transport`] renders as
+/// `"SAGE transport error: …"`, while the non-transport causes that reach the same arm —
+/// `Rejected` (the node answered with an HTTP error) and `Malformed` (the node answered with a body
+/// that did not parse) — do not. `Rejected` also wraps the transport error of each failed lane when
+/// both lanes fail on an unreachable node, so a nested `"SAGE transport error"` still reads as
+/// transport, which is what keeps a genuinely dead node a FAIL (#697).
+fn degraded_by_transport(note: &str) -> bool {
+    note.contains("SAGE transport error")
+}
+
 /// The declared expectation each check holds Jack to.
 ///
 /// A new design decision adds one row here in the same MR (#708's design rule), which is what keeps
@@ -1453,22 +1491,38 @@ pub(crate) fn check_node_reachable(config_home: Option<&Path>) -> Check {
         Ok(Some(transport)) => {
             let client = jack_sage::SageClient::new(transport);
             let via = target.describe();
-            match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+            match client.recall(&canary_request()) {
                 // #345: a recall whose QUERY never ran comes back as an Ok envelope carrying
                 // `query_failed`, not as an Err — the degrade path exists so a failed query does
-                // not abort the caller's tool call. For a reachability probe that signal is the
-                // failure: reporting PASS here would call a dead node healthy, which is precisely
-                // the class of miss this check exists to catch.
-                Ok(envelope) if envelope.query_failed => Check::fail(
-                    expectation,
-                    format!(
-                        "node configured at {node_url} ({via}) but the query did not run: {}",
-                        envelope
-                            .filter_note
-                            .as_deref()
-                            .unwrap_or("recall degraded with no reason given")
-                    ),
-                ),
+                // not abort the caller's tool call. For a reachability probe that signal is a
+                // failure when the node did not answer: reporting PASS here would call a dead node
+                // healthy, which is precisely the class of miss this check exists to catch.
+                //
+                // #643: this check answers "does the node answer at all". A node that answered with
+                // an HTTP refusal (422 too-broad query, 500, …) IS reachable — the degrade envelope
+                // hides that 4xx before the `Err(err) if err.is_transport()` arm below can see it,
+                // and calling such a node "unreachable" is the misclassification the issue reported.
+                // The refusal is still NAMED, and `recall-path` still fails on it.
+                Ok(envelope) if envelope.query_failed => {
+                    let note = envelope
+                        .filter_note
+                        .as_deref()
+                        .unwrap_or("recall degraded with no reason given");
+                    if degraded_by_transport(note) {
+                        Check::fail(
+                            expectation,
+                            format!("node unreachable at {node_url} ({via}): {note}"),
+                        )
+                    } else {
+                        Check::pass(
+                            expectation,
+                            format!(
+                                "answered at {node_url} ({via}); the canary query was refused: \
+                                 {note}"
+                            ),
+                        )
+                    }
+                }
                 Ok(envelope) => Check::pass(
                     expectation,
                     format!(
@@ -1609,7 +1663,7 @@ fn check_recall_path(config_home: Option<&Path>) -> Check {
         Err(err) => return Check::fail(expectation, format!("node unusable: {err}")),
     };
     let client = jack_sage::SageClient::new(transport);
-    match client.recall(&jack_sage::RecallRequest::new(CANARY_QUERY)) {
+    match client.recall(&canary_request()) {
         // The #345 degraded arm: the query never reached the index, so this is not a lane
         // property to report but a read failure to name. Checked BEFORE `semantic_degraded`
         // because the degrade envelope sets both flags, and "could not be read" is the more

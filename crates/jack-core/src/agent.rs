@@ -11874,6 +11874,13 @@ impl Agent {
         // and its length at the last point before dispatch: a length of 0 or an older preview
         // says the prompt did not ride the request, the ask's own length says it did.
         log_final_user_block(&request.messages);
+        // #431: the prefix probe. A provider's prompt cache matches a byte prefix of the serialized
+        // request, so the FIRST block that differs between two consecutive calls is where the
+        // prefix break begins. This line names three candidates without bodies — a short stable
+        // hash of the system prompt, of the serialized tools block, and of each of the first four
+        // shaped messages — so the operator diffs two lines from a `--debug` file instead of the
+        // request bodies (which are never persisted).
+        log_request_block_hashes(request.system.as_deref(), &request.tools, &request.messages);
         // #295 gap 5: say how much history this request left behind. The fold runs inside
         // `request_messages` with no observer in scope, so it stores the figure and this is where
         // it is published — before the first byte, so the operator learns of it the moment the
@@ -19961,6 +19968,55 @@ fn log_final_user_block(messages: &[Message]) {
     jack_provider::debug::log(&format!(
         "request final_user chars={chars} user_blocks={user_blocks} messages={total} preview={preview:?}"
     ));
+}
+
+/// #431: the `--debug` probe that locates the first changing block of a request's cache prefix.
+///
+/// The provider's prompt cache matches a byte prefix of the serialized request; when `--debug`
+/// shows ~62k cache-creation tokens on almost every call, the first block that differs between two
+/// consecutive requests is where the prefix break begins. That block is one of three candidates —
+/// the system prompt, the tools block, or one of the early shaped messages — and the request body
+/// is never persisted, so this line names each candidate by a short stable hash: the operator
+/// diffs two lines from a `--debug` file and reads off which value moved.
+///
+/// The system prompt is hashed as its text (`""` when absent), the tools block as its serialized
+/// JSON, and each of the first four shaped messages as its serialized JSON. A request with fewer
+/// than four messages prints the hash of a fixed marker for the missing slots, so `n=` and the
+/// per-slot fields cannot disagree about how many messages were sent.
+fn log_request_block_hashes(system: Option<&str>, tools: &[ToolDefinition], messages: &[Message]) {
+    let system_hash = short_hash(system.unwrap_or("").as_bytes());
+    let tools_json = serde_json::to_string(tools).unwrap_or_default();
+    let tools_hash = short_hash(tools_json.as_bytes());
+    let mut line = format!("request block-hash system={system_hash} tools={tools_hash}");
+    for slot in 0..4 {
+        let value = match messages.get(slot) {
+            Some(message) => {
+                let json = serde_json::to_string(message).unwrap_or_default();
+                short_hash(json.as_bytes())
+            }
+            // Missing slot: a fixed marker hashed the same way, so a truncated request's line is
+            // reproducible and can never be mistaken for a hash of some real content.
+            None => short_hash(b"<missing>"),
+        };
+        line.push_str(&format!(" msg{slot}={value}"));
+    }
+    line.push_str(&format!(" n={}", messages.len()));
+    jack_provider::debug::log(&line);
+}
+
+/// A short, stable hash (FNV-1a, truncated to 32 bits) for the `#431` block-hash line.
+///
+/// FNV-1a is chosen over `DefaultHasher` because it is stable across runs and builds — the whole
+/// point of the probe is to compare two log lines a session apart — and it is the same helper the
+/// workspace already uses for stable content identity (`companion_steer::signature`,
+/// `scratch`, `jack-dynmem::recall::fnv1a`), so no new dependency is added.
+fn short_hash(bytes: &[u8]) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 /// How many recalled items an attachment carries — one `- ` line per item (#225's `recalled=N`).
