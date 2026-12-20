@@ -488,7 +488,7 @@ fn plugin_rows_with(
             ],
             format!(
                 "{name} — built-in, read from {}\npath: {}\nstate: loaded\nbrings: {}",
-                source.origin(),
+                PluginTier::Squire.label(),
                 source.root().display(),
                 brings_cell(brings)
             ),
