@@ -1093,6 +1093,9 @@ impl ChildAgentFactory for ChildFactory {
         let cwd = worktree
             .as_ref()
             .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
+        // #672 F2: the gated runtime takes the engine by value; keep a handle for the egress
+        // intercept layer below, which sits in front of the runners that never reach the runtime.
+        let egress_engine = Arc::clone(&engine);
         let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust)
             .with_workspace_roots(self.allowed_roots.clone());
         // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
@@ -1136,6 +1139,16 @@ impl ChildAgentFactory for ChildFactory {
             }),
             None => dispatch,
         };
+        // #672 F2: the child's `ChildMessageRunner` intercepts a report send ahead of the gated
+        // runtime, so the egress-origin gate needs this seam to see it. Inside the deny gate (a
+        // removed/denied name is still refused first) and outside every by-name intercept.
+        let dispatch: Box<dyn jack_core::ToolRunner> =
+            Box::new(crate::turn::EgressInterceptRunner::new(
+                dispatch,
+                egress_engine,
+                cwd.clone(),
+                self.trust,
+            ));
         let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
         // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
         // the guard's `Drop` is what removes (or keeps, when its work exists nowhere else) the
