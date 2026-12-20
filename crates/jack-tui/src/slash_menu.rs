@@ -223,6 +223,22 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: None,
     },
+    // #358: plugins are managed with `jack plugin` outside a session and their contents were only
+    // visible through /agents and /skills. This opens the same brower as /agents with one row per
+    // plugin — where it came from, its state, and what it brings — and takes
+    // `enable|disable <name> [--project]`.
+    Command {
+        name: "/plugin",
+        description: "see and manage the plugins this session loads (alias of /plugins)",
+        usage: None,
+        alias_of: Some("/plugins"),
+    },
+    Command {
+        name: "/plugins",
+        description: "the plugins this session loaded or could load, with source and state",
+        usage: Some("/plugins [enable|disable <name> [--project]]"),
+        alias_of: None,
+    },
     // #89: the node's own brain view (with its MRI mode), and the federation connections page
     // behind the IRC `/links` name (#866). Both open a browser, so both are SERVED rather than
     // advertised-and-dead.
@@ -444,6 +460,7 @@ mod tests {
             "/topic",
             "/schedules",
             "/plugin-builder",
+            "/plugins",
         ];
         for command in COMMANDS {
             assert!(
