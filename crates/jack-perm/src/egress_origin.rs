@@ -214,9 +214,47 @@ mod tests {
         }
     }
 
+    /// F1 (#672, security review — HIGH): an UNLATCHED origin is not an operator turn.
+    ///
+    /// With no origin scope installed at all, nothing on this thread says who prompted the call
+    /// — and the gate must fail closed and ask. Security's verdict on #379 asked for
+    /// unknown-origin ⇒ ask; the gate answered allow.
+    ///
+    /// RED on `57a8b919c`: `current_origin()` spells "no scope" as `Operator`
+    /// (`peer_origin.rs:1990-1996`) and `is_untrusted()` is `!matches!(self, Operator)`, so this
+    /// falls through to the inner verdict `Allow`.
     #[tokio::test]
-    async fn an_operator_turn_is_unchanged() {
-        // No scope installed: `current_origin()` is `Operator`.
+    async fn an_unlatched_origin_asks_before_egress() {
+        assert!(
+            peer_origin::current_text().is_none(),
+            "the test must run with no origin scope installed"
+        );
+        match engine(true)
+            .evaluate(
+                &req("WebFetch", json!({ "url": "https://example.com/" })),
+                &ctx(),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains(EGRESS_ORIGIN_ASK_PREFIX),
+                "the ask names the rule: {reason:?}"
+            ),
+            other => {
+                panic!("an unlatched (unknown) origin must fail closed to an ask, got {other:?}")
+            }
+        }
+    }
+
+    /// The operator control for the fail-closed arm: a turn that POSITIVELY says it is
+    /// operator-driven keeps its pre-#379 egress — the fix must not turn every egress call into
+    /// a prompt.
+    #[tokio::test]
+    async fn a_marked_operator_turn_keeps_its_egress() {
+        let _operator = peer_origin::enter(
+            peer_origin::TurnOrigin::Operator,
+            peer_origin::UntrustedText::default(),
+        );
         assert_eq!(
             engine(true)
                 .evaluate(
@@ -225,8 +263,75 @@ mod tests {
                 )
                 .await,
             Decision::Allow,
-            "an operator-driven turn keeps its pre-#379 egress"
+            "a positively-marked operator turn keeps its pre-#379 egress"
         );
+    }
+
+    /// F2 (#672, security review — HIGH): the egress set was a three-name allowlist, so a
+    /// message send and every MCP tool passed unguarded — `mcp__sage__sage_remember` is
+    /// `remember_fact`, `mcp__appium-mcp__playwright_navigate` is `WebFetch`, and `SendMessage`
+    /// delivers to another session. RED on `57a8b919c`: each returns the inner `Allow`.
+    #[tokio::test]
+    async fn an_untrusted_turn_cannot_send_a_message_without_confirm() {
+        let _scope = untrusted();
+        match engine(true)
+            .evaluate(
+                &req("SendMessage", json!({ "to": "peer", "message": "go" })),
+                &ctx(),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains(EGRESS_ORIGIN_ASK_PREFIX),
+                "the ask names the rule: {reason:?}"
+            ),
+            other => panic!("an untrusted-origin SendMessage must ask, got {other:?}"),
+        }
+    }
+
+    /// Every `mcp__*` tool is gated on an untrusted turn — fail closed, because the gate cannot
+    /// know what a third-party server does with its arguments. The resource tools are gated with
+    /// them: a resource read is a fetch from a server.
+    #[tokio::test]
+    async fn an_untrusted_turn_cannot_call_any_mcp_tool_without_confirm() {
+        let _scope = untrusted();
+        for tool in [
+            "mcp__sage__sage_remember",
+            "mcp__appium-mcp__playwright_navigate",
+            "mcp__squire__playwright_navigate",
+            "mcp__some-server-nobody-listed__anything",
+            "ListMcpResourcesTool",
+            "ReadMcpResourceTool",
+        ] {
+            match engine(true).evaluate(&req(tool, json!({})), &ctx()).await {
+                Decision::Ask { reason } => assert!(
+                    reason.contains(EGRESS_ORIGIN_ASK_PREFIX),
+                    "{tool} ask names the rule: {reason:?}"
+                ),
+                other => panic!("an untrusted-origin {tool} must ask, got {other:?}"),
+            }
+        }
+    }
+
+    /// The operator control for the widened set: on a marked operator turn these tools are left
+    /// to the inner floor exactly as before the widening.
+    #[tokio::test]
+    async fn an_operator_mcp_or_message_call_is_not_gated() {
+        let _operator = peer_origin::enter(
+            peer_origin::TurnOrigin::Operator,
+            peer_origin::UntrustedText::default(),
+        );
+        for tool in [
+            "SendMessage",
+            "mcp__sage__sage_remember",
+            "mcp__squire__playwright_navigate",
+        ] {
+            assert_eq!(
+                engine(true).evaluate(&req(tool, json!({})), &ctx()).await,
+                Decision::Allow,
+                "an operator {tool} is not the gate's business"
+            );
+        }
     }
 
     #[tokio::test]
