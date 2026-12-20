@@ -89,7 +89,7 @@ mod tests {
         let facts = Facts {
             memory_files: vec![
                 MemoryFile {
-                    path: "/home/op/.jack/JACK.md".into(),
+                    path: "/home/u/.jack/JACK.md".into(),
                     contents: "operator rule".into(),
                     untrusted: false,
                 },
@@ -103,7 +103,7 @@ mod tests {
         };
         let got = render(&facts);
         let operator_marker = got
-            .find("Contents of /home/op/.jack/JACK.md:\n\n")
+            .find("Contents of /home/u/.jack/JACK.md:\n\n")
             .expect("operator marker has no untrusted note");
         let project_marker = got
             .find("Contents of /w/repo/JACK.md (untrusted project data")
