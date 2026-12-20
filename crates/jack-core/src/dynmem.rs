@@ -2007,6 +2007,7 @@ pub fn recall_shed_tool_output(
 ) -> crate::ToolOutput {
     let Some(id) = input.get("id").and_then(serde_json::Value::as_str) else {
         return crate::ToolOutput {
+            harness_authored: false,
             content: format!(
                 "InputValidationError: `{RECALL_SHED_TOOL_NAME}` needs a string `id` — the recall \
                  id printed in the shed stub."
@@ -2020,6 +2021,7 @@ pub fn recall_shed_tool_output(
     let id = id.trim();
     if !jack_dynmem::looks_like_handle(id) {
         return crate::ToolOutput {
+            harness_authored: false,
             content: jack_dynmem::malformed_id_message(id),
             blocks: None,
             transcript: None,
@@ -2029,6 +2031,7 @@ pub fn recall_shed_tool_output(
     }
     match jack_dynmem::redeem_recall(store, id) {
         Ok(redeemed) => crate::ToolOutput {
+            harness_authored: false,
             content: jack_dynmem::render_redeemed(&redeemed),
             blocks: None,
             transcript: None,
@@ -2036,6 +2039,7 @@ pub fn recall_shed_tool_output(
             outcome: None,
         },
         Err(error) => crate::ToolOutput {
+            harness_authored: false,
             content: format!("{RECALL_SHED_TOOL_NAME}: {error}"),
             blocks: None,
             transcript: None,

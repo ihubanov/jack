@@ -820,7 +820,7 @@ mod tests {
             .call(json!({ "name": "nope" }), &ctx())
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.contains("no skill named `nope`"), "{message}");
                 assert!(
                     message.contains("demo"),

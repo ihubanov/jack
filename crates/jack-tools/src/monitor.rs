@@ -1402,7 +1402,7 @@ mod tests {
                 &ctx(&dir),
             )
             .await;
-        let Outcome::Error { message } = outcome else {
+        let Outcome::Error { message, .. } = outcome else {
             panic!("a 600000-second timeout must be refused: {outcome:?}");
         };
         assert!(
@@ -1422,7 +1422,7 @@ mod tests {
                 &ctx(&dir),
             )
             .await;
-        let Outcome::Error { message } = outcome else {
+        let Outcome::Error { message, .. } = outcome else {
             panic!("an unwired Monitor must refuse: {outcome:?}");
         };
         assert!(
@@ -2000,7 +2000,7 @@ mod tests {
                 &ctx(&dir),
             )
             .await;
-        let Outcome::Error { message } = second else {
+        let Outcome::Error { message, .. } = second else {
             panic!("a duplicate must be refused: {second:?}");
         };
         assert!(message.contains("already live"), "{message}");

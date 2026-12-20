@@ -1420,11 +1420,9 @@ impl Tool for FindTools {
             )
             .await;
         if let Some(reason) = report.degraded {
-            return Outcome::Error {
-                message: format!(
-                    "could not rank tools ({reason}); the currently loaded set is unchanged"
-                ),
-            };
+            return Outcome::harness_error(format!(
+                "could not rank tools ({reason}); the currently loaded set is unchanged"
+            ));
         }
         if report.names.is_empty() {
             return Outcome::ok("no matching tools");

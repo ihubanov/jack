@@ -6738,6 +6738,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             let tool_outcome = data.clone();
             let (blocks, transcript) = route_read_payload(data);
             ToolOutput {
+                harness_authored: false,
                 content,
                 blocks,
                 transcript,
@@ -6745,19 +6746,26 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 is_error: false,
             }
         }
-        jack_tools::Outcome::Error { message } => ToolOutput {
+        jack_tools::Outcome::Error {
+            message,
+            harness_authored,
+        } => ToolOutput {
             content: message,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
+            harness_authored,
         },
+        // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
+        // harness-authored. The reason may NAME a path, and may never re-latch it.
         jack_tools::Outcome::Denied { reason } => ToolOutput {
             content: reason,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
+            harness_authored: true,
         },
     }
 }
@@ -6868,6 +6876,7 @@ impl ToolRunner for DenyRunner {
             .is_some_and(|bypass| bypass.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(reason) = self.denied.refusal(tool, ignore_env) {
             return ToolOutput {
+                harness_authored: false,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -6928,6 +6937,7 @@ impl ToolRunner for McpRunner {
                     // A failed start is a normal tool error: the model sees the cause and the
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
+                        harness_authored: false,
                         content: message,
                         blocks: None,
                         transcript: None,
@@ -8353,7 +8363,7 @@ mod engine_tests {
             .invoke(EXIT_PLAN_TOOL, json!({ "plan": "x" }), &tool_ctx())
             .await;
         assert!(
-            matches!(&out, jack_tools::Outcome::Error { message } if message.contains("No such tool available")),
+            matches!(&out, jack_tools::Outcome::Error { message, .. } if message.contains("No such tool available")),
             "an unregistered name must be refused by the registry: {out:?}"
         );
         assert!(
@@ -9440,6 +9450,7 @@ mod deny_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,

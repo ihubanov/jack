@@ -1496,7 +1496,7 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
             data: Some(value), ..
         } => value,
         jack_tools::Outcome::Ok { data: None, .. } => Value::Array(Vec::new()),
-        jack_tools::Outcome::Error { message } => {
+        jack_tools::Outcome::Error { message, .. } => {
             // #691: a REFUSED configured node is not a broken local board. Under
             // `TransportMode::Refused` every tool carries the refusal by design (#207 CASE B), so
             // reporting "the local task board is broken" would name a fault that does not exist

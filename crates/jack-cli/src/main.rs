@@ -3411,7 +3411,7 @@ async fn invoke_tool(
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {
         Outcome::Ok { content, data } => ("ok", content, data),
-        Outcome::Error { message } => (
+        Outcome::Error { message, .. } => (
             "error",
             message.clone(),
             Some(Value::String(format!(
@@ -3561,7 +3561,7 @@ async fn invoke_tool_script(
         }
         let (status, content, data) = match tool.call(input, &ctx).await {
             Outcome::Ok { content, data } => ("ok", content, data),
-            Outcome::Error { message } => (
+            Outcome::Error { message, .. } => (
                 "error",
                 message.clone(),
                 Some(Value::String(format!(

@@ -978,7 +978,7 @@ mod tests {
 
     /// Assert a `Read` outcome is the spec §3 scope refusal, both halves.
     fn assert_scope_refusal(outcome: &Outcome) {
-        let Outcome::Error { message } = outcome else {
+        let Outcome::Error { message, .. } = outcome else {
             panic!("a path outside the family must be refused: {outcome:?}");
         };
         assert!(
@@ -1139,7 +1139,7 @@ mod tests {
         let dir = scratch("norepo");
         let tool = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()));
         let outcome = tool.call(json!({"name": "gate"}), &ctx(&dir)).await;
-        let Outcome::Error { message } = outcome else {
+        let Outcome::Error { message, .. } = outcome else {
             panic!("a non-repository must be refused: {outcome:?}");
         };
         assert!(
@@ -1190,7 +1190,7 @@ mod tests {
         let refused = exit
             .call(json!({"action": "remove"}), &ctx(&checkout))
             .await;
-        let Outcome::Error { message } = refused else {
+        let Outcome::Error { message, .. } = refused else {
             panic!("a dirty checkout must be refused: {refused:?}");
         };
         assert!(

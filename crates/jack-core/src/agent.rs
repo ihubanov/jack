@@ -334,6 +334,18 @@ pub struct ToolOutput {
     pub outcome: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
+    /// #375: whether this result is a refusal **JACK ITSELF WROTE**, rather than bytes a tool
+    /// brought in from outside.
+    ///
+    /// Set at the point the harness writes the refusal — the permission layer's deny, a pre-run
+    /// fence, the `"cancelled"` stub, the runner's unavailable / invalid-argument replies — and
+    /// READ at the tool-result provenance gate. The gate never inspects the result TEXT: a fetched
+    /// page or a file body that merely STARTS WITH a refusal prefix is attacker-controlled output,
+    /// and reading the prefix was a taint bypass (attacker bytes declaring themselves
+    /// harness-authored).
+    ///
+    /// `false` is the safe default, so an unflagged result taints exactly as before.
+    pub harness_authored: bool,
 }
 
 /// A live observer of a running turn's output (#229).
@@ -8892,6 +8904,7 @@ impl Agent {
                     let (out, stamped) = match child_bound.as_ref() {
                         Some(trip) => (
                             ToolOutput {
+                                harness_authored: true,
                                 content: trip.not_run_text(&name),
                                 blocks: None,
                                 transcript: None,
@@ -9363,6 +9376,12 @@ impl Agent {
                     let refused_here = out
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
+                    // #375 security MEDIUM (PR #669): whether JACK wrote this result's bytes,
+                    // decided by the FLAG the producer set where the refusal was written — never by
+                    // inspecting the text. A fetched page or file body that merely STARTS WITH a
+                    // refusal prefix is attacker-controlled output and must still taint. Taken
+                    // before `content` consumes `out.content` below.
+                    let harness_authored = out.harness_authored;
                     let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
                     // #375 security review (2026-12-20): snapshot the result's bytes BEFORE the
                     // result-site notes are merged into `content` below (`wait-convert`, the
@@ -9535,12 +9554,16 @@ impl Agent {
                     // note). Reading the whole string tainted on the `Write` status line's own
                     // path and refused the next call on it — CI red `skip_verified_696`. So the
                     // latch is gated on the TOOL's provenance ([`tool_output_may_taint`]) and a
-                    // jack-authored refusal is skipped ([`is_harness_authored_refusal`]), and the
-                    // model's own `ToolUse.input` path is subtracted inside
-                    // [`Self::note_tool_output`].
-                    if tool_output_may_taint(&name)
-                        && !is_harness_authored_refusal(&name, &external_text)
-                    {
+                    // jack-authored refusal is skipped on the producer's FLAG
+                    // ([`ToolOutput::harness_authored`]), and the model's own `ToolUse.input` path
+                    // is subtracted inside [`Self::note_tool_output`].
+                    //
+                    // #375 security MEDIUM (PR #669): that skip is the FLAG, never a prefix-match
+                    // over `external_text`. Deciding "harness-authored" from the result TEXT let a
+                    // fetched web page or a file body that merely STARTS WITH `<tool_use_error>` (or
+                    // any refusal prefix) suppress its own taint and leave the turn trusted —
+                    // attacker-controlled bytes declaring themselves harness-authored.
+                    if tool_output_may_taint(&name) && !harness_authored {
                         self.note_tool_output(&external_text, &latest_user_task(&messages), &input);
                     }
                     results.push(ContentBlock::ToolResult {
@@ -11412,6 +11435,7 @@ impl Agent {
                         ));
                         return (
                             ToolOutput {
+                                harness_authored: true,
                                 content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
@@ -11443,6 +11467,7 @@ impl Agent {
             if !self.tools().iter().any(|def| def.name == name) {
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         content: format!("No such tool available: {name}"),
                         blocks: None,
                         transcript: None,
@@ -11478,6 +11503,7 @@ impl Agent {
                 ));
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         content: crate::hooks::refusal_escalation(name, already, &reason, true),
                         blocks: None,
                         transcript: None,
@@ -11509,6 +11535,7 @@ impl Agent {
                 };
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         content,
                         blocks: None,
                         transcript: None,
@@ -11544,6 +11571,7 @@ impl Agent {
             ));
             return (
                 ToolOutput {
+                    harness_authored: true,
                     content: dispatch::retarget_reason(count),
                     blocks: None,
                     transcript: None,
@@ -11567,6 +11595,7 @@ impl Agent {
             }
             return (
                 ToolOutput {
+                    harness_authored: true,
                     content: dispatch::refusal_reason(count),
                     blocks: None,
                     transcript: None,
@@ -11616,6 +11645,7 @@ impl Agent {
                         };
                         return (
                             ToolOutput {
+                                harness_authored: true,
                                 content: format!(
                                     "InputValidationError: {state} — this call cannot succeed in \
                                      this turn. Do not retry `{name}`; use another tool or answer \
@@ -14230,6 +14260,7 @@ impl Agent {
             proof.id, proof.name
         ));
         Some(ToolOutput {
+            harness_authored: true,
             content: text,
             blocks: None,
             transcript: None,
@@ -14310,6 +14341,7 @@ impl Agent {
             }
         }
         Some(ToolOutput {
+            harness_authored: true,
             // #Cost4: name the tool this child actually holds, so the refusal is an
             // alternative the model can take in the SAME round rather than a wall it has to
             // discover the way past by trial.
@@ -14378,6 +14410,7 @@ impl Agent {
             ));
         }
         Some(ToolOutput {
+            harness_authored: true,
             content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
@@ -17842,7 +17875,8 @@ impl Agent {
     ///
     /// The CALLER decides whether this result carries external bytes at all: only tools whose
     /// result comes from outside the harness reach this method ([`tool_output_may_taint`]), and a
-    /// harness-authored refusal is skipped ([`is_harness_authored_refusal`]). The status line a
+    /// result the producer FLAGGED as harness-authored is skipped
+    /// ([`ToolOutput::harness_authored`]). The status line a
     /// `Write` returns, the `Read N lines of` frame, a `[Read truncated: …]` note, hidden-block
     /// standins, the image note and the notes merged at the result site (`repeat_note`,
     /// `poll_nudge`) are bytes JACK wrote about the call, and none of them may taint.
@@ -19214,6 +19248,7 @@ struct NoToolRunner;
 impl ToolRunner for NoToolRunner {
     async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
+            harness_authored: true,
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
             transcript: None,
@@ -19810,48 +19845,6 @@ fn tool_output_may_taint(tool: &str) -> bool {
     ) || tool.starts_with("mcp__")
 }
 
-/// #375: whether this result is a JACK-authored refusal rather than bytes a tool brought in.
-///
-/// Security's per-tool table puts these on the harness side, so they latch nothing even for a
-/// tool whose ORDINARY result may taint: the permission engine's refusal, the `#419` untrusted
-/// origin's own refusal, the `#778` built-in-redirect and `#823` local-build floors, the `#388`
-/// hook's deny, the `#441`/`#378`/`#390` pre-run fences, the `<tool_use_error>` sentences the file
-/// tools emit, the `"cancelled"` stub and the runner's own unavailable/invalid-argument replies.
-///
-/// Decided by JACK's own prefixes and by [`crate::tool_failure::classify`]'s closed class list —
-/// never by inspecting the result for prose: a `Bash` result that merely QUOTES one of these
-/// sentences is attacker-controlled output and must still taint.
-fn is_harness_authored_refusal(tool: &str, text: &str) -> bool {
-    // The loop's own fences and the runner's own wording, all of which this crate produces.
-    if text == "cancelled"
-        || text.starts_with("<tool_use_error>")
-        || text.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX)
-        || text.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX)
-        || text.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX)
-    {
-        return true;
-    }
-    // A tool whose ordinary result CANNOT carry external bytes is harness-side whatever it says.
-    if tool == "Bash" {
-        // `Bash`'s nonzero-exit result always leads with `Exit code <N>`, so a refusal class can
-        // only be a fence that answered INSTEAD of running the command.
-        return matches!(
-            crate::tool_failure::classify(text),
-            crate::tool_failure::FailureClass::Permission
-                | crate::tool_failure::FailureClass::Confinement
-                | crate::tool_failure::FailureClass::DispatchRefused
-                | crate::tool_failure::FailureClass::HookBlocked
-                | crate::tool_failure::FailureClass::Unavailable
-                | crate::tool_failure::FailureClass::ChildBound
-                | crate::tool_failure::FailureClass::ReadBudget
-                | crate::tool_failure::FailureClass::VerificationBudget
-                | crate::tool_failure::FailureClass::Cancelled
-                | crate::tool_failure::FailureClass::InvalidArguments
-        );
-    }
-    false
-}
-
 /// The text of a message's text blocks, joined by newlines (the judge/logging view).
 fn message_text(message: &Message) -> String {
     message
@@ -20372,6 +20365,7 @@ fn aborted_result(
 /// call, so the transcript the abandoned turn leaves behind is still valid.
 fn cancelled_tool_output() -> ToolOutput {
     ToolOutput {
+        harness_authored: true,
         content: "cancelled".to_string(),
         blocks: None,
         transcript: None,
@@ -21060,6 +21054,7 @@ mod tests {
     impl ToolRunner for OkRunner {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -22990,6 +22985,7 @@ mod tests {
     impl ToolRunner for FailingEdit {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: "edit refused".into(),
                 blocks: None,
                 transcript: None,
@@ -25627,6 +25623,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -25645,6 +25642,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -26932,6 +26930,7 @@ mod tests {
                     );
                 }
                 ToolOutput {
+                    harness_authored: false,
                     content: "the pipeline is green".into(),
                     blocks: None,
                     transcript: None,
@@ -27240,6 +27239,7 @@ mod tests {
             async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 self.0.lock_ok().push(call_id.to_string());
                 ToolOutput {
+                    harness_authored: false,
                     content: "ok".into(),
                     blocks: None,
                     transcript: None,
@@ -35002,6 +35002,7 @@ mod tests {
                         .enqueue(QueuedPrompt::new("actually fix the header first"));
                 }
                 ToolOutput {
+                    harness_authored: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -35125,6 +35126,7 @@ mod tests {
                 }
             }
             ToolOutput {
+                harness_authored: false,
                 content: "line 1".into(),
                 blocks: None,
                 transcript: None,
@@ -37634,6 +37636,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -37646,6 +37649,7 @@ mod tests {
                 // single read is well over the 8,000-token tail cap — the field shape.
                 let body = format!("BODY-{file} {}", "x".repeat(40_000));
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -37862,6 +37866,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -37886,6 +37891,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38114,6 +38120,7 @@ mod tests {
                 if tool == "write_file" {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38144,6 +38151,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38384,6 +38392,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38405,6 +38414,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38734,6 +38744,7 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, input: &Value) -> ToolOutput {
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
                 ToolOutput {
+                    harness_authored: false,
                     content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
                     blocks: None,
                     transcript: None,
@@ -41659,6 +41670,7 @@ mod tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.calls.lock_ok().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -43471,6 +43483,7 @@ mod tests {
             if reject {
                 let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
                 return ToolOutput {
+                    harness_authored: false,
                     content: rejection.into(),
                     blocks: None,
                     transcript: None,
@@ -43479,6 +43492,7 @@ mod tests {
                 };
             }
             ToolOutput {
+                harness_authored: false,
                 content: "Brief recorded".into(),
                 blocks: None,
                 transcript: None,
@@ -44413,6 +44427,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             std::thread::sleep(self.0);
             ToolOutput {
+                harness_authored: false,
                 content: "slept".into(),
                 blocks: None,
                 transcript: None,
@@ -44591,6 +44606,7 @@ mod tests {
                 .await
                 .expect("the child completes");
             ToolOutput {
+                harness_authored: false,
                 content: format!("child spent {} input tokens", run.usage.input_tokens),
                 blocks: None,
                 transcript: None,
@@ -45254,6 +45270,7 @@ mod tests {
     impl ToolRunner for RefusingRunner {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: format!(
                     "{}: a long wait belongs to a watcher (#868)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
@@ -45614,6 +45631,7 @@ mod recall_origin_latch_469 {
         impl ToolRunner for TextRunner {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 ToolOutput {
+                    harness_authored: false,
                     content: self.0.clone(),
                     blocks: None,
                     transcript: None,

@@ -2679,6 +2679,7 @@ impl SpawnedAgents {
             Some(taken) => taken,
             None => {
                 return Some(ToolOutput {
+                    harness_authored: false,
                     content: format!(
                         "{name} is already continuing a message; wait for its reply before \
                          sending another"
@@ -2709,6 +2710,7 @@ impl SpawnedAgents {
                 );
                 self.restore(name, Arc::clone(&child), result.messages.clone());
                 ToolOutput {
+                    harness_authored: false,
                     content: reply,
                     blocks: None,
                     transcript: None,
@@ -2721,6 +2723,7 @@ impl SpawnedAgents {
                 // so a failed continuation can be retried.
                 self.restore(name, child, messages);
                 ToolOutput {
+                    harness_authored: false,
                     content: subagent_error(&err),
                     blocks: None,
                     transcript: None,
@@ -3136,6 +3139,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 observer.notice(&refusal);
             }
             return ToolOutput {
+                harness_authored: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3168,6 +3172,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 observer.notice(&refusal);
             }
             return ToolOutput {
+                harness_authored: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3181,6 +3186,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 observer.notice(&refusal);
             }
             return ToolOutput {
+                harness_authored: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3385,6 +3391,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                             );
                         }
                         return ToolOutput {
+                            harness_authored: false,
                             content: text,
                             blocks: None,
                             transcript: None,
@@ -3419,6 +3426,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     // must not speak for a child that is still running.
                     end_log.disarm();
                     return ToolOutput {
+                        harness_authored: false,
                         content: crate::promotion::promoted_text(
                             &agent_id,
                             &spec.description,
@@ -3553,6 +3561,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     None => content,
                 };
                 ToolOutput {
+                    harness_authored: false,
                     content,
                     blocks: None,
                     transcript: None,
@@ -3563,6 +3572,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Err(err) => {
                 self.finish_task(&agent_id, crate::tasks::TaskStatus::Failed);
                 ToolOutput {
+                    harness_authored: false,
                     content: subagent_error(&err),
                     blocks: None,
                     transcript: None,
@@ -3610,6 +3620,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             // the M7 free-lead check watches for — the string is the regression sentinel
             // (`conformance/gates/m7-crown-jewels/gate.py`).
             return ToolOutput {
+                harness_authored: false,
                 content: "run_in_background subagents are not yet supported (no background \
                           dispatcher is configured)"
                     .into(),
@@ -3662,6 +3673,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 hooks.stop(&handle.id, agent_type, None, &note);
             }
             return ToolOutput {
+                harness_authored: false,
                 content: format!(
                     "The background subagent (\"{}\") did NOT start: {err}. \
                      No child is running and no report will arrive for it — do not describe it as \
@@ -3677,6 +3689,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             };
         }
         ToolOutput {
+            harness_authored: false,
             content: format!(
                 "{} {} (\"{}\"). It runs while you continue; its report \
                  will arrive as a teammate notification, attributed to this spawn.",
@@ -3729,6 +3742,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                 Ok(spec) => match read_only_dispatch_refusal(&spec) {
                     // #601: refuse rather than spend minutes producing a plan nobody wanted.
                     Some(notice) => ToolOutput {
+                        harness_authored: false,
                         content: notice,
                         blocks: None,
                         transcript: None,
@@ -3738,6 +3752,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                     None => self.spawner.spawn(spec).await,
                 },
                 Err(err) => ToolOutput {
+                    harness_authored: false,
                     content: format!("invalid Agent tool input: {err}"),
                     blocks: None,
                     transcript: None,
@@ -3751,6 +3766,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             // intact so a permission-bearing inner runner can attribute its ask (#273).
             Some(inner) => inner.run(call_id, tool, input).await,
             None => ToolOutput {
+                harness_authored: false,
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,
                 transcript: None,
@@ -4872,6 +4888,7 @@ mod tests {
             self.spawns
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ToolOutput {
+                harness_authored: false,
                 content: "spawned".into(),
                 blocks: None,
                 transcript: None,
@@ -6359,6 +6376,7 @@ mod tests {
                 None => std::future::pending::<()>().await,
             }
             ToolOutput {
+                harness_authored: false,
                 content: "wrote".into(),
                 blocks: None,
                 transcript: None,
@@ -9140,6 +9158,7 @@ mod report_313_tests {
             self.spawns
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ToolOutput {
+                harness_authored: false,
                 content: "spawned".into(),
                 blocks: None,
                 transcript: None,

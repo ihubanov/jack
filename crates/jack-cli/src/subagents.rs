@@ -1564,6 +1564,7 @@ impl jack_core::ToolRunner for WriteSetRunner {
             self.violations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return jack_core::ToolOutput {
+                harness_authored: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3298,6 +3299,7 @@ mod tests {
             ) -> jack_core::ToolOutput {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 jack_core::ToolOutput {
+                    harness_authored: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -3817,7 +3819,7 @@ mod tests {
     /// halves are asserted: a message edit that drops the real remedy reds the row instead of
     /// passing on a prefix.
     fn assert_scope_refusal(outcome: &Outcome) {
-        let Outcome::Error { message } = outcome else {
+        let Outcome::Error { message, .. } = outcome else {
             panic!("an out-of-scope read must be refused: {outcome:?}");
         };
         assert!(
@@ -4555,6 +4557,7 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.gate.wait().await;
             jack_core::ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -4926,6 +4929,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             jack_core::ToolOutput {
+                harness_authored: false,
                 content: "saw cancel".into(),
                 blocks: None,
                 transcript: None,

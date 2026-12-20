@@ -43,6 +43,19 @@ where the un-answered dispatch never reached the end-state and the run ended wit
   `jack_core::hooks::escape_frame_tags`, because `jack-provider` cannot depend on `jack-core`; one
   definition, so the #662/#665 callers and the tool-output frame cannot drift.
 
+**Security's remaining MEDIUM, closed by a producer-set flag.** The first cut of the latch decided
+"harness-authored" by prefix-matching the RESULT TEXT for every tainting tool
+(`is_harness_authored_refusal`). A fetched body or a file body that merely OPENED WITH
+`<tool_use_error>` or the `#419` refusal prefix therefore suppressed its own taint and the turn
+stayed trusted — attacker-controlled bytes declaring themselves harness-authored. Observed on the
+pre-fix tree: the new row `a_body_that_opens_with_a_refusal_prefix_still_taints` returned verdicts
+`[None, None]`, i.e. the follow-up call on `~/.ssh/id_rsa` the forged body named was ALLOWED.
+The decision is now a boolean the PRODUCER sets where jack writes the refusal —
+`ToolOutput::harness_authored`, set by `Outcome::harness_error` and at the loop's own fences,
+read at the provenance gate. `is_harness_authored_refusal` and its text prefixes are gone;
+`tool_output_may_taint` (the per-tool allow-list) is unchanged. A `Write` status line does not
+latch because the path is the model's own tool-call argument, not because of its wording.
+
 **Not measured on this machine.** Local builds are prohibited here; CI is the executor of record for
 this row. The witnesses added on the branch are the six taint rows (Write→Read allowed, poisoned
 README refused, Bash stdout taints while `Exit code 0` does not, MCP result taints, a mixed result

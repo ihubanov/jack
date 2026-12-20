@@ -1523,6 +1523,7 @@ mod tests {
             }
             std::fs::write(&self.tool_marker, "the tool ran").expect("write tool marker");
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1545,6 +1546,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             std::fs::write(&self.marker, "the tool ran").expect("write tool marker");
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1635,6 +1637,7 @@ mod tests {
                 .lock_ok()
                 .push(input["command"].as_str().unwrap_or_default().to_owned());
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
