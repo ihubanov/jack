@@ -397,7 +397,9 @@ fn a_repo_jack_md_naming_an_outside_path_arms_the_untrusted_origin_latch() {
 
     // PRECONDITION: the repo JACK.md really did reach a model request, so the leg is not vacuous.
     assert!(
-        requests.first().is_some_and(|r| r.contains("Project notes")),
+        requests
+            .first()
+            .is_some_and(|r| r.contains("Project notes")),
         "the repo JACK.md never reached a model request — the channel under test is absent. \
          requests: {requests:?}"
     );
