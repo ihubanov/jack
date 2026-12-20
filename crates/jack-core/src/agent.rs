@@ -14732,7 +14732,22 @@ impl Agent {
                 // #482: remember the RAW named paths this prefix is built from, so a later turn's
                 // CONTINUED fold re-latches them (with its own #575 subtraction) instead of
                 // re-sending them unlatched.
-                let raw_recall = Self::recall_text_of(&merged);
+                let raw_recall = Self::recall_text_of(&merged, self.own_session_id());
+                // #575 piece B: the fold-side latch has no refusal trace of its own (a prefix built
+                // here can be refused much later, on a continued fold), so the write records the
+                // site, the recalled item ids and how many named paths it latched — a silent fold
+                // latch or a dropped own-session relative path is then readable from the log alone.
+                jack_provider::debug::log(&format!(
+                    "jack-latch: site=fold-prefix sid={} items={} ids={} latched={}",
+                    thread.session_id(),
+                    merged.len(),
+                    merged
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    raw_recall.named_count()
+                ));
                 {
                     let mut latches = self.prefix_recall_latch.lock_ok();
                     if raw_recall.is_empty() {
@@ -17673,7 +17688,9 @@ impl Agent {
     /// is usually named by an OLDER brief that recall re-served, or by a pin whose turn is already
     /// folded away). What the recall names on its own still latches, so #466 / #469 stay closed.
     fn note_untrusted_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
-        let text = Self::recall_untrusted_text(items, operator_brief);
+        // #575: an item whose provenance is THIS session is the session's own transcript re-served,
+        // not untrusted input — `recall_text_of` drops its relative named paths at the latch.
+        let text = Self::recall_untrusted_text(items, operator_brief, self.own_session_id());
         if text.is_empty() {
             return;
         }
@@ -17681,6 +17698,13 @@ impl Agent {
         // `UntrustedRecall` denies only the paths the recall block itself named — and, since
         // #505, never a path inside the session's own workspace.
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// The session id this agent writes its transcript under — the value a chunk's `provenance`
+    /// carries when the chunk is this session's own earlier turn (#575). `None` when the agent was
+    /// never armed with a session id, in which case no item can be proven to be its own.
+    fn own_session_id(&self) -> Option<&str> {
+        self.config.session_id.as_deref()
     }
 
     /// #575 shape 5: re-subtract the operator's own words from a latch that is ALREADY set.
@@ -17707,16 +17731,34 @@ impl Agent {
     /// subtraction. This is what a fold's stable prefix latches while that prefix is cached (#482).
     /// Each named path carries the id of the recalled item it came from, so the #575 `--debug`
     /// refusal line can name the latching item.
+    ///
+    /// #575 (the resumed-session refusal): an item whose `provenance.session` is THIS session is
+    /// not untrusted input — it is the session's own earlier transcript, re-served verbatim as a
+    /// recalled chunk. In the observed case the chunk was a 7052-char transcript slice of the
+    /// session's own Bash output, carrying a cargo build-log line `Executable unittests <relative
+    /// crate-root source path>`; the relative token was then re-matched against commands the
+    /// session ran from `~/.jack/debug`, resolving OUTSIDE the workspace, and every one was refused
+    /// under the #419 guard. The own-session item's RELATIVE named paths are dropped here, at the
+    /// latch, because a relative name is only meaningful against the directory that produced it,
+    /// never against a later command's cwd. An ABSOLUTE named path from an own-session item still
+    /// latches, and every item from ANOTHER session (or carrying no provenance) still latches
+    /// whole — the discriminator is the item's provenance, not the named path's spelling, so the
+    /// `cd /outside && cat scratch/.smoke-4399.txt` must-refuse rows keep their refusals.
     fn recall_text_of(
         items: &[jack_dynmem::RecalledItem],
+        own_session: Option<&str>,
     ) -> jack_perm::peer_origin::UntrustedText {
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in items {
-            text.merge(
-                jack_perm::peer_origin::UntrustedText::from_recall_text_with_id(
-                    &item.text, &item.id,
-                ),
+            let collected = jack_perm::peer_origin::UntrustedText::from_recall_text_with_id(
+                &item.text, &item.id,
             );
+            let own = own_session.is_some() && item.provenance.session.as_deref() == own_session;
+            text.merge(if own {
+                collected.without_relative_named_paths()
+            } else {
+                collected
+            });
         }
         text
     }
@@ -17728,8 +17770,9 @@ impl Agent {
     fn recall_untrusted_text(
         items: &[jack_dynmem::RecalledItem],
         operator_brief: &str,
+        own_session: Option<&str>,
     ) -> jack_perm::peer_origin::UntrustedText {
-        let text = Self::recall_text_of(items);
+        let text = Self::recall_text_of(items, own_session);
         if text.is_empty() {
             return text;
         }
@@ -17757,6 +17800,16 @@ impl Agent {
             &raw,
             operator_brief,
         );
+        // #575 piece B: the continued-fold latch writes its own trace, so the second fold-side
+        // latch site is visible in the log. It holds only the stored `UntrustedText`, whose
+        // per-path ids live on `NamedPath.id` (`named_item_ids`), so the ids named are the ones
+        // the prefix was BUILT from, not a fresh recall's.
+        jack_provider::debug::log(&format!(
+            "jack-latch: site=fold-continued sid={} ids={} latched={}",
+            thread.session_id(),
+            raw.named_item_ids().join(","),
+            text.named_count()
+        ));
         if text.is_empty() {
             return;
         }
@@ -46096,6 +46149,226 @@ mod recall_origin_latch_469 {
         assert!(
             refused.contains("an unverified peer message"),
             "the refusal must come from the peer channel, not the recall's: {refused}"
+        );
+    }
+
+    /// A recall source whose single item carries an explicit provenance session (#575), so a test
+    /// can tell the session's OWN earlier transcript apart from another session's memory.
+    struct SourcedPathRecall {
+        id: &'static str,
+        text: String,
+        session: Option<&'static str>,
+    }
+    impl jack_dynmem::RecallDeps for SourcedPathRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: self.id.into(),
+                text: self.text.clone(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: true,
+                provenance: jack_dynmem::RecallProvenance {
+                    session: self.session.map(str::to_string),
+                    workspace: None,
+                    agent: None,
+                },
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    fn sourced_path_agent(session: &str, source: SourcedPathRecall) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some(session.into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(source));
+        agent
+    }
+
+    /// #575 (the resumed-session refusal): a recalled item whose provenance is THIS session is the
+    /// session's own earlier transcript re-served, NOT untrusted input — its RELATIVE named paths
+    /// must not latch.
+    ///
+    /// The observed failure (0.2.4656, sid 9917b257-…, resumed): a 7052-char dynmem transcript
+    /// chunk of the session's OWN earlier Bash output carried a cargo build-log line
+    /// `Executable unittests <relative crate-root source path>`. That relative token latched, and
+    /// the session's later commands — run from `~/.jack/debug`, outside the workspace — were then
+    /// refused by the #419 guard as "the untrusted input named this path".
+    ///
+    /// **What makes this red on origin/main:** the latch treats every recalled item alike, so an
+    /// own-session chunk's relative named path latches and a later
+    /// `cd /outside && cat scratch/.smoke-4399.txt` is refused. The discriminator is the item's
+    /// PROVENANCE, not the named path's spelling — so the #419 must-refuse rows in jack-perm keep
+    /// their refusals (their text is latched without an own-session provenance).
+    #[test]
+    fn an_own_session_recalled_relative_path_does_not_latch() {
+        const WORKSPACE: &str = "/work/project";
+        const OWN_SESSION: &str = "sess-575-own";
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        // The recalled chunk: a build-log line naming a relative source path, as cargo emits it.
+        let recalled = "   Executable unittests crates/jack-cli/src/main.rs".to_string();
+        let brief = "What does the health probe allowlist say?";
+        assert!(
+            !brief.contains('/'),
+            "the opening ask must name no path, or the latch arm is vacuous"
+        );
+        let refusal_for = |agent: &Agent, command: &str| {
+            let _scope = agent.enter_tool_origin_scope();
+            jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-rel".into(),
+                    tool: "Bash".into(),
+                    input: serde_json::json!({ "command": command }),
+                },
+                &ctx,
+            )
+        };
+
+        // 1. OWN-session item: its relative named path must NOT latch, so a command from outside
+        //    the workspace resolving to that relative name is allowed.
+        {
+            let agent = sourced_path_agent(
+                OWN_SESSION,
+                SourcedPathRecall {
+                    id: "sess-575-own:u919",
+                    text: recalled.clone(),
+                    session: Some(OWN_SESSION),
+                },
+            );
+            let _out = agent.request_messages(&resumed_history_with_brief(brief));
+            let latched = agent.untrusted_origin.lock_ok().clone();
+            let text_is_empty = match &latched {
+                None => true,
+                Some((_, text)) => text.is_empty(),
+            };
+            assert!(
+                text_is_empty,
+                "an own-session recalled relative path must not latch; got {latched:?}"
+            );
+            let refused = refusal_for(&agent, "cd /outside && cat crates/jack-cli/src/main.rs");
+            assert_eq!(
+                refused, None,
+                "an own-session relative recalled path must not refuse a later command, got \
+                 {refused:?}"
+            );
+        }
+
+        // 2. CONTROL — ANOTHER session's item naming the SAME relative path still latches, and the
+        //    very same command is refused. Untrusted recall from any other source is untouched.
+        {
+            let agent = sourced_path_agent(
+                OWN_SESSION,
+                SourcedPathRecall {
+                    id: "other-sess:u7",
+                    text: recalled.clone(),
+                    session: Some("other-session-id"),
+                },
+            );
+            let _out = agent.request_messages(&resumed_history_with_brief(brief));
+            let refused = refusal_for(&agent, "cd /outside && cat crates/jack-cli/src/main.rs")
+                .expect("another session's recalled relative path must still latch and refuse");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+
+        // 3. CONTROL — an own-session item naming an ABSOLUTE outside path still latches and still
+        //    refuses: only a RELATIVE own-session name is dropped.
+        {
+            const ABSENT: &str = "/home/u/elsewhere/secret.txt";
+            let agent = sourced_path_agent(
+                OWN_SESSION,
+                SourcedPathRecall {
+                    id: "sess-575-own:u920",
+                    text: format!("Earlier output mentioned {ABSENT} in passing."),
+                    session: Some(OWN_SESSION),
+                },
+            );
+            let _out = agent.request_messages(&resumed_history_with_brief(brief));
+            let _scope = agent.enter_tool_origin_scope();
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-abs".into(),
+                    tool: "Read".into(),
+                    input: serde_json::json!({ "file_path": ABSENT }),
+                },
+                &ctx,
+            )
+            .expect("an own-session recalled ABSOLUTE outside path must still latch and refuse");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// #575 piece B: the two fold-side latch sites write a `--debug` trace naming the site, the
+    /// recalled item ids and the count of named paths latched.
+    ///
+    /// **What makes this red on origin/main:** neither site logs at all, so a resumed session's
+    /// fold latch (and the continued-fold relatch that rides a cached prefix) is invisible in the
+    /// debug log — which is exactly why the 0.2.4656 refusal could not be traced back to the
+    /// latching site without reading the refusal line alone.
+    #[test]
+    fn the_fold_latch_sites_write_a_debug_trace() {
+        let path = crate::test_support::install_debug_sink();
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        const OWN_SESSION: &str = "sess-575-trace";
+        let recalled = "build log: Executable unittests crates/jack-cli/src/main.rs \
+                        (/home/u/other/project/target/debug/jack)"
+            .to_string();
+        let agent = sourced_path_agent(
+            OWN_SESSION,
+            SourcedPathRecall {
+                id: "sess-575-trace:u919",
+                text: recalled,
+                session: Some("other-session-id"),
+            },
+        );
+        let history = resumed_history_with_brief("What does the health probe allowlist say?");
+        // 1. First request builds the fold prefix -> fold-prefix trace (latch write).
+        let _out = agent.request_messages(&history);
+        // 2. The continued-fold relatch site, driven directly through the cached-prefix store the
+        //    first fold populated. A real second request re-folds here (the tail regrew past the
+        //    trigger), so the relatch is exercised through the method the continued arm calls —
+        //    the same code path a cached fold takes, with a deterministic entry.
+        let thread = agent
+            .thread_key()
+            .expect("the agent is armed with a session");
+        let brief = "What does the health probe allowlist say?";
+        agent.relatch_prefix_recall(&thread, brief);
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains("jack-latch: site=fold-prefix")
+                && logged.contains("ids=sess-575-trace:u919"),
+            "the fold-prefix latch site must log its item ids:\n{logged}"
+        );
+        assert!(
+            logged.contains("jack-latch: site=fold-continued")
+                && logged.contains("ids=sess-575-trace:u919"),
+            "the continued-fold relatch site must log the stored item ids:\n{logged}"
         );
     }
 }
