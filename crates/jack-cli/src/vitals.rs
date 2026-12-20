@@ -1406,12 +1406,26 @@ fn publish_managed_agent_key(sage_home: &Path) {
 ///
 /// `Err` is a failure to report (the node is named but unusable); `Ok(None)` means nothing is
 /// configured after all and the caller should SKIP.
-fn transport_for(target: &NodeTarget) -> Result<Option<jack_sage::HttpSageTransport>, String> {
+///
+/// #641: the companion key is published for BOTH arms. It used to be filled only for `Managed`,
+/// so a shell exporting `JACK_SAGE_URL` with `SAGE_AGENT_KEY` unset failed as "node configured but
+/// unusable: no SAGE agent key" although the key sits at `<sage home>/agents/jack/agent.key`. The
+/// `Configured` arm resolves that same home from the config home the checks already hold.
+fn transport_for(
+    target: &NodeTarget,
+    config_home: Option<&Path>,
+) -> Result<Option<jack_sage::HttpSageTransport>, String> {
     let Some(endpoint) = target.endpoint() else {
         return Ok(None);
     };
-    if let NodeTarget::Managed { home, .. } = target {
-        publish_managed_agent_key(home);
+    match target {
+        NodeTarget::Managed { home, .. } => publish_managed_agent_key(home),
+        NodeTarget::Configured(_) => {
+            if let Some(home) = config_home {
+                publish_managed_agent_key(&home.join("sage"));
+            }
+        }
+        NodeTarget::Unset => {}
     }
     jack_sage::HttpSageTransport::from_env_with_endpoint(Some(endpoint.to_string()))
         .map_err(|err| err.to_string())
@@ -1431,7 +1445,7 @@ pub(crate) fn check_node_reachable(config_home: Option<&Path>) -> Check {
         return Check::skip(expectation, target.skip_reason());
     }
     let node_url = target.endpoint().unwrap_or_default().to_string();
-    match transport_for(&target) {
+    match transport_for(&target, config_home) {
         Ok(None) => Check::skip(expectation, target.skip_reason()),
         // The transport needs a 32-byte agent key. Its absence is a real, named breakage: the node
         // is configured but cannot be asked, which is exactly the "unreachable" class of miss.
@@ -1589,7 +1603,7 @@ fn check_recall_path(config_home: Option<&Path>) -> Check {
         return Check::skip(expectation, target.skip_reason());
     }
     let via = target.describe();
-    let transport = match transport_for(&target) {
+    let transport = match transport_for(&target, config_home) {
         Ok(Some(transport)) => transport,
         Ok(None) => return Check::skip(expectation, target.skip_reason()),
         Err(err) => return Check::fail(expectation, format!("node unusable: {err}")),
