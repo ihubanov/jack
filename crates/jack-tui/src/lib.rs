@@ -282,6 +282,11 @@ pub use tui::ClockZone;
 // (jack-cli's interactive loop) can name it without taking its own ratatui dependency.
 #[cfg(feature = "tui")]
 pub use ratatui::backend::Backend;
+// #349: ratatui's in-memory backend, re-exported for the same reason as `Backend` — a downstream
+// crate's test can build a `TuiUi<TestBackend>` without taking its own ratatui dependency. This is
+// ratatui's own public type; nothing that was not already reachable is exposed.
+#[cfg(feature = "tui")]
+pub use ratatui::backend::TestBackend;
 #[cfg(feature = "tui")]
 pub use tui::{BlockKey, MenuKey, MouseHint, ScrollCmd, TuiUi};
 
