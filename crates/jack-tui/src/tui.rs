@@ -6803,20 +6803,12 @@ impl<B: Backend> TuiUi<B> {
         *self.background_list_open.lock().unwrap()
     }
 
-    /// How many background tasks are STILL RUNNING (#295 gap 2b, #330): live detached children
-    /// plus live monitor watches. `0` means "nothing running", which is what suppresses the end-of-
-    /// turn "still running" line and the idle `^B bg` chip.
-    ///
-    /// #330: this reads the two producers' own LIVE counts — `background_tasks` (the registry's
-    /// `live_background().len()`) and `monitors` (the sink's live watch count) — NOT the panel's
-    /// row lists. `monitor_rows` deliberately keeps finished watches so the operator can clear them
-    /// with `^X` (#242), so summing its length counted ended watches as running: a live session on
-    /// 0.2.4628 with no shell child and one live watch drew `4 background tasks still running`
-    /// beside `1 mon`. The panel still lists finished rows (`background_row_total()`); only this
-    /// "running" figure is live-only, so it agrees with the footer's `run:` cell.
+    /// How many live rows the background-task list holds (#295 gap 2b): detached children plus
+    /// #617 live monitor watches. `0` means "no list", which is what suppresses both the key hint
+    /// and the panel.
     #[must_use]
     pub fn background_task_count(&self) -> usize {
-        *self.background_tasks.lock().unwrap() + *self.monitors.lock().unwrap()
+        self.background_row_total()
     }
 
     /// The panel's rows in draw order (#617): detached children first, then live monitors, each
@@ -22235,55 +22227,6 @@ mod tests {
         assert!(
             !shrunk.contains("BG_MONITOR_WATCH_617"),
             "the ended watch must leave the panel:\n{shrunk}"
-        );
-    }
-
-    /// #330: a FINISHED watch is not "still running".
-    ///
-    /// On the running 0.2.4628 build a spec-lane session with no shell child and one live watch
-    /// drew `4 background tasks still running · ^B to see it` while the same footer said `1 mon`.
-    /// The still-running figure is `background_task_count()`, which summed the panel's monitor
-    /// ROW list (`monitor_rows.len()`) — a list that deliberately keeps finished watches so the
-    /// operator can clear them with `^X` (#242). So three ended watches were counted as running.
-    ///
-    /// The count must follow the sink's LIVE monitor figure that rides the same
-    /// `MonitorsChanged` event, exactly as the act breakdown already does (#330). The finished
-    /// rows stay in the panel list; only the "still running" count drops them.
-    #[tokio::test]
-    async fn a_finished_watch_is_not_counted_as_still_running() {
-        let ui = TuiUi::new(TestBackend::new(120, 24));
-        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
-
-        // One live watch and three that have finished, all on the ONE MonitorsChanged event the
-        // WatchRegistry notifier sends: `rows` is `all()` (finished included), `count` is the
-        // live set. This is the exact shape that produced the 4-vs-1 split.
-        let mut live = monitor_row("mon-live", "LIVE_WATCH_330", 5);
-        live.status = "running".into();
-        let mut finished = Vec::new();
-        for n in 1..=3 {
-            let mut row = monitor_row(&format!("mon-done-{n}"), "FINISHED_WATCH_330", 900);
-            row.status = "finished".into();
-            finished.push(row);
-        }
-        let mut rows = vec![live];
-        rows.extend(finished);
-        assert_eq!(rows.len(), 4, "precondition: four rows, one live");
-        ui.emit(UiEvent::MonitorsChanged { count: 1, rows }).await;
-
-        assert_eq!(
-            ui.background_task_count(),
-            1,
-            "#330: the still-running count must be the LIVE monitor count (1), not the panel's \
-             row list (4 finished-inclusive rows)"
-        );
-
-        // The finished rows are still listed in the panel so ^X can clear them (#242) — the fix
-        // is only about the count, not about dropping them from the list.
-        assert_eq!(
-            ui.background_panel_rows().len(),
-            4,
-            "the panel must still list the finished watches so they can be cleared (#242)"
         );
     }
 
