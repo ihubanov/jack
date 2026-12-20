@@ -7006,6 +7006,10 @@ impl ToolRunner for EgressInterceptRunner {
                 };
                 if let Some(reason) = refusal {
                     return ToolOutput {
+                        // #375: the egress-gate refusal is JACK's own sentence about the call —
+                        // harness-authored bytes naming no external content, so it must not taint
+                        // the turn that reads it (the same rule as `DenyRunner`'s refusal).
+                        harness_authored: true,
                         content: reason,
                         blocks: None,
                         transcript: None,
@@ -9790,6 +9794,7 @@ mod egress_intercept_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -9925,6 +9930,59 @@ mod egress_intercept_tests {
             out.content
         );
         assert_eq!(seen.lock().unwrap().clone(), vec!["WebFetch".to_string()]);
+    }
+
+    /// #375: the egress seam's refusal is JACK's own sentence about the call — it names no
+    /// external content — so it must be stamped `harness_authored: true` and must not taint the
+    /// turn that reads it (the same rule `DenyRunner`'s refusal follows). An engine that returns
+    /// `Decision::Deny` drives the seam's refusal branch; both an `mcp__*` name and `SendMessage`
+    /// are unseen by the runtime, so `egress_gate_question` fires for them and the seam refuses.
+    #[tokio::test]
+    async fn an_egress_refusal_is_harness_authored_so_it_cannot_taint() {
+        /// An inner engine that refuses every request, so the seam's refusal branch is reached.
+        struct DenyAll;
+
+        #[async_trait]
+        impl PermissionEngine for DenyAll {
+            async fn evaluate(
+                &self,
+                _request: &PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                Decision::Deny {
+                    reason: "inner floor".into(),
+                }
+            }
+
+            fn dangerous_patterns(&self) -> &[DangerousPattern] {
+                &[]
+            }
+        }
+
+        let _scope = untrusted();
+        for tool in ["SendMessage", "mcp__squire__tap"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let runner = EgressInterceptRunner::new(
+                Box::new(Recording(Arc::clone(&seen))),
+                Arc::new(DenyAll),
+                PathBuf::from("/work/project"),
+                WorkspaceTrust::Trusted,
+            );
+            let out = runner.run("call-7", tool, &json!({})).await;
+            assert!(out.is_error, "{tool} must be refused");
+            assert_eq!(
+                out.content, "inner floor",
+                "the engine's own reason is passed through"
+            );
+            assert!(
+                out.harness_authored,
+                "{tool}: an egress refusal JACK wrote about the call must be harness-authored"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{tool}: a refused call must never reach the inner runner"
+            );
+        }
     }
 }
 

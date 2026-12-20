@@ -66,6 +66,30 @@ writes ABOUT THE CALL, naming no external bytes, so both now set `harness_author
 so the fence is proved). Both FAILED with the flag reverted (`RED_RC=101`, turn.rs:9573 and
 subagents.rs:5217) and pass with it set (`GREEN_RC=0`, 2 passed).
 
+**The egress-gate refusal, the same rule at a third producer.** The merge of `main` into this
+branch left the egress-origin intercept seam (`EgressInterceptRunner::run`, added by #672) building
+its `ToolOutput` with no `harness_authored` field at all, so the bin did not compile (E0063). It is
+the same class of sentence as `DenyRunner`'s refusal — Jack writing about the call, naming no
+external bytes — so it is stamped `harness_authored: true` (not `false`: a refusal built with
+`false` taints the turn that reads it, which is the defect the paragraph above closed). The test
+runner in `mod egress_intercept_tests` also gained the field (`harness_authored: false`), since it
+is a test stub standing in for a tool result, not a refusal. Witness:
+`turn::egress_intercept_tests::an_egress_refusal_is_harness_authored_so_it_cannot_taint`
+(`crates/jack-cli/src/turn.rs`) drives a `DenyAll` engine through both forgettable families
+(`SendMessage`, `mcp__squire__tap`), asserts the returned `ToolOutput` carries
+`harness_authored == true`, and asserts the inner `Recording` runner never ran. **Measured on the
+Jetson over SSH** (`~/Documents/tmp/jack669`, `~/Documents/tmp/one-at-a-time`):
+`cargo test -p jack-cli --features live-transport --bin jack --
+turn::egress_intercept_tests::an_egress_refusal_is_harness_authored_so_it_cannot_taint --exact` →
+`1 passed; 0 failed`; the RED arm (the same tree with only that flag flipped back to `false`) →
+`RED_RC=101`, `test result: FAILED. 0 passed; 1 failed`, panicking at `turn.rs:9977` on the
+`harness_authored` assertion; the whole `egress_intercept_tests` module → `6 passed; 0 failed`;
+`cargo clippy -p jack-cli --all-targets -- -D warnings` → `RC=0` and the CI clippy shape
+`cargo clippy -p jack-cli --features tui -- -D warnings` → `RC=0`; `rustfmt --edition 2021 --check`
+on `turn.rs` → `RC=0`. The `turn` module is gated on `live-transport` (`crates/jack-cli/src/main.rs`),
+so a default-feature test run compiles none of these rows — the feature is required to observe them
+at all.
+
 **Not measured on this machine.** Local builds are prohibited here; CI is the executor of record for
 this row. The witnesses added on the branch are the six taint rows (Write→Read allowed, poisoned
 README refused, Bash stdout taints while `Exit code 0` does not, MCP result taints, a mixed result
