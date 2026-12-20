@@ -2626,6 +2626,11 @@ pub async fn run_interactive(
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
     // `jack_tools::default_set`, whose names are pinned to the tool capture.
     set.register(Arc::new(jack_tools::ConfigTool::new()));
+    // #398: `RequestRestart` registers on the same capture-less route. Its approval is the
+    // interviewer's prompt — a human keypress at this terminal — not a permission verdict, so a
+    // model call can only raise the question, never answer it: no bypass mode, hook, settings
+    // allow rule or pre-approval reaches `ToolContext::interviewer`.
+    set.register(Arc::new(jack_tools::RequestRestart::new()));
     // #626: `Schedule` takes the same capture-less route for the same reason — the tool capture
     // has no `Schedule`, because scheduling is vendor-derived there. Registered with THIS
     // session's resolved home so the tool writes the store the idle tick below reads, rather than
