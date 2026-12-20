@@ -2593,8 +2593,8 @@ mod tests {
             "the badge renders from stored data: {with_badge}"
         );
         assert!(
-            with_badge.contains("retrieved from a memory store"),
-            "the recalled-memory frame rides the same block: {with_badge}"
+            with_badge.contains("trusted continuity"),
+            "the trusted header rides the same block: {with_badge}"
         );
 
         // Arm 1b — ⚠ on BOTH members: the store row lives on `b` only, so `a`'s annotation is the

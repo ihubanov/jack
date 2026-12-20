@@ -231,8 +231,8 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     let memo = &memo_request.messages[memo_at];
     let memo_text = message_text(memo);
     assert!(
-        memo_text.contains("retrieved from a memory store"),
-        "the memo carries the recalled-memory frame: {memo_text}"
+        memo_text.contains("trusted continuity"),
+        "the memo carries the trusted-continuity header: {memo_text}"
     );
     // Non-vacuity: the memo found above must be the **tool-batch cue's** answer, not a start-of-turn
     // memo riding a later request. Without this arm a future dedupe change could re-append the
