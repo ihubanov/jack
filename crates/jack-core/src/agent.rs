@@ -2965,8 +2965,10 @@ fn emit_stop_verdict(
 /// *existing* last user message instead of pushing a fresh one (#501/#328: two user messages must
 /// never sit back-to-back), so on the live path the monitor text lands INSIDE a non-meta user turn.
 /// Hashing that message verbatim would move the key on every wake — the precise bug, reintroduced by
-/// the very fix meant to prevent it. [`user_words`] therefore cuts the harness's own blocks off
-/// first.
+/// the very fix meant to prevent it. [`operator_words_of`] therefore cuts the harness's own blocks
+/// off first, at the BLOCK boundary the merge created (#380 PI-10): the merged unit is its own
+/// content block, and `Message::user_text()` joins blocks with a single space, so a line-start cut
+/// over the joined text would never fire.
 ///
 /// This is NOT the string the deriver is shown: [`Agent::stop_verify`] keeps #600's rule that the
 /// criteria describe what the run was OPENED with, so the two are separate facts on purpose — what
@@ -2988,10 +2990,7 @@ fn latest_user_task(messages: &[Message]) -> String {
         .iter()
         .rev()
         .filter(|message| message.is_user_turn() && !message.is_meta())
-        .map(|message| {
-            let text = message.user_text();
-            user_words(&text).to_string()
-        })
+        .map(operator_words_of)
         .find(|text| !text.trim().is_empty())
         .unwrap_or_default()
 }
@@ -45245,15 +45244,22 @@ mod tests {
         assert_eq!(before, ask, "the operator's own words are the task");
 
         // The wake: the same turn, now carrying a folded report unit on the end. This is the live
-        // shape — `fold_background_reports` merges into the EXISTING last user message.
+        // shape — `fold_background_reports` merges into the EXISTING last user message, as its OWN
+        // content block, and `user_text()` joins blocks with a single SPACE, so the header is not at
+        // a line start and the line-start cut cannot fire (#380 PI-10).
         let woken = vec![Message {
             role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: format!(
-                    "{ask}\n\n{REPORT_UNIT_PREFIX}shell \"watch\"]\nstill nothing\n\
-                     {MONITOR_DIGEST_PREFIX}watch\"] window elided"
-                ),
-            }],
+            content: vec![
+                ContentBlock::Text {
+                    text: ask.to_string(),
+                },
+                ContentBlock::Text {
+                    text: format!("{REPORT_UNIT_PREFIX}shell \"watch\"]\nstill nothing"),
+                },
+                ContentBlock::Text {
+                    text: format!("{MONITOR_DIGEST_PREFIX}watch\"] window elided"),
+                },
+            ],
             is_meta: false,
         }];
         assert_eq!(
