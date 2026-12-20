@@ -1217,10 +1217,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             .into_iter()
             .map(|text| Message {
                 role: Role::User,
-                // #377: the model sees a visible provenance frame, not raw text.
-                content: vec![ContentBlock::Text {
-                    text: jack_core::hooks::hook_context_frame(&text),
-                }],
+                content: vec![ContentBlock::Text { text }],
                 is_meta: true,
             }),
     );
@@ -2603,10 +2600,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 .into_iter()
                 .map(|text| Message {
                     role: Role::User,
-                    // #377: the model sees a visible provenance frame, not raw text.
-                    content: vec![ContentBlock::Text {
-                        text: jack_core::hooks::hook_context_frame(&text),
-                    }],
+                    content: vec![ContentBlock::Text { text }],
                     is_meta: true,
                 }),
         );

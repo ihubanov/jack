@@ -909,9 +909,6 @@ pub struct Watch {
     /// The resolved log path, kept for a session's status surface.
     path: PathBuf,
     armed_at: u64,
-    /// When the watcher ENDED, in epoch seconds; zero while it still runs. #470: `status` keeps an
-    /// ended watcher listed, so its elapsed must stop at this mark rather than grow for ever.
-    ended_at: AtomicU64,
     /// Verdicts ready to be collected, in order.
     outcomes: Mutex<Vec<WatchOutcome>>,
     /// Set by `stop`.
@@ -985,20 +982,6 @@ impl Watch {
         self.finished.load(Ordering::Acquire)
     }
 
-    /// #470: mark the watcher ended and FREEZE its elapsed clock.
-    ///
-    /// The freeze lands BEFORE the flag is published, so a reader that observes `finished`
-    /// also reads a stopped age, and the terminal `emit` below reports the ended row.
-    fn mark_finished(&self) {
-        let _ = self.ended_at.compare_exchange(
-            0,
-            epoch_secs().max(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        self.finished.store(true, Ordering::Release);
-    }
-
     /// Whether a stop was requested.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
@@ -1008,12 +991,7 @@ impl Watch {
     /// How many seconds since arming.
     #[must_use]
     pub fn age_secs(&self) -> u64 {
-        // #470: a FINISHED watcher's elapsed is frozen at the moment it ended. `status` keeps
-        // ended rows (their verdicts are still readable there), and a clock that grew for ever
-        // made a watch that ended an hour ago read as `3840s in` while saying `finished`.
-        let ended = self.ended_at.load(Ordering::Acquire);
-        let now = if ended == 0 { epoch_secs() } else { ended };
-        now.saturating_sub(self.armed_at)
+        epoch_secs().saturating_sub(self.armed_at)
     }
 
     /// The verdicts that have arrived, oldest first, removed from the watcher.
@@ -1491,7 +1469,6 @@ impl WatchOutputTool {
             hints: hints.clone(),
             path: path.clone(),
             armed_at: epoch_secs(),
-            ended_at: AtomicU64::new(0),
             outcomes: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -1954,12 +1931,12 @@ fn supervise(
             Err(err) => {
                 watch.looks.fetch_add(1, Ordering::Relaxed);
                 watch.news.fetch_add(1, Ordering::Relaxed);
-                watch.mark_finished();
                 emit(
                     &watch,
                     &registry,
                     WatchOutcome::new(Verdict::DoneFailure, err, String::new(), 0),
                 );
+                watch.finished.store(true, Ordering::Release);
                 crate::active_waits::settled(watch.id());
                 return;
             }
@@ -2092,12 +2069,6 @@ fn supervise(
     // loop past `publish`, and a quiet watch's count must still reach the ending's report.
     let mut outcome = outcome;
     outcome.folded = outcome.folded.saturating_add(seen.take_folded());
-    // #470: marked ended BEFORE the terminal emit. That emit is the LAST push the panel and
-    // the footer's `run: N mon` receive, and both are computed by the notifier's on_change
-    // read of `finished`/`live_count`; marking afterwards left the final published count
-    // still including this watcher and nothing pushed a correction, so an ended watch was
-    // counted as running for the session's life.
-    watch.mark_finished();
     watch.news.fetch_add(1, Ordering::Relaxed);
     emit(&watch, &registry, outcome);
     if let Some(mut child) = child {
@@ -2108,6 +2079,7 @@ fn supervise(
         #[cfg(unix)]
         crate::bash::untrack_group_of(child.id());
     }
+    watch.finished.store(true, Ordering::Release);
     // It ended, however it did — the row must not keep naming a watcher nobody is holding.
     crate::active_waits::settled(watch.id());
 }
@@ -3311,73 +3283,6 @@ mod tests {
         );
     }
 
-    /// #470: a watch that has ENDED must stop being counted as running and stop its clock.
-    ///
-    /// The incident (Jack 0.2.4656, pid 2700539, session db8bf6cc): `status` reported
-    /// `watch-2700539-3 finished — ssh (3059s in, 6 look(s), 2 news, judge 0/40): stopped on
-    /// request` at 08:30:54Z and `(3840s in, …)` at 08:43:53Z (transcript lines 35304 and 35330),
-    /// and watchers that had already delivered were still growing past 4650s. Two halves, both
-    /// pinned here:
-    ///
-    /// * the age came from `Watch::age_secs` (watch_output.rs:993) against the live clock with no
-    ///   freeze at the end, so a finished row's elapsed grew for ever;
-    /// * the count the footer's `run: N mon` reads (`WatchRegistry::live_count`,
-    ///   watch_output.rs:1125) is read by the notifier, and the supervisor set `finished`
-    ///   (watch_output.rs:2082) AFTER its terminal `emit` (watch_output.rs:2073) — so the last
-    ///   count published still included the ended watcher and no later push corrected it.
-    #[tokio::test]
-    async fn a_finished_watch_stops_counting_as_running_and_freezes_its_elapsed() {
-        let dir = fixture("stale-watch");
-        // Every push a session would make: (the live count the footer reads, was the watch ended).
-        let pushes: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&pushes);
-        let counted = WatchRegistry::new(dir.path(), "stale-watch");
-        let counter = counted.clone();
-        let registry = counted.with_notify(Arc::new(move |watch: &Watch| {
-            let count = counter.live_count();
-            if let Ok(mut pushes) = sink.lock() {
-                pushes.push((count, watch.is_finished()));
-            }
-        }));
-        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new())
-            .with_interval(Duration::from_millis(200));
-        let ctx = ctx(&dir);
-        let armed = tool
-            .call(
-                json!({"action": "arm", "source": "command", "target": "echo done",
-                       "goal": "the watcher ends at once"}),
-                &ctx,
-            )
-            .await;
-        assert!(matches!(armed, Outcome::Ok { .. }), "the arm: {armed:?}");
-        assert!(
-            until(|| {
-                let all = registry.all();
-                !all.is_empty() && all.iter().all(|watch| watch.is_finished())
-            }),
-            "the command exits at once, so the watcher ends"
-        );
-
-        // The last push the footer and the panel received must count NOTHING and say finished.
-        let last = pushes.lock().unwrap().last().copied();
-        assert_eq!(
-            last,
-            Some((0, true)),
-            "the terminal push must not count an ended watch as running: {last:?}"
-        );
-
-        // And the finished row's age is frozen: it read `finished` while the clock ran on.
-        let watch = registry.all().into_iter().next().expect("the one watch");
-        let at_end = watch.age_secs();
-        std::thread::sleep(Duration::from_millis(1100));
-        assert_eq!(
-            watch.age_secs(),
-            at_end,
-            "a finished watch's elapsed must not keep growing"
-        );
-    }
-
     /// #915: a DIFFERENT target is a different resource and must not stop the first watcher.
     #[tokio::test]
     async fn arming_a_different_target_leaves_the_first_watch_live() {
@@ -3696,7 +3601,6 @@ mod tests {
             hints: Vec::new(),
             path: PathBuf::from("/tmp/watched.log"),
             armed_at: epoch_secs(),
-            ended_at: AtomicU64::new(0),
             outcomes: Mutex::new(vec![WatchOutcome::new(
                 Verdict::DoneFailure,
                 "the command ended with exit code 2",
@@ -3830,7 +3734,6 @@ mod tests {
             hints: Vec::new(),
             path: dir.join("run.log"),
             armed_at: epoch_secs(),
-            ended_at: AtomicU64::new(0),
             outcomes: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
             finished: AtomicBool::new(false),

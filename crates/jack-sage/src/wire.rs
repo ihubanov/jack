@@ -5746,99 +5746,27 @@ impl HttpSageTransport {
     /// Goes through the audited submit (read-back confirmed), so an id is only returned when the
     /// store actually holds the record.
     ///
-    /// #397: two node answers that are not refusals used to abort the lesson migration:
-    ///
-    /// * **503 fenced** — the node held the signing key. The submit was graded `Held`, and with
-    ///   the empty retry schedule this call passed, it spooled the write and returned `Rejected`,
-    ///   so `migrate_from_file` aborted before the generation pointer was written and every lane
-    ///   stayed on `no-live-lessons`. It now waits on the ordinary held-retry schedule.
-    /// * **202 `status:"indeterminate"`** — the node accepted the write and has not returned an id
-    ///   yet. A missing `memory_id` is therefore not a malformed answer: the id is resolved by
-    ///   reading the lesson domain back, and only a read-back that never finds the record is an
-    ///   error.
-    ///
     /// # Errors
     ///
     /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] when the
-    /// node refuses the write, [`SageError::Malformed`] when the submit carried no id AND the
-    /// read-back never found a record carrying this write's nonce.
-    ///
-    /// #397 security MEDIUM: a same-content record already in the lesson domain — another lane's,
-    /// another agent's, an earlier run's — is **not** this write, so a content match alone cannot
-    /// resolve the id. The write therefore carries a fresh per-write nonce in its content and the
-    /// read-back requires that nonce ([`lesson_row_is_this_write`]); when no row carries it the
-    /// call fails closed rather than handing back someone else's id.
+    /// node refuses the write, [`SageError::Malformed`] when the submit carries no id.
     pub fn write_domain_memory(&self, domain: &str, content: &str) -> Result<String, SageError> {
-        // #397 security MEDIUM: the nonce rides in the submitted content, which the node stores
-        // verbatim, so the read-back can tell THIS write's record from a same-content one.
-        let nonce = lesson_write_nonce()?;
-        let marked = lesson_content_with_nonce(content, &nonce);
-        let write_started_epoch_s = now_unix();
-        let mut request = RememberRequest::new(marked.as_str());
+        let mut request = RememberRequest::new(content);
         // #397: the spec's lesson namespace has no ancestor the companion owns, so the write is
         // re-homed under `split_base_domain()` before it leaves (see `lesson_wire_domain`).
         request.domain = Some(lesson_wire_domain(domain));
         // A lesson record is written by Jack itself, not asserted by a model turn, so it is not
         // subject to the #919 grounding split.
         request.grounded = true;
-        // #397: the ordinary held-retry schedule. An empty schedule made every 503 (the node's
-        // signing-key fence) a hard failure, which aborted the lesson migration before its
-        // generation pointer was written — so no lane ever got its lessons.
-        let schedule = self.held_schedule();
-        let (accepted, _readback) = self.submit_audited("sage_lessons", &request, &schedule)?;
-        if let Some(id) = accepted.get("memory_id").and_then(Value::as_str) {
-            return Ok(id.to_owned());
-        }
-        self.lesson_id_by_readback(domain, &nonce, write_started_epoch_s)
-    }
-
-    /// #397: the node's id for a lesson write it accepted without returning one (HTTP 202 /
-    /// `status:"indeterminate"` — the signer fence still holds the tx).
-    ///
-    /// Reads the lesson domain back and takes the newest row that is THIS write's record.
-    ///
-    /// #397 security MEDIUM: a content match alone is NOT evidence that this write landed — the
-    /// same text may already sit in the lesson domain from another lane, another agent, or an
-    /// earlier run (the same defect class #561 fixed on the ordinary write path,
-    /// [`Self::write_readback_scoped`]). This write therefore carries a fresh per-write nonce in
-    /// its content ([`lesson_content_with_nonce`], which the node stores verbatim — the observed
-    /// `content` round-trips byte-for-byte through `/v1/memory/submit` → `/v1/memory/list`), and a
-    /// row only counts when it carries that exact nonce ([`lesson_row_is_this_write`]). When the
-    /// row also reports a `created_at` or `submitting_agent` those are checked as well; an ABSENT
-    /// field is not evidence against the match (the node may omit it).
-    ///
-    /// Fails closed: when no row carries this write's nonce the call returns
-    /// [`SageError::Malformed`] rather than a same-content record's id.
-    ///
-    /// # Errors
-    ///
-    /// [`SageError::Transport`] / [`SageError::Rejected`] from the list read, or
-    /// [`SageError::Malformed`] when no record carrying this write's nonce shows up in the lesson
-    /// domain.
-    fn lesson_id_by_readback(
-        &self,
-        domain: &str,
-        nonce: &str,
-        write_started_epoch_s: i64,
-    ) -> Result<String, SageError> {
-        let mut waits = LESSON_ID_READBACK_DELAYS_MS.iter();
-        loop {
-            let rows = self.list_domain_memories_full(domain)?;
-            if let Some(row) = rows.iter().rev().find(|row| {
-                lesson_row_is_this_write(row, nonce, write_started_epoch_s, self.agent_id())
-            }) {
-                return Ok(row.memory_id.clone());
-            }
-            let Some(delay) = waits.next() else {
-                return Err(SageError::Malformed {
-                    tool: "sage_lessons".into(),
-                    detail: "the submitted lesson record was not confirmed in the lesson domain: \
-                         no read-back row carried this write's nonce"
-                        .into(),
-                });
-            };
-            std::thread::sleep(Duration::from_millis(*delay));
-        }
+        let (accepted, _readback) = self.submit_audited("sage_lessons", &request, &[])?;
+        accepted
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: "the lesson submit returned no memory_id".into(),
+            })
     }
 
     /// #397: every memory in `domain`, in **storage order** (oldest first), as
@@ -5853,24 +5781,6 @@ impl HttpSageTransport {
     /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] on a
     /// non-200, [`SageError::Malformed`] when the body carries no `memories` array.
     pub fn list_domain_memories(&self, domain: &str) -> Result<Vec<(String, String)>, SageError> {
-        Ok(self
-            .list_domain_memories_full(domain)?
-            .into_iter()
-            .map(|row| (row.memory_id, row.content))
-            .collect())
-    }
-
-    /// #397: the `/v1/memory/list` rows with the fields the lesson read-back discriminates on.
-    ///
-    /// `memory_id` and `content` are the fields the route is documented to return (spec
-    /// sage-client.md §7); `created_at` / `submitting_agent` are read when the node sends them and
-    /// left empty when it does not, which the read-back treats as "not evidence", never as a
-    /// mismatch.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::list_domain_memories`].
-    fn list_domain_memories_full(&self, domain: &str) -> Result<Vec<LessonListRow>, SageError> {
         let url = format!(
             "{}{MEMORY_PATH}/list?domain={}&limit={LESSON_LIST_LIMIT}&sort=newest",
             self.config.endpoint,
@@ -5900,26 +5810,13 @@ impl HttpSageTransport {
                 tool: "sage_lessons".into(),
                 detail: "response carried no `memories` array".into(),
             })?;
-        let mut out: Vec<LessonListRow> = Vec::with_capacity(rows.len());
+        let mut out: Vec<(String, String)> = Vec::with_capacity(rows.len());
         for row in rows {
             if let (Some(id), Some(content)) = (
                 row.get("memory_id").and_then(Value::as_str),
                 row.get("content").and_then(Value::as_str),
             ) {
-                out.push(LessonListRow {
-                    memory_id: id.to_string(),
-                    content: content.to_string(),
-                    created_at: row
-                        .get("created_at")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    submitting_agent: row
-                        .get("submitting_agent")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                });
+                out.push((id.to_string(), content.to_string()));
             }
         }
         out.reverse();
@@ -5927,90 +5824,9 @@ impl HttpSageTransport {
     }
 }
 
-/// #397 security MEDIUM: one row of `GET /v1/memory/list`. Carries the fields a lesson read-back
-/// can discriminate on, not content alone.
-struct LessonListRow {
-    memory_id: String,
-    content: String,
-    /// RFC 3339 creation time, when the node reports one (`""` when it does not).
-    created_at: String,
-    /// 64-hex submitting agent, when the node reports one (`""` when it does not).
-    submitting_agent: String,
-}
-
-/// #397 security MEDIUM: the JSON key / text marker that carries this write's nonce inside the
-/// submitted lesson content. The node stores `content` verbatim, so the marker survives to the
-/// read-back; a same-content record written by another lane/agent/run does NOT carry it.
-const LESSON_WRITE_NONCE_KEY: &str = "write_nonce";
-
-/// #397 security MEDIUM: a fresh 128-bit nonce for one lesson write, hex-encoded.
-///
-/// # Errors
-///
-/// [`SageError::Config`] if the system RNG fails.
-fn lesson_write_nonce() -> Result<String, SageError> {
-    let mut bytes = [0u8; 16];
-    SystemRandom::new().fill(&mut bytes).map_err(|_| {
-        SageError::Config("system RNG failed generating a lesson write nonce".into())
-    })?;
-    Ok(hex(&bytes))
-}
-
-/// #397 security MEDIUM: `content` carrying this write's nonce.
-///
-/// A JSON object gets the nonce as a `write_nonce` field (the lesson store parses every record as
-/// JSON, so the injected content must stay valid JSON); anything else gets a trailing marker line.
-fn lesson_content_with_nonce(content: &str, nonce: &str) -> String {
-    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(content) {
-        map.insert(
-            LESSON_WRITE_NONCE_KEY.to_string(),
-            Value::String(nonce.to_string()),
-        );
-        return Value::Object(map).to_string();
-    }
-    format!("{content}\n{LESSON_WRITE_NONCE_KEY}={nonce}")
-}
-
-/// #397 security MEDIUM: whether a stored row's content carries this write's exact nonce.
-fn lesson_content_carries_nonce(stored: &str, nonce: &str) -> bool {
-    stored.contains(&format!("\"{LESSON_WRITE_NONCE_KEY}\":\"{nonce}\""))
-        || stored.contains(&format!("{LESSON_WRITE_NONCE_KEY}={nonce}"))
-}
-
-/// #397 security MEDIUM: whether a lesson-domain row is THIS write's record.
-///
-/// The nonce is the discriminator that cannot be produced by a same-content record written
-/// earlier, by another lane, or by another agent — it is fresh per write and rides in the content
-/// the node stores verbatim. `created_at` and `submitting_agent` are extra evidence when the node
-/// reports them (an older record, or one submitted by another agent, is not this write); an
-/// absent field is not evidence against the match.
-fn lesson_row_is_this_write(
-    row: &LessonListRow,
-    nonce: &str,
-    write_started_epoch_s: i64,
-    own_agent: &str,
-) -> bool {
-    if !lesson_content_carries_nonce(&row.content, nonce) {
-        return false;
-    }
-    if let Some(created) = parse_rfc3339_epoch_seconds(&row.created_at) {
-        if created < write_started_epoch_s.saturating_sub(OUTBOX_READBACK_SKEW_SECONDS) {
-            return false;
-        }
-    }
-    let agent = row.submitting_agent.trim();
-    !(!agent.is_empty() && agent != own_agent.trim())
-}
-
 /// #397: how many lesson-domain rows one read asks the node for. A scope's lesson domain holds a
 /// handful of generations plus a few records each, so this is well above any real scope.
 const LESSON_LIST_LIMIT: u32 = 200;
-
-/// #397: how long a lesson write that the node accepted without returning a `memory_id` (HTTP
-/// 202 / `status:"indeterminate"` — the signer fence is still holding the tx) waits between
-/// read-backs before giving up. Total wait is ~5 s: long enough for a normal fence to clear, short
-/// enough that a migration of many lessons does not stall a session startup.
-const LESSON_ID_READBACK_DELAYS_MS: [u64; 4] = [250, 750, 1500, 2500];
 
 #[cfg(test)]
 mod egress_tests {
@@ -6142,166 +5958,6 @@ mod egress_tests {
             "the outcome report must name the node id, saw {seen:?}"
         );
         drop(seen);
-        let _ = server.join();
-    }
-
-    /// #397: a lesson write the node answers with the signing-key fence (503) and then accepts
-    /// without returning an id (202 `status:"indeterminate"`) must still yield the node's lesson id.
-    ///
-    /// Before the fix the empty retry schedule turned the 503 into a hard error and the missing
-    /// `memory_id` on the 202 into a `Malformed` one, so `migrate_from_file` aborted before its
-    /// generation pointer was written and every lane stayed on `no-live-lessons`.
-    #[test]
-    fn a_fenced_then_empty_lesson_submit_still_yields_the_node_id() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        listener
-            .set_nonblocking(true)
-            .expect("stub node accepts without blocking");
-        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_writer = Arc::clone(&seen);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_writer = Arc::clone(&done);
-        // #397 security MEDIUM: the read-back requires THIS write's nonce, so the stub serves the
-        // row carrying the nonce the submit's own content carried.
-        let submit_nonce: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let submit_nonce_writer = Arc::clone(&submit_nonce);
-
-        let server = std::thread::spawn(move || {
-            // The held-retry sleep alone is ~2 s (HELD_RETRY_BACKOFF_SECS), so an idle timeout
-            // would close the stub before the retry arrives: serve until the test is finished.
-            let mut submits = 0u8;
-            loop {
-                if done_writer.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok((mut sock, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                };
-                sock.set_nonblocking(false).ok();
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match sock.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                    }
-                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
-                        let need = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if raw.len() >= sep + 4 + need {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                let request_line = text.lines().next().unwrap_or_default().to_string();
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_string();
-                let path = parts.next().unwrap_or_default().to_string();
-                seen_writer.lock().unwrap().push((method, path.clone()));
-
-                let response = if path.contains("/memory/submit") {
-                    // #397 security MEDIUM: remember the nonce this submit carried, so the list
-                    // stub answers with the row that IS this write.
-                    let sep = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
-                    let body = text.get(sep..).unwrap_or_default();
-                    if let Ok(v) = serde_json::from_str::<Value>(body) {
-                        if let Some(content) = v.get("content").and_then(Value::as_str) {
-                            if let Some(pos) = content.find("\"write_nonce\":\"") {
-                                let rest = &content[pos + "\"write_nonce\":\"".len()..];
-                                if let Some(end) = rest.find('"') {
-                                    *submit_nonce_writer.lock().unwrap() = rest[..end].to_string();
-                                }
-                            }
-                        }
-                    }
-                    submits += 1;
-                    if submits == 1 {
-                        http_response(
-                            "503 Service Unavailable",
-                            r#"{"title":"Signing key temporarily held"}"#,
-                        )
-                    } else {
-                        http_response("202 Accepted", r#"{"status":"indeterminate"}"#)
-                    }
-                } else if path.contains("/embed") {
-                    http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
-                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
-                    http_response("200 OK", r#"{"results":[],"total_count":0,"filtered":{}}"#)
-                } else if path.contains("/memory/list") {
-                    let nonce = submit_nonce_writer.lock().unwrap().clone();
-                    let content = format!("{{\"record\":\"lesson\",\"write_nonce\":\"{nonce}\"}}");
-                    let payload = serde_json::json!({
-                        "memories": [{"memory_id": "mem-97", "content": content}],
-                        "total": 1,
-                        "has_more": false,
-                    })
-                    .to_string();
-                    http_response("200 OK", &payload)
-                } else {
-                    http_response("200 OK", r#"{"ok":true}"#)
-                };
-                let _ = sock.write_all(response.as_bytes());
-            }
-        });
-
-        let cfg = HttpSageConfig {
-            endpoint: format!("http://{addr}"),
-            embed_endpoint: format!("http://{addr}"),
-            embed_model: "test-model".into(),
-            embedder_configured: false,
-            agent_seed: vec![0u8; 32],
-            embedding_provider: "openai-compatible:test:1536".into(),
-            min_confidence: 0.0,
-            top_k: 5,
-            provider: "test".into(),
-            domain_tag: None,
-            commit_on_remember: false,
-            verify_write: false,
-            replaces: false,
-            evidence: false,
-            federation: RecallScope::Local,
-            write_audit_path: None,
-            embed_api_key: None,
-            recall_timeout: Duration::from_secs(60),
-            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
-            outbox_path: None,
-        };
-        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
-
-        let id = transport
-            .write_domain_memory("jack-lessons/jack/dev/recovery", r#"{"record":"lesson"}"#)
-            .expect("a fenced-then-indeterminate lesson submit must still yield the node's id");
-        assert_eq!(id, "mem-97", "the id must come from the lesson read-back");
-
-        let seen = seen.lock().unwrap();
-        let submits = seen
-            .iter()
-            .filter(|(m, p)| m == "POST" && p.contains("/memory/submit"))
-            .count();
-        assert_eq!(
-            submits, 2,
-            "the fenced submit must be retried once before the node accepts it, saw {seen:?}"
-        );
-        assert!(
-            seen.iter()
-                .any(|(m, p)| m == "GET" && p.contains("/memory/list")),
-            "the id must be resolved by reading the lesson domain back, saw {seen:?}"
-        );
-        drop(seen);
-        done.store(true, Ordering::SeqCst);
         let _ = server.join();
     }
 
@@ -6469,282 +6125,6 @@ mod egress_tests {
              lesson would never be read back (list asked for {listed:?}, write used {tag:?})"
         );
         drop(seen);
-        let _ = server.join();
-    }
-
-    /// #397 security MEDIUM: a lesson submit the node accepts without an id (202
-    /// `status:"indeterminate"`) must NOT resolve to a same-content record that was already in the
-    /// lesson domain — another lane's, another agent's, an earlier run's.
-    ///
-    /// The stub node answers the submit with 202 / no `memory_id` and its lesson list already
-    /// holds a row with the SAME content written by a different agent at an earlier time (no
-    /// this-write nonce). The pre-fix read-back matched on content alone and returned
-    /// `mem-foreign`; the fix carries a per-write nonce in the submitted content and fails closed.
-    #[test]
-    fn a_same_content_foreign_lesson_record_is_not_this_writes_id() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        listener
-            .set_nonblocking(true)
-            .expect("stub node accepts without blocking");
-        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_writer = Arc::clone(&seen);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_writer = Arc::clone(&done);
-
-        let server = std::thread::spawn(move || {
-            loop {
-                if done_writer.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok((mut sock, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                };
-                sock.set_nonblocking(false).ok();
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match sock.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                    }
-                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
-                        let need = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if raw.len() >= sep + 4 + need {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                let request_line = text.lines().next().unwrap_or_default().to_string();
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_string();
-                let path = parts.next().unwrap_or_default().to_string();
-                seen_writer.lock().unwrap().push((method, path.clone()));
-
-                let response = if path.contains("/memory/submit") {
-                    http_response("202 Accepted", r#"{"status":"indeterminate"}"#)
-                } else if path.contains("/embed") {
-                    http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
-                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
-                    http_response("200 OK", r#"{"results":[],"total_count":0,"filtered":{}}"#)
-                } else if path.contains("/memory/list") {
-                    // A same-content record from a DIFFERENT agent at an earlier run: no nonce.
-                    http_response(
-                        "200 OK",
-                        r#"{"memories":[{"memory_id":"mem-foreign","content":"{\"record\":\"lesson\"}","created_at":"2026-01-01T00:00:00Z","submitting_agent":"someone-else"}],"total":1,"has_more":false}"#,
-                    )
-                } else {
-                    http_response("200 OK", r#"{"ok":true}"#)
-                };
-                let _ = sock.write_all(response.as_bytes());
-            }
-        });
-
-        let cfg = HttpSageConfig {
-            endpoint: format!("http://{addr}"),
-            embed_endpoint: format!("http://{addr}"),
-            embed_model: "test-model".into(),
-            embedder_configured: false,
-            agent_seed: vec![0u8; 32],
-            embedding_provider: "openai-compatible:test:1536".into(),
-            min_confidence: 0.0,
-            top_k: 5,
-            provider: "test".into(),
-            domain_tag: None,
-            commit_on_remember: false,
-            verify_write: false,
-            replaces: false,
-            evidence: false,
-            federation: RecallScope::Local,
-            write_audit_path: None,
-            embed_api_key: None,
-            recall_timeout: Duration::from_secs(60),
-            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
-            outbox_path: None,
-        };
-        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
-
-        let result = transport
-            .write_domain_memory("jack-lessons/jack/dev/recovery", r#"{"record":"lesson"}"#);
-
-        assert!(
-            result.is_err(),
-            "#397 security MEDIUM: a same-content foreign record must never be returned as this \
-             write's id, got {result:?} (the pre-fix content-only read-back returned mem-foreign)"
-        );
-        assert_ne!(
-            result.as_deref().ok(),
-            Some("mem-foreign"),
-            "the foreign record must never resolve as this write's id"
-        );
-        let message = result.unwrap_err().to_string();
-        assert!(
-            message.contains("not confirmed") || message.contains("nonce"),
-            "the fail-closed error must say the record was not confirmed, got {message:?}"
-        );
-
-        let seen = seen.lock().unwrap();
-        assert!(
-            seen.iter()
-                .any(|(m, p)| m == "GET" && p.contains("/memory/list")),
-            "the id must be resolved by reading the lesson domain back, saw {seen:?}"
-        );
-        drop(seen);
-        done.store(true, Ordering::SeqCst);
-        let _ = server.join();
-    }
-
-    /// #397 security MEDIUM: when the lesson domain holds BOTH a same-content foreign row (newer,
-    /// from another agent) and this write's own row carrying its nonce, the read-back must return
-    /// THIS write's id — the pre-fix content-only match returned the newest content match, which
-    /// is the foreign row here.
-    #[test]
-    fn a_lesson_readback_takes_this_writes_own_record_not_a_same_content_foreign_one() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        listener
-            .set_nonblocking(true)
-            .expect("stub node accepts without blocking");
-        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_writer = Arc::clone(&seen);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_writer = Arc::clone(&done);
-        let submit_nonce: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let submit_nonce_writer = Arc::clone(&submit_nonce);
-
-        let server = std::thread::spawn(move || {
-            loop {
-                if done_writer.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok((mut sock, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                };
-                sock.set_nonblocking(false).ok();
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match sock.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                    }
-                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
-                        let need = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if raw.len() >= sep + 4 + need {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                let mut lines = text.lines();
-                let request_line = lines.next().unwrap_or_default().to_string();
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_string();
-                let path = parts.next().unwrap_or_default().to_string();
-                let sep = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
-                let body = text.get(sep..).unwrap_or_default().to_string();
-                seen_writer
-                    .lock()
-                    .unwrap()
-                    .push((method, path.clone(), body.clone()));
-
-                let response = if path.contains("/memory/submit") {
-                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                        if let Some(content) = v.get("content").and_then(Value::as_str) {
-                            if let Some(pos) = content.find("\"write_nonce\":\"") {
-                                let rest = &content[pos + "\"write_nonce\":\"".len()..];
-                                if let Some(end) = rest.find('"') {
-                                    *submit_nonce_writer.lock().unwrap() = rest[..end].to_string();
-                                }
-                            }
-                        }
-                    }
-                    http_response("202 Accepted", r#"{"status":"indeterminate"}"#)
-                } else if path.contains("/embed") {
-                    http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#)
-                } else if path.contains("/memory/hybrid") || path.contains("/memory/query") {
-                    http_response("200 OK", r#"{"results":[],"total_count":0,"filtered":{}}"#)
-                } else if path.contains("/memory/list") {
-                    // Newest-first: the foreign same-content row first, then this write's own row
-                    // carrying the submitted nonce.
-                    let nonce = submit_nonce_writer.lock().unwrap().clone();
-                    let own = format!("{{\"record\":\"lesson\",\"write_nonce\":\"{nonce}\"}}");
-                    let payload = serde_json::json!({
-                        "memories": [
-                            {"memory_id": "mem-foreign", "content": "{\"record\":\"lesson\"}", "created_at": "2026-01-01T00:00:00Z", "submitting_agent": "someone-else"},
-                            {"memory_id": "mem-own", "content": own},
-                        ],
-                        "total": 2,
-                        "has_more": false,
-                    })
-                    .to_string();
-                    http_response("200 OK", &payload)
-                } else {
-                    http_response("200 OK", r#"{"ok":true}"#)
-                };
-                let _ = sock.write_all(response.as_bytes());
-            }
-        });
-
-        let cfg = HttpSageConfig {
-            endpoint: format!("http://{addr}"),
-            embed_endpoint: format!("http://{addr}"),
-            embed_model: "test-model".into(),
-            embedder_configured: false,
-            agent_seed: vec![0u8; 32],
-            embedding_provider: "openai-compatible:test:1536".into(),
-            min_confidence: 0.0,
-            top_k: 5,
-            provider: "test".into(),
-            domain_tag: None,
-            commit_on_remember: false,
-            verify_write: false,
-            replaces: false,
-            evidence: false,
-            federation: RecallScope::Local,
-            write_audit_path: None,
-            embed_api_key: None,
-            recall_timeout: Duration::from_secs(60),
-            commit_timeout: crate::http::DEFAULT_REQUEST_TIMEOUT,
-            outbox_path: None,
-        };
-        let transport = HttpSageTransport::new(cfg).expect("transport over the stub node");
-
-        let id = transport
-            .write_domain_memory("jack-lessons/jack/dev/recovery", r#"{"record":"lesson"}"#)
-            .expect("the read-back must find this write's own record");
-        assert_eq!(
-            id, "mem-own",
-            "#397 security MEDIUM: the read-back must return this write's own record, not the \
-             newest same-content foreign one (the pre-fix content match returned mem-foreign)"
-        );
-
-        done.store(true, Ordering::SeqCst);
         let _ = server.join();
     }
 

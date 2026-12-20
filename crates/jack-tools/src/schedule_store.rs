@@ -178,16 +178,6 @@ pub fn store_path(config_home: &Path) -> PathBuf {
     config_home.join(STORE_FILE)
 }
 
-/// The lock path under `config_home` (#349) — the file the store's `Lock` flocks for the whole
-/// read-modify-write.
-///
-/// Exposed so a caller or a test can tell WHICH path a busy store is contested on without
-/// duplicating the store's own lock-file name; this is the name the store actually uses.
-#[must_use]
-pub fn lock_path(config_home: &Path) -> PathBuf {
-    config_home.join(LOCK_FILE)
-}
-
 /// Read the store. An absent file is an EMPTY store — unlike a settings layer, nothing is lost by
 /// reading "no schedules have been added" as an empty list, and `Schedule list` on a fresh install
 /// should print nothing rather than an error.

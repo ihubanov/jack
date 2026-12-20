@@ -1105,24 +1105,6 @@ impl SubagentHookSeam {
     }
 }
 
-/// The source name the [`hook_context_frame`] attribute carries. It names the **mechanism** — a
-/// hook command from settings — and never the operator: a project or plugin layer can install a
-/// hook the operator never wrote.
-pub const HOOK_CONTEXT_SOURCE: &str = "hooks";
-
-/// #377: wrap a hook's `additionalContext` in a **visible provenance frame** before it reaches the
-/// model.
-///
-/// `is_meta: true` keeps the text out of the ask resolvers, but that flag is invisible to the
-/// model — the model reads the raw text under a system prompt that used to declare hook feedback
-/// user-equivalent. This frame is what the model actually sees: it names the source as the hook
-/// mechanism, so hook output can never be read as the operator's own words. The hook's text is
-/// preserved verbatim inside the frame.
-#[must_use]
-pub fn hook_context_frame(text: &str) -> String {
-    format!("<hook_context source=\"{HOOK_CONTEXT_SOURCE}\">\n{text}\n</hook_context>")
-}
-
 /// A **`PreToolUse` verdict** (#388): whether the call may run, plus the plain-language notices
 /// for hooks that could not run.
 ///
@@ -1979,7 +1961,7 @@ mod tests {
             m.is_meta
                 && m.content
                     .iter()
-                    .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(SENTINEL)))
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text == SENTINEL))
         });
         assert!(
             delivered,
@@ -1998,70 +1980,6 @@ mod tests {
         assert_eq!(
             result_content, TOOL_OUTPUT,
             "§8.2: the context is its own message; the tool_result itself stays unchanged"
-        );
-    }
-
-    /// #377: a hook's `additionalContext` must reach the model with a VISIBLE provenance frame that
-    /// names hooks as a configured mechanism, not the operator. `is_meta: true` hides the text from
-    /// the ask resolvers, but the model still reads plain text under a prompt line that declared it
-    /// user-equivalent — so the frame is the only thing the model can actually see. The sentinel is
-    /// kept verbatim inside the frame, so delivery and framing are asserted separately.
-    #[tokio::test]
-    async fn hook_context_carries_a_visible_provenance_frame() {
-        const SENTINEL: &str = "CTX377-FRAME";
-        let cwd = temp_dir("frame-context");
-        let tool_marker = cwd.join("tool-ran");
-        let command = format!(
-            "cat >/dev/null; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\
-             \"additionalContext\":\"{SENTINEL}\"}}}}'"
-        );
-        let config = hooks_config(&command, &[POST_TOOL_USE]);
-        let observer = HookTurnObserver::new(seam_with(config, &cwd), None);
-        let agent = Agent::new(
-            Box::new(one_tool_scripts()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![bash_tool()],
-            Box::new(MarkerRunner {
-                marker: tool_marker,
-            }),
-        )
-        .with_poll_nudge(no_nudge());
-        let result = agent
-            .run_with(user_message(), Some(&observer))
-            .await
-            .expect("stub turn runs");
-
-        let framed = result.messages.iter().find_map(|m| {
-            if !m.is_meta {
-                return None;
-            }
-            m.content.iter().find_map(|b| match b {
-                ContentBlock::Text { text } if text.contains(SENTINEL) => Some(text.clone()),
-                _ => None,
-            })
-        });
-        let text = framed.unwrap_or_else(|| {
-            panic!(
-                "the hook's additionalContext must reach the model as a meta message: {:?}",
-                result.messages
-            )
-        });
-        assert!(
-            text.contains("<hook_context") && text.contains("source=\""),
-            "the hook context must carry a visible provenance frame naming its source: {text:?}"
-        );
-        assert!(
-            text.contains(SENTINEL),
-            "the hook's own text must survive inside the frame: {text:?}"
-        );
-        assert!(
-            !text.to_lowercase().contains("operator"),
-            "the frame must not name the operator as the source: {text:?}"
         );
     }
 
@@ -2104,7 +2022,7 @@ mod tests {
             m.is_meta
                 && m.content
                     .iter()
-                    .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(SENTINEL)))
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text == SENTINEL))
         });
         assert!(
             delivered,
