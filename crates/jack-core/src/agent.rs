@@ -6134,20 +6134,6 @@ impl Agent {
                                 ));
                             }
                         }
-                        // #497: the end-of-turn commit is detached into the durable outbox, so a
-                        // verified turn normally LANDS NOTHING yet — it QUEUES. The notice must
-                        // say so in the same word the receipt uses: `stored` would claim the node
-                        // accepted records it has not seen, and the old `committed > 0` arm would
-                        // leave the operator with no line at all on every normal turn.
-                        if commit.queued > 0 {
-                            if let Some(observer) = observer {
-                                observer.notice(&format!(
-                                    "memory: queued {} fact(s) — the outbox retrier delivers them \
-                                     to the node; nothing from this turn is lost",
-                                    commit.queued
-                                ));
-                            }
-                        }
                     }
                     // #322: say plainly what happened to the records this turn staged. The note the
                     // tool returned could only promise a later commit; this is that commit's
@@ -6159,11 +6145,7 @@ impl Agent {
                         // assistant text — so nothing landed was INVISIBLE to the user on the
                         // short-turn path that creates fresh nodes. The success case already has
                         // its own notice; this one covers "staged, then NOT stored" and the drop.
-                        //
-                        // #497: a VERIFIED queued turn already has its own notice above, so do not
-                        // repeat it here. An UNVERIFIED turn with queued grounded facts still needs
-                        // this one: that notice is inside the verified arm and would `-p` the drop.
-                        if commit.committed == 0 && !(verified && commit.queued > 0) {
+                        if commit.committed == 0 {
                             if let Some(observer) = observer {
                                 observer.notice(&text);
                             }

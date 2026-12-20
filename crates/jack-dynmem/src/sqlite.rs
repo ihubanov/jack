@@ -328,6 +328,16 @@ fn open_for_rebuild(path: &Path) -> std::io::Result<(Connection, Option<std::pat
     Ok((conn, Some(aside)))
 }
 
+/// How many imported rows one committed batch of a rebuild covers (#428).
+///
+/// A rebuild used to import the whole store in ONE transaction, which held the SQLite write lock
+/// for the entire run — ~155.7 s for ~22k rows — so a live session's first write stalled behind it
+/// (62 s of `[store] waiting on the dynmem write lock`). Committing every [`REBUILD_BATCH_ROWS`]
+/// rows releases the write lock between batches, so a live writer gets it within one batch's worth
+/// of work instead of the whole rebuild. 512 rows is a few tens of ms of writes and pays ~44
+/// commits for a 22k-row store.
+const REBUILD_BATCH_ROWS: usize = 512;
+
 /// Rebuild the index under `dir` from the flat store, by dropping what is there and importing anew.
 ///
 /// For the case a rebuild exists for: the index is derived, so when a rebuild is what the operator
@@ -335,8 +345,14 @@ fn open_for_rebuild(path: &Path) -> std::io::Result<(Connection, Option<std::pat
 /// the store is imported again. The JSONL is untouched, which is what makes this safe to run.
 ///
 /// Import and deletion share ONE connection, so the rebuild is not a write per row through a fresh
-/// handle. The whole thing runs in a transaction: a crash mid-rebuild leaves the previous index,
-/// not half of the new one.
+/// handle. The import commits in batches ([`REBUILD_BATCH_ROWS`]) rather than in one transaction
+/// over the whole store (#428): a single transaction held the SQLite write lock across the entire
+/// rebuild — ~155.7 s for ~22k rows on the operator's store — so a live session's first write
+/// stalled 62 s waiting on it. Between batches the write lock is released so a live writer gets it.
+///
+/// A crash mid-import can leave a partially rebuilt index, but reads only move to the index once
+/// the marker is `verified`, which the rebuilder writes only after the parity gate passes — so a
+/// partial index is never served, and the next start rebuilds it again.
 ///
 /// # Errors
 /// Propagates any database or file failure. A missing flat store is an error, not an empty rebuild —
@@ -356,78 +372,86 @@ pub fn reindex_from_jsonl(
         ));
     }
     let (mut conn, quarantined) = open_for_rebuild(&path)?;
-    // IMMEDIATE for the same reason `insert` takes it: this transaction reads (the id lookups) and
-    // then writes, and under WAL a DEFERRED one takes its write lock only at the upgrade, where a
-    // second writer is answered SQLITE_BUSY at once instead of by the busy handler — so a rebuild
-    // running beside a live session died "database is locked" rather than waiting out its 5 s.
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| bad(&path, e))?;
-    // Every width the index ever saw, including widths this build's embedder would not produce —
-    // a stale `vec0` table left behind is a table whose rows nothing will ever rank.
-    //
-    // One row per WIDTH, not per table: `vec0` keeps shadow tables beside each vector table
-    // (`chunks_vec_N_chunks`, `_rowids`, `_vector_chunksNN`, `_info`), so a bare `LIKE 'chunks_vec_%'`
-    // counts four or five tables for a single width and the report then names a number that is not
-    // the number of widths. The vector table is exactly `chunks_vec_<digits>`; its shadows all carry
-    // a suffix after the digits.
-    let tables: Vec<String> = {
-        let mut stmt = tx
-            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+    // #428: phase 1 — drop the stale `vec0` tables and wipe `chunks` in ONE short transaction that
+    // commits before the (long) import begins, so the write lock is not held across the whole
+    // rebuild. IMMEDIATE for the same reason `insert` takes it: this transaction reads (the id
+    // lookups) and then writes, and under WAL a DEFERRED one takes its write lock only at the
+    // upgrade, where a second writer is answered SQLITE_BUSY at once instead of by the busy handler
+    // — so a rebuild running beside a live session died "database is locked" rather than waiting
+    // out its 5 s.
+    let (tables, rowids): (Vec<String>, std::collections::HashMap<String, i64>) = {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| bad(&path, e))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| bad(&path, e))?;
-        rows.filter_map(Result::ok)
-            .filter(|name| vec_table_width(name).is_some())
-            .collect()
-    };
-    for table in &tables {
-        tx.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
-            .map_err(|e| bad(&path, e))?;
-        // `vec0`'s shadow tables (`_chunks`, `_rowids`, `_vector_chunksNN`, `_info`) are left
-        // behind by a plain DROP of the parent on this extension, and a rebuild recreates the same
-        // width from the same store — so they would be re-created against stale contents.
-        let prefix = format!("{table}_");
-        let shadows: Vec<String> = {
+        // Every width the index ever saw, including widths this build's embedder would not produce —
+        // a stale `vec0` table left behind is a table whose rows nothing will ever rank.
+        //
+        // One row per WIDTH, not per table: `vec0` keeps shadow tables beside each vector table
+        // (`chunks_vec_N_chunks`, `_rowids`, `_vector_chunksNN`, `_info`), so a bare
+        // `LIKE 'chunks_vec_%'` counts four or five tables for a single width and the report then
+        // names a number that is not the number of widths. The vector table is exactly
+        // `chunks_vec_<digits>`; its shadows all carry a suffix after the digits.
+        let tables: Vec<String> = {
             let mut stmt = tx
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?1")
+                .prepare("SELECT name FROM sqlite_master WHERE type='table'")
                 .map_err(|e| bad(&path, e))?;
             let rows = stmt
-                .query_map(params![format!("{prefix}%")], |r| r.get::<_, String>(0))
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| bad(&path, e))?;
+            rows.filter_map(Result::ok)
+                .filter(|name| vec_table_width(name).is_some())
+                .collect()
+        };
+        for table in &tables {
+            tx.execute(&format!("DROP TABLE IF EXISTS {table}"), [])
+                .map_err(|e| bad(&path, e))?;
+            // `vec0`'s shadow tables (`_chunks`, `_rowids`, `_vector_chunksNN`, `_info`) are left
+            // behind by a plain DROP of the parent on this extension, and a rebuild recreates the
+            // same width from the same store — so they would be re-created against stale contents.
+            let prefix = format!("{table}_");
+            let shadows: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?1")
+                    .map_err(|e| bad(&path, e))?;
+                let rows = stmt
+                    .query_map(params![format!("{prefix}%")], |r| r.get::<_, String>(0))
+                    .map_err(|e| bad(&path, e))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for shadow in shadows {
+                tx.execute(&format!("DROP TABLE IF EXISTS {shadow}"), [])
+                    .map_err(|e| bad(&path, e))?;
+            }
+        }
+        // #535: a live session addresses a row by its rowid (`ChunkText::Rowid`), so every
+        // surviving id has to go back to the rowid it had. Reassigning one would make a session that
+        // is already open read another memory's text for the row it was holding.
+        let rowids: std::collections::HashMap<String, i64> = {
+            let mut stmt = tx
+                .prepare("SELECT id, rowid FROM chunks")
+                .map_err(|e| bad(&path, e))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(|e| bad(&path, e))?;
             rows.filter_map(Result::ok).collect()
         };
-        for shadow in shadows {
-            tx.execute(&format!("DROP TABLE IF EXISTS {shadow}"), [])
-                .map_err(|e| bad(&path, e))?;
-        }
-    }
-    // #535: a live session addresses a row by its rowid (`ChunkText::Rowid`), so every surviving id
-    // has to go back to the rowid it had. Reassigning one would make a session that is already open
-    // read another memory's text for the row it was holding.
-    let rowids: std::collections::HashMap<String, i64> = {
-        let mut stmt = tx
-            .prepare("SELECT id, rowid FROM chunks")
+        tx.execute("DELETE FROM chunks", [])
             .map_err(|e| bad(&path, e))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| bad(&path, e))?;
-        rows.filter_map(Result::ok).collect()
+        tx.commit().map_err(|e| bad(&path, e))?;
+        (tables, rowids)
     };
-    tx.execute("DELETE FROM chunks", [])
-        .map_err(|e| bad(&path, e))?;
-    let (imported, restored_vectors, _) = migrate_with(&tx, jsonl.as_ref(), &rowids)?;
-    let total: i64 = tx
-        .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
-        .map_err(|e| bad(&path, e))?;
-    tx.execute(
+    // #428: phase 2 — the import commits in batches, releasing the write lock between them.
+    let (imported, restored_vectors, _) = migrate_with(&mut conn, jsonl.as_ref(), &rowids)?;
+    // The marker write is one more short transaction (its own commit), not folded into the import.
+    conn.execute(
         "INSERT INTO meta(key, value) VALUES ('last_reindex', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![now_unix()],
     )
     .map_err(|e| bad(&path, e))?;
-    tx.commit().map_err(|e| bad(&path, e))?;
+    let total: i64 = conn
+        .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+        .map_err(|e| bad(&path, e))?;
     Ok(ReindexReport {
         imported,
         total: total as usize,
@@ -1590,8 +1614,9 @@ pub fn migrate_from_jsonl_reporting(
     Ok((imported, skipped))
 }
 
-/// [`migrate_from_jsonl`]'s loop, over a caller's open TRANSACTION and `Transaction`, so a rebuild
-/// pays one commit, and with the `vec0` side table maintained — the rebuild DELETES every `vec0`
+/// [`migrate_from_jsonl`]'s loop, over a caller's CONNECTION and committing every
+/// [`REBUILD_BATCH_ROWS`] rows so the rebuild does not hold the write lock for the whole import
+/// (#428), and with the `vec0` side table maintained — the rebuild DELETES every `vec0`
 /// table before it calls this, so a loop that only wrote `chunks` rows would restore the text and
 /// leave the dense index empty: an index that reports rows and ranks nothing (#861 review).
 ///
@@ -1601,7 +1626,7 @@ pub fn migrate_from_jsonl_reporting(
 /// Returns `(imported, restored_vectors, skipped)`. `skipped` answers "already present", which a
 /// rebuild only sees when the store repeats an id.
 fn migrate_with(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &mut rusqlite::Connection,
     jsonl: &Path,
     rowids: &std::collections::HashMap<String, i64>,
 ) -> std::io::Result<(usize, usize, usize)> {
@@ -1615,6 +1640,13 @@ fn migrate_with(
     // The highest rowid any surviving row still needs, so a row the index never had can be given a
     // rowid that cannot collide with a kept one later in the file.
     let mut next_free = rowids.values().copied().max().unwrap_or(0);
+    // IMMEDIATE for the same reason `insert` takes it: each batch reads (the id lookups) and then
+    // writes, and under WAL a DEFERRED one takes its write lock only at the upgrade, where a second
+    // writer is answered SQLITE_BUSY at once instead of by the busy handler.
+    let mut tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut in_batch = 0usize;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
@@ -1671,7 +1703,7 @@ fn migrate_with(
                 );
             }
             if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
-                ensure_vec_table(tx, dim as usize)
+                ensure_vec_table(&tx, dim as usize)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 tx.execute(
                     &format!(
@@ -1684,58 +1716,82 @@ fn migrate_with(
                 restored += 1;
             }
             skipped += 1;
-            continue;
-        }
-        // #535: a row the index already had goes back under the rowid it had, so a session holding a
-        // `ChunkText::Rowid` locator keeps reading its own memory and never another's. A row the
-        // index did NOT have takes a rowid ABOVE every kept one: a plain auto-assigned rowid would
-        // land on a kept rowid the loop has not reached yet — a jsonl row appended after the switch
-        // sits BEFORE the rescued index-only rows in the file — and the later kept insert would die
-        // on the UNIQUE constraint over `chunks.rowid`.
-        let kept_rowid = rowids.get(&row.id).copied();
-        let rowid = match kept_rowid {
-            Some(rowid) => rowid,
-            None => {
-                next_free += 1;
-                next_free
-            }
-        };
-        tx.execute(
-            "INSERT INTO chunks(rowid, id, session_id, producer, model, created_at, meta, text, \
-             vec, vec_dim) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                rowid,
-                row.id,
-                row.session_id,
-                row.producer,
-                row.model,
-                row.created_at,
-                row.meta,
-                row.text,
-                if row.vec.is_empty() {
-                    None
-                } else {
-                    Some(&row.vec)
-                },
-                row.vec_dim,
-            ],
-        )
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-        imported += 1;
-        // #227: a sparse row has no vector, so it needs no `vec0` row either.
-        if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
-            ensure_vec_table(tx, dim as usize).map_err(|e| std::io::Error::other(e.to_string()))?;
+        } else {
+            // #535: a row the index already had goes back under the rowid it had, so a session
+            // holding a `ChunkText::Rowid` locator keeps reading its own memory and never
+            // another's. A row the index did NOT have takes a rowid ABOVE every kept one: a plain
+            // auto-assigned rowid would land on a kept rowid the loop has not reached yet — a jsonl
+            // row appended after the switch sits BEFORE the rescued index-only rows in the file —
+            // and the later kept insert would die on the UNIQUE constraint over `chunks.rowid`.
+            let kept_rowid = rowids.get(&row.id).copied();
+            let rowid = match kept_rowid {
+                Some(rowid) => rowid,
+                None => {
+                    next_free += 1;
+                    next_free
+                }
+            };
             tx.execute(
-                &format!(
-                    "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
-                    vec_table(dim as usize)
-                ),
-                params![rowid, &row.vec],
+                "INSERT INTO chunks(rowid, id, session_id, producer, model, created_at, meta, \
+                 text, vec, vec_dim) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    rowid,
+                    row.id,
+                    row.session_id,
+                    row.producer,
+                    row.model,
+                    row.created_at,
+                    row.meta,
+                    row.text,
+                    if row.vec.is_empty() {
+                        None
+                    } else {
+                        Some(&row.vec)
+                    },
+                    row.vec_dim,
+                ],
             )
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-            restored += 1;
+            imported += 1;
+            // #227: a sparse row has no vector, so it needs no `vec0` row either.
+            if let (false, Some(dim)) = (row.vec.is_empty(), row.vec_dim) {
+                ensure_vec_table(&tx, dim as usize)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {}(rowid, embedding) VALUES (?1, ?2)",
+                        vec_table(dim as usize)
+                    ),
+                    params![rowid, &row.vec],
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                restored += 1;
+            }
+        }
+        in_batch += 1;
+        if in_batch >= REBUILD_BATCH_ROWS {
+            // #428: commit this batch and open the next, so the write lock is released between
+            // them for a live session's write to land.
+            tx.commit()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            // A live writer that took the lock between the two batches has taken an auto-assigned
+            // rowid — the very id `next_free` would hand a jsonl-only row next, which would fail
+            // the explicit-rowid INSERT on `chunks.rowid`. Re-sync so the import stays above it;
+            // inside this transaction the write lock is ours, so nothing else can move it again.
+            let max_rowid: i64 = tx
+                .query_row("SELECT COALESCE(MAX(rowid), 0) FROM chunks", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            next_free = next_free.max(max_rowid);
+            in_batch = 0;
         }
     }
+    tx.commit()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok((imported, restored, skipped))
 }
 
@@ -2731,5 +2787,75 @@ mod tests {
         assert_eq!(res.unwrap().imported, 1);
         let _ = go_tx.send(());
         writer.join().unwrap();
+    }
+
+    /// #428: the drift rebuild held the SQLite write lock for the WHOLE import — measured on
+    /// 0.2.4603 at ~155.7 s wall (`~/.jack/debug/jack-1331143.txt`: backed up 00:15:51.627Z,
+    /// rebuilt 00:18:27.293Z) — so a live session's first write stalled 62 s
+    /// (`[store] waiting on the dynmem write lock (62s, holder=unknown) seq=12`). The rebuild must
+    /// commit in batches and let the write lock go between them, so a live writer waits for one
+    /// batch instead of the whole import.
+    ///
+    /// The observable is what ANOTHER connection can see mid-rebuild. Under WAL a reader never
+    /// blocks behind the writer, so a second connection's `count(*)` is the committed state at that
+    /// instant. A single-transaction rebuild shows the reader only 0 rows and then every row — the
+    /// two ends, never in between. A batched rebuild shows the intermediate counts (one per
+    /// committed batch), which is exactly the lock being released between batches. The store is
+    /// several batches' worth of rows and every row carries a padded text so each batch takes long
+    /// enough for the polling reader to land inside it.
+    #[test]
+    fn a_rebuild_commits_in_batches_so_the_write_lock_is_not_held_for_the_whole_import() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = tmpdir("reindex-batches");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("chunks.jsonl");
+        // Several batches' worth of rows, independent of the implementation's batch size: what is
+        // asserted is that SOME partially-imported state becomes visible, not what the size is.
+        let rows = 2048usize;
+        // Padding so a batch of imports is not so fast that the polling reader misses the committed
+        // state it opens.
+        let pad = "x".repeat(1024);
+        let mut text = String::new();
+        for i in 0..rows {
+            text.push_str(&format!(
+                "{{\"id\":\"r{i}\",\"text\":\"row {i} {pad}\",\"vec\":[]}}\n"
+            ));
+        }
+        std::fs::write(&jsonl, text).unwrap();
+        let db = match open(&dir) {
+            Open::Ok(db) => db,
+            Open::FellBack(n) => panic!("{n}"),
+        };
+        let path = index_path(&dir);
+        // A second connection on the same index, the way a live session's writer holds one.
+        let viewer = connect(&path, false).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let thread_dir = dir.clone();
+        let thread_jsonl = jsonl.clone();
+        let rebuild = std::thread::spawn(move || {
+            let out = reindex_from_jsonl(&thread_dir, &thread_jsonl);
+            flag.store(true, Ordering::SeqCst);
+            out
+        });
+        // Sample what the OTHER connection sees as committed, until the rebuild is over. WAL never
+        // blocks this reader behind the writer, so the sample is the committed state, not a wait.
+        let mut seen = std::collections::HashSet::new();
+        while !done.load(Ordering::SeqCst) {
+            let n: i64 = viewer
+                .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+                .unwrap();
+            seen.insert(n);
+        }
+        let report = rebuild.join().unwrap().unwrap();
+        assert_eq!(report.imported, rows, "every row is imported");
+        assert_eq!(db.len().unwrap(), rows, "and the index holds them");
+        assert!(
+            seen.iter().any(|&n| n > 0 && (n as usize) < rows),
+            "#428: the rebuild held the write lock for the whole import — another connection \
+             never saw a partially-imported index (it saw {seen:?}); the rebuild must commit in \
+             batches and let the write lock go between them"
+        );
     }
 }
