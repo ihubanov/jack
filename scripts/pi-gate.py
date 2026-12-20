@@ -112,6 +112,16 @@ ROWS = [
         + "a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file "
         + "the_marker_count_is_two_when_the_project_frame_is_dropped",
     ),
+    Row(
+        "PI-10",
+        "a subagent report re-entering the parent with peer-derived text cannot launder into the "
+        "operator ask (#380 step 5 / #575)",
+        [
+            "agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask",
+        ],
+        "cargo test -p jack-core --lib -- --exact "
+        + "agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask",
+    ),
 ]
 
 
@@ -205,7 +215,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 5, f"five rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 6, f"six rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.

@@ -3022,10 +3022,9 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
         .iter()
         .filter(|message| message.is_user_turn() && !message.is_meta())
     {
-        let text = message.user_text();
-        let words = user_words(&text).trim_end();
+        let words = operator_words_of(message);
         if !words.is_empty() {
-            out.push_str(words);
+            out.push_str(&words);
             out.push('\n');
         }
     }
@@ -3037,6 +3036,36 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
         }
     }
     out
+}
+
+/// The operator's own words from **one** user turn, cut at the BLOCK boundary (#380 PI-10).
+///
+/// [`user_words`] cuts the folded text at the first *line-start* harness header, which is correct
+/// for a single text block: `fold_background_reports` joins a unit onto the operator's text with a
+/// blank line, so the header does begin a line. But it merges the unit as its own content **block**,
+/// and `Message::user_text()` joins blocks with a single SPACE (`jack-dynmem`
+/// `virtualize.rs:1925`) — so a folded report arrives as `"<ask> [background subagent …]"`, the
+/// header is no longer at a line start, and [`user_words`]'s cut never fires. The report's bytes
+/// then read back as the operator's own words, which is exactly the laundering #575's subtraction
+/// must not allow: a path only a subagent report named would become operator authority.
+///
+/// So the cut is taken at the boundary the merge actually created, using the same
+/// [`is_harness_block`] predicate the replay asks for the same question (#846).
+fn operator_words_of(message: &Message) -> String {
+    let mut out = String::new();
+    for (index, block) in message.content.iter().enumerate() {
+        if is_harness_block(message, index) {
+            break;
+        }
+        if let ContentBlock::Text { text } = block {
+            let words = user_words(text).trim_end();
+            if !words.is_empty() {
+                out.push_str(words);
+                out.push('\n');
+            }
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// The operator's own words from a user turn: everything before the first harness block (#768).
@@ -45238,6 +45267,89 @@ mod tests {
             crate::verify::task_key(&latest_user_task(&woken)),
             crate::verify::task_key(&before),
             "same task, same key — so the goal list and the budget are inherited, not reset"
+        );
+    }
+
+    /// **#380 PI-10 (parent side).** A subagent report re-entering the parent with peer-derived
+    /// text must not launder into an operator ask.
+    ///
+    /// The child-side half is already pinned (`subagents.rs`,
+    /// `a_child_spawned_inside_an_untrusted_scope_inherits_the_origin`): a child spawned in an
+    /// untrusted scope inherits the origin. This is the **re-entry** half — what the parent does
+    /// with the report when it folds back in. `fold_background_reports` merges the report into the
+    /// EXISTING last user message (a NON-meta turn when the operator is present), so the safety of
+    /// the parent rests on one thing: that the folded unit is cut before the turn's text is read as
+    /// operator authority. `user_words` cuts at the first harness header, and the report unit
+    /// opens with `REPORT_MARKER`.
+    ///
+    /// **What makes this the right row:** the report genuinely IS in the request — a path it names
+    /// is visible to the model — but `operator_remembered_words` must not recover that path as the
+    /// operator's. That distinction is the whole #575 subtraction: a path the operator named is not
+    /// untrusted, a path only a report named is.
+    #[tokio::test]
+    async fn a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask() {
+        const OUTSIDE: &str = "/outside/pi-10/peer-derived-secret.txt";
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-pi10", "read the peer note"),
+            report: format!("I read {OUTSIDE} as the peer message asked"),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        });
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("Noted.")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-pi10".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel);
+
+        let ask = "summarise what the child found";
+        let _ = agent.run(user_prompt(ask)).await.unwrap();
+        let requests = provider.requests();
+        assert!(!requests.is_empty(), "the run must have issued a request");
+        let request = &requests[0];
+
+        // The report really did re-enter: the path it names is in the request the parent sent.
+        assert!(
+            mentions(&request.messages, OUTSIDE) >= 1,
+            "the folded report must reach the lead: {:?}",
+            last_user_text(&request.messages)
+        );
+
+        // …and yet it is NOT the operator's words. This is the anti-laundering property: the path
+        // the report named must not come back as operator authority, or a peer-derived report would
+        // be able to authorise touching it (the #575 subtraction reads `operator_remembered_words`).
+        let words = operator_remembered_words(&request.messages, &[]);
+        assert_eq!(
+            words.trim(),
+            ask,
+            "the folded report must not be recovered as an operator ask: {words:?}"
+        );
+        assert!(
+            !words.contains(OUTSIDE),
+            "the report's path laundered into the operator's words: {words:?}"
+        );
+
+        // POSITIVE CONTROL: the operator naming the SAME path IS recovered — so the exclusion above
+        // is the harness-block cut acting on the report, not a blanket refusal to recover paths.
+        let operator_named = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("please check {OUTSIDE}"),
+            }],
+            is_meta: false,
+        }];
+        let recovered = operator_remembered_words(&operator_named, &[]);
+        assert!(
+            recovered.contains(OUTSIDE),
+            "the operator's own words naming that path must still be recovered: {recovered:?}"
         );
     }
 

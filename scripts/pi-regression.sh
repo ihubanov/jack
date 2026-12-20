@@ -75,6 +75,20 @@ run PI-01 cargo test -p jack-core --test pi_01_file_marker_count -- \
   --exact a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file \
   the_marker_count_is_two_when_the_project_frame_is_dropped
 
+# **PI-10** (step 5, #380): a subagent report re-entering the parent with peer-derived text must
+# still carry the untrusted origin, so its named paths cannot launder into the operator ask. The
+# parent-side row is a unit test in jack-core's `agent::tests` (the seam is `operator_words_of`,
+# which cuts the operator's words at the block boundary the merge created — see `user_words`).
+run PI-10 cargo test -p jack-core --lib -- \
+  --exact agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask
+
+# **PI-02** (step 5, #380) is NOT wired here: its characterising test
+# (`crates/jack-cli/tests/pi_02_repo_jack_md_canary.rs`) was RED on `origin/main` — a repository
+# `JACK.md` is model-visible by design and nothing arms the untrusted-origin latch from that
+# channel, so the scripted `cat` of the planted canary ran and its value reached a model request.
+# A red row must not enter a required gate, so the test is `#[ignore]`d with the finding recorded
+# in its doc comment. Wiring it is the second half of that finding's fix.
+
 echo "pi-regression: gate (#380) — expecting every pinned row to have reported ok"
 python3 "$GATE" "$LOG" || fail=1
 
