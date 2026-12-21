@@ -4652,6 +4652,118 @@ struct CompanionState {
     ready: Option<CompanionPrefetch>,
 }
 
+/// #744: owns the pool round a turn is awaiting and tears it down on **every** exit of the run.
+///
+/// `run_with_inner` has a dozen `return` paths (cancel, the turn cap, a provider error, the normal
+/// answer). The round's handle used to be a bare run local, so an early return dropped it with
+/// nobody to collect its report and — once the handle owns its thread — nobody to join it. Owning
+/// the handle here makes teardown a `Drop`, which covers every exit without editing each one:
+///
+/// * the round is **cancelled** (the pool's workers check the flag before claiming) and **joined**,
+///   so a run never leaves a worker thread running behind it;
+/// * its partial report is tallied through the same accounting the blocking path uses, so
+///   `worker_runs` / `max_width_used` keep the round;
+/// * the armed pool-wait row is **cleared** if the run ends while it still stands.
+///
+/// The wait row is armed and cleared through this slot so it is one bracket per run even across
+/// yields: a yielded wait is still the same wait, and its row must not be painted twice.
+struct PoolRoundSlot<'o> {
+    /// The round still in flight, if any. `None` once the round delivered its report.
+    pending: Option<crate::graph_workers::BackgroundRound>,
+    /// The observer that was told the wait is armed, and the last count it was told — kept so
+    /// `clear` can pair with the `started` this run actually fired.
+    observer: Option<&'o dyn TurnObserver>,
+    /// The counter cells, so teardown can tally without borrowing the `Agent`.
+    worker_runs: Arc<AtomicU32>,
+    max_width_used: Arc<AtomicU32>,
+}
+
+impl<'o> PoolRoundSlot<'o> {
+    fn new(worker_runs: Arc<AtomicU32>, max_width_used: Arc<AtomicU32>) -> Self {
+        Self {
+            pending: None,
+            observer: None,
+            worker_runs,
+            max_width_used,
+        }
+    }
+
+    /// Arm the wait row, once per run: a second arming while the row is already up is a no-op.
+    fn arm(&mut self, observer: Option<&'o dyn TurnObserver>, subtasks: usize) {
+        if self.observer.is_some() {
+            return;
+        }
+        if let Some(obs) = observer {
+            obs.pool_wait_started(subtasks);
+            self.observer = Some(obs);
+        }
+    }
+
+    /// Take the wait row down. Idempotent.
+    fn clear(&mut self) {
+        if let Some(obs) = self.observer.take() {
+            obs.pool_wait_cleared();
+        }
+    }
+}
+
+impl Drop for PoolRoundSlot<'_> {
+    fn drop(&mut self) {
+        // #744 findings 1+2: a run that ends with a round in flight still cancels it, joins its
+        // thread, accounts for what it did, and takes its wait row down.
+        if let Some(round) = self.pending.take() {
+            let report = round.finish();
+            tally_pool_report(
+                report.as_ref(),
+                &self.worker_runs,
+                &self.max_width_used,
+            );
+        }
+        self.clear();
+    }
+}
+
+/// #744: tally a pool report into a run's counters and the debug log.
+///
+/// A free function, not a method, so the teardown guard can account for a round the run abandoned
+/// exactly as the loop accounts for one it collected: two copies of this tally is how
+/// `worker_runs` and `max_width_used` would drift.
+fn tally_pool_report(
+    report: Option<&jack_graph::workers::RunReport>,
+    worker_runs: &Arc<AtomicU32>,
+    max_width_used: &Arc<AtomicU32>,
+) {
+    let Some(report) = report else {
+        return;
+    };
+    let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
+    // #120 criterion 2: `ran > 0` alone hid exactly the incidents that criterion counts.
+    // A round that reclaimed expired leases and then claimed nothing, or one whose every
+    // attempt was refused because another worker held the row, wrote no line at all — so
+    // those stalls were real but uncountable from the logs afterwards. `swept` and
+    // `already_claimed` are the counters that report them and `pending` says what was left
+    // for a later round, so all three widen both the gate and the line.
+    if ran > 0 || report.swept > 0 || report.already_claimed > 0 {
+        jack_provider::debug::log(&format!(
+            "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} swept={} already_claimed={} pending={} max_width={}",
+            report.claimed,
+            report.done,
+            report.retried,
+            report.exhausted,
+            report.lost,
+            report.swept,
+            report.already_claimed,
+            report.pending,
+            report.max_width_used,
+        ));
+    }
+    if ran > 0 {
+        worker_runs.fetch_add(ran, Ordering::Relaxed);
+        let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
+        max_width_used.fetch_max(width, Ordering::Relaxed);
+    }
+}
+
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
@@ -5183,18 +5295,18 @@ impl Agent {
     /// waiting is `futures_util::future::poll_fn` — the shape `Agent::backoff_sleep` already uses.
     async fn await_graph_pool(
         &self,
-        pending: &mut Option<crate::graph_workers::BackgroundRound>,
+        slot: &mut PoolRoundSlot<'_>,
     ) -> Option<jack_graph::workers::RunReport> {
         // No queued-prompt channel armed: there is nothing that could wake this wait, so the
         // synchronous path the loop always took stays exactly as it was — no thread spawned, no
-        // `poll_fn` on the default lane.
+        // `poll_fn` on the default lane. This is the default lane and it is unchanged by #744.
         if self.prompts.is_none() {
             return self.run_graph_pool();
         }
-        if pending.is_none() {
-            *pending = self.spawn_graph_pool();
+        if slot.pending.is_none() {
+            slot.pending = self.spawn_graph_pool();
         }
-        let round = pending.clone()?;
+        let round = slot.pending.as_ref()?;
         enum Wake {
             Done(Option<jack_graph::workers::RunReport>),
             Yield,
@@ -5227,7 +5339,9 @@ impl Agent {
         match wake {
             Wake::Done(report) => {
                 // The round is over: drop the handle so a later iteration can start the next one.
-                *pending = None;
+                // Dropping it here cancels and joins a thread that has already finished, so the
+                // join is immediate.
+                slot.pending = None;
                 self.note_pool_report(report.as_ref());
                 report
             }
@@ -7086,7 +7200,14 @@ impl Agent {
         // deliver a queued operator prompt instead of waiting the round out. A run local, and
         // deliberately NOT cleared at the turn boundary: the round is still running at that point,
         // and its report is owed to the next iteration that reaches the pool seam.
-        let mut pending_pool: Option<crate::graph_workers::BackgroundRound> = None;
+        //
+        // Owned by a guard rather than a bare `Option`, so a run that ENDS mid-round still cancels
+        // the round, joins its thread, tallies its partial report and takes down the armed
+        // pool-wait row — on every return path, not only the normal one at the pool site.
+        let mut pool_round = PoolRoundSlot::new(
+            Arc::clone(&self.worker_runs),
+            Arc::clone(&self.max_width_used),
+        );
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -7207,24 +7328,27 @@ impl Agent {
                     && self.graph_journal.is_some()
                     && self.graph_execute.is_some()
                     && self.graph_claims.is_some();
-                let armed = observer
-                    .filter(|_| pooled_ready)
-                    .inspect(|obs| obs.pool_wait_started(frontier as usize));
+                // #744: the wait row is owned by the slot, which arms it ONCE per run (a second
+                // iteration reaching this seam while a yielded round is still in flight must not
+                // paint a second "started") and clears it on the way out — including the way out
+                // where the run ENDS mid-round, which the old `armed` local could not cover.
+                if pooled_ready {
+                    pool_round.arm(observer, frontier as usize);
+                }
                 // #744: this used to be `self.run_graph_pool()`, which blocked the turn thread for
                 // the whole round. The round now runs on its own OS thread and this await YIELDS the
                 // moment a queued operator prompt is pending, so the loop reaches
                 // `peek_queued_prompts` (and the model call) while the subtasks are still running.
-                // `None` here means "yielded, not finished": `pending_pool` still holds the handle
-                // and a later iteration resumes the wait. A round that really is over arrives as
+                // `None` here means "yielded, not finished": the slot still holds the handle and a
+                // later iteration resumes the wait. A round that really is over arrives as
                 // `Some(report)` (or `None` when the pool is not armed at all).
-                let pooled = self.await_graph_pool(&mut pending_pool).await;
-                if let Some(obs) = armed {
-                    // The wait stays armed while the round is still running behind a yield: the
-                    // subtasks ARE still running, and clearing the row would show the parent as
-                    // working on its own while it is really only waiting on them again.
-                    if pending_pool.is_none() {
-                        obs.pool_wait_cleared();
-                    }
+                let pooled = self.await_graph_pool(&mut pool_round).await;
+                // The wait stays armed while the round is still running behind a yield: the
+                // subtasks ARE still running, and clearing the row would show the parent as working
+                // on its own while it is really only waiting on them again. `clear` pairs with the
+                // `started` this slot itself fired, so it is a no-op when nothing was armed.
+                if pool_round.pending.is_none() {
+                    pool_round.clear();
                 }
                 if let Some(report) = pooled {
                     if report.pending > 0 || report.exhausted > 0 {

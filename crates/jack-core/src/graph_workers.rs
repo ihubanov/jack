@@ -53,6 +53,8 @@
 
 use std::path::PathBuf;
 
+use std::sync::atomic::AtomicBool;
+
 use jack_graph::claims::{Claims, Failure};
 use jack_graph::workers::{Pool, PoolError, RunReport, Spent};
 use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
@@ -164,6 +166,23 @@ pub fn run_ready<F>(
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
+    run_ready_with_cancel(journal, claims_dir, execute, None)
+}
+
+/// #744: [`run_ready`] with a cancel flag the caller can set to stop the pool claiming new rows.
+///
+/// Split out rather than added as a parameter to `run_ready` so the default path — every caller
+/// that runs a round synchronously — keeps its exact signature and no flag to thread. `None` is
+/// the whole pre-#744 behaviour.
+fn run_ready_with_cancel<F>(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf>,
+    execute: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<RunReport, PoolError>
+where
+    F: Fn(&str) -> Result<Spent, Failure> + Sync,
+{
     let graph = journal.replay()?;
     // #276: and this is the guarantee. `record_brief` names the stale rows, but it does not pause
     // them (#285) — the filter is the sole enforcement, deliberately, so the arrival cannot hollow
@@ -212,9 +231,12 @@ where
         // `max(1)` on both sides: `clamp` PANICS when its upper bound is below its lower one, and a
         // cap of zero is a configuration mistake, not a reason to abort a turn.
         let width = round.len().clamp(1, max_width().max(1));
-        Pool::new(&claims, journal)
-            .with_workers(width)
-            .run(&round, &execute)?
+        let pool = Pool::new(&claims, journal).with_workers(width);
+        let pool = match cancel {
+            Some(flag) => pool.with_cancel(flag),
+            None => pool,
+        };
+        pool.run(&round, &execute)?
     };
     // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
     // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
@@ -794,15 +816,29 @@ const ATTEMPT_BRIEF_CHARS: usize = 400;
 ///
 /// `jack-core`'s library carries no tokio on purpose (see [`SubtaskRun`]), so the wake is an
 /// [`AtomicWaker`] and the waiting is a `poll_fn` — the same shape `tasks::wait_for_task` uses.
-#[derive(Clone)]
+///
+/// #744 findings 1+2 — the handle OWNS its thread:
+///
+/// * dropping it sets a **cancel flag** the pool's workers check before every claim, so a round
+///   whose run has ended claims no further row (an execution already in flight is opaque and cannot
+///   be force-killed — teardown waits for it to return and claims nothing more);
+/// * dropping it **joins** the round's thread, so a run never leaves a worker running behind it;
+/// * [`Self::finish`] does the same and hands back the report, so a run that ends mid-round can
+///   still tally what the round did.
 pub struct BackgroundRound {
     state: std::sync::Arc<RoundState>,
+    /// The round's OS thread. Taken by [`Self::join`], which drop also calls, so the thread is
+    /// joined exactly once.
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// What the round's thread and the loop's await exchange.
 struct RoundState {
     /// Set (after the report is stored) by the round's own thread: tells the await to collect.
     done: std::sync::atomic::AtomicBool,
+    /// #744: set by the round's owner to stop the pool claiming further rows. Checked by every
+    /// worker before each claim; `false` for the whole life of a round that runs to completion.
+    cancel: AtomicBool,
     /// The awaiting task's waker, woken when the round ends.
     waker: futures_util::task::AtomicWaker,
     /// The report, stored before `done` is set so a reader that sees `done` sees the report.
@@ -839,6 +875,48 @@ impl BackgroundRound {
             .take();
         RoundPoll::Done(taken)
     }
+
+    /// #744: stop the round claiming any further row. Idempotent; the thread is not joined here.
+    pub fn cancel(&self) {
+        self.state
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Join the round's thread if it is still running. Idempotent — the handle is taken once.
+    pub fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // A panicked round thread is already reflected by `done` staying unset; joining it
+            // here must not panic the run that was only trying to tear down.
+            let _ = handle.join();
+        }
+    }
+
+    /// #744: cancel the round, join its thread, and take the report — the teardown a run performs
+    /// when it ends while the round is still in flight.
+    ///
+    /// The report is whatever the pool settled for the rows it had already claimed; rows it had not
+    /// claimed were never started (the cancel flag stopped them). `None` when the round had
+    /// already delivered its report or hit a store fault, exactly as [`Self::poll`] answers.
+    #[must_use]
+    pub fn finish(mut self) -> Option<RunReport> {
+        self.cancel();
+        self.join();
+        self.state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for BackgroundRound {
+    fn drop(&mut self) {
+        // #744 finding 2: never orphan the round's thread. Cancel first so a worker between rows
+        // claims nothing more, then join so the caller returns only when the round has stopped.
+        self.cancel();
+        self.join();
+    }
 }
 
 /// #744: start one pool round on its own OS thread and hand back a handle to await.
@@ -854,14 +932,21 @@ pub fn spawn_graph_workers(
 ) -> BackgroundRound {
     let state = std::sync::Arc::new(RoundState {
         done: std::sync::atomic::AtomicBool::new(false),
+        cancel: AtomicBool::new(false),
         waker: futures_util::task::AtomicWaker::new(),
         report: std::sync::Mutex::new(None),
     });
     let thread_state = std::sync::Arc::clone(&state);
-    std::thread::spawn(move || {
-        let report = run_graph_workers(&journal, claims_dir, move |id, brief, writes, iso| {
-            execute(id, brief, writes, iso)
-        })
+    let handle = std::thread::spawn(move || {
+        // The cancel flag lives on the shared state, so the pool's workers read the same cell
+        // `BackgroundRound::cancel` writes.
+        let cancel = &thread_state.cancel;
+        let report = run_graph_workers_with_cancel(
+            &journal,
+            claims_dir,
+            move |id, brief, writes, iso| execute(id, brief, writes, iso),
+            Some(cancel),
+        )
         .ok();
         *thread_state
             .report
@@ -872,7 +957,10 @@ pub fn spawn_graph_workers(
             .store(true, std::sync::atomic::Ordering::SeqCst);
         thread_state.waker.wake();
     });
-    BackgroundRound { state }
+    BackgroundRound {
+        state,
+        handle: Some(handle),
+    }
 }
 
 /// Run this session's ready subtasks through a pool, one sub-agent per subtask.
@@ -898,6 +986,20 @@ pub fn run_graph_workers(
     execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
         + Sync,
 ) -> Result<RunReport, PoolError> {
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None)
+}
+
+/// #744: [`run_graph_workers`] with a cancel flag the round's owner can set to stop new claims.
+///
+/// A separate function rather than an extra parameter on `run_graph_workers` so every existing
+/// caller keeps its exact signature; `None` is the whole pre-#744 behaviour.
+pub(crate) fn run_graph_workers_with_cancel(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf> + Send,
+    execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
+        + Sync,
+    cancel: Option<&AtomicBool>,
+) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
     // There is deliberately NO early return at width one: a pool of one is still a pool, it claims
@@ -920,7 +1022,7 @@ pub fn run_graph_workers(
     // parent *why it is re-planning*, the observation tells the successor *what the last attempt
     // already established*. Neither is a substitute for the other.
     let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-    let mut report = run_ready(journal, claims_dir, |id| {
+    let mut report = run_ready_with_cancel(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
         // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
         // that starts after an earlier one finished must see the observations the earlier round
@@ -1030,7 +1132,7 @@ pub fn run_graph_workers(
             cost_micros: run.spent.cost_micros,
             wall_ms,
         })
-    })?;
+    }, cancel)?;
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
 }
