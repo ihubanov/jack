@@ -34,10 +34,10 @@
 //!
 //! A `PreToolUse` hook deny (#388) has **no** distinguishing text: its reason is whatever the
 //! operator's hook script printed — in this tree's own tests that is `"nope"`, `"deny me"`,
-//! `"Blocked by hook"` — so [classify] could never recognise it, and guessing from "unrecognised
-//! text" would relabel a genuine tool error as a hook block. That one class is therefore stamped
-//! where the loop hands the refusal back (`Agent::run_tool_guarded`), which is the only place that
-//! knows a hook produced it.
+//! `"Blocked by hook"` — so [classify_result] could never recognise it, and guessing from
+//! "unrecognised text" would relabel a genuine tool error as a hook block. That one class is
+//! therefore stamped where the loop hands the refusal back (`Agent::run_tool_guarded`), which is
+//! the only place that knows a hook produced it.
 
 /// The bounded class of one failed tool call (#680).
 ///
@@ -169,14 +169,18 @@ pub const TAG_EDIT_NO_MATCH: &str = "edit-no-match";
 /// the class, so a forged one would stop the continuation arm and tell the model the call was
 /// refused rather than judged.
 ///
-/// A tool's OWN failure shapes (a nonzero exit, a timeout, a file tool's sentence) are still read
-/// from the text: they are the only evidence there is, and none of them is a refusal class.
+/// A tool's OWN failure shapes (a nonzero exit, a timeout, a runner error) are still read from the
+/// text: they are the only evidence there is, and none of them is a refusal class. The file tools'
+/// `<tool_use_error>` refusal sentences are NOT in that group — jack wrote them, so they are jack
+/// text and are gated on the flag too. The write tools stamp their own byte-pinned refusals
+/// `harness_authored`, so a genuine file-tool refusal keeps its class while a `Bash` body echoing
+/// the same sentence mints `other`.
 #[must_use]
 pub fn classify_result(message: &str, harness_authored: bool) -> FailureClass {
     if harness_authored {
         return classify(message);
     }
-    file_tool_class(message)
+    file_tool_class(message, false)
         .or_else(|| tool_runtime_class(message))
         .unwrap_or(FailureClass::Other)
 }
@@ -231,8 +235,14 @@ fn harness_refusal_class(message: &str) -> Option<FailureClass> {
 /// live failure tag and why `recovery_situation_for` answered `""` on the largest live source.
 /// OUT_OF_SCOPE is checked FIRST because its sentence opens with the NOT_READ wording
 /// ("File has not been read yet, and it is outside the session's readable scope").
-fn file_tool_class(message: &str) -> Option<FailureClass> {
-    if message.starts_with("<tool_use_error>") {
+///
+/// #715: the `<tool_use_error>` arm is jack-authored refusal text, so it is read ONLY when the
+/// producer stamped the result `harness_authored` — the write tools stamp their own byte-pinned
+/// refusals. A `Bash` stdout or a fetched body that merely echoes the sentence is attacker-
+/// controlled and falls through to `other`. The `Tool: `-prefixed arm is keyed on a tool name plus
+/// an OS errno sentence and stays text-derived.
+fn file_tool_class(message: &str, harness_authored: bool) -> Option<FailureClass> {
+    if harness_authored && message.starts_with("<tool_use_error>") {
         if message.starts_with(
             "<tool_use_error>File has not been read yet, and it is outside the session's readable \
              scope",
@@ -294,7 +304,7 @@ pub(crate) fn classify(message: &str) -> FailureClass {
     if let Some(class) = harness_refusal_class(message) {
         return class;
     }
-    if let Some(class) = file_tool_class(message) {
+    if let Some(class) = file_tool_class(message, true) {
         return class;
     }
     tool_runtime_class(message).unwrap_or(FailureClass::Other)
