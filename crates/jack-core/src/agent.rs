@@ -4971,9 +4971,12 @@ impl Agent {
     /// env read: an unarmed agent and an armed-but-off one are the same `None` here.
     #[must_use]
     pub fn with_deliverable_check(mut self, task: Option<&str>) -> Self {
-        self.deliverables = task
-            .map(crate::deliverable_check::TaskDeliverables::from_text)
-            .filter(|extracted| !extracted.items.is_empty());
+        // #722 (3a): armed even when the prompt names no path. `from_text` yields an empty list
+        // then, and the reply's named files are added at the check (`unmet_with_reply`) — a
+        // prompt-only filter dropped the field to `None`, so the check never ran and a reply
+        // naming a missing file ended the run on `ok`. `unmet` returns empty for an empty list, so
+        // a reply that names nothing either is still byte-identical.
+        self.deliverables = task.map(crate::deliverable_check::TaskDeliverables::from_text);
         self
     }
 
@@ -4984,8 +4987,9 @@ impl Agent {
     /// without threading the prompt through every `prepare` argument; it writes the SAME field the
     /// builder writes, so there is one meaning of "armed".
     pub fn seed_deliverable_check(&mut self, task: &str) {
-        self.deliverables = Some(crate::deliverable_check::TaskDeliverables::from_text(task))
-            .filter(|extracted| !extracted.items.is_empty());
+        // #722 (3a): the same arming as `with_deliverable_check` — a prompt that names no path
+        // still arms the check so a reply naming a missing file is caught by `unmet_with_reply`.
+        self.deliverables = Some(crate::deliverable_check::TaskDeliverables::from_text(task));
     }
 
     /// Arm #805 — the **evidence tag** on the concluding reply.
@@ -13551,7 +13555,10 @@ impl Agent {
         // The workspace the paths are resolved against. A prompt path is usually absolute
         // (`/app/out.txt`), so this only decides the relative case.
         let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let unmet = deliverables.unmet(&root);
+        // #722 (3a): the closing reply's named paths count too. The prompt-only extraction left a
+        // reply saying "saved to /tmp/x.csv" unchecked, so a missing file ended the run on `ok`.
+        let reply = self.last_assistant_text(messages);
+        let unmet = deliverables.unmet_with_reply(&root, &reply);
         jack_provider::debug::log(&crate::deliverable_check::check_line(
             deliverables.items.len(),
             &unmet,
@@ -16993,7 +17000,10 @@ impl Agent {
             .filter(|_| self.config.dispatch.headless)
         {
             let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let unmet = deliverables.unmet(&root);
+            // #722 (3a): the same reply-aware check the re-entry uses, so the disk fact the
+            // re-entry consulted and the one this arm consults cannot disagree.
+            let reply = self.last_assistant_text(messages);
+            let unmet = deliverables.unmet_with_reply(&root, &reply);
             if !unmet.is_empty() {
                 let reason = crate::deliverable_check::reentry_message(&unmet);
                 emit(
