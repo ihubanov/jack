@@ -1824,6 +1824,16 @@ pub struct TuiUi<B: Backend> {
     /// [`Self::splash_loaded`]. While true a 30 fps timer repaints; once false the workmark is
     /// static and the timer is stopped, so an idle session costs no frames for a mark already read.
     splash_animating: AtomicBool,
+    /// #730: the honest "launch has not settled yet" flag — the footer draws the startup row while
+    /// it is set. True from construction, cleared when the `jack ready` row lands
+    /// ([`Self::mark_startup_settled`]), at [`Self::splash_loaded`] as a fail-safe, and by the
+    /// first operator keystroke ([`Self::note_operator_input`]) — #881's rule that entering input
+    /// ends the honest `starting…` state (gate163 pins it).
+    startup_pending: AtomicBool,
+    /// #730: the startup step the launch is waiting on, when it knows one (`joining memory`,
+    /// `connecting MCP: <name>`, `checking index`). `None` draws the mark and the verb alone.
+    /// Written by the launch through [`Self::set_startup_step`]; read once per frame.
+    startup_step: Mutex<Option<String>>,
     /// #758: which zone the DISPLAY clock renders in. Resolved once at launch (`ui.clock`, else
     /// [`ClockZone::Local`]) and pushed in by the runner, so no render path reads the environment
     /// and a pinned frame stays deterministic.
@@ -2078,6 +2088,10 @@ impl<B: Backend> TuiUi<B> {
     /// The caller stops its timer on this: from here a repaint is owed only when something else
     /// changes, so an idle session with a splash up renders no frames at all.
     pub fn splash_loaded(&self) {
+        // #730: the load is over, so the startup row cannot outlive it — the same boundary the
+        // launch uses to freeze the wordmark. Cleared before the repaint below so one draw
+        // carries both changes.
+        self.note_startup_settled();
         if self.splash_animating.swap(false, Ordering::Relaxed) {
             self.draw();
         }
@@ -2204,6 +2218,10 @@ impl<B: Backend> TuiUi<B> {
             // a pinned frame must stay pinned). `crossterm_quiet` turns it on with the frame.
             splash_frame: AtomicU32::new(0),
             splash_animating: AtomicBool::new(false),
+            // #730: a scripted/test renderer has no startup window; the real launch opts in with
+            // `begin_startup`, so `new_starting`'s `input_live` contract (#513/#881) is unchanged.
+            startup_pending: AtomicBool::new(false),
+            startup_step: Mutex::new(None),
             clock_zone: Mutex::new(ClockZone::Local),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             home: os_home(),
@@ -2285,6 +2303,11 @@ impl<B: Backend> TuiUi<B> {
     pub fn set_composer_caret(&self, text: impl Into<String>, caret: usize) {
         *self.composer_cursor.lock().unwrap() = caret as u16;
         *self.composer.lock().unwrap() = text.into();
+        // #730: the operator typed, so the session is demonstrably taking keys — the honest
+        // startup state ends here (#881, pinned by gate163). Only a real edit clears it: the
+        // launch's own `set_composer("")` on submit is a clear, and a clear after startup is a
+        // no-op because the flag is already false.
+        self.note_operator_input();
         // #213: every composer edit funnels here (typing, backspace, the clear on submit), so the
         // completion dropdown is recomputed from the new text in one place for all of them.
         self.refresh_slash_menu();
@@ -2304,6 +2327,63 @@ impl<B: Backend> TuiUi<B> {
     #[must_use]
     pub fn input_live(&self) -> bool {
         *self.input_live.lock().unwrap()
+    }
+
+    /// #730: is the launch still coming up? The footer draws the animated startup row while this
+    /// is true. Read once per frame by the row builder.
+    #[must_use]
+    pub fn startup_pending(&self) -> bool {
+        self.startup_pending.load(Ordering::Relaxed)
+    }
+
+    /// #730: the launch has begun — the footer draws the animated startup row until the `jack
+    /// ready` row lands. Called by the interactive launch after attaching; a scripted renderer
+    /// never calls it, so `new_starting`'s inert-window contract stays exactly what it was.
+    pub fn begin_startup(&self) {
+        self.startup_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// #730: clear the startup state WITHOUT painting; `true` when it was set. Callers that
+    /// paint anyway (`splash_loaded`) use this so one draw carries both changes.
+    fn note_startup_settled(&self) -> bool {
+        let was = self.startup_pending.swap(false, Ordering::Relaxed);
+        *self.startup_step.lock().unwrap() = None;
+        was
+    }
+
+    /// #730: the launch finished — the `jack ready` row has landed (or the load is over). Repaint
+    /// the footer so the startup mark goes away. Idempotent.
+    pub fn mark_startup_settled(&self) {
+        if self.note_startup_settled() {
+            self.draw();
+        }
+    }
+
+    /// #730: the startup step the launch is waiting on (`joining memory`, `connecting MCP: <name>`,
+    /// `checking index`), or `None`. Pushed by the launch around its own slow calls; the footer
+    /// reads it once per frame.
+    pub fn set_startup_step(&self, step: Option<&str>) {
+        let step = step.filter(|s| !s.is_empty()).map(str::to_string);
+        {
+            let mut slot = self.startup_step.lock().unwrap();
+            if *slot == step {
+                return;
+            }
+            *slot = step;
+        }
+        // Only a repaint when the frame is live: setting the step before the first frame must not
+        // paint over the deferred-theme ordering #809 exists to keep.
+        if self.frame_live.load(Ordering::Relaxed) {
+            self.draw();
+        }
+    }
+
+    /// #730: the operator typed — the honest startup state ends, because the screen is clearly
+    /// taking keys now (#881's rule, pinned by gate163). Reuses the composer edit path, which is
+    /// what the key reader drives on every keystroke anyway.
+    fn note_operator_input(&self) {
+        self.startup_pending.store(false, Ordering::Relaxed);
+        *self.startup_step.lock().unwrap() = None;
     }
 
     /// Set the composer's permission-mode indicator and redraw (**T-40**). The interactive key
@@ -4995,7 +5075,28 @@ impl<B: Backend> TuiUi<B> {
                         .with_waiting(self.waiting_on())
                         .with_memory_hold(memory_hold.as_deref())
                 }
-                None if !input_live => Row::starting(),
+                // #730: the session is still starting — launch has not reached `jack ready`. The
+                // footer carries the SAME scanline mark the live row uses, in the same footer slot,
+                // with `starting…` (and the step the launch is on, when it knows one): the operator
+                // reads "still working" instead of a frozen-looking idle screen for the seconds
+                // SAGE join / MCP connects / index checks take.
+                //
+                // The gate is `!input_live || startup_pending`, NOT `!input_live` alone: #881 makes
+                // the composer live EARLY (interactive.rs `set_input_live`) and the SAGE/MCP/tool
+                // work all runs BELOW that line, so the inert window is milliseconds — gating on it
+                // alone would hide the mark for almost the whole load, which is the defect.
+                // `startup_pending` is the honest "launch has not settled" flag: true from attach,
+                // cleared when the `jack ready` row lands (and at `splash_loaded`, so it cannot
+                // hang), and cleared by the first operator keystroke — #881's own rule that
+                // entering input is what ends the honest `starting…` state (gate163 pins it).
+                None if !input_live || self.startup_pending() => {
+                    let elapsed_ms = (self.splash_frame.load(std::sync::atomic::Ordering::Relaxed)
+                        as u64)
+                        * 1000
+                        / crate::splash::ANIM_FPS;
+                    let step = self.startup_step.lock().unwrap().clone();
+                    Row::starting_with(step.as_deref(), elapsed_ms)
+                }
                 None => {
                     // #771: on a two-line bar line 1 is identity only — every key hint (the task/bg
                     // chips included) has moved to line 2's `context_hints`, so repeating any of them
