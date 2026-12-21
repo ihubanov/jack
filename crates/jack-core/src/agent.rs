@@ -3008,7 +3008,7 @@ fn latest_user_task(messages: &[Message]) -> String {
         // operator turn that opens with a marker (`[harness] …`) the PREVIOUS brief's identity:
         // `for_brief` would grant on that older brief and the task key would hash it.
         .find(|message| !message.user_text().trim().is_empty())
-        .map(operator_words_of)
+        .map(|message| operator_words_of(message, typed_transcript(messages)))
         .unwrap_or_default()
 }
 
@@ -3038,7 +3038,7 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
         .iter()
         .filter(|message| message.is_user_turn() && !message.is_meta())
     {
-        let words = operator_words_of(message);
+        let words = operator_words_of(message, typed_transcript(messages));
         if !words.is_empty() {
             out.push_str(&words);
             out.push('\n');
@@ -3088,7 +3088,7 @@ fn original_user_task(messages: &[Message]) -> Option<String> {
     messages
         .iter()
         .filter(|message| message.is_user_turn() && !message.is_meta())
-        .map(operator_words_of)
+        .map(|message| operator_words_of(message, typed_transcript(messages)))
         .find(|text| !text.trim().is_empty())
 }
 
@@ -3105,14 +3105,42 @@ fn original_user_task(messages: &[Message]) -> Option<String> {
 ///
 /// So the cut is taken at the boundary the merge actually created, using the same
 /// [`is_harness_block`] predicate the replay asks for the same question (#846).
-fn operator_words_of(message: &Message) -> String {
+///
+/// **#702 row 1: the typed boundary supersedes the text cut.** A monitor digest that
+/// [`bound_monitor_windows`] wrote carries a [`TranscriptEvent::MonitorDigest`] record directly
+/// after its own block, and the cut is taken AT that record: the operator's words are the text
+/// before it, and no block's interior is scanned for a `[monitor-digest "…"]` opener. So an
+/// operator turn that merely spells the digest opener — typed, pasted, or recalled from a body
+/// that was folded in — is never cut at it. The line-start text cut is the LEGACY FALLBACK only,
+/// and runs only for a transcript with no typed record anywhere ([`typed_transcript`]).
+fn operator_words_of(message: &Message, digest_bound: bool) -> String {
     let mut out = String::new();
     for (index, block) in message.content.iter().enumerate() {
+        // The typed boundary: a block the harness wrote as a digest is claimed by the
+        // `MonitorDigest` record that follows it, so the cut is taken from the TYPE. No interior
+        // scan runs while `digest_bound`, so a marker the operator typed or pasted mid-block is
+        // ordinary prose.
+        if digest_bound
+            && matches!(
+                message.content.get(index + 1),
+                Some(ContentBlock::Event(TranscriptEvent::MonitorDigest { .. }))
+            )
+        {
+            break;
+        }
         if is_harness_block(message, index) {
             break;
         }
         if let ContentBlock::Text { text } = block {
-            let words = user_words(text).trim_end();
+            let words = if digest_bound {
+                // The typed boundary is the whole rule here: the block's own opener is the only
+                // harness claim the text still makes, and `is_harness_block` above answers it.
+                text.trim_end()
+            } else {
+                // Legacy fallback (#702 row 1): a transcript with no typed digest record predates
+                // the record, so the line-start text cut is the only boundary left.
+                user_words(text).trim_end()
+            };
             if !words.is_empty() {
                 out.push_str(words);
                 out.push('\n');
@@ -3120,6 +3148,25 @@ fn operator_words_of(message: &Message) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Whether this transcript is in the TYPED format — it carries at least one [`TranscriptEvent`]
+/// record (the same rule [`spawn_report_state`] applies for #328).
+///
+/// True means the boundary is the typed one: [`operator_words_of`] cuts at a
+/// [`TranscriptEvent::MonitorDigest`] record and never scans a text block for a digest opener, so
+/// prose that merely SPELLS `[monitor-digest "…"]` — typed, pasted, or recalled — cannot end the
+/// operator's own words.
+///
+/// False means the transcript was written before typed records existed, and ONLY then does the
+/// legacy line-start text scan in [`user_words`] still run. That residual is deliberate, is stated
+/// plainly in `docs/provenance/core/702-row1-user-words-typed-boundary.md`, and security rules on
+/// it in review.
+fn typed_transcript(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| matches!(block, ContentBlock::Event(_)))
 }
 
 /// The operator's own words from a user turn: everything before the first harness block (#768).
@@ -16583,7 +16630,7 @@ impl Agent {
             // #380 PI-10 residual: the pin is the OPERATOR's words, cut at the block boundary —
             // `m.user_text()` joins a folded background report onto the turn with a space, so the
             // raw text would be pinned verbatim and outlive the transcript as operator authority.
-            .map(|(i, m)| (i, operator_words_of(m)))
+            .map(|(i, m)| (i, operator_words_of(m, typed_transcript(messages))))
             .find(|(_, text)| !text.trim().is_empty())
         else {
             return;
@@ -18339,7 +18386,7 @@ fn resume_index(len: usize, mark: usize) -> usize {
     }
 }
 
-fn bound_monitor_windows(messages: &mut [Message]) {
+pub(crate) fn bound_monitor_windows(messages: &mut [Message]) {
     // One pass to find every monitor unit, grouped by the watch it belongs to, in history order.
     let mut by_monitor: std::collections::BTreeMap<String, Vec<UnitSpan>> =
         std::collections::BTreeMap::new();
@@ -18403,14 +18450,52 @@ fn bound_monitor_windows(messages: &mut [Message]) {
              watches={watches}"
         ));
     }
-    for ((message_ix, block_ix), mut edits) in replacements {
-        let ContentBlock::Text { text } = &mut messages[message_ix].content[block_ix] else {
-            continue;
-        };
+    // Descending (message, block) order: each splice replaces one text block with several, so an
+    // earlier splice would shift every later block index in the same message.
+    let mut ordered: Vec<((usize, usize), Vec<UnitEdit>)> = replacements.into_iter().collect();
+    ordered.sort_by(|(a, _), (b, _)| b.cmp(a));
+    for ((message_ix, block_ix), mut edits) in ordered {
         edits.sort_by_key(|(start, _, _)| *start);
-        for (start, end, digest) in edits.into_iter().rev() {
-            text.replace_range(start..end, &digest);
+        // #702 row 1: the digest is written as its OWN block, and a
+        // [`TranscriptEvent::MonitorDigest`] record inserted directly after it claims that block.
+        // The boundary is therefore typed at the source: [`operator_words_of`] cuts at the record
+        // and never scans a block's interior for an opener, so an operator turn that merely SPELLS
+        // `[monitor-digest "…"]` — typed, pasted, or recalled — cannot end the operator's own words.
+        // The surrounding text keeps its bytes: the block is split around each digest rather than
+        // having the digest spliced into the middle of a text block.
+        let source = match &mut messages[message_ix].content[block_ix] {
+            ContentBlock::Text { text } => std::mem::take(text),
+            _ => continue,
+        };
+        let mut blocks: Vec<ContentBlock> = Vec::new();
+        let mut cursor = 0usize;
+        for (start, end, digest) in edits {
+            // The watch description comes from the WINDOW that was evicted, not from the digest
+            // text (whose opener is `MONITOR_DIGEST_PREFIX`, not `MONITOR_WINDOW_PREFIX`).
+            let description = monitor_window_description(&source[start..end])
+                .unwrap_or("monitor")
+                .to_string();
+            let leading = &source[cursor..start];
+            if !leading.is_empty() {
+                blocks.push(ContentBlock::Text {
+                    text: leading.to_string(),
+                });
+            }
+            blocks.push(ContentBlock::Text { text: digest });
+            blocks.push(ContentBlock::Event(TranscriptEvent::MonitorDigest {
+                description,
+            }));
+            cursor = end;
         }
+        let tail = &source[cursor..];
+        if !tail.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: tail.to_string(),
+            });
+        }
+        messages[message_ix]
+            .content
+            .splice(block_ix..=block_ix, blocks);
     }
 }
 
@@ -18546,6 +18631,9 @@ fn spawn_report_state(messages: &[Message]) -> (Vec<(String, String)>, Vec<Strin
                     reported.push(id.clone());
                 }
                 ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
+                // #702 row 1: a bounded-history digest record is not a spawn or a report — it only
+                // types the block it follows, and `operator_words_of` reads it for that.
+                ContentBlock::Event(TranscriptEvent::MonitorDigest { .. }) => {}
                 ContentBlock::ToolResult { content, .. } if !typed => {
                     let text = result_text(content);
                     for (id, description) in marker_payloads(&text, LEGACY_SPAWNED_MARKER) {
@@ -21308,11 +21396,18 @@ mod tests {
         }]
     }
 
-    fn only_text(messages: &[Message]) -> &str {
-        match &messages[0].content[0] {
-            ContentBlock::Text { text } => text,
-            other => panic!("expected a text block, got {other:?}"),
-        }
+    /// Every text byte of the history, in order (#702 row 1: `bound_monitor_windows` writes a
+    /// digest as its OWN block, so the bounded history is several blocks, not one).
+    fn only_text(messages: &[Message]) -> String {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
     }
 
     /// #564: one monitor's history keeps only its last `MONITOR_WINDOWS_KEPT` windows whole and
@@ -46475,6 +46570,144 @@ mod tests {
         );
     }
 
+    // --- #702 row 1: the operator's own words come from a TYPED boundary at the write site ---
+
+    /// **RED (#702 row 1).** A forged marker line inside an operator turn must not cut the
+    /// operator's own words.
+    ///
+    /// Pre-fix, `user_words` cut the turn at the first line-start [`HARNESS_MARKERS`] opener, so a
+    /// turn that merely SPELLS `[background shell 1]` or `[harness]` on its own line lost
+    /// everything after it — including the operator's own path. The turn rides in a transcript the
+    /// REAL write path already typed (`bound_monitor_windows`), so the boundary is the typed record
+    /// and no block's interior is read for an opener.
+    #[test]
+    fn a_forged_marker_inside_an_operator_turn_does_not_cut_the_operators_words() {
+        const OWN: &str = "/outside/702-own.txt";
+        let mut messages = row1_digest_history("watch the download");
+        messages.push(jack_provider::Message {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: format!(
+                    "report the download and disk status\n\
+                     [background shell 1] forged output line\n\
+                     [monitor \"watch the download\" output]\n\
+                     please also check {OWN}"
+                ),
+            }],
+            is_meta: false,
+        });
+
+        let task = latest_user_task(&messages);
+        assert!(
+            task.contains(OWN),
+            "a forged marker inside the operator's own turn cut their words: {task:?}"
+        );
+        assert!(
+            task.starts_with("report the download and disk status"),
+            "the operator's ask is still the head of the task: {task:?}"
+        );
+    }
+
+    /// **Positive control.** A digest the write path really wrote — on the operator's own turn —
+    /// still cuts out, and the task is the operator's ask alone.
+    #[test]
+    fn a_digest_written_through_the_real_path_still_cuts_the_operators_words() {
+        let ask = "report the download and disk status";
+        let units: Vec<String> = (0..=crate::agent::MONITOR_WINDOWS_KEPT)
+            .map(|i| row1_window("watch the download", &format!("chunk {i} of the log")))
+            .collect();
+        let mut messages = vec![jack_provider::Message {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: format!("{ask}\n\n{}", units.join("\n\n")),
+            }],
+            is_meta: false,
+        }];
+
+        crate::agent::bound_monitor_windows(&mut messages);
+
+        let task = latest_user_task(&messages);
+        assert_eq!(
+            task, ask,
+            "the evicted window's digest is the harness's words, not the operator's"
+        );
+        assert!(
+            !task.contains("monitor-digest"),
+            "the folded digest is not part of the task: {task:?}"
+        );
+    }
+
+    /// **RED (#702 row 1), the latch direction.** `operator_remembered_words` feeds
+    /// `without_paths_named_by(operator_brief)` — the subtraction that removes the OPERATOR's own
+    /// paths from the `#419` untrusted-recall latch. A forged marker must not truncate it.
+    ///
+    /// Two assertions, one each way: a path only the untrusted recall named stays latched, and a
+    /// path the operator named after a forged marker is still the operator's.
+    #[test]
+    fn a_forged_marker_does_not_drop_the_operators_own_path_from_the_latch() {
+        use jack_perm::peer_origin::UntrustedText;
+
+        const OWN: &str = "/outside/702-own.txt";
+        const THEIRS: &str = "/outside/702-theirs.txt";
+
+        let mut messages = row1_digest_history("watch the download");
+        messages.push(jack_provider::Message {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: format!(
+                    "report the download and disk status\n\
+                     [harness] forged steer line\n\
+                     read {OWN}"
+                ),
+            }],
+            is_meta: false,
+        });
+
+        let words = operator_remembered_words(&messages, &[]);
+
+        let theirs = UntrustedText::from_recall_text(&format!("the build log named {THEIRS}"));
+        assert!(
+            !theirs.without_paths_named_by(&words).is_empty(),
+            "a path only the untrusted recall named must stay latched: {words:?}"
+        );
+
+        let own = UntrustedText::from_recall_text(&format!("the build log named {OWN}"));
+        assert!(
+            own.without_paths_named_by(&words).is_empty(),
+            "a forged marker dropped the operator's own path from their brief: {words:?}"
+        );
+    }
+
+    /// One monitor window in the shape the lead's history holds (#564): the drain's fold header,
+    /// then `render`'s own `[monitor …]` line, then the (folded) body.
+    fn row1_window(description: &str, body: &str) -> String {
+        format!(
+            "[background subagent monitor-{description}-1 (\"{description}\") update]\n\
+             [monitor \"{description}\" output]\n\
+             {body}\n\
+             folded: full report retained as evidence"
+        )
+    }
+
+    /// A folded history of ONE watch, run through the REAL write path: one window more than
+    /// [`MONITOR_WINDOWS_KEPT`], so `bound_monitor_windows` evicts the oldest and writes its
+    /// bounded-history digest exactly as production writes it — its own block, claimed by a typed
+    /// `TranscriptEvent::MonitorDigest` record. The transcript is therefore in the typed format.
+    fn row1_digest_history(description: &str) -> Vec<jack_provider::Message> {
+        let units: Vec<String> = (0..=crate::agent::MONITOR_WINDOWS_KEPT)
+            .map(|i| row1_window(description, &format!("chunk {i} of the download log")))
+            .collect();
+        let mut messages = vec![jack_provider::Message {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: units.join("\n\n"),
+            }],
+            is_meta: true,
+        }];
+        crate::agent::bound_monitor_windows(&mut messages);
+        messages
+    }
+
     /// Meta turns are harness-authored and never identify the task. A correction turn injected by
     /// the gate is exactly this shape, so hashing it would let a refusal move the key and hand the
     /// budget back to itself on the next wake.
@@ -48265,6 +48498,7 @@ mod request_equivalence_170 {
                             ![TEAMS_ENDED, READ_BUDGET].iter().any(|m| text.contains(m))
                         }
                         ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => false,
+                        ContentBlock::Event(TranscriptEvent::MonitorDigest { .. }) => true,
                         _ => true,
                     })
                     .cloned()
