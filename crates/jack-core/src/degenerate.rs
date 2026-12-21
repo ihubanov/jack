@@ -295,23 +295,54 @@ fn normalise(s: &str) -> String {
         .to_lowercase()
 }
 
-/// The longest repeated sentence's count, for the loop test. A fragment shorter than
-/// [`REPETITION_MIN_SENTENCE_CHARS`] is not a sentence and never counts, so a list whose lines share
-/// one short word cannot be read as a decoding loop.
-fn max_sentence_repeats(text: &str) -> usize {
+/// How many DISTINCT sentences a decoding loop may cycle through.
+///
+/// `3` — a stuck model emits one sentence again and again, or alternates two or three of them. A
+/// report that repeats a caveat between its findings is NOT periodic — a new sentence sits between
+/// every pair of occurrences — so it never looks like a loop.
+///
+/// #751: the loop test used to count occurrences GLOBALLY — a single sentence of 16+ chars recurring
+/// three times ANYWHERE in a reply of 200+ chars was discarded as a `RepetitionLoop`. A 5,294-token
+/// `agent:verification` report that stated the same caveat under three findings was therefore
+/// discarded whole (its retry too), and the lead was handed a 58-char progress line instead of the
+/// verdict it had spent 600 s producing. A report that repeats a caveat between distinct findings is
+/// not a loop; a model cycling through the same one to three sentences is.
+pub const REPETITION_MAX_CYCLE: usize = 3;
+
+/// Whether the reply carries a decoding loop: a PERIODIC RUN of sentences — of period at most
+/// [`REPETITION_MAX_CYCLE`], carrying one sentence of at least [`REPETITION_MIN_SENTENCE_CHARS`]
+/// — that is at least [`REPETITION_MIN_REPEATS`] cycles long.
+///
+/// Periodicity is what separates a decoding loop from a report (#751): a caveat repeated under
+/// distinct findings breaks the period on the very next sentence, so it can never count, while a
+/// model emitting the same sentence again and again (or alternating it with one or two others)
+/// matches the period at every position. The scan starts at every sentence, so a loop that begins
+/// after a long preamble is still caught.
+fn is_repetition_loop(text: &str) -> bool {
     let sentences = sentences(text);
-    let mut best = 0usize;
-    for (i, candidate) in sentences.iter().enumerate() {
-        if candidate.chars().count() < REPETITION_MIN_SENTENCE_CHARS {
-            continue;
+    for start in 0..sentences.len() {
+        for period in 1..=REPETITION_MAX_CYCLE {
+            if start + period * REPETITION_MIN_REPEATS > sentences.len() {
+                break;
+            }
+            let cycle = &sentences[start..start + period];
+            if !cycle
+                .iter()
+                .any(|sentence| sentence.chars().count() >= REPETITION_MIN_SENTENCE_CHARS)
+            {
+                continue;
+            }
+            let span = sentences[start..]
+                .iter()
+                .enumerate()
+                .take_while(|(i, sentence)| *sentence == &cycle[i % period])
+                .count();
+            if span >= period * REPETITION_MIN_REPEATS {
+                return true;
+            }
         }
-        let count = sentences[i..]
-            .iter()
-            .filter(|other| *other == candidate)
-            .count();
-        best = best.max(count);
     }
-    best
+    false
 }
 
 /// Classify a finished turn.
@@ -390,10 +421,10 @@ pub fn classify(
         }
     }
 
-    // (2) Repetition loop: the same sentence three times inside a reply long enough to have looped.
-    if trimmed.chars().count() >= REPETITION_MIN_TOTAL_CHARS
-        && max_sentence_repeats(trimmed) >= REPETITION_MIN_REPEATS
-    {
+    // (2) Repetition loop: a short periodic run of sentences repeating back-to-back three times
+    // inside a reply long enough to have looped. Periodicity is what separates a decoding loop from
+    // a long report that states the same caveat under several findings (#751).
+    if trimmed.chars().count() >= REPETITION_MIN_TOTAL_CHARS && is_repetition_loop(trimmed) {
         return Some(DegenerateClass::RepetitionLoop);
     }
 
@@ -550,7 +581,7 @@ mod tests {
     ///
     /// This is the #318 report shape (`crates/jack-core/src/agents.rs:4640`). Splitting on the `.` in
     /// `x.rs` and the `:` before the number made every one of 80 lines yield the identical fragment
-    /// `crates/jack-core/src`, so `max_sentence_repeats` returned 80 — far over
+    /// `crates/jack-core/src`, so the repetition count reached 80 — far over
     /// [`REPETITION_MIN_REPEATS`], and the reply cleared [`REPETITION_MIN_TOTAL_CHARS`] easily. The
     /// child's entire findings report was discarded as a `RepetitionLoop`, the retry had nothing
     /// left to say, and `a_research_size_report_reaches_the_lead_whole` failed with the empty-report
@@ -648,6 +679,118 @@ mod tests {
         assert_eq!(
             classify(&text("\n"), Some(&StopReason::EndTurn), None, false),
             None
+        );
+    }
+
+    /// #751: a long verification REPORT that states the same caveat under three different findings is
+    /// NOT a repetition loop.
+    ///
+    /// The live shape: a 5,294-token `agent:verification` report contained the same sentence at
+    /// three separate findings. The detector counted occurrences GLOBALLY, called it a
+    /// `RepetitionLoop`, discarded the whole reply (and its retry), and the lead was handed a
+    /// 58-character progress line instead of the verdict it had spent 600 s producing. The caveat
+    /// recurs, but between any two occurrences sits a NEW sentence — a decoding loop repeats the
+    /// same one to three sentences back to back, and only periodicity tells the two apart.
+    #[test]
+    fn a_long_report_that_repeats_a_caveat_under_distinct_findings_is_not_a_loop() {
+        let caveat =
+            "This finding is unverified because the test binary could not be run here today.";
+        let report = (1..=6)
+            .map(|n| {
+                format!(
+                    "## Finding {n}: the boundary check accepts an out-of-range index\n\n\
+                     The `match` arm at line {n}00 never rejects `n = {n}`, so the slice panics \
+                     when the sequence is empty.\n\n{caveat}\n"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            report.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "the fixture must clear the length floor: {} chars",
+            report.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&report), Some(&StopReason::EndTurn), None, false),
+            None,
+            "a report that repeats a caveat between distinct findings must not be discarded"
+        );
+    }
+
+    /// The control for the #751 fix: a REAL decoding loop — one sentence emitted again and again —
+    /// is still discarded, and so is a two-sentence alternation. Periodicity must not make the
+    /// detector blind to an actual loop.
+    #[test]
+    fn a_periodic_loop_is_still_detected() {
+        let sentence = "I will now read the configuration file to check the setting.";
+        let noise = "The run is otherwise proceeding through the remaining verification steps.";
+        let looped = format!(
+            "{sentence} {sentence} {sentence} {noise} and then I will report back with the value."
+        );
+        assert!(
+            looped.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "the fixture must clear the length floor: {}",
+            looped.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&looped), Some(&StopReason::EndTurn), None, false),
+            Some(DegenerateClass::RepetitionLoop),
+            "the same sentence repeated back to back is still a loop"
+        );
+        let alternating = format!(
+            "{sentence} {noise} {sentence} {noise} {sentence} {noise} the end of the reply here."
+        );
+        assert!(
+            alternating.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "{}",
+            alternating.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&alternating), Some(&StopReason::EndTurn), None, false),
+            Some(DegenerateClass::RepetitionLoop),
+            "a two-sentence cycle is still a loop"
+        );
+    }
+
+    /// #751: a STRUCTURED verification REPORT is not a repetition loop — the RED this test pins
+    /// is the old global-count detector, not the periodicity one.
+    ///
+    /// The live #751 reply was a verification child's findings document: a heading per finding,
+    /// then the SAME per-entry template — the command it ran, the output it observed, and one
+    /// standing caveat. Every per-entry field recurs in the document, so the old detector (which
+    /// counted a 16+ char sentence's occurrences GLOBALLY, anywhere in the reply) hit
+    /// [`REPETITION_MIN_REPEATS`] on the first repeated field and discarded the whole report as a
+    /// `RepetitionLoop`. Against that detector this test FAILS (RED), which is what it exists to
+    /// show.
+    ///
+    /// With the periodicity detector it PASSES: the per-finding heading is a sentence of its own
+    /// in the stream [`sentences`] builds, so the longest repeating cycle spans a whole entry plus
+    /// its distinct heading — well above [`REPETITION_MAX_CYCLE`] — and the detector never fires.
+    /// Identical fields are the report's SHAPE (every finding ran the same command), not a
+    /// decoding loop.
+    #[test]
+    fn a_structured_verification_report_is_not_a_repetition_loop() {
+        let report = (1..=8)
+            .map(|n| {
+                format!(
+                    "## Finding {n}\n\
+                     Command run: cargo test -p jack-core --lib\n\
+                     Output observed: test result ok, zero failed\n\
+                     UNVERIFIED: the integration suite cannot run in this environment today.\n"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            report.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "the fixture must clear the length floor: {} chars",
+            report.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&report), Some(&StopReason::EndTurn), None, false),
+            None,
+            "a structured verification report whose per-entry fields repeat must not be \
+             discarded as a decoding loop"
         );
     }
 }
