@@ -33,8 +33,9 @@ pub const HEADER: &str = "<self-knowledge";
 
 /// The sections inlined verbatim. Keep this list short: each is copied into the context window.
 ///
-/// `config` is deliberately absent — its 600+ environment rows dwarf everything else, so it is
-/// pointed at instead (see [`render`]).
+/// `config` is deliberately absent — its 269 environment rows dwarf everything else, so it is
+/// pointed at instead (see [`render`]). The rows a prompt actually names are copied by
+/// [`matching_config_rows`], which is how the planner switch reaches the answering turn.
 const INLINE_SECTIONS: &[&str] = &[
     "project_layout",
     "plugin_loading",
@@ -551,5 +552,28 @@ mod tests {
             picked.iter().any(|row| row["name"] == "JACK_GRAPH"),
             "the planner prompt must select the JACK_GRAPH row: {picked:?}"
         );
+    }
+
+    /// The slice above proves the SELECTION; this proves the answering turn carries it. `render`
+    /// appends the picked rows after [`INLINE_SECTIONS`], so a selection that never reaches the
+    /// text the model sees is still a miss for the eval question. Run against the shipped
+    /// artifact, not the fixture, for the same reason the test above is: a green fixture proves
+    /// nothing about `generated/self-map.json`.
+    #[test]
+    fn the_embedded_artifact_injects_the_graph_switch_row_into_the_planner_turn() {
+        let map = crate::self_map_tool::embedded_map().expect("the embedded map parses");
+        let prompt = "How do I turn the planner on?";
+        assert!(is_self_question(prompt), "{prompt}");
+        let mut history = user(prompt);
+        inject(&mut history, prompt, map);
+        let text = injected_text(&history).expect("the planner turn is injected");
+        assert!(text.contains("JACK_GRAPH"), "{text}");
+        assert!(text.contains("## matching config rows"), "{text}");
+        // The switch is the graph pilot's single switch, so the row must arrive intact: its name
+        // and the path that ties it to the planner, which is what makes the row the answer.
+        assert!(text.contains("JACK_GRAPH_PLANNER"), "{text}");
+        // The whole table is still pointed at rather than copied — the slice is an addition.
+        assert!(text.contains("call `self_map` with that section"), "{text}");
+        assert!(!text.contains("## config\n"), "{text}");
     }
 }
