@@ -679,3 +679,214 @@ async fn consecutive_requests_keep_the_folded_head_byte_stable() {
         requests.len()
     );
 }
+
+/// The text a message carries, joined the way the #416 `request final_user` line reads it.
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// #431 msg1: across the unanswered→answered flip, the message at index 1 must not change.
+///
+/// #753 (`431-prompt-cache-prefix`) pinned index 0 — the fold's recalled prefix — on every request
+/// of a turn. This test pins the NEXT slot, index 1, which is where the two arms of
+/// `reseat_live_ask` still disagree:
+///
+/// * round 1 is the unanswered opening request, so the ask is re-seated to the TAIL (#416/#434) and
+///   index 1 is the first row of the fold's verbatim tail;
+/// * from round 2 on the ask is answered, so `reseat_live_ask` returns at the #402 skip
+///   (`reason=answered`) and the ask stays where `pin_live_ask` left it — index 1 — with the #458
+///   answer inserted directly after it.
+///
+/// THE CONTRACT: the last request assembled before the model has spoken and the first one after it
+/// must carry the same bytes at index 1. A message that sits at index 1 on one arm and elsewhere
+/// on the other is a provider prefix-cache break at every flip of every turn.
+#[tokio::test]
+async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
+    const WINDOW: usize = 16_000;
+    const ACK: &str = "Acknowledged: reading wire.rs in chunks now (ACK-431-MSG1)";
+    const BRIEF: &str =
+        "read wire.rs in chunks and write the map once — live ask of this turn (ASK-431-MSG1)";
+
+    let filler = "filler line that stands in for a large file read\n".repeat(300);
+
+    // A long earlier transcript (so the fold budget is already exceeded at the turn's first
+    // request), then the live ask as the newest text-bearing user turn.
+    let mut history: Vec<Message> = vec![
+        user("an earlier ask"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "an earlier answer".into(),
+            }],
+            is_meta: false,
+        },
+    ];
+    for i in 0..6 {
+        let id = format!("pre-{i}");
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: "read_file".into(),
+                input: json!({ "file_path": "/w/wire.rs" }),
+            }],
+            is_meta: false,
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: serde_json::Value::String(filler.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+    }
+    history.push(user(BRIEF));
+
+    // Round 0 replies with TEXT + a tool call: the text makes the ask "answered" from round 1 on
+    // (the #402 arm), while round 0's own request is still the unanswered #416 opening request.
+    let mut provider = StubProvider::new(Quirks::VANILLA);
+    for n in 0..8 {
+        let mut round = Vec::new();
+        if n == 0 {
+            round.push(Event::TextDelta { text: ACK.into() });
+        }
+        round.push(Event::ToolCallDelta {
+            id: format!("read-{n}"),
+            name: Some("read_file".into()),
+            arguments_json: format!(
+                "{{\"file_path\":\"/w/wire.rs\",\"offset\":{},\"limit\":45}}",
+                n * 45 + 1
+            ),
+        });
+        round.push(Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        });
+        provider = provider.with_script(round);
+    }
+    provider = provider.with_script(final_answer("the map is written"));
+    let provider = SharedStub::new(provider);
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(40),
+            session_id: Some("sess-431-msg1".into()),
+            context_window: Some(WINDOW),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool(), write_file_tool()],
+        Box::new(ReportRunner),
+    )
+    .with_dynmem(Box::new(FixedRecall))
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
+
+    let result = agent.run(history).await.expect("stub turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 2,
+        "the turn must issue at least two requests for the flip pair to exist, got {}",
+        requests.len()
+    );
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            request.messages.len() > 1,
+            "request[{index}] carries only {} message(s) — index 1 does not exist",
+            request.messages.len()
+        );
+    }
+
+    // Anti-vacuity 1: request 0 really IS the unanswered arm — the ask was re-seated to the tail,
+    // so it is NOT at index 1.
+    let ask_at = |request: &jack_provider::Request| -> Option<usize> {
+        request
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User && !m.is_meta && text_of(m).trim() == BRIEF)
+    };
+    let first_ask = ask_at(&requests[0]);
+    assert!(
+        first_ask.is_some(),
+        "request[0] must still carry the live brief (the fold is not allowed to evict it)"
+    );
+    assert_ne!(
+        first_ask,
+        Some(1),
+        "request[0] is the UNANSWERED opening request, so the ask must be re-seated to the tail \
+         (#416/#434) rather than left at index 1 — without that this test compares two requests \
+         that both took the answered arm and the flip is not exercised"
+    );
+
+    // Anti-vacuity 2: request 1 really IS the answered arm — the #458 answered-ask acknowledgment
+    // is present as an assistant text copy, which is what the #402 arm leaves in place.
+    let answered_ack = requests[1].messages.iter().any(|m| {
+        m.role == Role::Assistant && !m.is_meta && text_of(m).contains("ACK-431-MSG1")
+    });
+    assert!(
+        answered_ack,
+        "request[1] must carry the assistant's acknowledgement — otherwise the answered arm is not \
+         exercised (messages={:?})",
+        requests[1]
+            .messages
+            .iter()
+            .map(message_preview)
+            .collect::<Vec<_>>()
+    );
+
+    // THE CONTRACT. The pair that straddles the flip must keep index 1 byte-identical.
+    let shaped: Vec<String> = requests.iter().map(serialized_shaped).collect();
+    assert!(
+        shaped[1].len() >= shaped[0].len(),
+        "pair #0→#1 must not be a re-cut: the fold's hysteresis stepped the head forward, so index \
+         1 legitimately moved and this fixture is not measuring the flip (shaped lengths {} → {})",
+        shaped[0].len(),
+        shaped[1].len()
+    );
+    let prev = &requests[0].messages[1];
+    let next = &requests[1].messages[1];
+    let before = serialized_messages(&jack_provider::Request {
+        messages: vec![prev.clone()],
+        ..requests[0].clone()
+    });
+    let after = serialized_messages(&jack_provider::Request {
+        messages: vec![next.clone()],
+        ..requests[1].clone()
+    });
+
+    for (index, request) in requests.iter().enumerate() {
+        println!(
+            "WITNESS #431-msg1 request[{index}] msg1={} messages={}",
+            message_preview(&request.messages[1]),
+            request.messages.len()
+        );
+    }
+
+    assert_eq!(
+        before,
+        after,
+        "the message at index 1 must be byte-identical across the unanswered→answered flip — \
+         request[0] (unanswered, ask re-seated to the tail) has msg1 = {}\n  request[1] (answered, \
+         ask left at its #402 seat) has msg1 = {}\n  before: {before:?}\n  after:  {after:?}",
+        message_preview(prev),
+        message_preview(next),
+    );
+}
