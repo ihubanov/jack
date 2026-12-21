@@ -891,3 +891,211 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
         message_preview(next),
     );
 }
+
+/// #431 msg1 + msg0: the fold's tail head (index 1) must stand still across a whole run of
+/// consecutive requests, including the fold's regrow — only a re-cut may move it.
+///
+/// `consecutive_requests_share_the_shaped_prefix_bytes` pins the pair property (the shaped bytes
+/// are a prefix of the next), `consecutive_requests_keep_the_folded_head_byte_stable` pins index 0
+/// (the recalled prefix) and `consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip`
+/// pins the flip pair. This row states the rest of the contract the fold's **tail-head anchor plus
+/// regrow hysteresis** owes the provider's byte-prefix cache: on a long tool loop the verbatim tail
+/// grows a round at a time, and the item the request shows directly under the prefix (index 1) must
+/// keep its bytes while the tail regrows.
+///
+/// A **re-cut** is the one permitted break: the fold re-cuts when the anchored tail outgrows the
+/// regrow allowance (`budget - budget / 4`, `compute_plan`), and a re-cut shrinks the shaped
+/// request — the tail is re-cut back under the cap. Every other consecutive pair must carry the
+/// same bytes at index 1, or the provider re-uploads from index 1 on every round of the turn.
+///
+/// **What makes this red before the fix:** the opening pair is the unanswered→answered flip, where
+/// index 1 is the ask on the answered arm and the tail's first history item on the unanswered arm
+/// — and the shaped request only GREW across that pair, so it is not a re-cut.
+#[tokio::test]
+async fn consecutive_requests_keep_the_tail_head_byte_stable_across_a_fold_regrow() {
+    // 32k, like `consecutive_requests_share_the_shaped_prefix_bytes`: the regrow allowance is
+    // `budget - budget/4` (12000 tokens here) and the continued arm trims the tail to the cap's
+    // low-water mark (6000) first, so a round has to be big enough for the tail to cross the
+    // allowance between two trims. A 16k window never reaches it and the row would be vacuous.
+    const WINDOW: usize = 32_000;
+    const ACK: &str = "Acknowledged: reading wire.rs in chunks now (ACK-431-REGROW)";
+    const BRIEF: &str =
+        "read wire.rs in chunks and write the map once — live ask of this turn (ASK-431-REGROW)";
+
+    let filler = "filler line that stands in for a large file read\n".repeat(300);
+
+    let mut history: Vec<Message> = vec![
+        user("an earlier ask"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "an earlier answer".into(),
+            }],
+            is_meta: false,
+        },
+    ];
+    for i in 0..6 {
+        let id = format!("pre-{i}");
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: "read_file".into(),
+                input: json!({ "file_path": "/w/wire.rs" }),
+            }],
+            is_meta: false,
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: serde_json::Value::String(filler.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+    }
+    history.push(user(BRIEF));
+
+    // A long loop: enough rounds for the anchored tail to regrow past the regrow allowance and for
+    // the fold to re-cut (that is what `recuts > 0` below checks for).
+    let mut provider = StubProvider::new(Quirks::VANILLA);
+    for n in 0..24 {
+        let mut round = Vec::new();
+        if n == 0 {
+            round.push(Event::TextDelta { text: ACK.into() });
+        }
+        round.push(Event::ToolCallDelta {
+            id: format!("read-{n}"),
+            name: Some("read_file".into()),
+            arguments_json: format!(
+                "{{\"file_path\":\"/w/wire.rs\",\"offset\":{},\"limit\":45}}",
+                n * 45 + 1
+            ),
+        });
+        round.push(Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        });
+        provider = provider.with_script(round);
+    }
+    provider = provider.with_script(final_answer("the map is written"));
+    let provider = SharedStub::new(provider);
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(40),
+            session_id: Some("sess-431-regrow".into()),
+            context_window: Some(WINDOW),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool(), write_file_tool()],
+        Box::new(ReportRunner),
+    )
+    .with_dynmem(Box::new(FixedRecall))
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
+
+    let result = agent.run(history).await.expect("stub turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 4,
+        "the run must issue several requests for a regrow to be measurable, got {}",
+        requests.len()
+    );
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            request.messages.len() > 1,
+            "request[{index}] carries only {} message(s) — index 1 does not exist",
+            request.messages.len()
+        );
+    }
+
+    let shaped: Vec<String> = requests.iter().map(serialized_shaped).collect();
+    let mut checked = 0usize;
+    let mut recuts = 0usize;
+    let mut breaks: Vec<String> = Vec::new();
+    for index in 0..requests.len() - 1 {
+        let prev = &requests[index].messages[1];
+        let next = &requests[index + 1].messages[1];
+        let before = serialized_messages(&jack_provider::Request {
+            messages: vec![prev.clone()],
+            ..requests[index].clone()
+        });
+        let after = serialized_messages(&jack_provider::Request {
+            messages: vec![next.clone()],
+            ..requests[index + 1].clone()
+        });
+        if before == after {
+            checked += 1;
+            continue;
+        }
+        // The one permitted break: a re-cut, which shrinks the shaped request (the tail is re-cut
+        // back under the cap). A pair that only grew is never a re-cut.
+        if shaped[index + 1].len() < shaped[index].len() {
+            recuts += 1;
+            println!(
+                "WITNESS #431-regrow pair #{index}→#{}: re-cut (shaped {} → {}), head moved {} → {}",
+                index + 1,
+                shaped[index].len(),
+                shaped[index + 1].len(),
+                message_preview(prev),
+                message_preview(next)
+            );
+            continue;
+        }
+        let diverge = first_divergence(&before, &after);
+        breaks.push(format!(
+            "pair #{index}→#{}: index 1 moved between consecutive requests of one fold — \
+             first divergence at byte {diverge} of the message (shaped {} → {} bytes, not a \
+             re-cut).\n  prev msg1 = {}\n  next msg1 = {}\n  before: {:?}\n  after:  {:?}",
+            index + 1,
+            shaped[index].len(),
+            shaped[index + 1].len(),
+            message_preview(prev),
+            message_preview(next),
+            &before[diverge.saturating_sub(40)..(diverge + 120).min(before.len())],
+            &after[diverge.saturating_sub(40)..(diverge + 120).min(after.len())],
+        ));
+    }
+
+    for (index, request) in requests.iter().enumerate() {
+        println!(
+            "WITNESS #431-regrow request[{index}] msg1={} messages={}",
+            message_preview(&request.messages[1]),
+            request.messages.len()
+        );
+    }
+    println!(
+        "WITNESS #431-regrow pairs_checked={checked} recuts={recuts} breaks={} requests={}",
+        breaks.len(),
+        requests.len()
+    );
+
+    assert!(
+        checked > 0,
+        "no consecutive pair of requests to compare (requests={}, recuts={recuts})",
+        requests.len()
+    );
+    assert!(
+        checked >= 10,
+        "too few consecutive pairs of one fold to pin the regrow (requests={}, checked={checked}): \
+         the fixture is too short, so this row would pass without pinning anything",
+        requests.len()
+    );
+    assert!(
+        breaks.is_empty(),
+        "consecutive requests of one continued fold must keep the tail head (index 1) \
+         byte-stable while the tail regrows — only a re-cut may move it:\n{}",
+        breaks.join("\n")
+    );
+}
