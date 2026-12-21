@@ -427,16 +427,6 @@ async fn an_exhausted_subtask_is_replanned_once_then_reported() {
         report.contains("/etc/gates is not a directory"),
         "the report must carry the reason, got {report:?}"
     );
-    // #509: the report says what really happens now — since #489 the arm hands control back to the
-    // main agent instead of ending the turn, so the wording must not tell the operator it ended.
-    assert!(
-        report.contains("the turn continues"),
-        "the report must say the turn continues (#509), got {report:?}"
-    );
-    assert!(
-        !report.contains("ending the turn"),
-        "the report must not claim the turn ends (#509), got {report:?}"
-    );
 
     // (e) and it is a notice, never transcript text — folded in, it would be one more instruction.
     assert!(

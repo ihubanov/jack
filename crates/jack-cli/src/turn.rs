@@ -2098,28 +2098,6 @@ async fn relay_background(
             }
         }
         if prep.tasks.running() > 0 {
-            // #699: a background shell the stall watcher has already flagged `shell-silent` is
-            // never going to report, but `running()` counts a stalled entry as live, so the settle
-            // waited for it with no bound (a TB4 trial sat here 5.5 h). Act on that flag: stop the
-            // shell, say so, and abandon the settle so the run ends and the next stdin turn can be
-            // read instead of the process hanging until the outer timeout.
-            let stalled_shells: Vec<String> = prep
-                .tasks
-                .snapshot()
-                .into_iter()
-                .filter(|entry| entry.status == jack_core::TaskStatus::Stalled && entry.is_shell())
-                .map(|entry| entry.id)
-                .collect();
-            if !stalled_shells.is_empty() {
-                for id in &stalled_shells {
-                    let _ = prep.tasks.stop(id);
-                    eprintln!(
-                        "error: background shell {id} stalled with no output; stopped it and its \
-                         report was not relayed"
-                    );
-                }
-                return (result, true);
-            }
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             if expired {
                 let secs = bound.map(|wait| wait.as_secs()).unwrap_or_default();
