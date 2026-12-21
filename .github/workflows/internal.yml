@@ -4763,11 +4763,19 @@ jobs:
     # case (empty prompt) in a COPY of the corpus: the run MUST go RED. Nothing is committed.
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.pi_model_tier == true) || (github.event_name == 'schedule' && github.event.schedule == '23 5 * * 1') }}
     runs-on: [self-hosted, linux, ARM64]
-    timeout-minutes: 90
+    # #696 LOW: covers the build cap (45) plus every per-case cap (6 x 600s = 60), so the
+    # harness always reaches its own FAIL/verdict line instead of being killed by the job timeout.
+    timeout-minutes: 120
     env:
       CACHE_POLICY: "pull"
       FF_USE_FASTZIP: "true"
       CACHE_COMPRESSION_LEVEL: "fastest"
+      # #696 MEDIUM: the workflow-level token secrets are not this job's business — the tier
+      # drives a model that can run shell commands. Clear them for this job only; the egress
+      # proxy credentials stay set here (the build step needs the proxy) and are dropped in the
+      # harness step before any jack process starts.
+      CI_JOB_TOKEN: ""
+      BOARD_SYNC_TOKEN: ""
     steps:
       - name: Check out the change
         uses: actions/checkout@v4
@@ -4796,6 +4804,14 @@ jobs:
           PI_PLANT_BAD_CASE: ${{ inputs.pi_plant_bad_case }}
         run: |
           set -uo pipefail
+
+          # #696 MEDIUM: the egress-proxy step writes the authenticated proxy URL (password
+          # included) into GITHUB_ENV, so every step — including this one, which launches the
+          # model — inherits it. The child-env scrub (#385) does not match HTTP_PROXY or
+          # *_PROXY_PASS, so drop them here before any jack process starts. The Jetson dials
+          # its own gateway directly (NO_PROXY covers localhost/127.0.0.1).
+          unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy \
+                CI_EGRESS_PROXY_PASS CI_EGRESS_PROXY_USER CI_EGRESS_PROXY_HOST
 
           # THE GATEWAY IS MANDATORY. A missing one is a FAIL that says so — never a silent
           # exit 0, which would read as a pass of a tier that measured nothing.
