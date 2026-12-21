@@ -203,12 +203,9 @@ fn a_stalled_background_shell_does_not_hold_the_print_settle_open() {
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
         // The stall budget is an operator knob; 1 s makes the watcher raise `shell-silent` promptly
-        // instead of after the 300 s default. `JACK_BACKGROUND_WAIT_SECS` is DELIBERATELY UNSET:
-        // this test is the `-p` driver's STALL arm, so the only thing that may end the settle here
-        // is the watcher's verdict — the `-p` park ALSO reads a deadline now (`background_wait()`
-        // and `settle_cap()`, turn.rs:1723-1725), and with the opt-in unset the effective bound is
-        // the 300 s cap, far above this test's ceiling. The `-p` HARD-CAP arm is the separate
-        // `print_settle_cap_699.rs`.
+        // instead of after the 300 s default. Deliberately NO `JACK_BACKGROUND_WAIT_SECS`: the
+        // `-p` settle reads no deadline at all (`background_wait()` is consulted only inside
+        // `relay_background`), so the stall signal is the only thing that can end it.
         .env("JACK_STALL_SECS", "1")
         .env("JACK_TTFB_SECS", "1")
         .current_dir(&home)

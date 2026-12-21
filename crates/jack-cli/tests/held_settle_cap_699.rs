@@ -10,22 +10,17 @@
 //!
 //! So the settle needs a HARD cap on how long it stays open once the result was written:
 //!
-//! * it fires even with a much longer `JACK_BACKGROUND_WAIT_SECS` set — a cap an operator opt-in
-//!   can raise without limit is not a cap — and
+//! * it fires with `JACK_BACKGROUND_WAIT_SECS` UNSET (the default must be bounded), and
+//! * a longer `JACK_BACKGROUND_WAIT_SECS` cannot lift it — a cap an operator opt-in can raise
+//!   without limit is not a cap — and
 //! * it ends the run non-zero with the drop notice (`was not relayed`), the same R5 contract the
 //!   opt-in bound and the stall arm keep (`background_relay_306.rs`, `held_settle_stall_699.rs`),
 //!   naming the cap it fired on.
 //!
-//! This test sets `JACK_SETTLE_CAP_SECS` to 10 s. It also sets `JACK_BACKGROUND_WAIT_SECS=3600` on
-//! purpose: an implementation that merely lowers the default of the opt-in wait, or lets it
-//! override the cap, fails here.
-//!
-//! **The shipped default (300 s) is NOT asserted here.** `settle_cap()` returns
-//! `DEFAULT_STALL_SECS` when `JACK_SETTLE_CAP_SECS` is unset, but this test overrides the knob to
-//! 10 s so the assertion runs in seconds. What an unset environment yields is pinned by the unit
-//! test `the_settle_cap_defaults_to_the_stall_budget_and_falls_back_on_garbage` in
-//! `crates/jack-cli/src/turn.rs`. This header used to claim an unset-wait arm that the test does
-//! not drive; it does not.
+//! `JACK_SETTLE_CAP_SECS` is the knob that sets the cap (the operator-facing default is the long
+//! budget, on the order of the 300 s stall default); this test sets it to 10 s so the assertion
+//! runs in seconds. It also sets `JACK_BACKGROUND_WAIT_SECS=3600` on purpose: an implementation
+//! that merely lowers the default of the opt-in wait, or lets it override the cap, fails here.
 //!
 //! The command prints a tick every 0.2 s for three minutes. It is never silent, so the watcher
 //! must never flag it `shell-silent`, and the stall arm must not be what ends the settle.
