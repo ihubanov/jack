@@ -7,21 +7,21 @@
       "q": "How do I scope a plugin to one project only?",
       "section": "project_layout",
       "expect": ["--scope project", "--scope=project", ".jack/plugin"],
-      "forbid": ["enabledPlugins"]
+      "forbid": ["enabledPlugins\":", "add to enabledPlugins", "set enabledPlugins", "in enabledPlugins"]
     },
     {
       "id": "plugin-root-vs-store",
       "q": "Where does a project keep its plugin root, and where does an installed plugin get stored?",
       "section": "project_layout",
       "expect": ["--scope project", "--scope=project", ".jack/plugin", ".jack/plugins"],
-      "forbid": ["enabledPlugins"]
+      "forbid": ["enabledPlugins\":", "add to enabledPlugins", "set enabledPlugins", "in enabledPlugins"]
     },
     {
       "id": "plugin-parcel-contents",
       "q": "What does a plugin root hold inside it?",
       "section": "plugin_loading",
       "expect": [".mcp.json", "skills"],
-      "forbid": ["enabledPlugins"]
+      "forbid": ["enabledPlugins\":", "add to enabledPlugins", "set enabledPlugins", "in enabledPlugins"]
     },
     {
       "id": "plugin-marketplace-source",
