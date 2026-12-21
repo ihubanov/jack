@@ -290,7 +290,7 @@ fn tool_runtime_class(message: &str) -> Option<FailureClass> {
 /// it — a nonzero exit's code — is parsed from the leading `Exit code <N>` token. No span of the
 /// message is returned, so a result body or a refusal naming its command cannot reach the log.
 #[must_use]
-pub fn classify(message: &str) -> FailureClass {
+pub(crate) fn classify(message: &str) -> FailureClass {
     if let Some(class) = harness_refusal_class(message) {
         return class;
     }
