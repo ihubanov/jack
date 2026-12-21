@@ -281,9 +281,10 @@ pub fn verdict_from_response(url: &str, reply: &HttpReply) -> HookOutcome {
         // `Blocked by hook`. `interpret_control` has already collapsed "no reason" into the command
         // kind's lowercase default, so that exact value is what gets replaced — the command path's
         // text itself is untouched.
-        Some(HookOutcome::Blocked { reason }) if reason == COMMAND_BLOCK_FALLBACK => {
+        Some(HookOutcome::Blocked { reason, hook }) if reason == COMMAND_BLOCK_FALLBACK => {
             HookOutcome::Blocked {
                 reason: HTTP_BLOCK_FALLBACK.to_string(),
+                hook,
             }
         }
         Some(outcome) => outcome,
@@ -559,7 +560,8 @@ mod tests {
         assert_eq!(
             run(http_hook(Some("http://x/hook"), None), &blocking)[0],
             HookOutcome::Blocked {
-                reason: "deny me".into()
+                reason: "deny me".into(),
+                hook: None,
             }
         );
     }
@@ -572,7 +574,8 @@ mod tests {
         assert_eq!(
             run(http_hook(Some("http://x/hook"), None), &transport)[0],
             HookOutcome::Blocked {
-                reason: "Blocked by hook".to_string()
+                reason: "Blocked by hook".to_string(),
+                hook: None,
             }
         );
         assert_ne!(
@@ -584,7 +587,8 @@ mod tests {
         assert_eq!(
             run(http_hook(Some("http://x/hook"), None), &explicit)[0],
             HookOutcome::Blocked {
-                reason: "nope".into()
+                reason: "nope".into(),
+                hook: None,
             }
         );
     }
@@ -646,7 +650,10 @@ mod tests {
         let transport = FakeTransport::ok(200, body);
         assert_eq!(
             run(http_hook(Some("http://x/hook"), None), &transport)[0],
-            HookOutcome::Blocked { reason: "Y".into() }
+            HookOutcome::Blocked {
+                reason: "Y".into(),
+                hook: None,
+            }
         );
     }
 
@@ -763,7 +770,8 @@ mod tests {
         assert_eq!(
             verdict_from_response(&url, &reply),
             HookOutcome::Blocked {
-                reason: "Blocked by hook".to_string()
+                reason: "Blocked by hook".to_string(),
+                hook: None,
             }
         );
     }

@@ -12062,6 +12062,12 @@ impl Agent {
                     .refusal_ledger
                     .last_reason(name, input)
                     .unwrap_or_default();
+                // #722: the ledger kept the refusing hook's name beside the reason, so this
+                // short-circuit still stamps the deny class a watcher counts.
+                let hook_name = self
+                    .refusal_ledger
+                    .last_hook(name, input)
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
                 jack_provider::debug::log(&format!(
                     "hooks: {name} not re-run, already refused {already} times this turn"
                 ));
@@ -12087,7 +12093,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
             // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
@@ -12102,7 +12108,14 @@ impl Agent {
                 // The guard really ran and refused again. On the attempt that reaches the cap the
                 // steer is added to the guard's own words, so the model is told to stop before it
                 // spends another round discovering the short-circuit above.
-                let refusals = self.refusal_ledger.note(name, input, &reason);
+                // #722: the outcome names the hook that refused this call; an unnamed deny still
+                // gets the fallback so a watcher counting `hook-deny:` rows never loses one.
+                let hook_name = gate
+                    .deny_hook
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
+                let refusals = self
+                    .refusal_ledger
+                    .note(name, input, &reason, Some(&hook_name));
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
                 // #662 Finding 2: the reason is hook stderr or a `permissionDecisionReason` —
@@ -12125,7 +12138,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
         }

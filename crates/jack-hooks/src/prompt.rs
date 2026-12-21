@@ -307,6 +307,7 @@ pub fn run_prompt_hook(
             // §2: the exact `Operation stopped by hook[: <reason>]` text, asserted both ways.
             Some(PromptVerdict::Block { reason }) => HookOutcome::Blocked {
                 reason: stopped_by_hook_text(reason.as_deref()),
+                hook: None,
             },
             // `ok: true` ran and allowed. The reason rides `stdout` so it is reportable without a
             // second outcome variant.
@@ -358,7 +359,7 @@ pub fn run_prompt_hooks(
 #[must_use]
 pub fn blocking_verdict(outcomes: &[HookOutcome]) -> Option<String> {
     outcomes.iter().find_map(|outcome| match outcome {
-        HookOutcome::Blocked { reason } => Some(reason.clone()),
+        HookOutcome::Blocked { reason, .. } => Some(reason.clone()),
         _ => None,
     })
 }
@@ -442,7 +443,8 @@ mod tests {
         assert_eq!(
             outcome,
             HookOutcome::Blocked {
-                reason: "Operation stopped by hook: danger found".into()
+                reason: "Operation stopped by hook: danger found".into(),
+                hook: None,
             }
         );
     }
@@ -461,7 +463,8 @@ mod tests {
         assert_eq!(
             outcome,
             HookOutcome::Blocked {
-                reason: "Operation stopped by hook".into()
+                reason: "Operation stopped by hook".into(),
+                hook: None,
             }
         );
         // The prefix carries no colon: the exact string, not a prefix of it.
@@ -539,7 +542,8 @@ mod tests {
         assert_eq!(
             outcome,
             HookOutcome::Blocked {
-                reason: "Operation stopped by hook: cannot-evaluate".into()
+                reason: "Operation stopped by hook: cannot-evaluate".into(),
+                hook: None,
             }
         );
     }

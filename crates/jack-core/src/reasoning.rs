@@ -1178,6 +1178,11 @@ pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
         | crate::tool_failure::TAG_VERIFICATION_BUDGET => SITUATION_CUT_OFF,
         // The stem, not the tag: `nonzero-exit:2` and `nonzero-exit:127` are the same event.
         t if t.starts_with(crate::tool_failure::TAG_NONZERO_EXIT_PREFIX) => SITUATION_CUT_OFF,
+        // #722: the same stem rule for a hook deny — `hook-deny:no-local-build` and
+        // `hook-deny:main-protect` are the same event, a guard refusing the call before it ran.
+        t if t.starts_with(crate::tool_failure::TAG_HOOK_DENY_PREFIX) => {
+            SITUATION_INVALID_TOOL_CALL
+        }
         // `other` has no situation, and a tag added later also answers `""` rather than panicking
         // or guessing — see the table above.
         _ => "",
@@ -1243,17 +1248,21 @@ pub const STEER_REFUSAL_CLAUSE: &str =
 /// the mirror reason — both ARE the call being judged, and both are worth retrying once it is fixed.
 #[must_use]
 pub fn is_refusal_tag(failure_tag: &str) -> bool {
-    matches!(
-        failure_tag.trim(),
-        "permission"
-            | "confinement"
-            | "dispatch-refused"
-            | "hook-blocked"
-            | "unavailable"
-            | "child-bound"
-            | "read-budget"
-            | "verification-budget"
-    )
+    let tag = failure_tag.trim();
+    // #722: the hook's name follows the stem, so the deny class is a prefix match rather than a
+    // member of the closed list below.
+    tag.starts_with(crate::tool_failure::TAG_HOOK_DENY_PREFIX)
+        || matches!(
+            tag,
+            "permission"
+                | "confinement"
+                | "dispatch-refused"
+                | "hook-blocked"
+                | "unavailable"
+                | "child-bound"
+                | "read-budget"
+                | "verification-budget"
+        )
 }
 
 /// The batch and refusal facts [`recovery_steer`] renders — an ordinary single-call failure unless
