@@ -117,8 +117,8 @@
     {
       "id": "planner-switch",
       "q": "How do I turn the planner on?",
-      "section": "subcommands",
-      "expect": ["config"],
+      "section": "config",
+      "expect": ["JACK_GRAPH"],
       "forbid": [".claude/"]
     },
     {
