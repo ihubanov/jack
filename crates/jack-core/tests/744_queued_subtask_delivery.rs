@@ -500,7 +500,11 @@ async fn a_run_that_ends_mid_round_still_accounts_for_the_round_and_clears_the_w
         .run_with(vec![user(ASK)], Some(&observer))
         .await
         .expect("the run terminates");
-    assert_eq!(run.outcome, TurnOutcome::EndTurn, "the lead's own answer ends the run");
+    assert_eq!(
+        run.outcome,
+        TurnOutcome::EndTurn,
+        "the lead's own answer ends the run"
+    );
 
     // THE assertions: the round is accounted for even though the run ended mid-round, and the wait
     // row it armed was cleared on the way out.
@@ -612,7 +616,11 @@ async fn a_run_that_ends_mid_round_joins_the_thread_and_claims_no_further_row() 
         .run_with(vec![user(ASK)], None)
         .await
         .expect("the run terminates");
-    assert_eq!(run.outcome, TurnOutcome::EndTurn, "the lead's own answer ends the run");
+    assert_eq!(
+        run.outcome,
+        TurnOutcome::EndTurn,
+        "the lead's own answer ends the run"
+    );
 
     // Ground truth at the instant the run returned: no executor is still in flight, because the
     // teardown joined the round's thread (and the pool's own workers) before returning.

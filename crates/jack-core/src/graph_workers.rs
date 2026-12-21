@@ -1022,117 +1022,122 @@ pub(crate) fn run_graph_workers_with_cancel(
     // parent *why it is re-planning*, the observation tells the successor *what the last attempt
     // already established*. Neither is a substitute for the other.
     let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-    let mut report = run_ready_with_cancel(journal, claims_dir, |id| {
-        let started = std::time::Instant::now();
-        // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
-        // that starts after an earlier one finished must see the observations the earlier round
-        // appended. A snapshot taken before the first round would hand a later writer a prompt
-        // missing its predecessor's findings — exactly the "the next subtask derives from it"
-        // contract this function exists to keep. A replay per subtask is the honest cost of that.
-        //
-        // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
-        // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
-        //
-        // #782 (b): and it still gets a reason. There is no prompt yet at this point — the brief is
-        // read *out of* the replay that just failed — so this is the one arm whose line is not
-        // self-describing, and it says so rather than leaving the parent a bare id.
-        let Ok(graph) = journal.replay() else {
-            reasons
-                .lock()
-                .map(|mut held| {
-                    held.push((
+    let mut report = run_ready_with_cancel(
+        journal,
+        claims_dir,
+        |id| {
+            let started = std::time::Instant::now();
+            // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
+            // that starts after an earlier one finished must see the observations the earlier round
+            // appended. A snapshot taken before the first round would hand a later writer a prompt
+            // missing its predecessor's findings — exactly the "the next subtask derives from it"
+            // contract this function exists to keep. A replay per subtask is the honest cost of that.
+            //
+            // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
+            // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
+            //
+            // #782 (b): and it still gets a reason. There is no prompt yet at this point — the brief is
+            // read *out of* the replay that just failed — so this is the one arm whose line is not
+            // self-describing, and it says so rather than leaving the parent a bare id.
+            let Ok(graph) = journal.replay() else {
+                reasons
+                    .lock()
+                    .map(|mut held| {
+                        held.push((
                         id.to_string(),
                         "failed (hard): the journal could not be replayed, so the brief could not \
                          be read; nothing was dispatched"
                             .to_string(),
                     ));
-                })
-                .ok();
-            return Err(Failure::Hard);
-        };
-        // #609 (3): the declared set, read off the replayed node — this is the one place that has
-        // the graph, so the executor never has to re-open the journal to learn its own claim.
-        let declared = graph
-            .node(id)
-            .and_then(|node| write_set_of(&node.fields))
-            .map(|files| files.into_iter().collect::<Vec<_>>());
-        // Captured rather than inlined so the failure arm can name what was tried: the brief IS
-        // the attempt, and a reason that says only "it failed" leaves the planner guessing which
-        // brief to change.
-        let prompt = subtask_prompt(&graph, id);
-        // How many times this row has already ended, read off the graph rather than kept in a
-        // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
-        // record and it survives a resume, which a local tally would not.
-        let prior_attempts = result_count(&graph, id);
-        // #880: the node's own isolation claim, read where the graph still is, so the executor can
-        // put the child in a checkout instead of the session's shared one.
-        let isolation = graph
-            .node(id)
-            .filter(|node| declares_worktree(&node.fields))
-            .map(|_| crate::agents::Isolation::Worktree);
-        let run = execute(id, &prompt, declared, isolation);
-        let wall_ms = run
-            .spent
-            .wall_ms
-            .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        if let Some(failure) = run.failure {
-            // #782 (b): the reason is also the evidence, and the evidence is also an observation.
-            // Ordering matters and it is the fix: this used to `return Err` before
-            // `append_observation` ran, so the graph never received the child's own report — the
-            // 4,198 characters that named the read budget were simply dropped. A successor
-            // `DerivedFrom` this node now sees what the attempt established and why it stopped.
-            let attempt = prior_attempts.saturating_add(1);
-            let evidence = failure_evidence(&prompt, &run.content, failure, wall_ms, attempt);
-            reasons
-                .lock()
-                .map(|mut held| held.push((id.to_string(), evidence.clone())))
-                .ok();
-            append_observation(journal, id, &evidence, wall_ms, attempt);
-            return Err(failure);
-        }
-        // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
-        // says the work is still going and its report will arrive on another channel. Recording
-        // that as this row's result is the defect: the pool would retire the row `Done` on text
-        // that explicitly is not one, and a successor deriving from it would read "moved to the
-        // background" as a finding.
-        //
-        // #782 (b) decides this arm deliberately: **no observation**, but a reason like any other
-        // failure. Both halves are the same judgement. The child's report is coming on another
-        // channel and is not in this graph, so a `#result-` node here could only store the
-        // placeholder — "wait" frozen as if it were a finding, which is precisely what the
-        // observation means elsewhere. What the parent *does* still need is why the row is gone
-        // from the frontier, and a bare id in the re-plan text is that same #782 defect, so the
-        // reason line carries "still running, do not re-dispatch".
-        //
-        // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
-        // dispatch the same subtask again while the promoted child is still running it — the one
-        // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
-        // interest in it without claiming the work failed, and leaves the row's state visible to
-        // the parent, which is what #723's item 1 asks for.
-        if is_promoted_placeholder(&run.content) {
-            let reason = promoted_reason(&prompt, wall_ms);
-            reasons
-                .lock()
-                .map(|mut held| held.push((id.to_string(), reason)))
-                .ok();
-            return Err(Failure::Hard);
-        }
-        // Record what the sub-agent produced as an observation the next subtask can derive from.
-        append_observation(
-            journal,
-            id,
-            &run.content,
-            wall_ms,
-            prior_attempts.saturating_add(1),
-        );
-        Ok(Spent {
-            steps: run.spent.steps,
-            input_tokens: run.spent.input_tokens,
-            output_tokens: run.spent.output_tokens,
-            cost_micros: run.spent.cost_micros,
-            wall_ms,
-        })
-    }, cancel)?;
+                    })
+                    .ok();
+                return Err(Failure::Hard);
+            };
+            // #609 (3): the declared set, read off the replayed node — this is the one place that has
+            // the graph, so the executor never has to re-open the journal to learn its own claim.
+            let declared = graph
+                .node(id)
+                .and_then(|node| write_set_of(&node.fields))
+                .map(|files| files.into_iter().collect::<Vec<_>>());
+            // Captured rather than inlined so the failure arm can name what was tried: the brief IS
+            // the attempt, and a reason that says only "it failed" leaves the planner guessing which
+            // brief to change.
+            let prompt = subtask_prompt(&graph, id);
+            // How many times this row has already ended, read off the graph rather than kept in a
+            // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
+            // record and it survives a resume, which a local tally would not.
+            let prior_attempts = result_count(&graph, id);
+            // #880: the node's own isolation claim, read where the graph still is, so the executor can
+            // put the child in a checkout instead of the session's shared one.
+            let isolation = graph
+                .node(id)
+                .filter(|node| declares_worktree(&node.fields))
+                .map(|_| crate::agents::Isolation::Worktree);
+            let run = execute(id, &prompt, declared, isolation);
+            let wall_ms = run
+                .spent
+                .wall_ms
+                .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            if let Some(failure) = run.failure {
+                // #782 (b): the reason is also the evidence, and the evidence is also an observation.
+                // Ordering matters and it is the fix: this used to `return Err` before
+                // `append_observation` ran, so the graph never received the child's own report — the
+                // 4,198 characters that named the read budget were simply dropped. A successor
+                // `DerivedFrom` this node now sees what the attempt established and why it stopped.
+                let attempt = prior_attempts.saturating_add(1);
+                let evidence = failure_evidence(&prompt, &run.content, failure, wall_ms, attempt);
+                reasons
+                    .lock()
+                    .map(|mut held| held.push((id.to_string(), evidence.clone())))
+                    .ok();
+                append_observation(journal, id, &evidence, wall_ms, attempt);
+                return Err(failure);
+            }
+            // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
+            // says the work is still going and its report will arrive on another channel. Recording
+            // that as this row's result is the defect: the pool would retire the row `Done` on text
+            // that explicitly is not one, and a successor deriving from it would read "moved to the
+            // background" as a finding.
+            //
+            // #782 (b) decides this arm deliberately: **no observation**, but a reason like any other
+            // failure. Both halves are the same judgement. The child's report is coming on another
+            // channel and is not in this graph, so a `#result-` node here could only store the
+            // placeholder — "wait" frozen as if it were a finding, which is precisely what the
+            // observation means elsewhere. What the parent *does* still need is why the row is gone
+            // from the frontier, and a bare id in the re-plan text is that same #782 defect, so the
+            // reason line carries "still running, do not re-dispatch".
+            //
+            // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
+            // dispatch the same subtask again while the promoted child is still running it — the one
+            // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
+            // interest in it without claiming the work failed, and leaves the row's state visible to
+            // the parent, which is what #723's item 1 asks for.
+            if is_promoted_placeholder(&run.content) {
+                let reason = promoted_reason(&prompt, wall_ms);
+                reasons
+                    .lock()
+                    .map(|mut held| held.push((id.to_string(), reason)))
+                    .ok();
+                return Err(Failure::Hard);
+            }
+            // Record what the sub-agent produced as an observation the next subtask can derive from.
+            append_observation(
+                journal,
+                id,
+                &run.content,
+                wall_ms,
+                prior_attempts.saturating_add(1),
+            );
+            Ok(Spent {
+                steps: run.spent.steps,
+                input_tokens: run.spent.input_tokens,
+                output_tokens: run.spent.output_tokens,
+                cost_micros: run.spent.cost_micros,
+                wall_ms,
+            })
+        },
+        cancel,
+    )?;
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
 }

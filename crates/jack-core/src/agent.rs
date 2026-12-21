@@ -4713,11 +4713,7 @@ impl Drop for PoolRoundSlot<'_> {
         // thread, accounts for what it did, and takes its wait row down.
         if let Some(round) = self.pending.take() {
             let report = round.finish();
-            tally_pool_report(
-                report.as_ref(),
-                &self.worker_runs,
-                &self.max_width_used,
-            );
+            tally_pool_report(report.as_ref(), &self.worker_runs, &self.max_width_used);
         }
         self.clear();
     }
