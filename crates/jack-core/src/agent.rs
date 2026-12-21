@@ -18253,7 +18253,7 @@ fn bound_monitor_windows(messages: &mut [Message]) {
 /// the lead folds each window to `ReportFold::max_chars`, so that line is cut — it survived in only
 /// 2 of the 1214 units — and the bound matched almost nothing and never evicted a single window.
 /// Keying on the header is what makes the parse independent of how much of a body the fold kept.
-fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut starts: Vec<usize> = Vec::new();
     let mut from = 0;
@@ -18286,7 +18286,7 @@ fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
 /// fold header, so the bound is per **watch**: two concurrent watches each keep their own last N
 /// rather than sharing one budget. `None` for a unit that is not a monitor window (a subagent or a
 /// background shell report), which is how those stay untouched.
-fn monitor_window_description(unit: &str) -> Option<&str> {
+pub(crate) fn monitor_window_description(unit: &str) -> Option<&str> {
     let bytes = unit.as_bytes();
     let mut from = 0;
     while let Some(found) = unit[from..].find(MONITOR_WINDOW_PREFIX) {
@@ -19598,6 +19598,20 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
             text.len()
         ));
         out.push(findings);
+    }
+    // #407: a background report is a harness meta turn — never the live ask (#228), never an
+    // assistant finding — so neither #337's pin nor the findings ledger above can carry it once a
+    // fold puts the message it arrived in into `older`. The report ledger rebuilds the terminal
+    // reports from the live transcript, so the state a subagent reported is still in hand after the
+    // fold that evicted the report itself.
+    if let Some(reports) = crate::report_ledger::report_message(transcript) {
+        let text = message_text(&reports);
+        let count = text.lines().filter(|line| line.starts_with("- report ")).count();
+        jack_provider::debug::log(&format!(
+            "jack-fold: report-ledger sid={sess} reports={count} chars={}",
+            text.len()
+        ));
+        out.push(reports);
     }
 }
 
