@@ -5021,10 +5021,10 @@ impl EvidenceRefusal {
     pub fn reason(&self) -> String {
         match self {
             Self::TerminalError { tool } => format!(
-                "(A) verification (#600): the last tool result in this run was an ERROR (from \
-                 `{tool}`), so the run's own output does not show the task working. Runtime errors \
-                 that are still visible in the output mean the task is not done. Resolve it and \
-                 show a successful result before concluding."
+                "(A) verification (#600): a tool result in this run was an ERROR (from `{tool}`) \
+                 and nothing later repaired it, so the run's own output does not show the task \
+                 working. Runtime errors that are still visible in the output mean the task is not \
+                 done. Resolve it and show a successful result before concluding."
             ),
             Self::ParseErrorNoCommand { fault } => format!(
                 "(A) verification (#600): the previous turn had a {fault} and no command ran, so \
@@ -5260,14 +5260,31 @@ fn proves_an_absence(calls: &[ToolCall], goals: &[String]) -> bool {
 /// to an earlier success would excuse it.
 ///
 /// **#821**: unless the last error is a *proof* — see [`proves_an_absence`].
+///
+/// **#722 (3b)**: a state-changing call that FAILED is not excused by a later call that changed
+/// nothing. The defect was a `Write` refused with `Read-only file system` followed by a harmless
+/// `Read` and a reply that still said done: check (1) looked only at the last call, so the trailing
+/// read hid the failure and the claim went out unrefused. Only a LATER state-changing call that
+/// SUCCEEDED repairs a failed write, and that is not this arm — the last state-changing call then
+/// succeeds and this returns `None`.
 fn terminal_error(calls: &[ToolCall], goals: &[String]) -> Option<EvidenceRefusal> {
-    let last = calls.last()?;
-    if !last.failed || proves_an_absence(calls, goals) {
+    if proves_an_absence(calls, goals) {
         return None;
     }
-    Some(EvidenceRefusal::TerminalError {
-        tool: last.name.clone(),
-    })
+    let last = calls.last()?;
+    if last.failed {
+        return Some(EvidenceRefusal::TerminalError {
+            tool: last.name.clone(),
+        });
+    }
+    calls
+        .iter()
+        .rev()
+        .find(|call| call.wrote)
+        .filter(|call| call.failed)
+        .map(|call| EvidenceRefusal::TerminalError {
+            tool: call.name.clone(),
+        })
 }
 
 /// (2) The previous turn had a parse error and no command ran in it.
@@ -8358,6 +8375,33 @@ mod tests {
         assert_eq!(
             execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_not_excused_by_a_trailing_read() {
+        // #722 (3b): the run tried to write and the filesystem refused it ("Read-only file
+        // system"), then made a harmless read and the reply still claimed done. Check (1) reads
+        // the LAST call, so the trailing read hid the failure and the claim went out unrefused.
+        //
+        // `earlier: 5` keeps check (4) out of the way: without it the single `wrote` call would
+        // trip `too_few_commands` and this row would pass for the wrong reason.
+        let calls = vec![
+            ToolCall::new(
+                "Write",
+                true,
+                "Error writing file: Read-only file system (os error 30)",
+            )
+            .with_effect(0, true),
+            ToolCall::new("Read", false, "the file's contents").with_effect(1, false),
+        ];
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 5, &[])
+            .expect("a failed state-changing call is not excused by a trailing read");
+        assert_eq!(refusal.axis, AXIS_VERIFICATION);
+        assert!(
+            refusal.reason.contains("ERROR"),
+            "the reason names the failed call: {}",
+            refusal.reason
         );
     }
 

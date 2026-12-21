@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::testing::{bound_monitor_windows, SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
     CriteriaDeriver, DerivedCriterion, TaskStatement, ToolCall, DEFAULT_MAX_REFUSALS,
 };
@@ -390,12 +390,57 @@ async fn an_empty_reply_to_a_steer_ends_it_as_could_not_verify() {
 /// interleaved — so the row would still catch a regression that only appears once the transcript is
 /// big enough for the first ask to be far away and for folding to have happened.
 ///
-/// The digest is load-bearing twice over: it is what a folded session really looks like, and it is
-/// the marker `user_words` cuts at, so the NEW ask is keyed on the operator's own words even though
-/// a digest is appended to it.
-const DIGEST_NEW_ASK: &str = "[monitor-digest \"watch the download\"] window elided to bound the \
-history (only the last 3 windows of this watch stay verbatim); the complete output is in \
-/home/u/.jack/monitor/x/monitor-1.log";
+/// The digest is load-bearing twice over: it is what a folded session really looks like, and it
+/// marks the harness's own words, so the NEW ask is keyed on the operator's own words even though
+/// a digest follows it. #702 row 1: that digest is built through the REAL write path
+/// (`bound_monitor_windows`), which writes it as its own block under a typed record — the fixture
+/// pins what production writes, not a hand-made block.
+/// One monitor window in the shape the lead's history ACTUALLY holds (#564): the drain's fold
+/// header, then `render`'s own `[monitor …]` line, then the folded body.
+fn monitor_window(description: &str, body: &str) -> String {
+    format!(
+        "[background subagent monitor-{description}-1 (\"{description}\") update]\n\
+         [monitor \"{description}\" output]\n\
+         {body}\n\
+         folded: full report retained as evidence"
+    )
+}
+
+/// The folded digest a long session's history really carries, built through the REAL write path.
+///
+/// #702 row 1: `bound_monitor_windows` no longer splices the digest into the surrounding text —
+/// it splits the text block and writes the digest as its OWN block, claimed by a typed
+/// `TranscriptEvent::MonitorDigest` record. A fixture that hand-wrote `[monitor-digest "…"]` into
+/// an operator's text block would pin a shape production does not write (and no typed boundary at
+/// all), which is the defect this row exists to catch. So the history is folded the way a long
+/// session folds it, and the digest is whatever the write path writes.
+///
+/// `MONITOR_WINDOWS_KEPT + 1` windows of one watch: the oldest is evicted, so a digest is written.
+fn fold_a_long_session(messages: &mut [Message], description: &str) {
+    let windows: Vec<String> = (0..=3)
+        .map(|i| monitor_window(description, &format!("chunk {i} of the download log")))
+        .collect();
+    let last = messages.len() - 1;
+    let operator_ask = match &mut messages[last].content[0] {
+        ContentBlock::Text { text } => std::mem::take(text),
+        other => panic!("expected the operator's text block, got {other:?}"),
+    };
+    // #702 row 3 / Finding 2: the bound's eligibility test is the producer's typed `Reported`
+    // record (`fold_background_reports` writes it immediately after its report text), NOT
+    // `is_meta`. The record is what makes this block harness-authored, so `bound_monitor_windows`
+    // really does elide the oldest window and write the typed digest production writes.
+    messages[last].content = vec![
+        ContentBlock::Text { text: operator_ask },
+        ContentBlock::Text {
+            text: windows.join("\n\n"),
+        },
+        ContentBlock::Event(jack_provider::TranscriptEvent::Reported {
+            id: format!("monitor-{description}-1"),
+            block_index: Some(1),
+        }),
+    ];
+    bound_monitor_windows(messages);
+}
 
 #[tokio::test]
 async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
@@ -417,8 +462,8 @@ async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
         messages.push(user(&format!("step {i}: still on the archive")));
         messages.push(assistant(&format!("step {i} done.")));
     }
-    // A harness turn the model must not mistake for an ask, then the operator's NEW ask, whose text
-    // carries a folded digest the way a folded session does.
+    // A harness turn the model must not mistake for an ask, then the operator's NEW ask, whose
+    // history carries a folded digest the way a folded session does.
     messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -426,7 +471,19 @@ async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
         }],
         is_meta: true,
     });
-    messages.push(user(&format!("{NEW_ASK}\n\n{DIGEST_NEW_ASK}")));
+    messages.push(user(NEW_ASK));
+    fold_a_long_session(&mut messages, "watch the download");
+    // The fixture pins what production writes: the digest is its own block, claimed by the typed
+    // record, so the transcript is in the typed format and the boundary is typed at the source.
+    let digests = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter(|block| matches!(block, ContentBlock::Event(_)))
+        .count();
+    assert!(
+        digests > 0,
+        "the real write path wrote a typed digest record for the evicted window"
+    );
 
     let result = agent(provider.clone(), deriver.clone())
         .run_with(messages, Some(&recorder))

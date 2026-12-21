@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use jack_provider::{CallOptions, Event, EventStream, Provider, ProviderError, Quirks, Request};
+use jack_provider::{
+    CallOptions, Event, EventStream, Message, Provider, ProviderError, Quirks, Request,
+};
 use serde_json::Value;
 
 use crate::agent::{ToolOutput, ToolRunner};
@@ -273,4 +275,15 @@ impl ToolRunner for StubToolRunner {
     async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
         self.output.clone()
     }
+}
+
+/// #702 row 1: the REAL bounded-history write path, exposed so an integration test builds its
+/// fixture from what production writes instead of a hand-made block.
+///
+/// `bound_monitor_windows` is the only writer of a monitor digest, and it now writes the digest as
+/// its own block followed by a typed `TranscriptEvent::MonitorDigest` record. A fixture that
+/// hand-wrote `[monitor-digest "…"]` into a text block would pin a shape production no longer
+/// produces (and no typed boundary at all), so `stale_goals_804` calls this instead.
+pub fn bound_monitor_windows(messages: &mut [Message]) {
+    crate::agent::bound_monitor_windows(messages);
 }

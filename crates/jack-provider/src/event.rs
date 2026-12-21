@@ -80,6 +80,19 @@ pub enum TranscriptEvent {
         /// The spawn ids the note named.
         ids: Vec<String>,
     },
+    /// **#702 row 1**: a monitor window that `bound_monitor_windows` evicted was replaced by its
+    /// bounded-history digest, and this record claims that digest.
+    ///
+    /// The digest text still rides the same message — the model has to see it — but the record is
+    /// the **boundary**: a block the harness wrote as a digest is followed by this record, so the
+    /// consumer answers "is this block the harness's?" from the type and never from the text. A
+    /// block whose text merely SPELLS `[monitor-digest "…"]` carries no record and can never be
+    /// mistaken for one, and the operator's own words are never cut at a marker they typed or
+    /// pasted. Transcripts written before this record existed fall back to the text scan.
+    MonitorDigest {
+        /// The description of the watch the elided window belonged to.
+        description: String,
+    },
 }
 
 /// #375: the opening delimiter of the provenance frame a **tool result** is rendered in.

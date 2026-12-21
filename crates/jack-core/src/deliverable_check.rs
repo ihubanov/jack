@@ -397,6 +397,40 @@ impl TaskDeliverables {
         }
         unmet
     }
+
+    /// **#722 (3a)**: [`Self::unmet`] plus the files the FINAL REPLY says it produced.
+    ///
+    /// `TaskDeliverables` is built from the opening prompt only (`with_deliverable_check`), so a
+    /// path that appears for the first time in the closing reply was never checked: the run said
+    /// "saved to `/tmp/x.csv`", no file existed, and the stop gate answered `ok`. A reply-named
+    /// file is resolved against the same root, and skipped when the prompt already named that same
+    /// resolved path — a reply saying "saved to out.txt" for a prompt that said `/work/out.txt` is
+    /// one item, not two.
+    ///
+    /// Only `File` items are taken from the reply: its cleanliness or numeric prose is not a
+    /// promise about the disk the way a named path is.
+    #[must_use]
+    pub fn unmet_with_reply(&self, root: &Path, reply: &str) -> Vec<Unmet> {
+        let prompt_paths: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Deliverable::File { path, .. } => Some(resolve(root, path)),
+                _ => None,
+            })
+            .collect();
+        let mut merged = self.clone();
+        for item in TaskDeliverables::from_text(reply).items {
+            let Deliverable::File { path, .. } = &item else {
+                continue;
+            };
+            if prompt_paths.contains(&resolve(root, path)) || merged.items.contains(&item) {
+                continue;
+            }
+            merged.items.push(item);
+        }
+        merged.unmet(root)
+    }
 }
 
 /// The one line the run writes when the check runs, so an A/B can tell an arm that never fired
