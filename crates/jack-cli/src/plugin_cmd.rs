@@ -54,12 +54,9 @@ pub enum PluginCommand {
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // #160: there IS a registry to list. #736: it lists BOTH scopes by default, each row labelled.
-    /// List plugins, both scopes unless `--scope` names one.
+    // #160: there IS a registry to list.
+    /// List plugins.
     List {
-        /// Which store(s) to list: `user`, `project`, or `both` (the default, #736).
-        #[arg(long, value_name = "user|project|both", default_value = "both")]
-        scope: String,
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
@@ -177,7 +174,7 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
              {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::List { rest, .. } => format!(
+        PluginCommand::List { rest } => format!(
             "jack: `plugin list` is not supported: Jack has no plugin registry, so there is \
              nothing to list — {WHAT_JACK_DOES}{}",
             requested(rest)
@@ -391,57 +388,6 @@ fn resolve_entry<'a>(
     }
 }
 
-/// `plugin install <root> --scope user|project` (#160, #736).
-///
-/// The install itself is unchanged; #736 adds two ADVISORY warnings after it succeeds: when the same
-/// plugin name is already pinned in the OTHER scope, and when the project's built-in
-/// `<cwd>/.jack/plugin` slot holds a plugin of that name. The install never fails on either — the
-/// bytes and the pin are already written — but a silent second copy is how two plugins look like
-/// one, which is the whole defect the issue reports.
-fn install_verb(scope: &str, rest: &[String]) -> Result<String, String> {
-    let store = scoped_store(scope)?;
-    let raw = one_argument(rest, "plugin")?;
-    let message = crate::plugin_install::install_with_report(&store, &raw)?;
-    let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
-    let other_scope = if scope == "project" {
-        "user"
-    } else {
-        "project"
-    };
-    let other_store = scoped_store_at(&cwd, other_scope)?;
-    let project_slot = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
-    let mut out = message;
-    if let Some(name) = crate::plugin_install::install_name(&raw) {
-        for warning in crate::plugin_install::collision_warnings(
-            other_scope,
-            &other_store,
-            &project_slot,
-            &name,
-        ) {
-            out.push('\n');
-            out.push_str(&warning);
-        }
-    }
-    Ok(out)
-}
-
-/// `plugin list [--scope user|project|both]` (#160, #736) — BOTH scopes by default, each row
-/// labelled with the scope that pinned it. `--scope user` and `--scope project` narrow the listing
-/// to one store; `both` (the default) shows the two stores side by side.
-fn list_verb(scope: &str) -> Result<String, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
-    let user = scoped_store_at(&cwd, "user")?;
-    let project = scoped_store_at(&cwd, "project")?;
-    match scope {
-        "user" => crate::plugin_install::list_scoped(&[("user", &user)]),
-        "project" => crate::plugin_install::list_scoped(&[("project", &project)]),
-        "both" => crate::plugin_install::list_scoped(&[("user", &user), ("project", &project)]),
-        other => Err(format!(
-            "unknown scope `{other}`: pass --scope user, --scope project or --scope both"
-        )),
-    }
-}
-
 /// "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let Some(cmd) = cmd else {
@@ -451,7 +397,10 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     let outcome: Result<String, String> = match cmd {
         // #282: the mutating verbs take `--scope` too, or `project` would be a store the operator
         // can enable into but never populate — a pin they could consent to but not create.
-        PluginCommand::Install { scope, rest } => install_verb(scope, rest),
+        PluginCommand::Install { scope, rest } => scoped_store(scope).and_then(|store| {
+            one_argument(rest, "plugin")
+                .and_then(|name| crate::plugin_install::install_with_report(&store, &name))
+        }),
         PluginCommand::Uninstall { scope, rest } => scoped_store(scope).and_then(|store| {
             one_argument(rest, "plugin")
                 .and_then(|name| crate::plugin_install::uninstall(&store, &name))
@@ -460,7 +409,7 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
             one_argument(rest, "plugin")
                 .and_then(|name| crate::plugin_install::update(&store, &name))
         }),
-        PluginCommand::List { scope, .. } => list_verb(scope),
+        PluginCommand::List { .. } => crate::plugin_install::list(&store),
         // #741: enable/disable are ACTS now — the persisted consent that gates whether a pin is a
         // session root.
         //
@@ -1746,13 +1695,7 @@ pub(crate) mod tests {
             }),
             "`plugin install`",
         );
-        assert_names(
-            Some(&PluginCommand::List {
-                scope: "both".into(),
-                rest: vec![],
-            }),
-            "`plugin list`",
-        );
+        assert_names(Some(&PluginCommand::List { rest: vec![] }), "`plugin list`");
         assert_names(
             Some(&PluginCommand::Marketplace { cmd: None }),
             "`plugin marketplace`",
@@ -1821,10 +1764,7 @@ pub(crate) mod tests {
             scope: "user".into(),
             rest: vec![],
         }));
-        let list = refusal(Some(&PluginCommand::List {
-            scope: "both".into(),
-            rest: vec![],
-        }));
+        let list = refusal(Some(&PluginCommand::List { rest: vec![] }));
         assert_ne!(install, list);
         assert!(!list.contains("`plugin install`"));
     }

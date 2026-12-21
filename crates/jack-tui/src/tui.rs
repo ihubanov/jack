@@ -95,36 +95,6 @@ fn write_graphics_layer_clear(writer: Option<&SharedWriter>) {
     }
 }
 
-/// #735: DEC private mode 2026 — synchronized output.
-///
-/// A terminal that implements the mode holds its compositor between the begin and the end marker,
-/// so a repaint is presented as ONE update: no half-painted frame, and nothing partially erased for
-/// the terminal to push into its scrollback. Every frame this renderer writes to a real terminal is
-/// wrapped in it; a terminal that does not know the mode ignores both DECSET/DECRST sequences.
-const SYNC_UPDATE_BEGIN: &[u8] = b"\x1b[?2026h";
-const SYNC_UPDATE_END: &[u8] = b"\x1b[?2026l";
-
-/// #735: write a synchronized-output marker into the same writer the frame is composed on. Under
-/// `SharedWriter::begin` it lands in the deferred buffer with the frame, so the markers and the
-/// frame still reach the tty in ONE write (#442). With no writer (a `TestBackend`) there is no
-/// terminal to synchronize, so nothing is written.
-fn write_sync_marker(writer: Option<&SharedWriter>, marker: &[u8]) {
-    if let Some(writer) = writer {
-        let mut out = writer.clone();
-        let _ = std::io::Write::write_all(&mut out, marker);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn sync_update_markers_are_the_dec_2026_pair() {
-    assert_eq!(
-        (SYNC_UPDATE_BEGIN, SYNC_UPDATE_END),
-        (&b"\x1b[?2026h"[..], &b"\x1b[?2026l"[..]),
-        "#735: the synchronized-output pair must be DEC private mode 2026 set/reset, in that order"
-    );
-}
-
 #[cfg(test)]
 #[test]
 fn graphics_layer_clear_is_the_kitty_graphics_delete() {
@@ -1824,16 +1794,6 @@ pub struct TuiUi<B: Backend> {
     /// [`Self::splash_loaded`]. While true a 30 fps timer repaints; once false the workmark is
     /// static and the timer is stopped, so an idle session costs no frames for a mark already read.
     splash_animating: AtomicBool,
-    /// #730: the honest "launch has not settled yet" flag — the footer draws the startup row while
-    /// it is set. True from construction, cleared when the `jack ready` row lands
-    /// ([`Self::mark_startup_settled`]), at [`Self::splash_loaded`] as a fail-safe, and by the
-    /// first operator keystroke ([`Self::note_operator_input`]) — #881's rule that entering input
-    /// ends the honest `starting…` state (gate163 pins it).
-    startup_pending: AtomicBool,
-    /// #730: the startup step the launch is waiting on, when it knows one (`joining memory`,
-    /// `connecting MCP: <name>`, `checking index`). `None` draws the mark and the verb alone.
-    /// Written by the launch through [`Self::set_startup_step`]; read once per frame.
-    startup_step: Mutex<Option<String>>,
     /// #758: which zone the DISPLAY clock renders in. Resolved once at launch (`ui.clock`, else
     /// [`ClockZone::Local`]) and pushed in by the runner, so no render path reads the environment
     /// and a pinned frame stays deterministic.
@@ -2018,10 +1978,7 @@ pub struct TuiUi<B: Backend> {
     /// holds the writer's bytes back so `clear` + `draw` leave in ONE flush; `commit` releases them.
     /// `None` for in-memory backends (they never receive a stray write), which keep `clear`'s own
     /// flush — [`TuiUi::new`] defaults to it and [`TuiUi::crossterm`] installs the deferred writer.
-    ///
-    /// #735: it is also where the `?2026` synchronized-output markers are written, so a frame is
-    /// always one balanced update and one write.
-    frame_writer: Option<SharedWriter>,
+    idle_erase: Option<SharedWriter>,
     /// #472: whether running children draw their raw tool-call lines under the compact row.
     ///
     /// `false` by default, and that default is the fix: a busy child emits a tool call several
@@ -2031,8 +1988,39 @@ pub struct TuiUi<B: Backend> {
     /// second-resolution clock, so a redraw is not a distraction. Toggled by
     /// [`ComposerKey::ToggleAgentDetail`] (`Ctrl-P` by default, read from the live keymap).
     agents_expanded: Mutex<bool>,
-    /// #735: idle erases this renderer has emitted, so the frame guard test can prove a
-    /// steady-state redraw never fully clears the surface.
+    /// #472: set when the next frame is a CHILD-UPDATE frame, so `draw` keeps the diff.
+    ///
+    /// The idle erase (#440) exists so a write from outside the renderer cannot outlive a frame,
+    /// but it costs a full-surface clear plus a full repaint. An idle lead receives child events
+    /// several times a second for as long as its children run — and it is idle the whole time, so
+    /// every one of those took the erase path. That is the issue's "one read came back completely
+    /// empty": a reader sampling the tty can catch the clear before the repaint lands. A frame
+    /// painted FOR a child update has nothing to erase that the previous frame did not already
+    /// erase, so it draws a plain diff.
+    ///
+    /// #440 (reopened): "nothing to erase" is true of the PREVIOUS frame's content, not of the
+    /// screen. A stray write still corrupts cells the diff believes are right, and an idle lead is
+    /// idle for the whole life of its children — so with this flag alone nothing repainted those
+    /// cells for the entire run, which is exactly the state the issue observed ("stayed through
+    /// several turns, across a child agent's run"). The erase is therefore CAPPED BY A CADENCE
+    /// rather than dropped: see [`TuiUi::last_erase`].
+    child_frame: Mutex<bool>,
+    /// #440: when the surface was last fully erased, so a child-update frame can erase OCCASIONALLY
+    /// instead of never.
+    ///
+    /// #472 dropped the erase on every child frame because it ran several times a second and read
+    /// as flapping; dropping it entirely left a stray write with nothing to clear it while a child
+    /// ran. The compromise is a cadence: consecutive child frames keep the diff, and one at least
+    /// [`TuiUi::ERASE_CADENCE`] after the last erase still takes the full clear. A stray fragment
+    /// then cannot outlive that bound even on a busy child, while clears stay rare enough
+    /// (≤1/s) that the pane does not flap.
+    ///
+    /// `None` means "nothing has been erased yet", which also covers the first frame after
+    /// construction — that one erases as it always did, since there is no established cadence for
+    /// it to be inside.
+    last_erase: Mutex<Option<Instant>>,
+    /// #472: idle erases this renderer has emitted, so the frame guard test can prove a child
+    /// update never fully clears the surface.
     #[cfg(test)]
     idle_erases: AtomicU64,
 }
@@ -2046,6 +2034,24 @@ impl<B: Backend> TuiUi<B> {
     /// At this interval a fast stream paints at most 60 frames/s no matter how many deltas arrive,
     /// and every skipped delta is still applied to the state — the next frame shows it.
     pub const STREAM_FRAME_BUDGET: Duration = Duration::from_millis(16);
+
+    /// #440: how long a stray tty write may survive while a CHILD is running.
+    ///
+    /// #472 stopped erasing on every child-update frame because a busy child emits several a
+    /// second and the full clear plus full repaint is what read as flapping. But an idle lead stays
+    /// idle for the whole life of its children, so "no erase on a child frame" meant no erase at
+    /// ALL for that entire run — and a write that reached the tty from outside the renderer (a tool
+    /// that opens `/dev/tty`, a stray `eprintln!`, a split escape) corrupts cells the incremental
+    /// diff believes are correct, so nothing repainted them. That is the reported state: the
+    /// fragment "stayed through several turns, across a child agent's run".
+    ///
+    /// So the erase is bounded by time rather than dropped. Consecutive child frames keep the diff
+    /// (the flapping fix survives, because clears go from several a second to at most one), and the
+    /// first child frame past this interval takes the full clear, so a stray write cannot outlive
+    /// about one second even while a child is busy. One second is chosen against the two costs: it
+    /// is long enough that the operator reads at most one clear per second, and short enough that a
+    /// fragment is gone before it can be read as content.
+    pub const ERASE_CADENCE: Duration = Duration::from_secs(1);
 
     /// A renderer drawing to `backend`, with the composer live from its first frame.
     pub fn new(backend: B) -> Self {
@@ -2088,10 +2094,6 @@ impl<B: Backend> TuiUi<B> {
     /// The caller stops its timer on this: from here a repaint is owed only when something else
     /// changes, so an idle session with a splash up renders no frames at all.
     pub fn splash_loaded(&self) {
-        // #730: the load is over, so the startup row cannot outlive it — the same boundary the
-        // launch uses to freeze the wordmark. Cleared before the repaint below so one draw
-        // carries both changes.
-        self.note_startup_settled();
         if self.splash_animating.swap(false, Ordering::Relaxed) {
             self.draw();
         }
@@ -2218,10 +2220,6 @@ impl<B: Backend> TuiUi<B> {
             // a pinned frame must stay pinned). `crossterm_quiet` turns it on with the frame.
             splash_frame: AtomicU32::new(0),
             splash_animating: AtomicBool::new(false),
-            // #730: a scripted/test renderer has no startup window; the real launch opts in with
-            // `begin_startup`, so `new_starting`'s `input_live` contract (#513/#881) is unchanged.
-            startup_pending: AtomicBool::new(false),
-            startup_step: Mutex::new(None),
             clock_zone: Mutex::new(ClockZone::Local),
             nick: Mutex::new(crate::irc::nick(None, os_username().as_deref())),
             home: os_home(),
@@ -2270,8 +2268,10 @@ impl<B: Backend> TuiUi<B> {
             perm_mode: Mutex::new(crate::keymap::PermMode::Default.label().to_string()),
             transcript_screen: Mutex::new(false),
             keymap: Mutex::new(crate::keymap::Keymap::defaults()),
-            frame_writer: None,
+            idle_erase: None,
             agents_expanded: Mutex::new(false),
+            child_frame: Mutex::new(false),
+            last_erase: Mutex::new(None),
             #[cfg(test)]
             idle_erases: AtomicU64::new(0),
         };
@@ -2303,11 +2303,6 @@ impl<B: Backend> TuiUi<B> {
     pub fn set_composer_caret(&self, text: impl Into<String>, caret: usize) {
         *self.composer_cursor.lock().unwrap() = caret as u16;
         *self.composer.lock().unwrap() = text.into();
-        // #730: the operator typed, so the session is demonstrably taking keys — the honest
-        // startup state ends here (#881, pinned by gate163). Only a real edit clears it: the
-        // launch's own `set_composer("")` on submit is a clear, and a clear after startup is a
-        // no-op because the flag is already false.
-        self.note_operator_input();
         // #213: every composer edit funnels here (typing, backspace, the clear on submit), so the
         // completion dropdown is recomputed from the new text in one place for all of them.
         self.refresh_slash_menu();
@@ -2327,63 +2322,6 @@ impl<B: Backend> TuiUi<B> {
     #[must_use]
     pub fn input_live(&self) -> bool {
         *self.input_live.lock().unwrap()
-    }
-
-    /// #730: is the launch still coming up? The footer draws the animated startup row while this
-    /// is true. Read once per frame by the row builder.
-    #[must_use]
-    pub fn startup_pending(&self) -> bool {
-        self.startup_pending.load(Ordering::Relaxed)
-    }
-
-    /// #730: the launch has begun — the footer draws the animated startup row until the `jack
-    /// ready` row lands. Called by the interactive launch after attaching; a scripted renderer
-    /// never calls it, so `new_starting`'s inert-window contract stays exactly what it was.
-    pub fn begin_startup(&self) {
-        self.startup_pending.store(true, Ordering::Relaxed);
-    }
-
-    /// #730: clear the startup state WITHOUT painting; `true` when it was set. Callers that
-    /// paint anyway (`splash_loaded`) use this so one draw carries both changes.
-    fn note_startup_settled(&self) -> bool {
-        let was = self.startup_pending.swap(false, Ordering::Relaxed);
-        *self.startup_step.lock().unwrap() = None;
-        was
-    }
-
-    /// #730: the launch finished — the `jack ready` row has landed (or the load is over). Repaint
-    /// the footer so the startup mark goes away. Idempotent.
-    pub fn mark_startup_settled(&self) {
-        if self.note_startup_settled() {
-            self.draw();
-        }
-    }
-
-    /// #730: the startup step the launch is waiting on (`joining memory`, `connecting MCP: <name>`,
-    /// `checking index`), or `None`. Pushed by the launch around its own slow calls; the footer
-    /// reads it once per frame.
-    pub fn set_startup_step(&self, step: Option<&str>) {
-        let step = step.filter(|s| !s.is_empty()).map(str::to_string);
-        {
-            let mut slot = self.startup_step.lock().unwrap();
-            if *slot == step {
-                return;
-            }
-            *slot = step;
-        }
-        // Only a repaint when the frame is live: setting the step before the first frame must not
-        // paint over the deferred-theme ordering #809 exists to keep.
-        if self.frame_live.load(Ordering::Relaxed) {
-            self.draw();
-        }
-    }
-
-    /// #730: the operator typed — the honest startup state ends, because the screen is clearly
-    /// taking keys now (#881's rule, pinned by gate163). Reuses the composer edit path, which is
-    /// what the key reader drives on every keystroke anyway.
-    fn note_operator_input(&self) {
-        self.startup_pending.store(false, Ordering::Relaxed);
-        *self.startup_step.lock().unwrap() = None;
     }
 
     /// Set the composer's permission-mode indicator and redraw (**T-40**). The interactive key
@@ -2984,14 +2922,25 @@ impl<B: Backend> TuiUi<B> {
         false
     }
 
-    /// #735: how many times this renderer has fully erased the surface, for the frame guard.
+    /// #472: how many times this renderer has fully erased the surface, for the frame guard.
     ///
-    /// The guard test drives an idle redraw and a child update through `emit` and asserts the
-    /// count does not move — a steady-state frame must keep ratatui's diff, never the full clear
-    /// that a keystroke used to pay for (#735).
+    /// The guard test drives a child update through `emit` and asserts the count does not move for
+    /// CONSECUTIVE child frames — a child frame must keep the diff, never the full clear that a
+    /// reader can catch as a blank (#440 bounds it by a cadence rather than forbidding it).
     #[cfg(test)]
     fn idle_erases(&self) -> u64 {
         self.idle_erases.load(Ordering::Relaxed)
+    }
+
+    /// #440: pretend the last erase happened `ago` ago, so the cadence guard is graded without a
+    /// real wait.
+    ///
+    /// The cadence is wall-clock, and a test that slept for it would be both slow and load-flaky;
+    /// the guard's subject is the DECISION (erase or not), which this makes exact. Compiled out of
+    /// the shipped binary, like [`TuiUi::elapsed_pin`].
+    #[cfg(test)]
+    fn backdate_last_erase(&self, ago: Duration) {
+        *self.last_erase.lock().unwrap() = Instant::now().checked_sub(ago);
     }
 
     /// Install the model's **context window** in tokens (#431, T2-5) so the live status row can
@@ -5075,28 +5024,7 @@ impl<B: Backend> TuiUi<B> {
                         .with_waiting(self.waiting_on())
                         .with_memory_hold(memory_hold.as_deref())
                 }
-                // #730: the session is still starting — launch has not reached `jack ready`. The
-                // footer carries the SAME scanline mark the live row uses, in the same footer slot,
-                // with `starting…` (and the step the launch is on, when it knows one): the operator
-                // reads "still working" instead of a frozen-looking idle screen for the seconds
-                // SAGE join / MCP connects / index checks take.
-                //
-                // The gate is `!input_live || startup_pending`, NOT `!input_live` alone: #881 makes
-                // the composer live EARLY (interactive.rs `set_input_live`) and the SAGE/MCP/tool
-                // work all runs BELOW that line, so the inert window is milliseconds — gating on it
-                // alone would hide the mark for almost the whole load, which is the defect.
-                // `startup_pending` is the honest "launch has not settled" flag: true from attach,
-                // cleared when the `jack ready` row lands (and at `splash_loaded`, so it cannot
-                // hang), and cleared by the first operator keystroke — #881's own rule that
-                // entering input is what ends the honest `starting…` state (gate163 pins it).
-                None if !input_live || self.startup_pending() => {
-                    let elapsed_ms = (self.splash_frame.load(std::sync::atomic::Ordering::Relaxed)
-                        as u64)
-                        * 1000
-                        / crate::splash::ANIM_FPS;
-                    let step = self.startup_step.lock().unwrap().clone();
-                    Row::starting_with(step.as_deref(), elapsed_ms)
-                }
+                None if !input_live => Row::starting(),
                 None => {
                     // #771: on a two-line bar line 1 is identity only — every key hint (the task/bg
                     // chips included) has moved to line 2's `context_hints`, so repeating any of them
@@ -8301,34 +8229,42 @@ impl<B: Backend> TuiUi<B> {
         // idle key hints may claim the screen is ready to type into.
         let input_live = *self.input_live.lock().unwrap();
         let transcript_screen = *self.transcript_screen.lock().unwrap();
-        // #735: a steady-state redraw keeps ratatui's OWN DIFF — it repaints only the rows whose
-        // cells changed, so one keystroke in an idle session is a few hundred bytes.
+        // #472: a frame painted FOR a child update keeps the diff and does NOT erase. An idle lead
+        // is idle for the whole life of its children, so the `working.is_none()` test below was
+        // true for every child event — a busy child erased and fully repainted the surface several
+        // times a second. Two things followed: the repaint is what read as flapping, and a reader
+        // sampling the tty could catch the clear before the repaint landed, which is the issue's
+        // "one read came back completely empty".
         //
-        // Every input redraw used to take the full clear here: the old condition was
-        // `take_full_repaint() || (working.is_none() && (!child_frame || cadence_expired))`, and its
-        // second disjunct fired on EVERY keystroke of an idle session. A keystroke therefore wrote
-        // `ESC[2J` plus a whole-screen repaint (~11.4 KB at 200x50). VTE treats `ED 2` by pushing
-        // the screen into scrollback, so each per-key erase grew a history that was already large
-        // and typing crawled (issue #735). The #440/#472 cadence machinery (`child_frame`,
-        // `last_erase`, `ERASE_CADENCE`) existed ONLY to schedule that erase more rarely; with the
-        // steady-state erase gone it has nothing left to schedule and is removed with it.
-        //
-        // The full clear now happens ONLY when it is explicitly requested — `request_full_repaint`
-        // is raised by the Ctrl-L chord and by the runner re-asserting the terminal takeover
-        // (#363/#428), where the screen and the renderer's cached buffer are known to have
-        // diverged. The startup clear is the CONSTRUCTOR's (`build()` -> `terminal.clear()`), which
-        // runs once before any frame, so a run still opens on a known-blank surface (gate3) while
-        // no keystroke ever erases.
-        let erase = take_full_repaint();
-        // #735: every frame on a real terminal is a SYNCHRONIZED UPDATE — wrapped in DEC private
-        // mode 2026 (`ESC[?2026h` … `ESC[?2026l`) and written in ONE flush. A terminal that honours
-        // the mode holds its compositor between the markers, so a repaint is presented whole: no
-        // half-painted frame and no clear caught between the erase and the repaint. `SharedWriter`
-        // is installed only for a real terminal; a `TestBackend` has none and emits no marker.
-        if let Some(writer) = &self.frame_writer {
+        // #440 (reopened): dropping the erase on child frames was right about the FLAPPING and
+        // wrong about the guarantee. A child-update frame has nothing to erase that the previous
+        // frame did not, but a stray write from outside the renderer corrupts cells the diff
+        // believes are correct — and an idle lead never draws a non-child frame while its children
+        // run, so nothing repainted those cells for the whole run. That is the reported state. So
+        // the erase is CAPPED BY A CADENCE, not dropped: consecutive child frames keep the diff,
+        // and a child frame at least `ERASE_CADENCE` after the last erase takes the full clear.
+        // A stray fragment then cannot outlive ~1 s even on a busy child, and clears are rare
+        // enough (≤1/s) that the pane does not flap.
+        let child_frame = std::mem::take(&mut *self.child_frame.lock().unwrap());
+        // A child frame erases only once the cadence has elapsed. `None` (nothing erased yet) is
+        // NOT an idle lead's normal state — `new` paints through `draw` — so it is treated as
+        // "cadence expired" rather than special-cased: the frame that follows a panic-recovered
+        // renderer is better off erasing than relying on a stale screen.
+        let cadence_expired = {
+            let last_erase = self.last_erase.lock().unwrap();
+            match *last_erase {
+                None => true,
+                Some(at) => at.elapsed() >= Self::ERASE_CADENCE,
+            }
+        };
+        let erase = take_full_repaint() || (working.is_none() && (!child_frame || cadence_expired));
+        if erase {
+            *self.last_erase.lock().unwrap() = Some(Instant::now());
+        }
+        let deferred_erase = erase && self.idle_erase.is_some();
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
             writer.begin();
         }
-        write_sync_marker(self.frame_writer.as_ref(), SYNC_UPDATE_BEGIN);
         if erase {
             #[cfg(test)]
             self.idle_erases.fetch_add(1, Ordering::Relaxed);
@@ -8337,7 +8273,7 @@ impl<B: Backend> TuiUi<B> {
             // writer is attached — so the delete, the `ESC[2J` below and the frame that follows
             // still leave the process in ONE write (#442). The delete is unconditional: there is
             // no capability query, and a terminal without the kitty protocol ignores its APC.
-            write_graphics_layer_clear(self.frame_writer.as_ref());
+            write_graphics_layer_clear(self.idle_erase.as_ref());
             let _ = term.clear();
         }
         let _ = term.draw(|f| {
@@ -9615,12 +9551,8 @@ impl<B: Backend> TuiUi<B> {
                 render_menu_overlay(f, lines, &theme);
             }
         });
-        // #735: close the synchronized update, then send the markers, any erase and the frame above
-        // to the tty together as ONE flush (#442). The frame and both `?2026` markers therefore
-        // reach the terminal atomically: a reader can never catch the erase without its repaint,
-        // and the terminal presents the whole frame in one compositor pass.
-        write_sync_marker(self.frame_writer.as_ref(), SYNC_UPDATE_END);
-        if let Some(writer) = &self.frame_writer {
+        // #442: send the erase and the frame above to the tty together, as one flush.
+        if let (true, Some(writer)) = (deferred_erase, &self.idle_erase) {
             let _ = writer.commit();
         }
     }
@@ -10066,7 +9998,7 @@ impl TuiUi<CrosstermBackend<SharedWriter>> {
         // The initial frame inside the constructor paints before the deferral handle exists;
         // attach it after.
         let mut ui = Self::build(CrosstermBackend::new(writer.clone()), false, false);
-        ui.frame_writer = Some(writer);
+        ui.idle_erase = Some(writer);
         // #478: a real terminal now pays for every frame it is handed, so hold streamed deltas to
         // ~60 fps. A `TestBackend` keeps `None` and paints every event.
         ui.set_frame_budget(Some(Self::STREAM_FRAME_BUDGET));
@@ -12649,6 +12581,28 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 | UiEvent::AgentToolCall { .. }
                 | UiEvent::AgentToolOutput { .. }
         );
+        // #472: a sub-agent lifecycle/tool/text event paints a CHILD-UPDATE frame. These are the
+        // events an idle lead receives several times a second while its children run, and it is
+        // idle for the whole time — so without this flag every one of them took the full-clear path
+        // in `draw`. See `child_frame` for why that was both the flapping and the intermittent
+        // blank. `AgentTextDelta` is included deliberately: a child's ANSWER streams in hundreds of
+        // deltas, so leaving it out would keep a full erase on the fastest child path of all.
+        // `AgentThinkingDelta` is the same stream one step earlier — the child's reasoning arrives
+        // just as fast — so it takes the child-frame path too (and, above, the same budget).
+        if matches!(
+            &event,
+            UiEvent::AgentStarted { .. }
+                | UiEvent::AgentToolCall { .. }
+                | UiEvent::AgentToolFinished { .. }
+                | UiEvent::AgentToolOutput { .. }
+                | UiEvent::AgentRoundFinished { .. }
+                | UiEvent::AgentTextDelta { .. }
+                | UiEvent::AgentThinkingDelta { .. }
+                | UiEvent::AgentSettled { .. }
+                | UiEvent::AgentFinished { .. }
+        ) {
+            *self.child_frame.lock().unwrap() = true;
+        }
         match event {
             UiEvent::TurnStarted { turn } => {
                 // T-24: a turn that ended mid-reasoning still has a live block — commit it before
@@ -15508,17 +15462,22 @@ mod tests {
         );
     }
 
-    /// #735 frame guard: a steady-state redraw NEVER clears the surface; only an explicit
-    /// full-repaint request does.
+    /// #472 / #440 frame guard: CONSECUTIVE child updates keep the diff, and the CADENCE bounds the
+    /// exception.
     ///
-    /// Before #735, `draw` cleared and fully repainted on every idle input redraw (and, under the
-    /// old cadence, on child frames too): one keystroke in an idle session wrote `ESC[2J` and
-    /// ~11.4 KB at 200x50, which VTE pushed into scrollback and made typing crawl. The steady-state
-    /// erase is gone, so an idle redraw, a burst of child updates and a notice all keep the diff,
-    /// and `request_full_repaint` — the Ctrl-L chord and the runner's terminal re-assert — is the
-    /// ONE path that still erases.
+    /// The idle erase (#440) repaints every cell so a write from outside the renderer cannot
+    /// outlive a frame. But an idle lead is idle for the whole life of its children, so every
+    /// child event satisfied that condition and erased — and a reader sampling the tty can catch
+    /// the clear before the repaint lands, which is the issue's "one read came back completely
+    /// empty". #472 answered that by never erasing on a child frame, which is exactly what reopened
+    /// #440: nothing repainted a stray write for the whole run of a child.
+    ///
+    /// The landed bargain, asserted here in both directions:
+    ///   * a burst of child frames INSIDE the cadence does not clear (the flapping fix), and
+    ///   * a child frame AFTER the cadence elapsed DOES clear (the #440 guarantee, bounded in time
+    ///     rather than dropped).
     #[tokio::test]
-    async fn steady_state_redraws_never_clear_and_only_a_full_repaint_does() {
+    async fn a_child_update_never_fully_clears_the_frame() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         ui.emit(UiEvent::AgentStarted {
@@ -15527,23 +15486,15 @@ mod tests {
             label: "map jack-core".into(),
         })
         .await;
-        // The lead's turn settles, so the renderer is IDLE — the state the operator reported.
+        // The lead's turn settles, so the renderer is IDLE — the exact state in the issue's
+        // screenshot, where the children outlive the turn that spawned them.
         ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
 
-        // (1) An idle redraw (a notice, not a child frame) must keep the diff, not erase.
+        // (1) INSIDE the cadence: eight child frames in a row must not clear. Pin the clock as if
+        // an ordinary idle redraw had just erased, so the burst is provably inside one interval —
+        // no sleep, and no dependence on how fast the loop above ran.
+        ui.backdate_last_erase(Duration::ZERO);
         let before = ui.idle_erases();
-        ui.emit(UiEvent::Notice {
-            level: crate::NoticeLevel::Info,
-            message: "an idle redraw must keep the diff (#735)".into(),
-        })
-        .await;
-        assert_eq!(
-            ui.idle_erases(),
-            before,
-            "an idle redraw erased and fully repainted the surface — the #735 per-keystroke clear"
-        );
-
-        // (2) A burst of child updates must not erase either (the flapping fix, now absolute).
         for n in 0..8 {
             ui.emit(UiEvent::AgentToolCall {
                 agent_id: "spawn-1".into(),
@@ -15556,15 +15507,37 @@ mod tests {
         assert_eq!(
             ui.idle_erases(),
             before,
-            "a child update erased the surface in the steady state (#735)"
+            "a burst of consecutive child updates erased the surface — that is the flapping and \
+             the intermittent blank frame (#472)"
         );
 
-        // (3) An EXPLICIT full-repaint request is the one path that still erases (Ctrl-L / #363).
-        crate::tui::request_full_repaint();
-        ui.draw();
+        // (2) PAST the cadence: the next child frame must clear. Without this the guard would pin
+        // #472's answer and leave #440's hole open — a stray write surviving for the whole run of a
+        // child.
+        ui.backdate_last_erase(TuiUi::<TestBackend>::ERASE_CADENCE + Duration::from_millis(50));
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "spawn-1".into(),
+            call_id: "child-late".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "step late"}),
+        })
+        .await;
         assert!(
             ui.idle_erases() > before,
-            "an explicit request_full_repaint did not erase — the Ctrl-L redraw path is broken"
+            "no child frame erased after the erase cadence elapsed: a stray write could then \
+             outlive the entire run of a child (#440)"
+        );
+
+        // (3) #440 still holds for an ordinary idle redraw (not a child update): it DOES erase.
+        let after_child = ui.idle_erases();
+        ui.emit(UiEvent::Notice {
+            level: crate::NoticeLevel::Info,
+            message: "a stray write would be erased by this frame".into(),
+        })
+        .await;
+        assert!(
+            ui.idle_erases() > after_child,
+            "an idle, non-child redraw must still erase the surface (#440)"
         );
     }
 

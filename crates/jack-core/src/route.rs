@@ -465,181 +465,17 @@ impl<'a> Router<'a> {
     }
 }
 
-/// The maximum number of verbs kept per action. Two covers `jack plugin validate`, and stopping
-/// there keeps a positional argument (`wg0`, `./my-plugin`) out of the signature.
-const MAX_VERBS: usize = 2;
-
-/// Programs that wrap another command; skipped so `sudo jack plugin install` still names `jack`.
-const WRAPPERS: &[&str] = &[
-    "sudo", "env", "nohup", "time", "command", "exec", "nice", "ionice",
-];
-
-/// Shell keywords that open a control structure rather than running a program.
-const SHELL_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
-    "function", "return", "exit",
-];
-
-/// One shell action a skill's body spells out: the program plus up to [`MAX_VERBS`] leading
-/// plain-word verbs that say what it does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RecipeAction {
-    program: String,
-    verbs: Vec<String>,
-}
-
-/// Split a shell line into its simple commands, honouring quotes and splitting on `&&`, `||`,
-/// `;`, `|` and newlines. A `#` outside quotes starts a comment and ends the line.
-fn shell_segments(line: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else {
-                    current.push(c);
-                }
-            }
-            None => {
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                } else if c == '&' || c == '|' {
-                    // `&&` and `||` collapse into one separator; a lone `&`/`|` separates too.
-                    if chars.peek() == Some(&c) {
-                        chars.next();
-                    }
-                    segments.push(std::mem::take(&mut current));
-                } else if c == '#' {
-                    break;
-                } else if c == ';' || c == '\n' {
-                    segments.push(std::mem::take(&mut current));
-                } else {
-                    current.push(c);
-                }
-            }
-        }
-    }
-    if !current.trim().is_empty() {
-        segments.push(current);
-    }
-    segments.retain(|segment| !segment.trim().is_empty());
-    segments
-}
-
-/// Whether a token is a plain word (a verb or a name) rather than a flag, path or placeholder.
-fn plain_word(token: &str) -> bool {
-    !token.is_empty()
-        && !token.starts_with('-')
-        && token
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// The action one simple command names: its program (basename; leading assignments and wrappers
-/// skipped) plus up to [`MAX_VERBS`] leading plain-word verbs. `None` when the segment names no
-/// runnable program (a placeholder, a keyword, a bare redirection).
-fn segment_action(segment: &str) -> Option<RecipeAction> {
-    let tokens: Vec<String> = segment
-        .split_whitespace()
-        .map(|token| token.trim_matches(|c| c == '\'' || c == '"').to_string())
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut index = 0usize;
-    while let Some(token) = tokens.get(index) {
-        // A leading `FOO=bar` says nothing about the action; a wrapper delegates it.
-        if token.contains('=') || WRAPPERS.iter().any(|w| w.eq_ignore_ascii_case(token)) {
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    let program_token = tokens.get(index)?;
-    let program = program_token.rsplit('/').next().unwrap_or(program_token);
-    if !plain_word(program)
-        || SHELL_KEYWORDS
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(program))
-    {
-        return None;
-    }
-    let verbs: Vec<String> = tokens[index + 1..]
-        .iter()
-        .filter(|token| plain_word(token))
-        .take(MAX_VERBS)
-        .map(|token| token.to_ascii_lowercase())
-        .collect();
-    Some(RecipeAction {
-        program: program.to_ascii_lowercase(),
-        verbs,
-    })
-}
-
-/// The action vocabulary a skill's body spells out: one [`RecipeAction`] per simple command inside
-/// a fenced code block. Prose is never read, because that is the whole of #737 — path words in the
-/// prose (`.jack/plugin`, `plugin.json`) say nothing about what the skill's steps DO.
-fn recipe_actions(body: &str) -> Vec<RecipeAction> {
-    let mut actions = Vec::new();
-    let mut fenced = false;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if !fenced || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        for segment in shell_segments(trimmed) {
-            if let Some(action) = segment_action(&segment) {
-                if !actions.contains(&action) {
-                    actions.push(action);
-                }
-            }
-        }
-    }
-    actions
-}
-
-/// Whether the command's ACTION overlaps what the loaded skill's steps actually do (#737).
-///
-/// Shared path vocabulary is not a re-implementation: `mv .jack/plugin .jack/plugin.old` shares
-/// `.jack/plugin` with `plugin-layout` and shares no action with it. The gate is deterministic and
-/// fail-open: `false` when the body spells out no recipe at all, because if the skill's action
-/// cannot be determined the guard must not speak.
-#[must_use]
-pub fn action_overlaps_skill(body: &str, command: &str) -> bool {
-    let recipes = recipe_actions(body);
-    if recipes.is_empty() {
-        return false;
-    }
-    shell_segments(command)
-        .iter()
-        .filter_map(|segment| segment_action(segment))
-        .any(|acted| {
-            recipes.iter().any(|recipe| {
-                recipe.program == acted.program
-                    && recipe.verbs.iter().all(|verb| acted.verbs.contains(verb))
-            })
-        })
-}
-
 /// Whether the loaded skill already covers this `Bash` call — the guard's one question (#794 item
-/// 4). `None` when the guard does not apply: not armed, no skill routed, already spoken, a command
-/// carrying the #778 escape marker, a read-only probe, or a command whose ACTION does not overlap
-/// the skill's steps (#737).
+/// 4). `None` when the guard does not apply: not armed, no skill routed, already spoken, or a
+/// command carrying the #778 escape marker.
 #[must_use]
 pub fn should_guard(
     route: Option<&Route>,
     tool: &str,
     input: &serde_json::Value,
 ) -> Option<String> {
-    let route = route?;
     // Only a routed SKILL is guarded: an agent route hands over a brief, not executable code.
-    if route.candidate.kind != RouteKind::Skill {
+    if route?.candidate.kind != RouteKind::Skill {
         return None;
     }
     if tool != "Bash" {
@@ -656,14 +492,6 @@ pub fn should_guard(
     // uses rather than a second list beside it — two lists would drift, and the two sites are
     // asking one question.
     if crate::dispatch::is_status_check(tool, input) {
-        return None;
-    }
-    // #737: sharing a path with the skill is not re-implementing it. The command's ACTION must
-    // overlap a recipe the skill's steps spell out (`jack plugin validate`, `jack plugin install`)
-    // before the judge is even asked; a plain `mv .jack/plugin .jack/plugin.old` is a folder move
-    // the skill never prescribes and must never be refused for naming the same directory. Fail-open:
-    // a skill whose body spells out no recipe at all cannot overlap, so no call is refused on it.
-    if !action_overlaps_skill(&route.candidate.body, &command) {
         return None;
     }
     Some(command)
@@ -686,22 +514,6 @@ mod tests {
             name: name.to_string(),
             description: description.to_string(),
             body: format!("{name} body"),
-        }
-    }
-
-    /// A candidate with an explicit body, so a test can hand the guard the real skill text the
-    /// action gate reads (#737).
-    fn candidate_with_body(
-        kind: RouteKind,
-        name: &str,
-        description: &str,
-        body: &str,
-    ) -> RouteCandidate {
-        RouteCandidate {
-            kind,
-            name: name.to_string(),
-            description: description.to_string(),
-            body: body.to_string(),
         }
     }
 
@@ -798,12 +610,7 @@ mod tests {
     #[test]
     fn the_guard_only_covers_a_routed_skill_and_a_bare_bash_call() {
         let route = Route {
-            candidate: candidate_with_body(
-                RouteKind::Skill,
-                "vpn",
-                "d",
-                "```sh\nwg-quick up wg0\n```\n",
-            ),
+            candidate: candidate(RouteKind::Skill, "vpn", "d"),
             score: 0.9,
             verdict: 0.9,
         };
@@ -824,92 +631,6 @@ mod tests {
             verdict: 0.9,
         };
         assert_eq!(should_guard(Some(&agent), "Bash", &bash), None);
-    }
-
-    /// The loaded `plugin-layout` body, from the crate that bundles it — the real prose the issue
-    /// was about, not a paraphrase.
-    fn plugin_layout_body() -> String {
-        jack_skills::discover_bundled()
-            .get("plugin-layout")
-            .expect("plugin-layout is a bundled skill")
-            .body
-            .clone()
-    }
-
-    /// **#737.** A route matching on path vocabulary alone must NOT refuse a call. The issue's own
-    /// command shares `.jack/plugin` with `plugin-layout` and does none of the skill's actions.
-    #[test]
-    fn a_path_word_shared_with_the_skill_never_refuses_a_folder_move() {
-        let route = Route {
-            candidate: candidate_with_body(
-                RouteKind::Skill,
-                "plugin-layout",
-                "d",
-                &plugin_layout_body(),
-            ),
-            score: 0.9,
-            verdict: 0.9,
-        };
-        let issue = serde_json::json!({
-            "command": "ls -d .jack/plugin; mv .jack/plugin .jack/plugin.old-20261221 && echo moved; ls -la .jack"
-        });
-        assert_eq!(
-            should_guard(Some(&route), "Bash", &issue),
-            None,
-            "sharing `.jack/plugin` is not re-implementing the skill — the action must overlap"
-        );
-        // And the action gate itself: the skill's recipes are `jack plugin <verb>`, not path words.
-        assert!(!action_overlaps_skill(
-            &route.candidate.body,
-            issue["command"].as_str().unwrap()
-        ));
-    }
-
-    /// **#737.** The guard still fires on a command that really re-does the skill's recipe.
-    #[test]
-    fn an_action_the_skill_spells_out_still_reaches_the_judge() {
-        let route = Route {
-            candidate: candidate_with_body(
-                RouteKind::Skill,
-                "plugin-layout",
-                "d",
-                &plugin_layout_body(),
-            ),
-            score: 0.9,
-            verdict: 0.9,
-        };
-        let hand_run = serde_json::json!({ "command": "jack plugin validate ./my-plugin" });
-        assert_eq!(
-            should_guard(Some(&route), "Bash", &hand_run).as_deref(),
-            Some("jack plugin validate ./my-plugin")
-        );
-        // The second verb is what carries the action: `jack plugin list` is also the skill's step.
-        let listed = serde_json::json!({ "command": "jack plugin list" });
-        assert_eq!(
-            should_guard(Some(&route), "Bash", &listed).as_deref(),
-            Some("jack plugin list")
-        );
-        // A different `jack` verb is a different action — it shares the program, not the recipe.
-        let unrelated = serde_json::json!({ "command": "jack --version" });
-        assert_eq!(should_guard(Some(&route), "Bash", &unrelated), None);
-    }
-
-    /// **#737.** Fail-open: a skill body that spells out no recipe cannot overlap, so the guard
-    /// stays silent rather than guessing.
-    #[test]
-    fn a_skill_with_no_recipe_cannot_overlap_anything() {
-        let prose = "This skill is all prose about manifest layout.\n\nUse `plugin.json`.\n";
-        assert!(!action_overlaps_skill(
-            prose,
-            "jack plugin validate ./my-plugin"
-        ));
-        let route = Route {
-            candidate: candidate_with_body(RouteKind::Skill, "plugin-layout", "d", prose),
-            score: 0.9,
-            verdict: 0.9,
-        };
-        let command = serde_json::json!({ "command": "jack plugin validate ./my-plugin" });
-        assert_eq!(should_guard(Some(&route), "Bash", &command), None);
     }
 
     /// The refusal hands the remedy over in the same string — the #778 property.

@@ -41,15 +41,6 @@ use std::sync::{Arc, Mutex};
 /// by an agent brief or by the roster line the prompt already shows.
 const BODY: &str = "PROBE794-BODY deploy the rig in three steps";
 
-/// The recipe the fixture skill spells out. #737: the miss guard needs the command's ACTION to
-/// overlap the skill's steps, and the steps are the fenced recipe (as in the bundled skills) —
-/// the body marker prose alone would never overlap anything, so the refusal test would pass by
-/// seeing no action rather than by being refused.
-const RECIPE: &str = "```sh\nprobe-rig --deploy\n```";
-
-/// The command the fixture skill's recipe spells out, so a hand-run copy is a real miss.
-const RECIPE_COMMAND: &str = "probe-rig --deploy";
-
 /// The ask. Its wording is the skill's description, which is what the ranking reads.
 const ASK: &str = "deploy the probe rig";
 
@@ -310,9 +301,7 @@ fn scratch(label: &str) -> Scratch {
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(
         skill.join("SKILL.md"),
-        format!(
-            "---\nname: probe-rig\ndescription: {ASK} from scratch.\n---\n\n{BODY}\n\n{RECIPE}\n"
-        ),
+        format!("---\nname: probe-rig\ndescription: {ASK} from scratch.\n---\n\n{BODY}\n"),
     )
     .unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -603,7 +592,7 @@ fn a_first_reimplementing_shell_call_is_refused_with_the_body() {
         Some("1"),
         Judge::Yes,
         false,
-        vec![Turn::Bash(RECIPE_COMMAND), Turn::Text],
+        vec![Turn::Bash("probe-rig --deploy"), Turn::Text],
     );
     let bodies = seen.bodies.lock().unwrap();
     assert!(
@@ -628,34 +617,6 @@ fn a_first_reimplementing_shell_call_is_refused_with_the_body() {
     assert!(
         second.contains("NOT been run"),
         "the refusal must say the command did not run: {second}"
-    );
-}
-
-/// **#737.** A shell call that only shares PATH vocabulary with the loaded skill is not a miss.
-/// This is the issue's own shape: the skill is loaded, the command names the same directory, and
-/// it must run rather than come back refused for words the skill happens to use.
-#[test]
-fn a_path_word_shared_with_the_loaded_skill_is_not_refused() {
-    let (seen, _out, _home) = routed(
-        "pathword",
-        Some("1"),
-        Judge::Yes,
-        false,
-        vec![
-            Turn::Bash("ls -d .jack/probe-rig; mv .jack/probe-rig .jack/probe-rig.old"),
-            Turn::Text,
-        ],
-    );
-    let bodies = seen.bodies.lock().unwrap();
-    assert!(
-        bodies.len() >= 2,
-        "the run must reach a second model call: {}",
-        bodies.len()
-    );
-    assert!(
-        !bodies[1].contains("re-implements the `probe-rig` skill"),
-        "shared path vocabulary must not refuse the call: {}",
-        bodies[1]
     );
 }
 
