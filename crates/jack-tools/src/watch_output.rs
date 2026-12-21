@@ -3641,7 +3641,7 @@ mod tests {
         let bad = tool
             .call(json!({"action": "stop", "id": "watch-999"}), &ctx)
             .await;
-        let Outcome::Error { message } = bad else {
+        let Outcome::Error { message, .. } = bad else {
             panic!("an unknown id errors: {bad:?}");
         };
         assert!(
@@ -3696,7 +3696,7 @@ mod tests {
         let tool = WatchOutputTool::unwired();
         let dir = fixture("unwired");
         let out = tool.call(json!({"action": "status"}), &ctx(&dir)).await;
-        let Outcome::Error { message } = out else {
+        let Outcome::Error { message, .. } = out else {
             panic!("unwired refuses: {out:?}");
         };
         assert!(message.contains("no watcher registry"));

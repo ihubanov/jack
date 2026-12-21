@@ -36,8 +36,8 @@ mod wire;
 pub use cancel::CancelSignal;
 pub use egress::{check_inference, preconnect_notice};
 pub use event::{
-    ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
-    TopLogprob, TranscriptEvent,
+    escape_frame_tags, ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason,
+    ToolDefinition, TopLogprob, TranscriptEvent,
 };
 #[cfg(feature = "live-transport")]
 pub use live::{
@@ -56,30 +56,6 @@ pub use wire::{
     base_url_from_env, encode_request, encode_request_knobs_pinned, resolve_run_thinking,
     AnthropicWire, ReplayTransport, SseDecoder, SseStream, Transport, WireRequest, THINKING_KEYS,
 };
-
-/// Escape the three characters that let text forge or close a frame tag (`#662` item 5, the
-/// `#665` rule).
-///
-/// One pass, `&` first so an already-escaped entity cannot decode back into a delimiter. A
-/// body that quotes `<tool_output>` or its closing tag stays visible text instead of ending
-/// the frame early; ordinary text passes through byte-identical.
-///
-/// Lives in this crate rather than in `jack-core` so that `jack-tools` — which `jack-core`
-/// depends on, and which cannot name `jack_core` without a cycle — can reach the SAME
-/// function at `jack_core::hooks::escape_frame_tags` (re-exported there, #662 item 5).
-#[must_use]
-pub fn escape_frame_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
 
 /// Escape a value interpolated into a **quoted attribute** (`skill="…"`, `agent="…"`,
 /// `identity="…"`) — `#662` item 5 (c3) and the `#378` LOW residual.
