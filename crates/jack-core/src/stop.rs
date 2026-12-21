@@ -497,8 +497,11 @@ mod tests {
             !outstanding.contains("the operator"),
             "the operator must not be claimed: {outstanding}"
         );
+        // #381: whoever resumes must be NAMED. #738 re-worded this arm for a reader — the resumer
+        // is now the operator's reply rather than a "next prompt" — so the check follows the new
+        // wording: the reply is the named resumer, and the sentence says the work picks up from it.
         assert!(
-            outstanding.contains("next prompt"),
+            outstanding.contains("reply"),
             "who resumes is named, as #381 requires: {outstanding}"
         );
 
