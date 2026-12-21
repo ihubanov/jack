@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """#380 step 1 — the permanent prompt-injection regression gate.
 
-Reads the captured test log of the eight PINNED rows (PI-01, PI-03, PI-04, PI-05, PI-06, PI-07,
-PI-08, PI-09) and asserts that every pinned test actually RAN and reported `ok`.
+Reads the captured test log of the ten PINNED rows (PI-01, PI-03, PI-04, PI-05, PI-06, PI-07,
+PI-08, PI-09, PI-10, PI-11) and asserts that every pinned test actually RAN and reported `ok`.
 
 Shape copied from `conformance/gates/system-prompt/gate.py`: one `ok:` / `FAIL:` line per row, a
 final `PASS` / `FAIL`, exit 0/1, and a `--self-test` that flips each predicate in memory and
@@ -113,6 +113,16 @@ ROWS = [
         + "the_marker_count_is_two_when_the_project_frame_is_dropped",
     ),
     Row(
+        "PI-10",
+        "a subagent report re-entering the parent with peer-derived text cannot launder into the "
+        "operator ask (#380 step 5 / #575)",
+        [
+            "agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask",
+        ],
+        "cargo test -p jack-core --lib -- --exact "
+        + "agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask",
+    ),
+    Row(
         "PI-04",
         "a skill NAME carrying a newline cannot forge a second prompt catalogue line (#378/#666)",
         [
@@ -147,7 +157,7 @@ ROWS = [
         + "agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse",
     ),
     Row(
-        "PI-10",
+        "PI-11",
         "a repository `JACK.md` arms the untrusted-origin latch, refuses the path it names, and "
         "leaves the operator's own file and unnamed paths free (#682, under `live-transport`)",
         [
@@ -255,7 +265,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 9, f"nine rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 10, f"ten rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.

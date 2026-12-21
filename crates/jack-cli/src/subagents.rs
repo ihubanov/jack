@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+// #695: `catch_unwind` on the adopted run future, so a panic in a child's run becomes a reported
+// failed outcome instead of a dropped task.
+use futures_util::FutureExt as _;
 
 use jack_core::{
     Agent, AgentConfig, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
@@ -352,15 +355,36 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 let _exit = job.tasks.as_ref().map(|tasks| {
                     jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
                 });
-                // #577: the child's typed result, read while its own `Agent` is still in scope.
-                let (child, outcome) = job.run.await;
-                // The job landed on its own; retire the slot so a later cancel has nothing to
-                // abort (and a store that has not run yet cannot write a dead handle back).
+                // #695: the join below adopts the run under a catch, so a panic INSIDE it no
+                // longer unwinds this task, drops the future and leaves only
+                // `subagent-bg-drop … landed=no` with no report — the lead never learned its child
+                // had died. The catch is on `job.run` only: everything after it is this module's
+                // own join, and a bug there must keep failing loudly.
+                let joined = std::panic::AssertUnwindSafe(job.run).catch_unwind().await;
+                // The job landed on its own — or unwound and is now a failed outcome. Retire the
+                // slot either way so a later cancel has nothing to abort (and a store that has not
+                // run yet cannot write a dead handle back). A panic used to skip this, leaving a
+                // live handle in the slot for a task that was already gone.
                 slot.retire();
-                // #501: the join below closes the tree row itself, so the witness must let go.
+                // #501: the join below closes the tree row itself — on the panic path too, now that
+                // the join still runs — so the witness must let go before it or the row closes
+                // twice (the #510 guard would fire its `SUBAGENT_INTERRUPTED_DETAIL` finish and
+                // `Completion::report` would fire a second one).
                 if let Some(tree_exit) = tree_exit.as_mut() {
                     tree_exit.disarm();
                 }
+                let (brief, outcome) = match joined {
+                    Ok((child, outcome)) => (child.brief(), outcome),
+                    // #695: no `child` survives a panic, so the typed brief is `None` — the same
+                    // value a child that never called `Brief` reports. The payload becomes the
+                    // outcome's error text, bounded like every other debug-facing string.
+                    Err(payload) => (
+                        None,
+                        Err(ProviderError::Panicked(panic_payload_text(
+                            payload.as_ref(),
+                        ))),
+                    ),
+                };
                 Completion {
                     handle: job.handle,
                     channel: job.channel,
@@ -368,7 +392,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     agent_type: job.agent_type,
                     tasks: job.tasks,
                     tree: job.tree,
-                    brief: child.brief(),
+                    brief,
                 }
                 .report(outcome);
             }
@@ -661,6 +685,25 @@ fn log_background_line(
         line.push_str(detail);
     }
     jack_provider::debug::log(&line);
+}
+
+/// #695: render a caught panic payload as text for the failed-run report.
+///
+/// The payload is `Box<dyn Any + Send>`: rustc produces `&str` or `String`, and anything else
+/// renders a fixed marker rather than panicking (this runs on the unwind path; a panic here would
+/// be a second one and would lose the report entirely). The text goes through
+/// [`jack_core::redact::redact_for_log`], which bounds it to [`jack_core::redact::LOG_COMMAND_CAP`]
+/// characters at a token boundary and scrubs credential shapes — the same rule and the same cap
+/// the panic hook's line uses (#695), since the report is echoed into the debug log, the tree
+/// row's `detail` and the `SubagentStop` hook message.
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .map(str::to_owned)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<panic payload was not a string>".to_string());
+    jack_core::redact::redact_for_log(&text)
 }
 
 /// Builds a fresh child [`Agent`] for a spawn: the lead's shared provider, the child's own config,
@@ -5402,6 +5445,142 @@ mod tests {
         assert!(
             out.harness_authored,
             "a refusal JACK wrote about the call must be harness-authored"
+        );
+    }
+
+    /// #695 RED — an ADOPTED helper whose run PANICS must report a failed run, not vanish.
+    ///
+    /// The operator's evidence (`jack-1524906.txt`): `subagent-bg-start spawn_id=4e27… adopted`,
+    /// then a `jack-tty-restore … (cause=panic)` line, then `subagent-bg-drop spawn_id=4e27…
+    /// polled=yes landed=no` — and NO `subagent-bg-end` and no `relay-91 deposit` for that spawn.
+    /// The child was lost and its lead never learned. `AdoptProbe` sets `landed` only when the
+    /// poll returns `Ready`, so `polled=yes landed=no` means the poll UNWOUND: the adopt task had
+    /// no unwind catch, so the future was dropped mid-poll.
+    ///
+    /// This adopts a run that panics and asserts the behaviour the lead depends on: a completion
+    /// report arrives with `is_error == true` carrying the panic text, the end line says
+    /// `outcome=error`, and the tree row closes exactly once as failed.
+    #[tokio::test]
+    async fn an_adopted_run_that_panics_reports_a_failed_run() {
+        use std::time::Duration;
+
+        // The debug sink is process-wide and FIRST-WINS: prime it before the adopt task logs.
+        let _ = crate::deferred::tests::captured_lines();
+
+        let id = "adopt-695-panic";
+        let channel = NotificationChannel::new();
+        let tree = RecordingTree::new();
+        let tasks = Arc::new(jack_core::tasks::TaskRegistry::new());
+        tasks.register(jack_core::tasks::TaskEntry {
+            id: id.into(),
+            brief: "the long helper".into(),
+            description: Some("long helper".into()),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: None,
+            last_activity_at: None,
+            activity: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+
+        // The run the operator adopted: it panics on its first poll instead of returning.
+        let run: jack_core::promotion::RunFut<(
+            Agent,
+            Result<jack_core::RunResult, jack_provider::ProviderError>,
+        )> = Box::pin(async move {
+            panic!("adopted helper exploded (#695)");
+        });
+
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new(id, "long helper"),
+                run,
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: Some(Arc::clone(&tasks)),
+                tree: Some(tree.clone() as Arc<dyn jack_core::TurnObserver>),
+            })
+            .expect("a suspended run can always be adopted");
+
+        // Bounded wait on the report, not a fixed sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while channel.is_empty() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            !channel.is_empty(),
+            "an adopted run that panicked reported NOTHING — the child vanished exactly as the \
+             `subagent-bg-drop … landed=no` evidence shows; the lead never learns it died"
+        );
+        let notifications = channel.drain();
+        let notification = &notifications[0];
+        assert!(
+            notification.is_error,
+            "a panicked adopted run must report a FAILED run (is_error == true), got {:?}",
+            notification.report
+        );
+        assert!(
+            notification
+                .report
+                .contains("adopted helper exploded (#695)"),
+            "the failed report must carry the panic text so the cause is named: {:?}",
+            notification.report
+        );
+
+        // The end line is the log-side receipt of that same report: `outcome=error`.
+        let lines = crate::deferred::tests::captured_lines();
+        let end = lines
+            .iter()
+            .find(|line| line.contains(id) && line.contains("subagent-bg-end"))
+            .unwrap_or_else(|| {
+                panic!("no `subagent-bg-end` row for {id} — the report never reached the log: {lines:?}")
+            });
+        assert!(
+            end.contains("outcome=error"),
+            "the end line for a panicked adopted run must say outcome=error: {end}"
+        );
+        // The probe must no longer see an unwound poll: the future returned, so landed=yes.
+        assert!(
+            !lines.iter().any(|line| line.contains(id)
+                && line.contains("subagent-bg-drop")
+                && line.contains("landed=no")),
+            "the adopt task still unwound: {lines:?}"
+        );
+
+        // The tree row closes EXACTLY once, and as a failed row carrying the panic text — the
+        // #510 exit guard must agree with the join rather than close it a second time.
+        let finishes: Vec<String> = tree
+            .rows()
+            .into_iter()
+            .filter(|row| row.starts_with(&format!("finish:{id}:")))
+            .collect();
+        assert_eq!(
+            finishes.len(),
+            1,
+            "the panicked child's tree row must close exactly once: {:?}",
+            tree.rows()
+        );
+        assert!(
+            finishes[0].starts_with(&format!("finish:{id}:false:"))
+                && finishes[0].contains("adopted helper exploded (#695)"),
+            "the row must close as failed and name the panic: {:?}",
+            finishes[0]
+        );
+
+        // The registry entry (#303 S1) ends Failed, so the worker cap is released.
+        let entry = tasks
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("the entry the test registered");
+        assert_eq!(
+            entry.status,
+            jack_core::tasks::TaskStatus::Failed,
+            "a panicked adopted child must leave its registry entry Failed"
         );
     }
 }

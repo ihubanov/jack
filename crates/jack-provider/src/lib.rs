@@ -736,6 +736,16 @@ pub enum ProviderError {
     /// frame: the sentence is the whole story the user needs.
     #[error("{0}")]
     RetriesExhausted(String),
+
+    /// #695: an adopted/background run's future **panicked** instead of returning.
+    ///
+    /// A separate variant rather than reusing `Transport`/`Protocol`: those name the provider
+    /// seam, and a panic in a child's own run is not that seam failing — saying so would send the
+    /// next reader to look at the wire. Carries the panic payload as text (bounded by the caller),
+    /// so the report the lead receives names the cause; the `Completion::report` error arm renders
+    /// it as `background subagent failed: …` and marks the run failed.
+    #[error("subagent run panicked: {0}")]
+    Panicked(String),
 }
 
 /// #297: the marker a decoder puts on a [`ProviderError::Protocol`] that carries a **status-less
