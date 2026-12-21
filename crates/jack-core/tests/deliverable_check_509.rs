@@ -314,7 +314,10 @@ async fn a_path_named_only_in_the_final_reply_is_not_left_unchecked() {
     );
 
     let mut stub = StubProvider::new(Quirks::VANILLA);
-    let reply = format!("Done — I saved the spreadsheet to {}", deliverable.display());
+    let reply = format!(
+        "Done — I saved the spreadsheet to {}",
+        deliverable.display()
+    );
     for _ in 0..60 {
         stub = stub.with_script(text_turn(&reply));
     }
