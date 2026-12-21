@@ -150,7 +150,7 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "subcommands",
-        "the top-level subcommands the parser accepts",
+        "the top-level subcommands the parser accepts, with each visible command's about, its long flags and their help, and its verbs",
     ),
     (
         "tools",

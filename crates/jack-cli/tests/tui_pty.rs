@@ -6318,12 +6318,24 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         "the `!` command's settle notice never rendered (#440):\n{}",
         sess.grid_text()
     );
-    // The stray bytes reached the pty at the composer caret. A redraw after them must clear it.
+    // #735: the idle redraw no longer erases, so the stray bytes that reached the pty at the
+    // composer caret are NOT painted away by the settle frame any more. The operator's explicit
+    // redraw chord `Ctrl-L` (#745 `redraw_screen` -> `request_full_repaint`) is the repair path.
+    witness(&format!(
+        "440-idle-stray: survived the settle frame = {}",
+        sess.grid_text().contains("jay440MARK")
+    ));
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("jay440MARK")),
+        "a stray tty write survived the operator's `Ctrl-L` redraw (#440/#735):\n{}",
+        sess.grid_text()
+    );
     let grid = sess.grid_text();
     assert!(
         !grid.contains("jay440MARK"),
-        "a stray tty write survived an idle redraw (#440) — the diff never repainted the cells \
-         it corrupted; grid:\n{grid}"
+        "a stray tty write survived an explicit redraw (#440/#735) — the diff never repainted \
+         the cells it corrupted; grid:\n{grid}"
     );
     sess.quit();
 }
@@ -14795,12 +14807,15 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
         sess.grid_text()
     );
 
-    // A keystroke while idle repaints the frame. The echo is the event that proves one landed;
-    // no sleep and no retry.
-    sess.send(b"x");
+    // #735: an idle KEYSTROKE no longer erases the surface — that was the per-key `ESC[2J`
+    // the operator report was about, and it is gone. So the repair trigger is the operator's
+    // explicit redraw chord `Ctrl-L` (#745 `redraw_screen` -> `request_full_repaint`, the one
+    // remaining `term.clear()` in the steady state). The old pin (a plain keystroke erasing)
+    // was itself the #735 defect, which is why it is re-pointed here rather than dropped.
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
     await_or_block!(
-        sess.wait_until(|s| s.composer_row().contains('x')),
-        "the composer never echoed the keystroke, so no redraw landed:\n{}",
+        sess.wait_until(|s| !s.grid_text().contains("GARBLE440TOKEN")),
+        "the stray write survived the operator's `Ctrl-L` redraw (#440/#735):\n{}",
         sess.grid_text()
     );
     let grid = sess.grid_text();
@@ -14925,11 +14940,16 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
         sess.grid_text()
     );
 
-    // The property: some frame repaints the rule row away. The awaited condition IS the fix — on
-    // the pre-fix tree nothing ever clears during the child's run, so this expires and the gate
-    // fails (#244: a blocked wait is a RED, not a shrug).
+    // #735: no steady-state frame erases any more (neither an idle redraw nor a child frame),
+    // so the repair is the operator's explicit redraw chord `Ctrl-L` (#745 `redraw_screen` ->
+    // `request_full_repaint`). The gate asserts the repair still reaches the rule row WHILE the
+    // child is running — the one state #440 said nothing covered.
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
     await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains(STRAY)),
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            !g.contains(STRAY) && g.lines().any(|l| l.contains("\u{21e2} agent:"))
+        }),
         "a stray write outside the renderer survived a child's whole run (#440) — the lead is \
          idle, so every frame it painted was a child frame and none repainted the corrupted row. \
          served={} of {} scripted replies:\n{}",
@@ -21184,6 +21204,155 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
     short.quit();
 }
 
+// --- #730: the footer shows the Jack spinner while the session is still starting ---------------
+
+/// #730: between launch and `jack ready` the footer showed only the idle chrome, so a launch that
+/// spends seconds in the SAGE join / MCP connects / index checks looked frozen (or looked ready
+/// when it was neither). The ask: the SAME animated mark the footer uses while a turn runs, with
+/// `starting…` and the step the launch is on, and gone again on `jack ready`.
+///
+/// The window is made wide enough to sample the way gate158 does it: a deliberately slow MCP
+/// server (three seconds before it speaks). `Session::start_full` holds every gate until the
+/// `jack ready` barrier (#247), so the load window is read from the RETAINED BYTE STREAM rather
+/// than the live grid — same reason and same replay technique as gate158.
+///
+/// Asserts, in this order:
+///   (a) a frame during the load carries the footer's `starting…` row WITH a scanline ring glyph
+///       in it (the mark the live turn row uses — the old row drew the bare verb and no mark),
+///       and that frame names the step the launch is on (`connecting MCP: slow`);
+///   (b) once `jack ready` has landed, the startup row is gone from the screen.
+#[test]
+fn gate730_the_footer_shows_the_spinner_while_the_session_is_starting() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let slow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_slow_start_server.py");
+    // #897: pruned by the publish export — skip loudly instead of redding the public CI.
+    if !slow.is_file() {
+        eprintln!(
+            "SKIP (#897): slow-start MCP server absent at {} (a publish-export tree prunes \
+             conformance/), so this gate would measure a window too short to sample; it did NOT \
+             pass vacuously",
+            slow.display()
+        );
+        return;
+    }
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "slow": {
+                "command": "python3",
+                // Seconds as an ARGUMENT: an `mcpServers` stdio entry is `{command, args}` and has
+                // no environment, so the delay cannot arrive as a variable.
+                "args": [slow.display().to_string(), "3"],
+            }
+        }
+    })
+    .to_string();
+    // Single-quoted: the args travel through the child's `/bin/sh -c`, which would otherwise
+    // strip the JSON's double quotes (the trap gate78 and gate158 both document).
+    let mcp_arg = format!("--mcp-config '{cfg}'");
+    let base = serve_sse("T730_DONE");
+
+    // A 256-colour terminal, exactly as gate158 sets it: the animated mark is the Primary
+    // rendition, and `NO_COLOR` (empty, so colour stays) gates the animation off if unset.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[&mcp_arg],
+        true,
+        &[("TERM", "xterm-256color"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+
+    // The old row (`Row::starting`) was a bare `starting…` hint with no speaker prefix and no mark.
+    // The new row is the footer's own speaking form — `jack ▸ <mark glyphs> starting…` — so a
+    // non-empty run of glyphs between the prefix and the verb is the discriminator, whichever
+    // rendition the terminal resolves to.
+    let marked = |line: &str| match line.split_once("jack \u{25b8} ") {
+        Some((_, rest)) => {
+            let mark = rest.split(" starting\u{2026}").next().unwrap_or("");
+            !mark.trim().is_empty()
+        }
+        None => false,
+    };
+    let raw = sess.raw_bytes();
+    let mut replay = Grid::new();
+    let mut saw_starting = false;
+    let mut saw_marked = false;
+    let mut saw_step = false;
+    for chunk in raw.chunks(32) {
+        replay.feed(chunk);
+        let text = replay.text();
+        for line in text.lines() {
+            if !line.contains("starting\u{2026}") {
+                continue;
+            }
+            saw_starting = true;
+            if marked(line) {
+                saw_marked = true;
+                if text.contains("connecting MCP: slow") {
+                    saw_step = true;
+                }
+            }
+        }
+    }
+    // (c) The startup frame must OVERDRAW whatever was on the screen, not paint over stale
+    // content. Two facts make that so, and both are visible in the byte stream: the launch takes
+    // the alternate screen (`ESC[?1049h`, `TERMINAL_MODES_ON`), and the takeover asks for a full
+    // repaint (`request_full_repaint`), so the renderer's `draw` takes `erase` and writes the
+    // cell-grid clear before the first frame. Assert the erase is emitted BEFORE the first
+    // `starting…` frame — an operator's old terminal contents cannot survive that.
+    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+    let verb_at = raw_text
+        .find("starting\u{2026}")
+        .expect("the startup verb was never written to the terminal");
+    if let Some(alt_at) = raw_text.find("\u{1b}[?1049h") {
+        assert!(
+            alt_at < verb_at,
+            "the alternate screen was entered after the startup frame (at {alt_at} vs {verb_at})"
+        );
+    }
+    match raw_text.find("\u{1b}[2J") {
+        Some(erase_at) => assert!(
+            erase_at < verb_at,
+            "no cell-grid clear preceded the first startup frame: the old contents would still \
+             be dimmed behind it (erase at {erase_at}, startup verb at {verb_at})"
+        ),
+        None => panic!(
+            "the renderer never emitted a cell-grid clear (`ESC[2J`) at all, so the startup frame \
+             could not have overdraw the previous terminal contents"
+        ),
+    }
+
+    assert!(
+        saw_starting,
+        "the footer never said `starting…` during the load at all:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        saw_marked,
+        "the footer said `starting…` but never drew the scanline mark beside it — this is the \
+         #730 defect (the row was the bare verb, with no spinner glyph):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        saw_step,
+        "the startup frame never named the step the launch was on (`connecting MCP: slow`) — \
+         the footer claimed `starting…` with no indication of what it was waiting for:\n{}",
+        sess.grid_text()
+    );
+
+    // (b) The settled screen: the `jack ready` barrier has passed, so the startup row is gone and
+    // the footer is back to the idle chrome.
+    let settled = sess.grid_text();
+    assert!(
+        !settled.contains("starting\u{2026}"),
+        "the startup row outlived `jack ready`:\n{settled}"
+    );
+    sess.quit();
+}
+
 // --- #839: the logo must animate DURING the load, and stay still (and whole) after it ---------
 
 /// The `irc` art is a still picture once the session is loaded, and before #839 it was a still
@@ -26890,5 +27059,86 @@ fn gate547_bang_review_lands_as_a_suggestion_row_accepted_by_ctrl_y() {
         sess.grid_text()
     );
     witness("`!` review landed as a suggestion row and `ctrl+y` accepted it into the composer");
+    sess.quit();
+}
+
+/// GATE 735 — a keystroke in an idle session must not erase the screen and repaint it whole.
+///
+/// The operator report: in a plain gnome-terminal tab typing takes 1-2 s per key, while the same
+/// session in herdr is fast. Measured on a pty (200x50, 7 MB of transcript): EVERY keystroke wrote
+/// a complete frame of ~11.4 KB that opened with `ESC[2J` — erase whole display — and then repainted
+/// every cell. VTE pushes the screen it is told to erase into the scrollback, so each per-key erase
+/// grew a scrollback that was already large; by the end of a session the terminal was copying
+/// megabytes of history for one letter.
+///
+/// The cause is the renderer's steady-state erase: an idle session with no child drew
+/// `take_full_repaint() || (working.is_none() && (!child_frame || cadence_expired))`
+/// (`crates/jack-tui/src/tui.rs`), whose second disjunct is true on EVERY input redraw. A keystroke
+/// only changes the composer row, so ratatui's own diff can carry it in a few hundred bytes.
+///
+/// The gate types ten keys into an idle session and asserts, per keystroke frame:
+///   (a) it carries no `ESC[2J` — the display is never erased for input;
+///   (b) it is under 1024 bytes — small enough to be a diff, an order of magnitude under the
+///       measured 11 KB clear-and-repaint;
+///   (c) the typed characters really reached the screen, so (a)+(b) cannot pass on a dead session.
+#[test]
+fn gate735_no_clear_on_keystroke() {
+    let _serial = pty_lock();
+    let home = private_home("735-clear");
+    let sess = boot_accept(&serve_sse("ok"), &home, &[], &[]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(READY_ROW)),
+        "the session never reached `{READY_ROW}`:\n{}",
+        sess.grid_text()
+    );
+
+    const KEYS: &str = "hello ther"; // ten plain keys, one keystroke frame each
+    const MAX_FRAME: usize = 1024;
+    let mut typed = String::new();
+    let mut prev = sess.raw_bytes().len();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut cleared: Vec<usize> = Vec::new();
+    for (i, ch) in KEYS.chars().enumerate() {
+        typed.push(ch);
+        sess.send(&[ch as u8]);
+        let want = typed.clone();
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row().contains(&want)),
+            "keystroke {i} ({ch:?}) never echoed into the composer; composer row = {:?}",
+            sess.composer_row()
+        );
+        let raw = sess.raw_bytes();
+        let frame = &raw[prev..];
+        sizes.push(frame.len());
+        if contains(frame, b"\x1b[2J") {
+            cleared.push(i);
+        }
+        prev = raw.len();
+    }
+
+    // (c) the typed text really is on the composer row — the per-key waits above prove this, but
+    // assert it once more at the end so a session that died mid-typing cannot pass (a) and (b)
+    // vacuously. The RAW BYTE stream is not the right place to look: the renderer interleaves
+    // cursor-positioning between echoed characters, so the contiguous string is not present there.
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains(KEYS)),
+        "the typed keys never landed on the composer row; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        cleared.is_empty(),
+        "GATE 735: a keystroke erased the whole display (`ESC[2J`); offending keystrokes = \
+         {cleared:?}; measured bytes per keystroke = {sizes:?}"
+    );
+    let worst = sizes.iter().copied().max().unwrap_or(0);
+    assert!(
+        worst < MAX_FRAME,
+        "GATE 735: a keystroke wrote {worst} bytes (bound {MAX_FRAME}); measured bytes per \
+         keystroke = {sizes:?} — the renderer is still clearing and repainting the whole screen \
+         for one key"
+    );
+    witness(&format!(
+        "10 keystrokes on an idle session: no ESC[2J, per-key bytes = {sizes:?} (worst {worst})"
+    ));
     sess.quit();
 }
