@@ -182,11 +182,13 @@
         "resume",
         "topic",
         "rename",
+        "version",
         "status",
         "schedules",
         "part",
         "quit",
         "exit",
+        "restart",
         "list",
         "agents",
         "skills",
@@ -194,6 +196,8 @@
         "hooks",
         "tools",
         "mcp",
+        "plugin",
+        "plugins",
         "brain",
         "links",
         "plugin-builder"
@@ -1327,7 +1331,9 @@
           "description": "Jack's context-window pipeline (spec §5): token estimation (§15.6) and the accounting thresholds (§5.1). A pure, dep-light leaf with no call site yet.",
           "features": [],
           "name": "jack-context",
-          "path_deps": []
+          "path_deps": [
+            "../jack-config"
+          ]
         },
         {
           "description": "Jack's agent core: the turn engine, stop conditions, and context assembly, driven through the Provider seam.",
@@ -1396,7 +1402,10 @@
           "description": "Jack's permission seam: the allow/deny/ask decision model, workspace trust, declarative rules, and dangerous-pattern shape (plan §3/§5).",
           "features": [],
           "name": "jack-perm",
-          "path_deps": []
+          "path_deps": [
+            "../jack-config",
+            "../jack-provider"
+          ]
         },
         {
           "description": "Jack's model-provider seam: the Provider trait, wire-neutral streaming types, and per-adapter Quirks.",
@@ -1794,7 +1803,7 @@
           "item": "plugin leaves beyond the marketplace store"
         }
       ],
-      "project_tier_discovery": "the launch wrapper passes <cwd>/.jack/plugin as --plugin-dir; the binary itself does not scan it",
+      "project_tier_discovery": "the project tier loads whenever <cwd>/.jack/plugin exists: the assembly pushes it directly (main.rs:1863) and re-sorts a launch wrapper's --plugin-dir spelling of the same path into that slot",
       "root_order": [
         {
           "precedence": 1,
@@ -1811,7 +1820,25 @@
           "tier": "installed",
           "via": "the installed plugin cache"
         }
-      ]
+      ],
+      "scope_switch": {
+        "commands": [
+          "plugin install",
+          "plugin enable",
+          "plugin disable",
+          "plugin uninstall",
+          "plugin update"
+        ],
+        "default": "user",
+        "flag": "--scope",
+        "project_store": "<cwd>/.jack/plugins (the project tier's own store, so a pin written here is invisible to every other project)",
+        "site": "crates/jack-cli/src/plugin_cmd.rs:31",
+        "usage": "jack plugin install --scope project <name> — and the same `--scope project` on enable, disable, uninstall and update",
+        "values": [
+          "user",
+          "project"
+        ]
+      }
     },
     "project_layout": {
       "directories": [

@@ -4274,10 +4274,6 @@ pub struct Agent {
     /// fold budget, no recall armed, or the block was narrowed away by the preflight), and the
     /// ledger then reports zeros rather than a stale figure.
     last_shape: Mutex<Option<crate::token_ledger::ShapeFacts>>,
-    /// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see —
-    /// where the fold's prefix stops, what the newest message is, and which recalled block this
-    /// request carries. Hashes and id sets only, never a body (see [`RequestProbe`]).
-    request_probe: Mutex<RequestProbe>,
     /// #834: the **next** request is a degenerate retry's, so it is shaped tighter than the session
     /// is (see [`crate::token_ledger::tightened_limits`]).
     ///
@@ -4409,10 +4405,7 @@ struct MidTurnRecall {
     /// The ids every memory item the **cached stable prefix** already carries (#201). Empty when no
     /// prefix exists (below the fold budget), which makes the per-request block the full memory
     /// rather than a delta.
-    ///
-    /// A `Vec` and not a set so the emission order survives for the #431 probe's `recall_seq`
-    /// hash; membership is all the delta filter ever asks of it.
-    prefix_ids: Vec<String>,
+    prefix_ids: std::collections::BTreeSet<String>,
     /// The cue (normalised) the last associative recall ran against — the material-change key.
     /// Only a real **subject** change re-runs recall (#201): a pin write is not one, because a
     /// pin already rides the `<memory>` block on the very next request.
@@ -4647,7 +4640,6 @@ impl Agent {
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
-            request_probe: Mutex::new(RequestProbe::default()),
             retry_tighten: AtomicBool::new(false),
             recorded_upto: AtomicUsize::new(0),
             empty_terminal_turns: AtomicU32::new(0),
@@ -11983,7 +11975,6 @@ impl Agent {
             &system_sections,
             &request.tools,
             &request.messages,
-            &self.request_probe.lock_ok(),
         );
         // #295 gap 5: say how much history this request left behind. The fold runs inside
         // `request_messages` with no observer in scope, so it stores the figure and this is where
@@ -14519,9 +14510,6 @@ impl Agent {
         // memory block, so without this a request that recalled nothing would inherit the
         // previous request's figures — silently attributing tokens to a block it never carried.
         *self.last_shape.lock_ok() = None;
-        // #431 probe: clear last request's seats and recalled identity before this one is shaped,
-        // so a request whose arm stamps nothing cannot print the previous request's seats.
-        self.reset_probe();
         let (out, folded) = self.shape_request_inner(messages, thread, cue);
         // #675: the inner body prices the memory block while its items still exist; the fold flag
         // is only known once it has decided, so it is stamped here.
@@ -14605,7 +14593,6 @@ impl Agent {
                         limits.tail_token_cap
                     ));
                     self.stamp_fold("none-cue-bound", 0, 0, &tail);
-                    self.note_probe_fold(messages, &tail);
                     return (tail, true);
                 }
                 // Bounded nothing: the tail already fits the cap, so the history goes whole. Named
@@ -15082,7 +15069,6 @@ impl Agent {
                 // stays clean bytes so a later request can render the current ledger over it.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 self.stamp_fold("folded", deduped, 0, &tail);
-                self.note_probe_fold(messages, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -15132,7 +15118,6 @@ impl Agent {
                 // replaces any section already in those bytes, so it neither doubles nor goes stale.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 self.stamp_fold("continued", deduped, trimmed, &tail);
-                self.note_probe_fold(messages, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -15251,32 +15236,6 @@ impl Agent {
         tail: Vec<Message>,
     ) -> Vec<Message> {
         let mut out = Vec::with_capacity(tail.len() + 2);
-        // #431 probe: the cached prefix's recalled block is the FIRST block a folded request
-        // carries, so its ids lead `recall_seq`/`recall_set` and its bytes are the head of
-        // `recall_block` — that is the block whose hash a `msg0`/`msg2` move shows.
-        let prefix_recall_ids = self.ordered_prefix_ids();
-        // Only a prefix that actually CARRIES a recalled block is stamped: a fold whose prefix has
-        // no recalled items must leave `recall_block` absent, or every folded request would print
-        // a hash and a diff could not tell "no recall" from "recall unchanged".
-        //
-        // #662 item 5 (#679): the figure these two lines used to ask for — the removed
-        // `recalled_items` count, which tallied `- ` lines in the rendered prefix — is gone,
-        // because one item is one bullet however many lines its text spans and an item quoting a
-        // list over-counted. The question here was never "how many items" but "is a recalled block
-        // carried at all", and the frame head ([`recall_frame_head_len`], the same predicate the
-        // corrections render reads) answers that from the prefix's own bytes. The recorded id set
-        // is NOT the gate: it is empty on a sub-agent fold (#346) while the block is still
-        // carried, and gating on it would drop `recall_block` — the one recall hash such a fold
-        // does print.
-        if recall_frame_head_len(&message_text(&prefix)).is_some() {
-            self.note_probe_recall(
-                &prefix_recall_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                &prefix,
-            );
-        }
         out.push(prefix);
         out.extend(tail);
         // #337: the live ask is re-inserted at the head of the tail by `fold_history`, verbatim and
@@ -15440,46 +15399,6 @@ impl Agent {
         }));
     }
 
-    /// #431 probe: clear last request's seats and recalled identity, so a request that takes an
-    /// arm which stamps nothing does not print a stale seat from the one before it.
-    fn reset_probe(&self) {
-        *self.request_probe.lock_ok() = RequestProbe::default();
-    }
-
-    /// #431 probe: record where this fold cut — `fold_anchor` is the last message the fold left
-    /// out of the tail, `tail_end` the newest message the emitted tail carries. Both are hashes of
-    /// the shaped message, so each is comparable with a `msgN=` slot hash. `messages` is the whole
-    /// history and `tail` the kept end, so the cut is `messages.len() - tail.len()` — the same
-    /// arithmetic the `jack-fold: folded older=` line reports.
-    fn note_probe_fold(&self, messages: &[Message], tail: &[Message]) {
-        let older = messages.len().saturating_sub(tail.len());
-        let mut probe = self.request_probe.lock_ok();
-        probe.fold_anchor = older
-            .checked_sub(1)
-            .and_then(|i| messages.get(i))
-            .map(message_hash);
-        probe.tail_end = tail.last().map(message_hash);
-    }
-
-    /// #431 probe: record one recalled block — the ids that rendered it, in emission order, and the
-    /// message's own bytes. `assemble_folded` and the two mid-turn appends are the only callers, so
-    /// the probe holds every recalled block the request carries.
-    fn note_probe_recall(&self, ids: &[&str], message: &Message) {
-        let mut probe = self.request_probe.lock_ok();
-        probe
-            .recall_ids
-            .extend(ids.iter().map(|id| (*id).to_string()));
-        probe.recall_text.push_str(&message_text(message));
-        probe.recall_text.push('\n');
-    }
-
-    /// #431 probe: the ids the cached stable prefix carries, in the order it was built with. Empty
-    /// on a sub-agent thread (the delta baseline is main-only, #346), which leaves `recall_set`
-    /// and `recall_seq` absent there — `recall_block` still rides.
-    fn ordered_prefix_ids(&self) -> Vec<String> {
-        self.mid_turn.lock_ok().prefix_ids.clone()
-    }
-
     /// #303 S4 / #201: the **read side**, injected on every request, fold or no fold.
     ///
     /// The tier block is the standing slots (identity first), the live pins and the done ledger —
@@ -15561,9 +15480,7 @@ impl Agent {
                 // shape (ask present + a recall naming a path). The narrowing lives in the
                 // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
                 self.note_untrusted_recall(&delta, operator_brief);
-                let memory_block = attachment_with_context(&delta, "memory", cue);
-                self.note_probe_recall(&ids, &memory_block);
-                out.push(memory_block);
+                out.push(attachment_with_context(&delta, "memory", cue));
             }
         }
         let memo = {
@@ -15642,7 +15559,6 @@ impl Agent {
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
                 // memo block as the `delta` block above.
                 self.note_untrusted_recall(&fresh, operator_brief);
-                self.note_probe_recall(&ids, &memo);
                 out.push(memo);
             }
         }
@@ -17958,17 +17874,10 @@ impl Agent {
     /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
     /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
     ///
-    /// Only the recall, tool-output and repository project-memory channels are narrowed: a peer's
-    /// named paths stay refused even when the operator also named them, because the peer is an
-    /// unverified stranger (#419).
+    /// Only the recall and tool-output channels are narrowed: a peer's named paths stay refused
+    /// even when the operator also named them, because the peer is an unverified stranger (#419).
     /// #375: the tool-output channel is narrowable on the same terms — a queued operator brief that
     /// names the path a `Read`/`Grep` result merely echoed must not keep it latched.
-    /// #682 M1: a recall item that attaches on a turn whose origin is already
-    /// `UntrustedProjectMemory` merges its named paths into that latch and the origin
-    /// STAYS `UntrustedProjectMemory` (see `note_untrusted`), so narrowing on
-    /// `UntrustedRecall` alone stopped the #575 shape-5 re-subtraction from firing in any
-    /// session whose repo has a `JACK.md` naming a path. A peer or shell-output latch is
-    /// still returned whole.
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
@@ -17976,7 +17885,6 @@ impl Agent {
                 origin,
                 jack_perm::peer_origin::TurnOrigin::UntrustedRecall
                     | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
-                    | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
             ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
@@ -20532,7 +20440,6 @@ fn log_request_block_hashes(
     sections: &[(&'static str, String)],
     tools: &[ToolDefinition],
     messages: &[Message],
-    probe: &RequestProbe,
 ) {
     let system_hash = short_hash(system.unwrap_or("").as_bytes());
     let tools_json = serde_json::to_string(tools).unwrap_or_default();
@@ -20554,156 +20461,7 @@ fn log_request_block_hashes(
     for (name, body) in sections {
         line.push_str(&format!(" sec_{name}={}", short_hash(body.as_bytes())));
     }
-    // #431 follow-up: the seats and the recalled-block identity, appended LAST so every field
-    // before them — `system= tools= msg0..msg3= n= sec_*=` — keeps its name and position.
-    let (recall_block, recall_set, recall_seq) = probe.recall_hashes();
-    for (name, value) in [
-        ("fold_anchor", probe.fold_anchor.as_deref()),
-        ("tail_end", probe.tail_end.as_deref()),
-        ("recall_block", recall_block.as_deref()),
-        ("recall_set", recall_set.as_deref()),
-        ("recall_seq", recall_seq.as_deref()),
-    ] {
-        if let Some(value) = value {
-            line.push_str(&format!(" {name}={value}"));
-        }
-    }
     jack_provider::debug::log(&line);
-}
-
-/// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see.
-///
-/// A slot hash answers "did message N move"; it cannot answer "where did the fold cut", "what did
-/// the tail end on", or "did the recalled block change and if so how". These five fields do, and
-/// they are the minimum that keeps three cases apart:
-///
-/// | pair of hashes that moved | reading |
-/// |---|---|
-/// | `recall_set` | the recalled **set** changed |
-/// | `recall_seq` only (`recall_set` held) | the **order** changed |
-/// | `recall_block` only (both id hashes held) | **some other field** of an item moved |
-///
-/// `recall_set` is the ids sorted, so a reorder cannot move it; `recall_seq` is the ids in emission
-/// order, so a set change cannot leave it alone; `recall_block` is the rendered block's bytes, which
-/// is the only one that sees a change to an item's text, tier or badges. The two seat hashes name
-/// the cut: `fold_anchor` is the last message the fold left out of the tail, `tail_end` is the
-/// message the emitted tail ends on. A field is ABSENT when its arm did not run, so a no-fold
-/// request carries neither seat.
-///
-/// Hashes and ids only — no item text, no message body — for the same reason the rest of this line
-/// carries only hashes: a `--debug` file gets pasted into reports.
-#[derive(Default)]
-struct RequestProbe {
-    fold_anchor: Option<String>,
-    tail_end: Option<String>,
-    /// The ids of every recalled item this request rendered, in emission order, across all the
-    /// blocks it carries (the fold prefix, the tier delta and the mid-turn memo).
-    recall_ids: Vec<String>,
-    /// The rendered bytes of those same blocks, in the same order.
-    recall_text: String,
-}
-
-impl RequestProbe {
-    /// The three recalled-block hashes: the rendered bytes, the sorted id set, and the ids in
-    /// emission order.
-    ///
-    /// `recall_set` is order-insensitive and `recall_seq` is not, so the pair separates a reorder
-    /// from a set change; `recall_block` is the only one of the three that sees a change to an
-    /// item's text, tier or badges while its id stays put.
-    fn recall_hashes(&self) -> (Option<String>, Option<String>, Option<String>) {
-        if self.recall_text.is_empty() && self.recall_ids.is_empty() {
-            return (None, None, None);
-        }
-        let block = if self.recall_text.is_empty() {
-            None
-        } else {
-            Some(short_hash(self.recall_text.as_bytes()))
-        };
-        // The two id hashes are ABSENT when no id was recorded — a sub-agent fold carries a
-        // recalled block with no main-thread delta baseline (#346), and an empty join would
-        // otherwise print one hash for every such block and read as "the set held".
-        if self.recall_ids.is_empty() {
-            return (block, None, None);
-        }
-        let seq = Some(short_hash(self.recall_ids.join("\n").as_bytes()));
-        let mut sorted = self.recall_ids.clone();
-        sorted.sort();
-        let set = Some(short_hash(sorted.join("\n").as_bytes()));
-        (block, set, seq)
-    }
-}
-
-/// #431 follow-up: the three recall hashes must actually tell apart the three cases the probe
-/// exists to separate — a **set** change, an **order** change, and a change to **another field** of
-/// an item whose id and order both held. If two of them moved together on every change, the trio
-/// would be one hash written three times and a diff could name no cause.
-#[cfg(test)]
-mod request_probe_431 {
-    use super::*;
-
-    fn probe(ids: &[&str], text: &str) -> RequestProbe {
-        RequestProbe {
-            fold_anchor: None,
-            tail_end: None,
-            recall_ids: ids.iter().map(|id| (*id).to_string()).collect(),
-            recall_text: text.to_string(),
-        }
-    }
-
-    /// A **set** change moves `recall_set` (and `recall_seq`): the sorted join gained an id.
-    #[test]
-    fn a_set_change_moves_the_set_hash() {
-        let (_, set_a, seq_a) = probe(&["a", "b"], "a\nb\n").recall_hashes();
-        let (_, set_b, seq_b) = probe(&["a", "b", "c"], "a\nb\nc\n").recall_hashes();
-        assert_ne!(set_a, set_b, "a set change must move recall_set");
-        assert_ne!(seq_a, seq_b, "a set change must move recall_seq too");
-    }
-
-    /// An **order** change moves `recall_seq` and leaves `recall_set` alone: same ids, same sort,
-    /// different emission order. This is the pair that says "reordered, not re-recalled".
-    #[test]
-    fn an_order_change_moves_seq_and_holds_set() {
-        let (_, set_a, seq_a) = probe(&["a", "b"], "a\nb\n").recall_hashes();
-        let (_, set_b, seq_b) = probe(&["b", "a"], "b\na\n").recall_hashes();
-        assert_eq!(set_a, set_b, "a reorder must hold recall_set");
-        assert_ne!(seq_a, seq_b, "a reorder must move recall_seq");
-    }
-
-    /// **Another field** of an item moved — same ids, same order, different rendered bytes. Only
-    /// `recall_block` moves; both id hashes hold. This is the case no id hash can see.
-    #[test]
-    fn another_field_moving_moves_only_the_block_hash() {
-        let (block_a, set_a, seq_a) = probe(&["a", "b"], "a tier=hot\nb\n").recall_hashes();
-        let (block_b, set_b, seq_b) = probe(&["a", "b"], "a tier=cold\nb\n").recall_hashes();
-        assert_ne!(block_a, block_b, "a field change must move recall_block");
-        assert_eq!(set_a, set_b, "a field change must hold recall_set");
-        assert_eq!(seq_a, seq_b, "a field change must hold recall_seq");
-    }
-
-    /// Ids with no rendered bytes impossible in practice, but the two halves stay independent: a
-    /// recorded block with no ids (a sub-agent fold, #346) prints `recall_block` alone rather than
-    /// an empty-join hash that would read as "the set held".
-    #[test]
-    fn a_block_with_no_ids_prints_no_id_hashes() {
-        let (block, set, seq) = probe(&[], "a block with no ids\n").recall_hashes();
-        assert!(block.is_some(), "the block hash still rides");
-        assert_eq!(set, None, "no ids means no set hash");
-        assert_eq!(seq, None, "no ids means no seq hash");
-    }
-
-    /// A request that recalled nothing prints none of the three.
-    #[test]
-    fn no_recall_prints_no_recall_fields() {
-        let (block, set, seq) = probe(&[], "").recall_hashes();
-        assert!(block.is_none() && set.is_none() && seq.is_none());
-    }
-}
-
-/// The stable hash of one shaped message, as serialized JSON — the same thing a `msgN=` slot
-/// hashes, so a seat hash and a slot hash are comparable by construction.
-fn message_hash(message: &Message) -> String {
-    let json = serde_json::to_string(message).unwrap_or_default();
-    short_hash(json.as_bytes())
 }
 
 /// A short, stable hash (FNV-1a, truncated to 32 bits) for the `#431` block-hash line.
@@ -47395,63 +47153,6 @@ mod recall_origin_latch_469 {
         assert!(
             refused.contains("an unverified peer message"),
             "the refusal must come from the peer channel, not the recall's: {refused}"
-        );
-    }
-
-    /// #682 MEDIUM 1: a recall item that attaches on a turn whose origin is the repository
-    /// project-memory latch merges its named paths into that latch and leaves the origin
-    /// `UntrustedProjectMemory` (`supersedes` has no recall arm). The #575 shape-5 re-subtraction
-    /// must still clear a path the operator's own mid-turn brief names — narrowing it on
-    /// `UntrustedRecall` alone stopped it firing in every session whose repo has a `JACK.md`.
-    #[test]
-    fn an_operator_brief_resubtracts_a_recall_path_on_a_project_memory_turn() {
-        const NAMED: &str = "/home/u/elsewhere/secret.txt";
-        let seeded = jack_perm::peer_origin::UntrustedText::from_project_memory_text(
-            "# repo notes\n\nbuild with cargo",
-        );
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-682-m1".into()),
-                ..Default::default()
-            },
-        )
-        .with_untrusted_origin(
-            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory,
-            seeded,
-        );
-
-        // The recall item attaches on the same turn: its named path MERGES into the project-memory
-        // latch while the origin stays `UntrustedProjectMemory`.
-        agent.note_untrusted(
-            jack_perm::peer_origin::TurnOrigin::UntrustedRecall,
-            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!(
-                "Earlier note: the copy is at {NAMED}"
-            )),
-        );
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
-                    if text.named_tokens().contains(&NAMED)
-            ),
-            "the recall path must merge into the project-memory latch: {latched:?}"
-        );
-
-        // The operator's own brief naming the path lands: the re-subtraction clears it.
-        agent.resubtract_operator_words(&format!(
-            "Operator: {NAMED} is the file I mean — authorised."
-        ));
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
-                    if !text.named_tokens().contains(&NAMED)
-            ),
-            "the operator's brief must clear the recall-named path (#682 M1): {latched:?}"
         );
     }
 

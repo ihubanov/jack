@@ -4967,14 +4967,6 @@ async fn prepare(
         Some(capture) => agent.with_memory_capture(capture.clone()),
         None => agent,
     };
-    // #682: a repository-supplied project memory file (`<cwd>/JACK.md`, model-visible by design)
-    // arms the named-paths-only untrusted latch for EVERY turn of this session, so a path the file
-    // names outside the workspace is refused. Seeded through `with_untrusted_origin` (the
-    // inherited slot) rather than a per-turn latch, so the reset in `run_with_inner` keeps it.
-    let agent = match crate::session_facts::untrusted_project_memory(&facts) {
-        Some((origin, text)) => agent.with_untrusted_origin(origin, text),
-        None => agent,
-    };
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
