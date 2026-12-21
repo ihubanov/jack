@@ -1111,7 +1111,8 @@ pub const VERIFY_SITUATION_UNAVAILABLE: &str = "verify axis unavailable";
 ///   because the file had not been read, had changed on disk, or did not contain the `old_string`:
 ///   the call's assumption about the file was wrong (#41, #887). Before #351 these fell through to
 ///   `other` — the largest live `current=""` source, because `Edit` refusals were unclassified —
-///   and are now recognised by [`crate::tool_failure::classify`] so they can be placed at all.
+///   and are now recognised by [`crate::tool_failure::classify_result`] so they can be placed at
+///   all.
 /// * `file-out-of-scope` — the path is outside the session's readable scope (#895): the call was
 ///   refused before it ran.
 /// * `permission` / `confinement` / `hook-blocked` / `dispatch-refused` — a fence refused the call
