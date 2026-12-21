@@ -148,7 +148,7 @@ impl ToolRuntime {
         // The guard is held for the lookup only: a re-registration must not wait on a running
         // call, and the `Arc<dyn Tool>` it hands back outlives the guard.
         let Some(tool) = self.tools().get(name) else {
-            return Outcome::harness_error(format!("No such tool available: {name}"));
+            return Outcome::error(format!("No such tool available: {name}"));
         };
 
         // #426: the hard guard is consulted BEFORE policy. A `bypassPermissions` engine
@@ -378,7 +378,7 @@ mod tests {
         let rt = runtime(Decision::Allow, runs);
         let out = rt.invoke("Nope", json!({}), &ctx()).await;
         match out {
-            Outcome::Error { message, .. } => assert!(message.contains("No such tool available")),
+            Outcome::Error { message } => assert!(message.contains("No such tool available")),
             other => panic!("expected Error, got {other:?}"),
         }
     }

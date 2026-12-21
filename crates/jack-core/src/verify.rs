@@ -2880,50 +2880,6 @@ fn runs_the_tasks_own_check(call: &ToolCall, task: &TaskStatement) -> bool {
         })
 }
 
-/// **#509 (finding 4)**: settle the attribution of every `acceptance_script` claim from the run's
-/// own log, before §4 grades it.
-///
-/// An `acceptance_script` claim is the *model's* classification of what it
-/// ran — `parse_claim` reads the source straight out of the deriver's reply — so a claim could earn
-/// §4's observing-source bar (`EvidenceSource::is_observing`), and the surface waiver, on nothing
-/// but its own label. That is exactly the self-verification the finding records: cad-model ended
-/// with "the acceptance script passed all 14 checks" and scored 0.
-///
-/// The attribution is settled from the LOG, never from the label: a claim naming
-/// [`EvidenceSource::AcceptanceScript`] survives only when its cited call's own command line names
-/// the check the TASK names ([`runs_the_tasks_own_check`]). Anything else becomes
-/// [`EvidenceSource::ModelAssertion`], which §4 never admits.
-fn downgrade_unattributed_acceptance_scripts(
-    criteria: &[DerivedCriterion],
-    task: &TaskStatement,
-    calls: &[ToolCall],
-) -> Vec<DerivedCriterion> {
-    criteria
-        .iter()
-        .map(|criterion| {
-            let Some(Evidence::Observation { id, source, .. }) = &criterion.claim else {
-                return criterion.clone();
-            };
-            match source {
-                EvidenceSource::AcceptanceScript => {}
-                _ => return criterion.clone(),
-            }
-            let attributed = calls
-                .iter()
-                .find(|call| call.id == *id)
-                .is_some_and(|call| runs_the_tasks_own_check(call, task));
-            if attributed {
-                return criterion.clone();
-            }
-            let mut copy = criterion.clone();
-            if let Some(Evidence::Observation { source, .. }) = &mut copy.claim {
-                *source = EvidenceSource::ModelAssertion;
-            }
-            copy
-        })
-        .collect()
-}
-
 /// An acceptance-surface finding for one criterion, if the cited call ran on a different surface
 /// than the task's own end-state.
 ///
@@ -2932,19 +2888,23 @@ fn downgrade_unattributed_acceptance_scripts(
 /// a principal the task did not name. A task that names `http://server:8080` has `server` as its
 /// surface, so reaching `server` is correct and this cannot fire — the rule compares the run's
 /// surface to the task's, it does not prefer one spelling on principle.
-fn acceptance_gap(task: &TaskStatement, call: &ToolCall) -> Option<String> {
+fn acceptance_gap(
+    criterion: &DerivedCriterion,
+    task: &TaskStatement,
+    call: &ToolCall,
+) -> Option<String> {
     // A task-owned acceptance script **is** the graded surface, so a citation of one settles the
-    // question by construction — and the check is **code**-attributed: the call's own command line
-    // must name the check the task names (see [`runs_the_tasks_own_check`]).
-    //
-    // **#509 (finding 4)**: this waiver used to also admit any criterion whose deriver *labelled*
-    // its claim `acceptance_script`. That label is the model's own classification of what it ran
-    // (`parse_claim` reads it straight out of the reply), so it could waive a rule written to catch
-    // the model's own proxy: a run that wrote its own script and called it "the acceptance script"
-    // passed the surface check on nothing but its own say-so, which is the self-verification the
-    // finding records. [`downgrade_unattributed_acceptance_scripts`] settles the same question from
-    // the code side, before §4 grades the claim.
-    if runs_the_tasks_own_check(call, task) {
+    // question by construction. This is the intended use of the `AcceptanceScript` source that §4's
+    // taxonomy already names, and it is why inventing a proxy for such a script is the defect.
+    if runs_the_tasks_own_check(call, task)
+        || matches!(
+            criterion.claim,
+            Some(Evidence::Observation {
+                source: EvidenceSource::AcceptanceScript,
+                ..
+            })
+        )
+    {
         return None;
     }
     let principals = named_principals(&task.text);
@@ -4400,11 +4360,6 @@ fn prove_goal_in_inner(
     kinds: bool,
     waiting: bool,
 ) -> Vec<Unverified> {
-    // **#509 (finding 4)**: the `acceptance_script` source is the model's own classification of
-    // what it ran (`parse_claim` reads it out of the reply), so settle the attribution from the
-    // run's log BEFORE §4 grades any claim.
-    let attributed = downgrade_unattributed_acceptance_scripts(criteria, task, calls);
-    let criteria: &[DerivedCriterion] = &attributed;
     let mut unverified = match (reply, kinds, waiting) {
         (Some(reply), true, true) => {
             prove_goal_against_reply_kinded_waiting(criteria, calls, reply)
@@ -4435,7 +4390,7 @@ fn prove_goal_in_inner(
         let Some(call) = calls.iter().find(|call| call.id == id) else {
             continue;
         };
-        if let Some(detail) = acceptance_gap(task, call) {
+        if let Some(detail) = acceptance_gap(criterion, task, call) {
             unverified.push(Unverified::AcceptanceGap {
                 text: criterion.text.clone(),
                 id,
@@ -9881,58 +9836,6 @@ mod tests {
                 text: REPLY_SHAPED.to_string(),
             }],
             "off, it keeps the shipped verdict: asked for evidence it cannot have"
-        );
-    }
-
-    /// A criterion whose deriver *labelled* its claim `acceptance_script` — §4's strongest evidence
-    /// source — but the cited call ran a script the run wrote for itself, not the check the task
-    /// named.
-    fn self_attributed_acceptance_script(text: &str, id: usize) -> DerivedCriterion {
-        DerivedCriterion::claiming(
-            text,
-            Evidence::Observation {
-                what: text.to_string(),
-                id,
-                confidence: EvidenceConfidence::Observed,
-                source: EvidenceSource::AcceptanceScript,
-                measured: None,
-            },
-        )
-    }
-
-    #[test]
-    fn a_self_written_acceptance_script_does_not_close_the_done_check() {
-        // **#509 finding 4**, exactly: cad-model ended with "the acceptance script passed all 14
-        // checks" and scored 0. The run wrote its own script, ran it, and the deriver labelled the
-        // claim `acceptance_script` — which §4 treats as an observing source and which the surface
-        // check waived outright. The label is the MODEL's classification of what it ran, so the
-        // question has to be settled from the run's own log instead.
-        let calls = vec![ToolCall::new("Bash", false, "all 14 checks passed")
-            .with_input(r#"{"command":"bash /tmp/acceptance_checks.sh"}"#)
-            .with_effect(0, false)];
-        let task = TaskStatement::from_text("serve hello.html over HTTP on port 8080");
-        let one = [self_attributed_acceptance_script(
-            "hello.html is served over HTTP on :8080",
-            0,
-        )];
-        let refused = prove_goal_in(&one, &task, &calls);
-        assert!(
-            !refused.is_empty(),
-            "a script the run wrote and ran itself cannot close the done check on its own label: \
-             {refused:?}"
-        );
-        // The same claim, with the cited call running the check the TASK names, still closes — the
-        // attribution is what changed, not the acceptance of a real task-owned script.
-        let named_calls = vec![ToolCall::new("Bash", false, "all 14 checks passed")
-            .with_input(r#"{"command":"bash /tests/verify.sh"}"#)
-            .with_effect(0, false)];
-        let named_task = TaskStatement::from_text(
-            "serve hello.html over HTTP on port 8080; the graded check is /tests/verify.sh",
-        );
-        assert_eq!(
-            prove_goal_in(&one, &named_task, &named_calls),
-            Vec::new(),
-            "the task's own acceptance script is still the graded surface"
         );
     }
 

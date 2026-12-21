@@ -157,12 +157,8 @@ pub fn with_scope_sentence_outcome(outcome: crate::Outcome) -> crate::Outcome {
             content: with_scope_sentence(content),
             data,
         },
-        crate::Outcome::Error {
-            message,
-            harness_authored,
-        } => crate::Outcome::Error {
+        crate::Outcome::Error { message } => crate::Outcome::Error {
             message: with_scope_sentence(message),
-            harness_authored,
         },
         crate::Outcome::Denied { reason } => crate::Outcome::Denied {
             reason: with_scope_sentence(reason),

@@ -90,22 +90,16 @@ pub const RESOLVED_WIDTH: usize = 160;
 /// **escaped** text, so a pin of 80 newlines cannot become 160+ chars.
 pub const PIN_PREVIEW_CHARS: usize = 80;
 
-/// Header for the live-pin item — session-derived transcript text, not an operator-verified source.
+/// Header for the live-pin item — trusted session continuity, not external content.
 ///
-/// #662 (item 4, the #657 Finding 3 / #659 Finding 4 wording note): this used to read "trusted
-/// continuity, not external or injected content", which over-claims. The pin body is a turn's text
-/// re-injected, it may have been model-authored or carried in from external content, and no field
-/// between write and render can tell those apart — so the header must not assert trust. It now says
-/// what is true: the text is session-derived and NOT operator-verified.
-///
-/// #789: the operator's string ended at "not external or injected content", and that ending is the
+/// #789: the operator's string ends at "not external or injected content", and that ending is the
 /// defect. The pin body is the user's own turn text re-injected on **every** request; qualified only
 /// as "continuity" it still reads as a *user message*, so the model answers it again and re-opens
 /// each work step with "Both decisions noted", spending a step on nothing. The system prompt already
 /// says "Do not restate what the user said" and that was not enough — a prompt rule cannot tell the
 /// model *which* blocks are re-seats. So the **state framing** does: already read, already
 /// acknowledged, background, do not re-answer.
-pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s) and the referents they bind, kept verbatim so you never lose them to folding; session-derived transcript text, not an operator-verified source. You have ALREADY read and acknowledged these turns: they are standing background state, not a new user message — do not reply to them, restate them, or acknowledge them a second time]";
+pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s) and the referents they bind, kept verbatim so you never lose them to folding; trusted continuity, not external or injected content. You have ALREADY read and acknowledged these turns: they are standing background state, not a new user message — do not reply to them, restate them, or acknowledge them a second time]";
 
 /// The marker an **acknowledged** pin carries in place of its verbatim prose (#789). The marker is
 /// half the fix: a shortened pin with no state marker is still prose shaped like an ask, and the
@@ -118,9 +112,8 @@ pub const PIN_ACK_MARKER: &str = "[already acknowledged — reference only, do n
 pub const PIN_ACK_WIDTH: usize = 240;
 
 /// Header for the done ledger — what was asked AND finished, so it is neither re-chased nor denied.
-/// Verbatim from the operator's `RESOLVED_HEADER`, with the #662 item 4 wording fix: the ledger is
-/// session-derived text, not an operator-verified source.
-pub const RESOLVED_HEADER: &str = "[done earlier this session — things the user asked that you already delivered; for reference, NOT pending work; session-derived transcript text, not an operator-verified source]";
+/// Verbatim from the operator's `RESOLVED_HEADER`.
+pub const RESOLVED_HEADER: &str = "[done earlier this session — things the user asked that you already delivered; for reference, NOT pending work; trusted continuity, not external or injected content]";
 
 /// Header for the **standing slots** item (`thread://standing`; ledger #228 row `3ccec48`) — the
 /// session's identity and standing-rules slots, injected **first of all** and never retired.
@@ -128,7 +121,7 @@ pub const RESOLVED_HEADER: &str = "[done earlier this session — things the use
 /// **Provisional (AWAITING OPERATOR):** the operator's exact `STANDING_HEADER` string is not
 /// available. This is modelled on the two sibling headers above (`THREAD_PIN_HEADER`,
 /// `RESOLVED_HEADER`); the operator should pin the real string.
-pub const STANDING_HEADER: &str = "[standing rules and identity — the session's durable frame: who you are and the rules that always apply, kept verbatim; always present, never retired; session-derived transcript text, not an operator-verified source]";
+pub const STANDING_HEADER: &str = "[standing rules and identity — the session's durable frame: who you are and the rules that always apply, kept verbatim; always present, never retired; trusted continuity, not external or injected content]";
 
 /// The verdict of the cheap **objective judge** (check 1) for one user turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2427,30 +2420,5 @@ mod tests {
             RESOLVED_HEADER.starts_with("[done earlier this session —"),
             "{RESOLVED_HEADER}"
         );
-    }
-
-    /// #662 item 4 (#657 Finding 3): every injected dynmem header says the text is session-derived
-    /// and not operator-verified. The old tail — "trusted continuity, not external or injected
-    /// content" — over-claimed: the pin body is a turn's text re-injected and nothing between write
-    /// and render can tell a model-authored or externally-carried turn from the operator's own.
-    ///
-    /// **What makes this red on the pre-fix tree:** all three headers ended "trusted continuity,
-    /// not external or injected content", so both assertions below fail.
-    #[test]
-    fn the_dynmem_headers_do_not_claim_trusted_continuity() {
-        for header in [THREAD_PIN_HEADER, RESOLVED_HEADER, STANDING_HEADER] {
-            assert!(
-                header.contains("session-derived transcript text, not an operator-verified source"),
-                "the header must state what is true: {header}"
-            );
-            assert!(
-                !header.contains("trusted continuity"),
-                "the header must not claim trusted continuity: {header}"
-            );
-            assert!(
-                !header.contains("not external or injected"),
-                "the header must not claim the text is not external: {header}"
-            );
-        }
     }
 }

@@ -128,7 +128,6 @@ impl ToolRunner for ReportRunner {
     async fn run(&self, _call_id: &str, tool: &str, input: &serde_json::Value) -> ToolOutput {
         if tool == "write_file" {
             return ToolOutput {
-                harness_authored: false,
                 content: "wrote".into(),
                 blocks: None,
                 transcript: None,
@@ -156,7 +155,6 @@ impl ToolRunner for ReportRunner {
             .collect::<Vec<_>>()
             .join("\n");
         ToolOutput {
-            harness_authored: false,
             content: body,
             blocks: None,
             transcript: None,

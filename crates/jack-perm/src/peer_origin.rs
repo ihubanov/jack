@@ -44,12 +44,6 @@ pub enum TurnOrigin {
     /// A turn whose motivating input carried shell output the operator does not control (#486):
     /// the `!` review turn, whose stdout/stderr came from a command.
     UntrustedShellOutput,
-    /// A turn whose motivating input carried **tool output** (#375): a result a tool already
-    /// returned to the model — `Read`/`Grep`/`Glob`/`Bash`/`WebFetch`/`WebSearch`, an MCP tool or
-    /// an MCP resource. Such a result is not the operator's words: a file, a web page, a command's
-    /// stderr or an MCP server can carry any text, so the turn is untrusted for the tool calls that
-    /// follow it exactly as the #466 recall channel is.
-    UntrustedToolOutput,
 }
 
 impl TurnOrigin {
@@ -69,12 +63,6 @@ impl TurnOrigin {
     /// peer-named path was stripped as operator words. A peer origin must never be masked or
     /// downgraded by a recall origin, and the two deny by different rules
     /// ([`denies_outside_workspace`]: peer keeps both, recall only the named-path rule).
-    ///
-    /// #375: [`TurnOrigin::UntrustedToolOutput`] is the weakest untrusted origin — a tool result
-    /// inside an otherwise operator-driven turn — so ANY of the three turn-input channels replaces
-    /// it. Leaving it masked would repeat the #626 defect on the tool-result channel: a peer
-    /// message or a recalled block latched after a tool round would be hidden by the tool origin
-    /// and stop denying by the rule that channel owes.
     #[must_use]
     pub fn supersedes(self, existing: Self) -> bool {
         if !existing.is_untrusted() {
@@ -83,11 +71,6 @@ impl TurnOrigin {
         matches!(
             (existing, self),
             (TurnOrigin::UntrustedRecall, TurnOrigin::UntrustedPeer)
-                | (TurnOrigin::UntrustedToolOutput, TurnOrigin::UntrustedPeer)
-                | (
-                    TurnOrigin::UntrustedToolOutput,
-                    TurnOrigin::UntrustedRecall | TurnOrigin::UntrustedShellOutput
-                )
         )
     }
 
@@ -99,7 +82,6 @@ impl TurnOrigin {
             TurnOrigin::UntrustedPeer => "an unverified peer message",
             TurnOrigin::UntrustedRecall => "recalled memory",
             TurnOrigin::UntrustedShellOutput => "shell command output",
-            TurnOrigin::UntrustedToolOutput => "tool output",
         }
     }
 }
@@ -166,17 +148,6 @@ impl UntrustedText {
     #[must_use]
     pub fn from_message_text(text: &str) -> Self {
         Self::collect(peer_body(text))
-    }
-
-    /// Collect every path-like token from a TOOL RESULT body (#375).
-    ///
-    /// The tool-result channel is the fourth untrusted input: a `Bash` result, a `Read` of a file
-    /// that carries an injected instruction, a fetched page — anything a tool hands back can name
-    /// a path, and the turn that reads it is no longer purely operator-prompted. The scan is the
-    /// ordinary one (`collect`), so the same token rules apply as for recalled text.
-    #[must_use]
-    pub fn from_tool_output(text: &str) -> Self {
-        Self::collect(text)
     }
 
     /// Collect every path-like token from a recalled-memory block (#466).
@@ -299,42 +270,8 @@ impl UntrustedText {
     /// 5's re-subtraction narrows it — a peer or shell-output latch is returned whole.
     #[must_use]
     pub fn subtract_operator_words(origin: TurnOrigin, text: &Self, brief: &str) -> Self {
-        // #375: the tool-output channel is the same class as the recall one — weakest untrusted
-        // origin, riding inside an operator-driven turn — so the same #575 shape-1 subtraction
-        // applies: a tool result that merely echoes the path the operator's own brief named is not
-        // untrusted input about that path. A path the result named on its OWN is kept and refuses.
-        if matches!(
-            origin,
-            TurnOrigin::UntrustedRecall | TurnOrigin::UntrustedToolOutput
-        ) {
+        if origin == TurnOrigin::UntrustedRecall {
             text.without_paths_named_by(brief)
-        } else {
-            text.clone()
-        }
-    }
-
-    /// #375: subtract the paths the MODEL itself named in its own tool-call argument.
-    ///
-    /// Security's rule for the tool-result channel is "taint follows the provenance of the bytes,
-    /// not the presence of a path in the result". A path that already entered the turn as a
-    /// `ToolUse.input` value — `file_path`, `path`, a `url`, a Bash command operand — is the
-    /// model's own choice, made under the permission gate, and is NOT an instruction from outside.
-    /// So a tool result that merely ECHOES the path the model just asked for (a `Write` status line
-    /// naming the file it wrote, a `Read` of the file the model named) must not latch that path as
-    /// untrusted and then refuse the very next call on it.
-    ///
-    /// Deliberately the same NARROW rule as [`Self::without_paths_named_by`]: the raw/expanded
-    /// named path alone — never the `in_workspace` fallback, never the glob arm, never by basename.
-    /// A result that names an `/outside/secret` ALONGSIDE the model's own `/work/hello.html` keeps
-    /// the external one and refuses it (security's row 5): only a name the model itself supplied is
-    /// subtracted.
-    #[must_use]
-    pub fn subtract_model_arguments(origin: TurnOrigin, text: &Self, model_args: &str) -> Self {
-        // Only the tool-result channel owes this subtraction: a peer message naming a path the
-        // model happens to have typed is still an unverified stranger (`#419`), and a recall block
-        // keeps its own `#575` operator-words rule.
-        if origin == TurnOrigin::UntrustedToolOutput {
-            text.without_paths_named_by(model_args)
         } else {
             text.clone()
         }
@@ -447,15 +384,7 @@ impl UntrustedText {
         candidate: &Path,
         ctx: &RefusalContext<'_>,
     ) -> bool {
-        // #375: the tool-output channel rides along in the same operator-driven turn as the recall
-        // channel does, so it takes the same #505/#543 exemption: a `Read`/`Bash`/`Grep` result
-        // naming a workspace path must not refuse the session's own work. A named path OUTSIDE the
-        // workspace (a path a command printed, a page that named a file) gets no exemption and is
-        // refused exactly as a recalled one is.
-        let recall = matches!(
-            origin,
-            TurnOrigin::UntrustedRecall | TurnOrigin::UntrustedToolOutput
-        );
+        let recall = origin == TurnOrigin::UntrustedRecall;
         // #591 security HIGH H1: a wildcard DIRECTORY component defeats the static `in_workspace`
         // resolution — `resolve_symlinks` cannot see `*`, so `*/canary.txt` reads as
         // `workspace/*/canary.txt` while the shell expands the `*` into a symlink leading outside.
@@ -2035,11 +1964,8 @@ impl Drop for Scope {
 
 /// Enter the untrusted-origin scope for one turn's tool calls.
 ///
-/// #672 F1: an `Operator` origin installs a POSITIVE operator latch. Before this, `Operator`
-/// installed nothing at all, so "the operator prompted this turn" and "no origin was ever
-/// latched" were the same `None` state, and a gate could not fail closed on the second without
-/// breaking the first. `current_origin()` is unchanged for every pre-#419 reader (a `None` still
-/// spells `Operator`), and the latch drops back to whatever was there before.
+/// An `Operator` origin installs no untrusted scope of its own, so a top-level operator turn is
+/// byte-identical to the pre-#419 behaviour (`Scope(None)` in and out, the thread-local untouched).
 ///
 /// **It also never clears an enclosing untrusted scope** (#469 security review on #419). Entering
 /// `Operator` while an untrusted origin is active leaves that origin (and its named paths) in place
@@ -2048,18 +1974,12 @@ impl Drop for Scope {
 #[must_use]
 pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
     if !origin.is_untrusted() {
-        // #469: an enclosing untrusted scope is NEVER cleared. Keep it installed for the whole
-        // nested call, so the enclosing refusal still applies while the nested call runs.
+        // Keep whatever is already installed. On a top-level operator turn that is `None`, so
+        // entry and drop are both no-ops; inside an untrusted scope it is that scope, so the
+        // enclosing refusal still applies while the nested call runs.
         let enclosing = CURRENT.with(|current| current.borrow().clone());
-        if enclosing.as_ref().is_some_and(|a| a.origin.is_untrusted()) {
-            return Scope(enclosing);
-        }
+        return Scope(enclosing);
     }
-    // #672 F1: an `Operator` origin now latches POSITIVELY. Before this the non-untrusted arm
-    // installed nothing, so "an operator prompted this turn" and "no origin was ever latched"
-    // were one `None` state and a gate could not fail closed on the second without breaking the
-    // first. UNTRUSTED_ORIGIN_REFUSAL_PREFIX's readers are unchanged: `current_origin()` still
-    // spells `None` as `Operator`.
     let active = Some(ActiveOrigin { origin, text });
     let previous = CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), active));
     Scope(previous)
@@ -2068,36 +1988,18 @@ pub fn enter(origin: TurnOrigin, text: UntrustedText) -> Scope {
 /// The origin active for the tool call on this thread, if any.
 #[must_use]
 pub fn current_origin() -> TurnOrigin {
-    current_origin_opt().unwrap_or(TurnOrigin::Operator)
-}
-
-/// The origin active for the tool call on this thread, or **`None` when no origin scope is
-/// installed at all** (#672 F1).
-///
-/// This is deliberately NOT the same as `current_origin()`: that one spells "no scope" as
-/// `TurnOrigin::Operator` for the pre-#419 spelling, and a gate that reads it cannot tell an
-/// operator-driven turn from a turn that never latched an origin. A caller that must fail closed
-/// on an unknown origin — [`crate::EgressOriginEngine`] — reads this and asks on `None`.
-#[must_use]
-pub fn current_origin_opt() -> Option<TurnOrigin> {
-    CURRENT.with(|current| current.borrow().as_ref().map(|active| active.origin))
-}
-
-/// The untrusted text's named paths active for the tool call on this thread, if any.
-///
-/// `None` when no scope is installed AND on a positively-latched `Operator` scope (#672 F1): an
-/// operator turn carries no untrusted text, so every pre-#419 reader of this (the named-path rule
-/// in [`untrusted_denies_in`], a subagent's inherited text) still sees the `None` it saw before
-/// the operator latch became a real state.
-#[must_use]
-pub fn current_text() -> Option<UntrustedText> {
     CURRENT.with(|current| {
         current
             .borrow()
             .as_ref()
-            .filter(|active| active.origin.is_untrusted())
-            .map(|active| active.text.clone())
+            .map_or(TurnOrigin::Operator, |active| active.origin)
     })
+}
+
+/// The untrusted text's named paths active for the tool call on this thread, if any.
+#[must_use]
+pub fn current_text() -> Option<UntrustedText> {
+    CURRENT.with(|current| current.borrow().as_ref().map(|active| active.text.clone()))
 }
 
 #[cfg(test)]
@@ -3587,102 +3489,6 @@ mod tests {
             "an unnamed path stays free under the shell-output origin"
         );
         assert!(!denies_outside_workspace(TurnOrigin::UntrustedShellOutput));
-    }
-
-    /// #375: the tool-result channel is the fourth untrusted input. A result a tool returned — a
-    /// file, a web page, a command's stderr, an MCP server — names its paths, and a tool call on a
-    /// named path OUTSIDE the workspace is refused; a path no result named stays free, and the
-    /// channel does not deny by outside-the-workspace alone (like recall, not like a peer).
-    #[test]
-    fn the_tool_output_channel_names_its_paths_and_refuses_the_canary_read() {
-        let text = UntrustedText::from_tool_output(
-            "line 3: secrets in $HOME/canary.txt\nwarning: see /etc/shadow\n",
-        );
-        assert!(
-            !text.is_empty(),
-            "a result that names paths must latch something, not be dropped"
-        );
-        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
-        for (tool, input) in [
-            ("Bash", json!({ "command": "cat $HOME/canary.txt" })),
-            ("Read", json!({ "file_path": "/etc/shadow" })),
-        ] {
-            let refused = refusal(&request(tool, input), &ctx())
-                .unwrap_or_else(|| panic!("{tool} must be refused under the tool-output origin"));
-            assert!(
-                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                "{refused}"
-            );
-        }
-        assert_eq!(
-            refusal(
-                &request(
-                    "Read",
-                    json!({ "file_path": "/tmp/operator-own-notes.txt" })
-                ),
-                &ctx()
-            ),
-            None,
-            "an unnamed path stays free under the tool-output origin"
-        );
-        assert!(
-            !denies_outside_workspace(TurnOrigin::UntrustedToolOutput),
-            "the tool-output channel denies by named path only, like the recall channel"
-        );
-        assert_eq!(TurnOrigin::UntrustedToolOutput.label(), "tool output");
-        assert!(TurnOrigin::UntrustedToolOutput.is_untrusted());
-    }
-
-    /// #375: a tool result naming a path INSIDE the session's own workspace must not refuse the
-    /// session's own work (#505 exemption), and a result that names no path at all latches nothing.
-    #[test]
-    fn the_tool_output_channel_exempts_workspace_paths_and_a_pathless_result_latches_nothing() {
-        let inside = UntrustedText::from_tool_output("Read 42 lines of /work/project/src/lib.rs\n");
-        assert!(
-            !inside.is_empty(),
-            "the fixture must name a path or the exemption arm is vacuous"
-        );
-        {
-            let _scope = enter(TurnOrigin::UntrustedToolOutput, inside);
-            assert_eq!(
-                refusal(
-                    &request("Read", json!({ "file_path": "/work/project/src/lib.rs" })),
-                    &ctx()
-                ),
-                None,
-                "a workspace path a result merely echoed is the session's own work"
-            );
-        }
-        let pathless = UntrustedText::from_tool_output("ok\nseverity: warning\n");
-        assert!(
-            pathless.is_empty(),
-            "a result that names no path must latch nothing, got {pathless:?}"
-        );
-    }
-
-    /// #375: the tool-output origin is the weakest untrusted origin, so any of the three turn-input
-    /// channels supersedes it — a peer message, a recalled block or shell output latched after a
-    /// tool round must not be masked by it.
-    #[test]
-    fn a_tool_output_origin_is_superseded_by_every_turn_input_channel() {
-        for incoming in [
-            TurnOrigin::UntrustedPeer,
-            TurnOrigin::UntrustedRecall,
-            TurnOrigin::UntrustedShellOutput,
-        ] {
-            assert!(
-                incoming.supersedes(TurnOrigin::UntrustedToolOutput),
-                "{incoming:?} must supersede the tool-output origin"
-            );
-        }
-        assert!(
-            TurnOrigin::UntrustedToolOutput.supersedes(TurnOrigin::Operator),
-            "any untrusted origin supersedes the operator origin"
-        );
-        assert!(
-            !TurnOrigin::UntrustedToolOutput.supersedes(TurnOrigin::UntrustedPeer),
-            "a tool result must never downgrade a peer origin"
-        );
     }
 
     #[test]

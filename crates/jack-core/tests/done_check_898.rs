@@ -268,7 +268,6 @@ impl NoteRunner {
 
 fn ok(content: &str) -> ToolOutput {
     ToolOutput {
-        harness_authored: false,
         content: content.into(),
         blocks: None,
         transcript: None,

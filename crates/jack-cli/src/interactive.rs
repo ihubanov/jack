@@ -3058,15 +3058,8 @@ pub async fn run_interactive(
     set.set_outside_read_gate(&jack_tools::OutsideRead::from_env(
         crate::turn::read_gate_posture(base_mode),
     ));
-    // #379 (residual): wrap the rules engine in the egress-origin gate, so an untrusted-origin
-    // turn (a peer message, a recalled block, shell output) cannot reach `WebFetch`, a `Bash`
-    // network client or `remember_fact` without this Ask reaching the TUI dialog below. It sits
-    // inside `UiEngine`, so the ask surfaces to the operator, and inside `ModeGatedEngine`, so a
-    // live `shift+tab` bypass still short-circuits to allow-all. An inner `Deny` still wins: the
-    // gate consults the engine under it first.
-    let policy: Arc<dyn PermissionEngine> = Arc::new(jack_perm::EgressOriginEngine::new(Arc::new(
-        crate::turn::engine_from_env(base_mode, allowed_tools),
-    )));
+    let policy: Arc<dyn PermissionEngine> =
+        Arc::new(crate::turn::engine_from_env(base_mode, allowed_tools));
     // T-40: the session's LIVE permission mode, shared between the permission engine (read on
     // every `evaluate`) and the key reader (`shift+tab` flips it). The initial value reflects
     // `--permission-mode bypassPermissions` (or `--no-guardrails`). The gated engine is OUTERMOST
@@ -4396,16 +4389,7 @@ pub async fn run_interactive(
         )
         .with_tasks(tasks.clone())
         .with_inner(Box::new(task_stop));
-        // #672 F2: inside the deny gate, outside every by-name intercept (the `Agent`, `SendMessage`
-        // and MCP runners all sit under `teams`), so an untrusted-origin `mcp__*` or `SendMessage`
-        // call reaches the same engine — and the same `UiEngine` ask dialog — as a built-in.
-        let intercepted = crate::turn::EgressInterceptRunner::new(
-            Box::new(teams),
-            engine.clone(),
-            cwd.clone(),
-            trust,
-        );
-        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(intercepted))
+        let denied_runner = crate::turn::DenyRunner::new(denied.clone(), Box::new(teams))
             .with_live_bypass(bypass.clone());
         Box::new(denied_runner)
     };
@@ -6953,15 +6937,6 @@ pub async fn run_interactive(
                     );
                 }
                 std::thread::spawn(move || {
-                    // #672 F1: this thread IS an ordinary operator turn. The origin is a
-                    // thread-local, so a latch installed on the TUI thread would not have been
-                    // visible here: without this, every in-turn evaluation on the spawned turn
-                    // thread read `current_origin_opt() == None` and the egress gate failed closed
-                    // to an ask on the operator's own tool calls. `Agent::
-                    // enter_tool_origin_scope` still installs the turn's own origin per call, so an
-                    // untrusted peer/recall turn replaces this latch inside its tool calls and an
-                    // enclosing untrusted scope is never cleared (#469).
-                    let _operator = crate::turn::operator_turn_scope();
                     let result = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -11210,7 +11185,6 @@ impl ToolRunner for SessionRunner {
                 return match builtin.tool(tool).await {
                     Ok(mcp) => crate::turn::tool_output(mcp.call(input.clone(), &ctx).await),
                     Err(message) => ToolOutput {
-                        harness_authored: false,
                         content: message,
                         blocks: None,
                         transcript: None,

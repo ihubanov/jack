@@ -690,7 +690,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("cell_number"), "{message}");
                 assert!(message.contains("not an input"), "{message}");
             }
@@ -803,7 +803,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("cell_type"), "{message}");
                 assert!(message.contains("required"), "{message}");
             }
@@ -839,7 +839,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("new_source"), "{message}");
                 assert!(message.contains("edit_mode=delete"), "{message}");
             }
@@ -859,7 +859,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
             other => panic!("expected an error, got {other:?}"),
         }
     }
@@ -901,7 +901,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => assert!(message.contains(".ipynb"), "{message}"),
+            Outcome::Error { message } => assert!(message.contains(".ipynb"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
         }
     }
@@ -916,7 +916,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("does not parse"), "{message}")
             }
             other => panic!("expected an error, got {other:?}"),
@@ -933,7 +933,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("zzz999"), "{message}");
                 assert!(message.contains("no cell with id"), "{message}");
             }
@@ -951,7 +951,7 @@ mod tests {
         )
         .await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("edit_mode"), "{message}");
                 assert!(message.contains("replaceAll"), "{message}");
             }

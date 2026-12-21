@@ -584,7 +584,7 @@ mod tests {
         }))
         .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(
+            Outcome::Error { message } => assert_eq!(
                 message, "Error executing tool browse: Connection refused",
                 "#682: the server's text names the real cause and must not be replaced"
             ),
@@ -597,7 +597,7 @@ mod tests {
     async fn is_error_true_without_text_still_fails() {
         let out = call_against(json!({ "isError": true, "content": [] })).await;
         match out {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("reported an error"), "got {message:?}");
             }
             other => panic!("#682: isError:true must map to Error, got {other:?}"),

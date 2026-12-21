@@ -348,18 +348,6 @@ pub enum Outcome {
     Error {
         /// Failure message, fed back to the model.
         message: String,
-        /// #375: whether JACK ITSELF wrote this message, rather than a tool echoing bytes it got
-        /// from outside.
-        ///
-        /// Set at the producer ([`Outcome::harness_error`]) where the harness writes a refusal — the
-        /// permission layer's deny, a pre-run guard, the runner's unavailable / invalid-argument
-        /// reply — and read by the tool-result provenance gate. It is NEVER derived from the text:
-        /// a tool result that merely *begins* with a refusal prefix is attacker-controlled output
-        /// and must still taint.
-        ///
-        /// `false` is the default and the safe direction: an unflagged failure taints.
-        #[serde(skip)]
-        harness_authored: bool,
     },
     /// The call was denied by the permission layer; the tool never ran.
     Denied {
@@ -387,41 +375,12 @@ impl Outcome {
         }
     }
 
-    /// A failed outcome whose message the TOOL produced — a nonzero exit, an I/O error, an MCP
-    /// server's reply. These may carry bytes the tool read from outside, so the flag is `false`:
-    /// an unflagged failure taints.
+    /// A failed outcome.
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
         Outcome::Error {
             message: message.into(),
-            harness_authored: false,
         }
-    }
-
-    /// #375: a failed outcome whose message **JACK ITSELF WROTE** — a guard refusal, a pre-run
-    /// fence, the runner's unavailable / invalid-argument reply.
-    ///
-    /// This is the ONLY way to set `harness_authored`, and it is set where the refusal is written,
-    /// never inferred from the result text: an attacker-controlled body that merely STARTS WITH a
-    /// refusal prefix must still taint.
-    #[must_use]
-    pub fn harness_error(message: impl Into<String>) -> Self {
-        Outcome::Error {
-            message: message.into(),
-            harness_authored: true,
-        }
-    }
-
-    /// #375: whether jack authored this failure's message (see [`Outcome::harness_error`]).
-    #[must_use]
-    pub fn is_harness_authored(&self) -> bool {
-        matches!(
-            self,
-            Outcome::Error {
-                harness_authored: true,
-                ..
-            }
-        )
     }
 
     /// A denied outcome.
@@ -653,10 +612,6 @@ mod bundled_squire;
 // #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
 // debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
 mod debug_sink;
-// #491/#668: ONE `--debug` sink per test binary, since `debug::install` is process-wide and
-// first-wins — Monitor's lifecycle rows and WatchOutput's verdict trace share it.
-#[cfg(test)]
-mod debug_capture;
 mod deferred;
 pub mod description;
 mod edit;

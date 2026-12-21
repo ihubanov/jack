@@ -67,7 +67,7 @@ fn ctx(root: &Path) -> ToolContext {
 fn text(out: &Outcome) -> String {
     match out {
         Outcome::Ok { content, .. } => content.clone(),
-        Outcome::Error { message, .. } => message.clone(),
+        Outcome::Error { message } => message.clone(),
         Outcome::Denied { reason } => reason.clone(),
     }
 }

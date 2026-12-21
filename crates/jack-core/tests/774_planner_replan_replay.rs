@@ -213,7 +213,6 @@ impl ToolRunner for ReadRunner {
             .and_then(Value::as_str)
             .unwrap_or("<no path>");
         ToolOutput {
-            harness_authored: false,
             content: format!("{tool} {path}: the gate rejects any archive with a stale lock"),
             blocks: None,
             transcript: None,

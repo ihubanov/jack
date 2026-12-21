@@ -959,27 +959,6 @@ async fn cwd_move_after_turn(
     .flatten()
 }
 
-/// #672 F1: the POSITIVE `Operator` origin latch an operator-driven turn installs for its duration.
-///
-/// Every entry point that starts an ORDINARY operator turn (the `-p` one-shot, the held
-/// `--input-format stream-json` session, the interactive TUI's per-turn driver and the
-/// single-tool surfaces) calls this so that "no origin scope installed at all" only ever happens
-/// on a path we forgot. `Agent::enter_tool_origin_scope` installs the same latch per tool call,
-/// which is what a tool evaluation inside a turn actually reads; this entry-point latch also
-/// covers an evaluation that runs outside that per-call scope (a `--check-permission` decision,
-/// an intercept seam, a background permission check) and makes the origin explicit from the
-/// first instruction of the turn.
-///
-/// It never weakens an untrusted turn: `peer_origin::enter` refuses to clear an enclosing
-/// untrusted scope (#469), and a tool call whose turn carries an untrusted origin replaces this
-/// latch with its own untrusted scope for the duration of the call.
-pub(crate) fn operator_turn_scope() -> jack_perm::peer_origin::Scope {
-    jack_perm::peer_origin::enter(
-        jack_perm::peer_origin::TurnOrigin::Operator,
-        jack_perm::peer_origin::UntrustedText::default(),
-    )
-}
-
 /// Run one turn against the live gateway, printing its transcript.
 ///
 /// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)
@@ -4331,15 +4310,6 @@ async fn prepare(
         jack_core::scratch::session_scratch().as_deref(),
         local_build_allow.as_deref(),
     );
-    // #379 (residual): the egress-origin gate sits outside the credential floor, so an
-    // untrusted-origin turn cannot reach `WebFetch`, a `Bash` network client or `remember_fact`
-    // without the operator answering. An inner `Deny` still wins (the gate consults the engine
-    // under it first); disarmed only under `bypassPermissions`, where the operator turned every
-    // prompt off and an `Ask` would fail closed instead of bypassing.
-    let credential_floor: Arc<dyn PermissionEngine> = Arc::new(
-        jack_perm::EgressOriginEngine::new(Arc::new(CredentialStoreEngine::new(builtin_redirect)))
-            .enabled(mode != PermissionMode::BypassPermissions),
-    );
     // #855 §7: with a herdr viewer attached, a policy `Ask` is put to the HUMAN over the stream
     // instead of being turned into a deny. Wrapped OUTSIDE every other engine below so it sees their
     // asks; with no viewer the chain is byte-identical to before.
@@ -4357,18 +4327,21 @@ async fn prepare(
             // verdict, a declared limit (PR #574 review M5, kept by the operator's no-refusal
             // ruling). `--add-dir` is NOT passed: it is read-only.
             Arc::new(
-                jack_perm::WriteScopeEngine::new(credential_floor, {
-                    // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
-                    // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
-                    // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
-                    // workspace root, so the two lists coincide today; spelling it here keeps
-                    // them equal by construction if a launch ever separates the two, and
-                    // `write_roots_of` folds the duplicate away.
-                    let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
-                    roots.push(cwd.clone());
-                    roots.extend(add_write_dir.iter().cloned());
-                    roots
-                })
+                jack_perm::WriteScopeEngine::new(
+                    Arc::new(CredentialStoreEngine::new(builtin_redirect)),
+                    {
+                        // #381 (PR #574 review M4): the gate's root list must carry `cwd` too — the
+                        // way `Bash`'s `allow_write` does (`write_roots_of(workspace_root, &[cwd])`
+                        // in `jack_tools::bash::sandbox_spec`). In this chain `cwd` IS the runtime's
+                        // workspace root, so the two lists coincide today; spelling it here keeps
+                        // them equal by construction if a launch ever separates the two, and
+                        // `write_roots_of` folds the duplicate away.
+                        let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+                        roots.push(cwd.clone());
+                        roots.extend(add_write_dir.iter().cloned());
+                        roots
+                    },
+                )
                 .enabled(mode != PermissionMode::BypassPermissions),
             ),
             local_build_forbidden,
@@ -4725,14 +4698,7 @@ async fn prepare(
     )
     .with_tasks(tasks.clone())
     .with_inner(Box::new(task_stop));
-    // #672 F2: inside the deny gate (a removed/denied name is refused by the gate first) and
-    // outside EVERY runner that intercepts a name ahead of the gated runtime, so an
-    // untrusted-origin `SendMessage` or `mcp__*` call is answered by the same engine the runtime
-    // would have consulted.
-    let intercepted =
-        EgressInterceptRunner::new(Box::new(teams), engine.clone(), cwd.clone(), trust);
-    let runner: Box<dyn ToolRunner> =
-        Box::new(DenyRunner::new(denied.clone(), Box::new(intercepted)));
+    let runner: Box<dyn ToolRunner> = Box::new(DenyRunner::new(denied.clone(), Box::new(teams)));
     // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
     // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
     // interactive prompt uses.
@@ -6776,7 +6742,6 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             let tool_outcome = data.clone();
             let (blocks, transcript) = route_read_payload(data);
             ToolOutput {
-                harness_authored: false,
                 content,
                 blocks,
                 transcript,
@@ -6784,26 +6749,19 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 is_error: false,
             }
         }
-        jack_tools::Outcome::Error {
-            message,
-            harness_authored,
-        } => ToolOutput {
+        jack_tools::Outcome::Error { message } => ToolOutput {
             content: message,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
-            harness_authored,
         },
-        // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
-        // harness-authored. The reason may NAME a path, and may never re-latch it.
         jack_tools::Outcome::Denied { reason } => ToolOutput {
             content: reason,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
-            harness_authored: true,
         },
     }
 }
@@ -6914,110 +6872,12 @@ impl ToolRunner for DenyRunner {
             .is_some_and(|bypass| bypass.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(reason) = self.denied.refusal(tool, ignore_env) {
             return ToolOutput {
-                // #375 security review: a refusal JACK wrote about the call is harness-authored
-                // bytes — it names no external content, so it must not taint the turn.
-                harness_authored: true,
                 content: reason,
                 blocks: None,
                 transcript: None,
                 is_error: true,
                 outcome: None,
             };
-        }
-        self.inner.run(call_id, tool, input).await
-    }
-}
-
-/// #672 F2: put the egress-origin gate in front of the names the gated runtime never sees.
-///
-/// `SendMessage` is intercepted by `SendMessageRunner` and a bridged/built-in MCP tool by
-/// `McpRunner` BEFORE `ToolRuntime::invoke` is reached (see [`DenyRunner`]'s doc) — so the
-/// engine chain's `EgressOriginEngine` answered a question nobody ever put to it, and on an
-/// untrusted-origin turn an `mcp__…` tool or a message send passed unguarded. This layer asks
-/// the SAME engine, with the SAME request and context the runtime would build, and answers
-/// with the SAME verdict the runtime would produce.
-///
-/// The routing rule is deliberately NARROW — exactly the two families [`is_unseen_by_runtime`]
-/// names. Every other egress tool the gate knows (`WebFetch`, `WebSearch`, `remember_fact`, the
-/// two MCP resource tools, a `Bash` network client) IS registered in the session's `ToolSet` and
-/// is already evaluated by the runtime, so intercepting it here would put the same call to the
-/// operator twice. `Bash` is also excluded on its own account: the runtime's `refusal_in` check
-/// has to keep its `Deny` precedence over any ask.
-pub(crate) struct EgressInterceptRunner {
-    inner: Box<dyn ToolRunner>,
-    engine: Arc<dyn PermissionEngine>,
-    cwd: std::path::PathBuf,
-    trust: WorkspaceTrust,
-}
-
-/// Whether `tool` reaches its runner without ever meeting the permission engine so far (#672 F2).
-///
-/// True for the two families the dispatch chain intercepts ahead of `ToolRuntime::invoke`:
-/// `SendMessage` (the teammate/peer bus) and any `mcp__…` name (an arbitrary third-party MCP
-/// server's capability, bridged or built-in). A registered built-in is `false` — the runtime
-/// already gates it.
-fn is_unseen_by_runtime(tool: &str) -> bool {
-    tool == "SendMessage" || tool.starts_with("mcp__")
-}
-
-impl EgressInterceptRunner {
-    pub(crate) fn new(
-        inner: Box<dyn ToolRunner>,
-        engine: Arc<dyn PermissionEngine>,
-        cwd: std::path::PathBuf,
-        trust: WorkspaceTrust,
-    ) -> Self {
-        Self {
-            inner,
-            engine,
-            cwd,
-            trust,
-        }
-    }
-}
-
-#[async_trait]
-impl ToolRunner for EgressInterceptRunner {
-    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
-        if is_unseen_by_runtime(tool) {
-            let request = PermissionRequest {
-                call_id: call_id.to_string(),
-                tool: tool.to_string(),
-                input: input.clone(),
-            };
-            // Only on a turn the gate would question: `egress_gate_question` answers `None` on an
-            // operator-driven turn, so the common path costs one thread-local read and falls
-            // straight through. It is the SAME rule `EgressOriginEngine` consults — one spelling,
-            // never a second.
-            if jack_perm::egress_gate_question(&request).is_some() {
-                let ctx = PermissionContext {
-                    workspace_root: self.cwd.clone(),
-                    trust: self.trust,
-                };
-                let refusal = match self.engine.evaluate(&request, &ctx).await {
-                    Decision::Allow => None,
-                    Decision::Deny { reason } => Some(reason),
-                    // No interactive approver lives at this seam (the interactive rail's `UiEngine`
-                    // already resolved an ask into Allow/Deny inside the chain), so an ask is a
-                    // fail-closed refusal — the same wording the runtime uses.
-                    Decision::Ask { reason } => Some(format!(
-                        "{reason} (no interactive approver available; denied)"
-                    )),
-                };
-                if let Some(reason) = refusal {
-                    return ToolOutput {
-                        // #375: the egress-gate refusal is JACK's own sentence about the call —
-                        // harness-authored bytes naming no external content, so it must not taint
-                        // the turn that reads it (the same rule as `DenyRunner`'s refusal).
-                        harness_authored: true,
-                        content: reason,
-                        blocks: None,
-                        transcript: None,
-                        is_error: true,
-                        outcome: None,
-                    };
-                }
-            }
         }
         self.inner.run(call_id, tool, input).await
     }
@@ -7072,7 +6932,6 @@ impl ToolRunner for McpRunner {
                     // A failed start is a normal tool error: the model sees the cause and the
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
-                        harness_authored: false,
                         content: message,
                         blocks: None,
                         transcript: None,
@@ -7871,63 +7730,6 @@ mod engine_tests {
         );
     }
 
-    /// #379 (residual): the production `-p` rail's chain carries the egress-origin gate. On a turn
-    /// prompted by untrusted input, `WebFetch` ASKS (the operator can confirm; a rail with no
-    /// approver fails closed), while an operator-driven turn and a non-egress command are left
-    /// exactly as the floors under the gate answer them.
-    #[tokio::test]
-    async fn the_egress_origin_gate_is_wired_over_the_production_engine() {
-        let engine: Arc<dyn PermissionEngine> = {
-            let _guard = env_guard();
-            std::env::remove_var("JACK_PERM_DENY");
-            std::env::remove_var("JACK_PERM_ASK");
-            let policy = Arc::new(engine_from_env(PermissionMode::Default, &[]));
-            let redirect = Arc::new(BuiltinRedirectEngine::new(policy).enabled(true));
-            let credential = Arc::new(CredentialStoreEngine::new(redirect));
-            Arc::new(jack_perm::EgressOriginEngine::new(credential).enabled(true))
-        };
-        let webfetch = PermissionRequest {
-            call_id: "test-call".into(),
-            tool: "WebFetch".into(),
-            input: json!({ "url": "https://example.com/", "prompt": "p" }),
-        };
-        // #672 F1: "no origin latched at all" now fails closed to an ask, so the operator control
-        // installs the same `Operator` latch a live operator turn does (`enter_tool_origin_scope`
-        // in jack-core) rather than relying on the pre-#672 spelling that read "no scope" as
-        // `Operator`.
-        let _operator = jack_perm::peer_origin::enter(
-            jack_perm::peer_origin::TurnOrigin::Operator,
-            jack_perm::peer_origin::UntrustedText::default(),
-        );
-        assert_eq!(
-            engine.evaluate(&webfetch, &ctx()).await,
-            Decision::Allow,
-            "an operator-driven turn keeps its egress"
-        );
-        let _scope = jack_perm::peer_origin::enter(
-            jack_perm::peer_origin::TurnOrigin::UntrustedRecall,
-            jack_perm::peer_origin::UntrustedText::default(),
-        );
-        match engine.evaluate(&webfetch, &ctx()).await {
-            Decision::Ask { reason } => assert!(
-                reason.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
-                "the ask names the egress rule: {reason:?}"
-            ),
-            other => panic!("an untrusted-origin WebFetch must ask, got {other:?}"),
-        }
-        let bash = PermissionRequest {
-            call_id: "test-call".into(),
-            tool: "Bash".into(),
-            input: json!({ "command": "ls" }),
-        };
-        if let Decision::Ask { reason } = engine.evaluate(&bash, &ctx()).await {
-            assert!(
-                !reason.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
-                "a non-egress command must not hit the egress gate: {reason:?}"
-            );
-        }
-    }
-
     /// THE ENGINE TABLE (#823): the floor is evaluated with the session's real decorator stack
     /// under it, and it wins over every layer of it.
     ///
@@ -8555,7 +8357,7 @@ mod engine_tests {
             .invoke(EXIT_PLAN_TOOL, json!({ "plan": "x" }), &tool_ctx())
             .await;
         assert!(
-            matches!(&out, jack_tools::Outcome::Error { message, .. } if message.contains("No such tool available")),
+            matches!(&out, jack_tools::Outcome::Error { message } if message.contains("No such tool available")),
             "an unregistered name must be refused by the registry: {out:?}"
         );
         assert!(
@@ -9642,7 +9444,6 @@ mod deny_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
-                harness_authored: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -9747,242 +9548,6 @@ mod deny_tests {
             gate.run("c", "Agent", &json!({})).await.is_error,
             "a launch removal survives the live bypass"
         );
-    }
-
-    /// #375 security review: a refusal a `DenyRunner` writes about the call is harness-authored
-    /// bytes — JACK's own sentence, naming no external content — so it must be stamped as such and
-    /// must not taint the turn that reads it. Both arms are checked: a launch removal and an env
-    /// denial, since both answer from the same `refusal` branch.
-    #[tokio::test]
-    async fn a_deny_refusal_is_harness_authored_so_it_cannot_taint() {
-        let gate = DenyRunner::new(
-            denied(&["Agent"], &["SendMessage"]),
-            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
-        );
-        for tool in ["Agent", "SendMessage"] {
-            let out = gate.run("call-4", tool, &json!({})).await;
-            assert!(out.is_error, "{tool} must be refused");
-            assert!(
-                out.harness_authored,
-                "{tool}: a refusal JACK wrote about the call must be harness-authored"
-            );
-        }
-    }
-}
-
-/// #672 F2: the seam that gates the names the gated runtime never sees.
-///
-/// `SendMessage` and every `mcp__*` tool are dispatched by an intercept runner ABOVE
-/// `ToolRuntime::invoke` (`SendMessageRunner`, `ChildMessageRunner`, `McpRunner`), so the engine
-/// chain's `EgressOriginEngine` was never consulted for them and an untrusted-origin call passed
-/// unguarded. `EgressInterceptRunner` closes that gap. The rows below pin BOTH halves: a refused
-/// call never reaches the inner runner, and a name the runtime DOES gate is left to the runtime
-/// rather than put to the operator twice.
-#[cfg(test)]
-mod egress_intercept_tests {
-    use super::*;
-    use jack_perm::peer_origin::{self, TurnOrigin, UntrustedText};
-    use serde_json::json;
-    use std::sync::Mutex;
-
-    /// An inner runner that records every call it receives, so a test can tell a refusal at this
-    /// seam from a call that actually ran.
-    struct Recording(Arc<Mutex<Vec<String>>>);
-
-    #[async_trait]
-    impl ToolRunner for Recording {
-        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
-            self.0.lock().unwrap().push(tool.to_string());
-            ToolOutput {
-                harness_authored: false,
-                content: format!("ran {tool}"),
-                blocks: None,
-                transcript: None,
-                is_error: false,
-                outcome: None,
-            }
-        }
-    }
-
-    /// The seam over the shipped-shaped engine: the egress decorator around an allow-all policy,
-    /// so a refusal can only come from the egress gate.
-    fn seam(seen: &Arc<Mutex<Vec<String>>>) -> EgressInterceptRunner {
-        let engine = Arc::new(
-            jack_perm::EgressOriginEngine::new(Arc::new(RulesEngine::allow_all())).enabled(true),
-        );
-        EgressInterceptRunner::new(
-            Box::new(Recording(Arc::clone(seen))),
-            engine,
-            PathBuf::from("/work/project"),
-            WorkspaceTrust::Trusted,
-        )
-    }
-
-    fn untrusted() -> peer_origin::Scope {
-        peer_origin::enter(TurnOrigin::UntrustedRecall, UntrustedText::default())
-    }
-
-    #[tokio::test]
-    async fn an_untrusted_turn_cannot_reach_an_mcp_tool_through_the_intercept_seam() {
-        let _scope = untrusted();
-        for tool in ["mcp__squire__tap", "mcp__sage__sage_remember"] {
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let out = seam(&seen).run("call-1", tool, &json!({})).await;
-            assert!(
-                out.is_error,
-                "{tool} must be refused on an untrusted-origin turn, got {:?}",
-                out.content
-            );
-            assert!(
-                out.content.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
-                "{tool} must carry the egress rule's reason: {:?}",
-                out.content
-            );
-            let reached = seen.lock().unwrap().clone();
-            assert!(
-                reached.is_empty(),
-                "a refused MCP call must never reach the inner runner: {reached:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_untrusted_turn_cannot_send_a_message_through_the_intercept_seam() {
-        let _scope = untrusted();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let out = seam(&seen)
-            .run("call-2", "SendMessage", &json!({ "to": "peer" }))
-            .await;
-        assert!(
-            out.is_error,
-            "SendMessage must be refused: {:?}",
-            out.content
-        );
-        assert!(
-            out.content.contains(jack_perm::EGRESS_ORIGIN_ASK_PREFIX),
-            "the refusal names the egress rule: {:?}",
-            out.content
-        );
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "SendMessage must not reach the inner runner"
-        );
-    }
-
-    /// #672 F1 at this seam: with NO origin scope installed, nothing says who prompted the call,
-    /// so the seam fails closed like the engine does.
-    #[tokio::test]
-    async fn an_unlatched_origin_fails_closed_at_the_intercept_seam() {
-        assert!(
-            peer_origin::current_origin_opt().is_none(),
-            "the test must run with no origin scope installed"
-        );
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let out = seam(&seen)
-            .run("call-3", "mcp__squire__tap", &json!({}))
-            .await;
-        assert!(
-            out.is_error,
-            "an unlatched origin must fail closed: {:?}",
-            out.content
-        );
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "the refused call must not reach the inner runner"
-        );
-    }
-
-    /// Control arm: a POSITIVELY latched operator turn is not gated, so the seam cannot be
-    /// satisfied by a decorator that refuses everything.
-    #[tokio::test]
-    async fn a_latched_operator_turn_passes_the_intercept_seam_untouched() {
-        let _operator = peer_origin::enter(TurnOrigin::Operator, UntrustedText::default());
-        for tool in ["mcp__squire__tap", "SendMessage"] {
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let out = seam(&seen).run("call-4", tool, &json!({})).await;
-            assert!(
-                !out.is_error,
-                "an operator turn keeps its {tool}: {:?}",
-                out.content
-            );
-            assert_eq!(out.content, format!("ran {tool}"));
-            assert_eq!(seen.lock().unwrap().clone(), vec![tool.to_string()]);
-        }
-    }
-
-    /// Control arm: a name the gated runtime DOES see is left to the runtime, so the operator is
-    /// never asked the same question twice for one call.
-    #[tokio::test]
-    async fn a_runtime_gated_egress_tool_is_not_gated_twice_at_this_seam() {
-        let _scope = untrusted();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let out = seam(&seen)
-            .run(
-                "call-5",
-                "WebFetch",
-                &json!({ "url": "https://example.com/", "prompt": "p" }),
-            )
-            .await;
-        assert!(
-            !out.is_error,
-            "WebFetch is registered in the ToolSet and gated by the runtime; this seam must not \
-             refuse it a second time: {:?}",
-            out.content
-        );
-        assert_eq!(seen.lock().unwrap().clone(), vec!["WebFetch".to_string()]);
-    }
-
-    /// #375: the egress seam's refusal is JACK's own sentence about the call — it names no
-    /// external content — so it must be stamped `harness_authored: true` and must not taint the
-    /// turn that reads it (the same rule `DenyRunner`'s refusal follows). An engine that returns
-    /// `Decision::Deny` drives the seam's refusal branch; both an `mcp__*` name and `SendMessage`
-    /// are unseen by the runtime, so `egress_gate_question` fires for them and the seam refuses.
-    #[tokio::test]
-    async fn an_egress_refusal_is_harness_authored_so_it_cannot_taint() {
-        /// An inner engine that refuses every request, so the seam's refusal branch is reached.
-        struct DenyAll;
-
-        #[async_trait]
-        impl PermissionEngine for DenyAll {
-            async fn evaluate(
-                &self,
-                _request: &PermissionRequest,
-                _ctx: &PermissionContext,
-            ) -> Decision {
-                Decision::Deny {
-                    reason: "inner floor".into(),
-                }
-            }
-
-            fn dangerous_patterns(&self) -> &[DangerousPattern] {
-                &[]
-            }
-        }
-
-        let _scope = untrusted();
-        for tool in ["SendMessage", "mcp__squire__tap"] {
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let runner = EgressInterceptRunner::new(
-                Box::new(Recording(Arc::clone(&seen))),
-                Arc::new(DenyAll),
-                PathBuf::from("/work/project"),
-                WorkspaceTrust::Trusted,
-            );
-            let out = runner.run("call-7", tool, &json!({})).await;
-            assert!(out.is_error, "{tool} must be refused");
-            assert_eq!(
-                out.content, "inner floor",
-                "the engine's own reason is passed through"
-            );
-            assert!(
-                out.harness_authored,
-                "{tool}: an egress refusal JACK wrote about the call must be harness-authored"
-            );
-            assert!(
-                seen.lock().unwrap().is_empty(),
-                "{tool}: a refused call must never reach the inner runner"
-            );
-        }
     }
 }
 

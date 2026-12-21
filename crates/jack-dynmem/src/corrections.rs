@@ -373,13 +373,10 @@ impl CorrectionLedger {
     ///
     /// Newest first because a fold that carries only a few lines must carry the freshest ones.
     ///
-    /// The bullet is [`SECTION_BULLET`] — a `*`, **not** the recall block's `-`: the recall block's
-    /// items are rendered by `agent.rs`'s `attachment_with_context`, which owns the `- ` line shape
-    /// and the item count it feeds (`recalled_items_of`). A correction is not a recalled record, so
-    /// it must not borrow that block's line syntax and read as one more remembered item; the `* `
-    /// keeps the two line classes distinguishable in the text the model sees, and no counter derives
-    /// a figure from a section line (the #662 item 5 count comes from the items / id set, so this
-    /// is no longer about avoiding an inflated `- ` line count).
+    /// The bullet is [`SECTION_BULLET`] — a `*`, **not** the recall block's `-`: the section rides
+    /// the same stable-prefix message as `<recalled-memory>`, and `agent.rs::recalled_items` counts
+    /// `- ` lines to report `recalled=N`. A correction is not a recalled record, so it must not
+    /// inflate that count.
     #[must_use]
     pub fn section(&self) -> String {
         if self.entries.is_empty() {

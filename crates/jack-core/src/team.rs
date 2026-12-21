@@ -691,7 +691,6 @@ impl ToolRunner for SendMessageRunner {
                 // permission-bearing inner runner can attribute its ask (#273).
                 Some(inner) => inner.run(call_id, tool, input).await,
                 None => ToolOutput {
-                    harness_authored: false,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -704,7 +703,6 @@ impl ToolRunner for SendMessageRunner {
             Some(to) => to,
             None => {
                 return ToolOutput {
-                    harness_authored: false,
                     content: "SendMessage requires a `to` address".into(),
                     blocks: None,
                     transcript: None,
@@ -724,7 +722,6 @@ impl ToolRunner for SendMessageRunner {
             Some(other) => other.to_string(),
             None => {
                 return ToolOutput {
-                    harness_authored: false,
                     content: "SendMessage requires a `message`".into(),
                     blocks: None,
                     transcript: None,
@@ -797,7 +794,6 @@ impl ToolRunner for ChildMessageRunner {
         }
         let Some(to) = input.get("to").and_then(Value::as_str) else {
             return ToolOutput {
-                harness_authored: false,
                 content: "SendMessage requires a `to` address".into(),
                 blocks: None,
                 transcript: None,
@@ -810,7 +806,6 @@ impl ToolRunner for ChildMessageRunner {
             Some(other) => other.to_string(),
             None => {
                 return ToolOutput {
-                    harness_authored: false,
                     content: "SendMessage requires a `message`".into(),
                     blocks: None,
                     transcript: None,
@@ -821,7 +816,6 @@ impl ToolRunner for ChildMessageRunner {
         };
         let Address::Teammate(name) = Address::parse(to) else {
             return ToolOutput {
-                harness_authored: false,
                 content: format!(
                     "a subagent cannot message `{to}` — a spawned child reports only to its lead \
                      (`{LEAD_ADDRESS}`)"
@@ -834,7 +828,6 @@ impl ToolRunner for ChildMessageRunner {
         };
         if !is_lead_address(&name) {
             return ToolOutput {
-                harness_authored: false,
                 content: format!(
                     "a subagent cannot message `{name}` — a spawned child reports only to its lead \
                      (`{LEAD_ADDRESS}`)"
@@ -856,7 +849,6 @@ impl ToolRunner for ChildMessageRunner {
             brief: None,
         });
         ToolOutput {
-            harness_authored: false,
             content: format!("message delivered to {name}"),
             blocks: None,
             transcript: None,
@@ -966,7 +958,6 @@ impl TeammateBus {
                 );
                 match self.inbox.append(&self.team, &name, &entry) {
                     Ok(_) => ToolOutput {
-                        harness_authored: false,
                         content: json!({
                             "success": true,
                             "message": format!("Message sent to {name}'s inbox"),
@@ -984,7 +975,6 @@ impl TeammateBus {
                         outcome: None,
                     },
                     Err(err) => ToolOutput {
-                        harness_authored: false,
                         content: format!("failed to write {name}'s inbox: {err}"),
                         blocks: None,
                         transcript: None,
@@ -994,7 +984,6 @@ impl TeammateBus {
                 }
             }
             Address::Broadcast => ToolOutput {
-                harness_authored: false,
                 content: "broadcast is not implemented".into(),
                 blocks: None,
                 transcript: None,
@@ -1014,7 +1003,6 @@ impl TeammateBus {
                 let warning = match decision {
                     crate::egress::EgressDecision::Deny { reason } => {
                         return ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": false,
                                 "egress": "denied",
@@ -1051,7 +1039,6 @@ impl TeammateBus {
                             format!("{open} message(s) from uds:{path} are still open")
                         };
                         return ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": false,
                                 "refused": "pure-acknowledgement",
@@ -1072,7 +1059,6 @@ impl TeammateBus {
                 }
                 let output = match &self.uds {
                     None => ToolOutput {
-                        harness_authored: false,
                         content: format!(
                             "no peer inbox is bound; cannot route `uds:{path}` from this session"
                         ),
@@ -1091,7 +1077,6 @@ impl TeammateBus {
                         // result says both things: `success: true`, and WAIT for the reply that
                         // will come as a normal cross-session message rather than re-sending.
                         Ok(DeliveryReceipt::Queued) => ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": true,
                                 "receipt": "queued",
@@ -1108,7 +1093,6 @@ impl TeammateBus {
                             outcome: None,
                         },
                         Ok(DeliveryReceipt::Delivered) => ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": true,
                                 "receipt": "delivered",
@@ -1126,7 +1110,6 @@ impl TeammateBus {
                         // `true` here is the success-result-for-work-that-cannot-happen this crate
                         // refuses elsewhere.
                         Ok(DeliveryReceipt::Silent) => ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": false,
                                 "receipt": "unacknowledged",
@@ -1144,7 +1127,6 @@ impl TeammateBus {
                             outcome: None,
                         },
                         Ok(DeliveryReceipt::Closed) => ToolOutput {
-                            harness_authored: false,
                             content: json!({
                                 "success": false,
                                 "receipt": "closed",
@@ -1160,7 +1142,6 @@ impl TeammateBus {
                             outcome: None,
                         },
                         Err(err) => ToolOutput {
-                            harness_authored: false,
                             content: json!({ "success": false, "message": err }).to_string(),
                             blocks: None,
                             transcript: None,
@@ -1189,7 +1170,6 @@ impl TeammateBus {
                             obj.insert("egress".into(), json!(reason));
                         }
                         ToolOutput {
-                            harness_authored: false,
                             content: value.to_string(),
                             blocks: None,
                             transcript: None,
@@ -1200,7 +1180,6 @@ impl TeammateBus {
                 }
             }
             Address::Bridge(id) => ToolOutput {
-                harness_authored: false,
                 content: format!("bridge routing is handled by the peer transport: {id}"),
                 blocks: None,
                 transcript: None,
@@ -2046,7 +2025,6 @@ mod tests {
     impl ToolRunner for EchoRunner {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
-                harness_authored: false,
                 content: format!("inner:{tool}"),
                 blocks: None,
                 transcript: None,

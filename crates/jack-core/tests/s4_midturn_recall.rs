@@ -419,7 +419,6 @@ impl ToolRunner for PerCallRunner {
         let index = (*next).min(self.outputs.len() - 1);
         *next += 1;
         ToolOutput {
-            harness_authored: false,
             content: self.outputs[index].clone(),
             blocks: None,
             transcript: None,

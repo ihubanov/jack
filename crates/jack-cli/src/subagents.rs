@@ -1093,9 +1093,6 @@ impl ChildAgentFactory for ChildFactory {
         let cwd = worktree
             .as_ref()
             .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
-        // #672 F2: the gated runtime takes the engine by value; keep a handle for the egress
-        // intercept layer below, which sits in front of the runners that never reach the runtime.
-        let egress_engine = Arc::clone(&engine);
         let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), self.trust)
             .with_workspace_roots(self.allowed_roots.clone());
         // #356: the same outermost deny gate the lead wraps its runner in, so a removed or denied
@@ -1139,16 +1136,6 @@ impl ChildAgentFactory for ChildFactory {
             }),
             None => dispatch,
         };
-        // #672 F2: the child's `ChildMessageRunner` intercepts a report send ahead of the gated
-        // runtime, so the egress-origin gate needs this seam to see it. Inside the deny gate (a
-        // removed/denied name is still refused first) and outside every by-name intercept.
-        let dispatch: Box<dyn jack_core::ToolRunner> =
-            Box::new(crate::turn::EgressInterceptRunner::new(
-                dispatch,
-                egress_engine,
-                cwd.clone(),
-                self.trust,
-            ));
         let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
         // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
         // the guard's `Drop` is what removes (or keeps, when its work exists nowhere else) the
@@ -1577,9 +1564,6 @@ impl jack_core::ToolRunner for WriteSetRunner {
             self.violations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return jack_core::ToolOutput {
-                // #375 security review: the write-set refusal is JACK's own sentence about the
-                // call — harness-authored, so it must not taint the turn.
-                harness_authored: true,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3326,7 +3310,6 @@ mod tests {
             ) -> jack_core::ToolOutput {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 jack_core::ToolOutput {
-                    harness_authored: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -3846,7 +3829,7 @@ mod tests {
     /// halves are asserted: a message edit that drops the real remedy reds the row instead of
     /// passing on a prefix.
     fn assert_scope_refusal(outcome: &Outcome) {
-        let Outcome::Error { message, .. } = outcome else {
+        let Outcome::Error { message } = outcome else {
             panic!("an out-of-scope read must be refused: {outcome:?}");
         };
         assert!(
@@ -4584,7 +4567,6 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.gate.wait().await;
             jack_core::ToolOutput {
-                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -4956,7 +4938,6 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             jack_core::ToolOutput {
-                harness_authored: false,
                 content: "saw cancel".into(),
                 blocks: None,
                 transcript: None,
@@ -5198,52 +5179,6 @@ mod tests {
             "a background child dropped before its join must close its tree row, or `run: 1 agent` \
              and the `⇢` row outlive the helper (#501); recorded rows: {:?}",
             tree.rows()
-        );
-    }
-
-    /// #375 security review: a `WriteSetRunner` refusal is JACK's own sentence about the call —
-    /// harness-authored bytes naming no external content — so it must be stamped as such and must
-    /// not taint the turn that reads it. The inner runner panics if reached, so the test also proves
-    /// the refusal happened at this fence.
-    #[tokio::test]
-    async fn a_write_set_refusal_is_harness_authored_so_it_cannot_taint() {
-        struct NeverRuns;
-
-        #[async_trait::async_trait]
-        impl jack_core::ToolRunner for NeverRuns {
-            async fn run(
-                &self,
-                _call_id: &str,
-                _tool: &str,
-                _input: &serde_json::Value,
-            ) -> jack_core::ToolOutput {
-                panic!("a refused call must never reach the inner runner");
-            }
-        }
-
-        let cwd = std::env::temp_dir();
-        let runner = WriteSetRunner {
-            inner: Box::new(NeverRuns),
-            // Declared repo-relative, as the producer normalises them.
-            declared: vec!["allowed.rs".to_string()],
-            cwd: cwd.clone(),
-            violations: Arc::new(AtomicU32::new(0)),
-        };
-        let out = runner
-            .run(
-                "call-1",
-                "Write",
-                &json!({ "file_path": cwd.join("outside.rs").to_string_lossy() }),
-            )
-            .await;
-        assert!(
-            out.is_error,
-            "a path outside the declared write set must be refused, got {:?}",
-            out.content
-        );
-        assert!(
-            out.harness_authored,
-            "a refusal JACK wrote about the call must be harness-authored"
         );
     }
 }

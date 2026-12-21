@@ -24,10 +24,6 @@ libc = "0.2"
 # through the same owner-only choke points every other state writer uses. `jack-config` is serde
 # only, so this adds no tree.
 jack-config.workspace = true
-# #679 LOW: the `<cross-session-message>` attribute renderer routes its three interpolated values
-# through the shared `escape_frame_attribute` (#378). `jack-provider` depends on `jack-config` and
-# `jack-sandbox` alone and knows nothing of `jack-peer`, so the edge is acyclic.
-jack-provider.workspace = true
 
 # Windows pid liveness for peer discovery (#365): `kill(pid, 0)` has no Windows spelling, so the
 # same question is asked with `OpenProcess` + `GetExitCodeProcess`. Target-scoped.

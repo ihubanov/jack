@@ -238,7 +238,6 @@ impl ToolRunner for FileRunner {
             .and_then(Value::as_str)
             .unwrap_or("<no path>");
         ToolOutput {
-            harness_authored: false,
             content: format!("{tool} applied to {path}"),
             blocks: None,
             transcript: None,

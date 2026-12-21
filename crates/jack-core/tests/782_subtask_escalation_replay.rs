@@ -127,7 +127,6 @@ impl jack_core::ToolRunner for ReadRunner {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("<no path>");
         jack_core::ToolOutput {
-            harness_authored: false,
             content: format!("{tool} {path}: gate 1 rejects a stale lock"),
             blocks: None,
             transcript: None,

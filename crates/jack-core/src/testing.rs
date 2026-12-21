@@ -194,7 +194,6 @@ impl StubToolRunner {
     pub fn returning(content: impl Into<String>) -> Self {
         Self {
             output: ToolOutput {
-                harness_authored: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,
@@ -209,7 +208,6 @@ impl StubToolRunner {
     pub fn failing(content: impl Into<String>) -> Self {
         Self {
             output: ToolOutput {
-                harness_authored: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,
@@ -224,7 +222,6 @@ impl StubToolRunner {
     pub fn returning_blocks(content: impl Into<String>, blocks: serde_json::Value) -> Self {
         Self {
             output: ToolOutput {
-                harness_authored: false,
                 content: content.into(),
                 blocks: Some(blocks),
                 transcript: None,
@@ -239,7 +236,6 @@ impl StubToolRunner {
     pub fn returning_transcript(content: impl Into<String>, transcript: serde_json::Value) -> Self {
         Self {
             output: ToolOutput {
-                harness_authored: false,
                 content: content.into(),
                 blocks: None,
                 transcript: Some(transcript),
@@ -257,7 +253,6 @@ impl StubToolRunner {
     pub fn returning_outcome(content: impl Into<String>, outcome: serde_json::Value) -> Self {
         Self {
             output: ToolOutput {
-                harness_authored: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,

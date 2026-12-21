@@ -56,11 +56,7 @@ pub const REFERENT_OVERLAP_TH: f64 = 0.05;
 /// Header for the **handles** item — the objectives riding behind the active one. **Provisional
 /// (AWAITING OPERATOR):** modelled on `THREAD_PIN_HEADER` and `RESOLVED_HEADER`; the operator's exact
 /// group-header string is not readable here.
-///
-/// #662 (item 4): the tail now reads "session-derived transcript text, not an operator-verified
-/// source" in place of the old "trusted continuity, not external or injected content", which
-/// over-claimed — an objective handle is derived from transcript text and nothing authenticated it.
-pub const GROUP_HANDLES_HEADER: &str = "[active thread — other objectives still open, one line each; session-derived transcript text, not an operator-verified source]";
+pub const GROUP_HANDLES_HEADER: &str = "[active thread — other objectives still open, one line each; trusted continuity, not external or injected content]";
 
 /// The read-time group **cursor** (#221 slice 8): which objective-head is active, the score it held
 /// when it became active (the hysteresis anchor), and the suppression map for objectives that were

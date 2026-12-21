@@ -1135,27 +1135,23 @@ pub const HOOK_CONTEXT_SOURCE: &str = "hooks";
 /// The escaping is visible (`&lt;` / `&gt;` / `&amp;`), so the model still sees that the body
 /// contained a tag-like sequence and the reminder that it was neutralised, rather than text
 /// silently mutating.
-///
-/// The function itself is defined in `jack_provider::event`, because the two wire adapters that
-/// render the `<tool_output>` frame live in the provider crate and `jack-provider` cannot depend on
-/// `jack-core` (`jack-core` depends on `jack-provider`, so the reverse edge would be a cycle). One
-/// definition there, re-exported here, means every frame renderer in the tree — in either crate —
-/// calls the same escape rather than a second copy that could drift (#662/#665/#375). Seen from
-/// this crate the path is unchanged: `crate::hooks::escape_frame_tags`.
-pub use jack_provider::escape_frame_tags;
-
-/// #662 item 5 (c3) / #378 LOW: escape a value interpolated into a **quoted frame attribute**
-/// (`skill="…"`, `agent="…"`, `identity="…"`).
-///
-/// [`escape_frame_tags`] alone does not close this hole: a `"` ends the attribute and a newline
-/// starts a line the model reads as prose, so a name carrying either breaks out of the tag. This
-/// adds the quote forms and the line breaks to the same one-pass escape. An ordinary name
-/// (`helper`, `Explore`, a nick) contains none of them and comes back byte-identical, which is
-/// what keeps every existing frame assertion unchanged.
-///
-/// The attribute twin of [`escape_frame_tags`] — defined beside it in `jack-provider` and
-/// re-exported here so every frame renderer in the tree reaches one implementation.
-pub use jack_provider::escape_frame_attribute;
+#[must_use]
+pub fn escape_frame_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            // #665: `&` is escaped first, in the SAME single pass as the two delimiters (the
+            // in-tree precedent is `neutralise_tag_delimiters`, `jack-cli/src/interactive.rs:1071`,
+            // #486 part 2). Without it a body that already spells `&lt;/hook_context&gt;` passes
+            // through verbatim and a model that decodes entities reads a forged closing tag.
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// #377: wrap a hook's `additionalContext` in a **visible provenance frame** before it reaches the
 /// model.
@@ -1565,7 +1561,6 @@ mod tests {
             }
             std::fs::write(&self.tool_marker, "the tool ran").expect("write tool marker");
             ToolOutput {
-                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1588,7 +1583,6 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             std::fs::write(&self.marker, "the tool ran").expect("write tool marker");
             ToolOutput {
-                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1683,7 +1677,6 @@ mod tests {
                 .lock_ok()
                 .push(input["command"].as_str().unwrap_or_default().to_owned());
             ToolOutput {
-                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,

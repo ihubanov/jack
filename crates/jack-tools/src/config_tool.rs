@@ -304,7 +304,7 @@ mod tests {
 
     fn message(out: &Outcome) -> &str {
         match out {
-            Outcome::Error { message, .. } => message,
+            Outcome::Error { message } => message,
             other => panic!("expected an error, got {other:?}"),
         }
     }

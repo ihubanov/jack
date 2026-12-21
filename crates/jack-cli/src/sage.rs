@@ -1945,18 +1945,11 @@ impl SageSurface {
         };
         // #456: the replacement fields are read only when the REPLACES arm is on, so the default
         // path is unchanged. A supplied id must name something (an empty id is a caller error).
-        // #662 item 5: this `<tool_use_error>` frame is closed by a literal tag, and `message`
-        // quotes replay-supplied text (a memory id, a caller reason) — a `</tool_use_error>` in it
-        // would close the frame early and let the rest read as ordinary prompt text. Escaped
-        // through the shared rule, which leaves an ordinary message byte-identical.
         let (replaces_memory_id, replacement_reason) =
             match replacement_fields(input, jack_sage::replaces_enabled()) {
                 Ok(fields) => fields,
                 Err(message) => {
-                    return Outcome::error(format!(
-                        "<tool_use_error>{}</tool_use_error>",
-                        jack_core::hooks::escape_frame_tags(message)
-                    ))
+                    return Outcome::error(format!("<tool_use_error>{message}</tool_use_error>"))
                 }
             };
         // #457: compose the evidence body only when the arm is on. Off leaves the staged record
@@ -1964,10 +1957,7 @@ impl SageSurface {
         let evidence = match evidence_body(input, jack_sage::evidence_enabled()) {
             Ok(body) => body,
             Err(message) => {
-                return Outcome::error(format!(
-                    "<tool_use_error>{}</tool_use_error>",
-                    jack_core::hooks::escape_frame_tags(&message)
-                ))
+                return Outcome::error(format!("<tool_use_error>{message}</tool_use_error>"))
             }
         };
         // #436 S3: facts go to the ONE domain the memory gate judges. The gate scopes by domain
@@ -3522,7 +3512,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         Outcome::Ok { content, data } => {
             json!({ "tool": tool, "status": "ok", "content": content, "data": data })
         }
-        Outcome::Error { message, .. } => {
+        Outcome::Error { message } => {
             json!({ "tool": tool, "status": "error", "content": message, "data": Value::Null })
         }
         Outcome::Denied { reason } => {
@@ -9976,7 +9966,7 @@ mod tests {
             ("sage_turn", surface.turn(&json!({ "topic": "x" }))),
         ] {
             match outcome {
-                Outcome::Error { message, .. } => assert!(
+                Outcome::Error { message } => assert!(
                     message.contains(tool),
                     "`{tool}` error must name the tool: {message}"
                 ),
@@ -10006,7 +9996,7 @@ mod tests {
             surface.turn(&json!({ "topic": "x" })),
         ] {
             match outcome {
-                Outcome::Error { message, .. } => assert!(
+                Outcome::Error { message } => assert!(
                     message.contains("no node listening on 127.0.0.1:8097"),
                     "the broken reason must reach the model-visible result: {message}"
                 ),
@@ -10036,7 +10026,7 @@ mod tests {
             surface.task(&json!({ "content": "x" })),
         ] {
             match outcome {
-                Outcome::Error { message, .. } => assert!(
+                Outcome::Error { message } => assert!(
                     message.contains("198.51.100.9"),
                     "the refused address must reach the caller: {message}"
                 ),

@@ -167,7 +167,7 @@ impl WaitArmer for WatchArmer {
                 self.armed().insert(key, id.clone());
                 Ok(id)
             }
-            Outcome::Error { message, .. } => Err(message),
+            Outcome::Error { message } => Err(message),
             Outcome::Denied { reason } => Err(reason),
         }
     }

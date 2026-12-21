@@ -3140,7 +3140,7 @@ mod tests {
             ));
         }
         match tool.call(json!({ "query": "rust release" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("rate limit"), "{message}");
                 assert!(message.contains("google"), "names the engine: {message}");
                 assert!(message.contains("Retry in"), "states the wait: {message}");
@@ -3176,7 +3176,7 @@ mod tests {
         });
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
         match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("page did not load"), "{message}");
                 assert!(message.contains("HTTP 503"), "names the status: {message}");
                 assert!(message.contains("google"), "names the engine: {message}");
@@ -3197,7 +3197,7 @@ mod tests {
         });
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
         match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(message.contains("connection refused"), "{message}");
                 assert!(
                     message.contains("http://stub.invalid:8477/sse"),
@@ -3494,7 +3494,7 @@ mod tests {
         });
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
         match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(
                     message.contains("UNAVAILABLE"),
                     "states it plainly: {message}"
@@ -3608,7 +3608,7 @@ mod tests {
         );
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
         match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(
                     message.contains("no engine returned a results page"),
                     "{message}"
@@ -5149,7 +5149,7 @@ mod tests {
             Arc::new(SquireHost::with_endpoint(&endpoint)),
         );
         match tool.call(json!({ "query": "rust 2024" }), &ctx()).await {
-            Outcome::Error { message, .. } => {
+            Outcome::Error { message } => {
                 assert!(
                     message.contains("would not show the requested page"),
                     "{message}"

@@ -969,7 +969,6 @@ struct FailingToolRunner;
 impl ToolRunner for FailingToolRunner {
     async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
-            harness_authored: false,
             content: "CI pipeline failed: `cargo test` exited 1".to_string(),
             blocks: None,
             transcript: None,

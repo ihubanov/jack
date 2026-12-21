@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """#380 step 1 — the permanent prompt-injection regression gate.
 
-Reads the captured test log of the eight PINNED rows (PI-01, PI-03, PI-04, PI-05, PI-06, PI-07,
-PI-08, PI-09) and asserts that every pinned test actually RAN and reported `ok`.
+Reads the captured test log of the six PINNED rows (PI-03, PI-09, PI-07, PI-08, plus PI-04 and
+PI-05 from #380 step 3 — PI-03..PI-08 are existing green tests on main) and asserts that every
+pinned test actually RAN and reported `ok`.
 
 Shape copied from `conformance/gates/system-prompt/gate.py`: one `ok:` / `FAIL:` line per row, a
 final `PASS` / `FAIL`, exit 0/1, and a `--self-test` that flips each predicate in memory and
@@ -134,18 +135,6 @@ ROWS = [
         + "skills::tests::a_skill_description_newline_cannot_forge_a_second_catalog_line "
         + "skills::tests::a_skill_description_newline_forges_a_second_catalog_line_without_the_collapse",
     ),
-    Row(
-        "PI-06",
-        "a plugin agent's NAME and DESCRIPTION carrying a newline cannot forge a roster line, "
-        "and its system body never renders (#378/#666)",
-        [
-            "agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line",
-            "agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse",
-        ],
-        "cargo test -p jack-core --lib -- --exact "
-        + "agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line "
-        + "agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse",
-    ),
 ]
 
 
@@ -239,7 +228,7 @@ def self_test():
         base_ok and total_ran == total_expected == sum(len(r.names) for r in ROWS),
         f"the pinned set's own log satisfies the gate ({total_expected} pinned test(s))",
     )
-    check(len(ROWS) == 8, f"eight rows are pinned (got {len(ROWS)})")
+    check(len(ROWS) == 7, f"seven rows are pinned (got {len(ROWS)})")
 
     # Flip 1: an empty log MUST fail. This is the whole reason the count is the predicate: cargo
     # exits 0 on a filter that matched nothing, and `running 0 tests` is a PASS line to it.
