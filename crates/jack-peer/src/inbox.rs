@@ -881,6 +881,108 @@ mod tests {
         let _ = handle.join();
     }
 
+    /// #717: a sender that HALF-CLOSES after writing its envelope is answered and then released at
+    /// once — not held ~5 s while `on_message` waits out a turn's lock.
+    ///
+    /// The supervisor's wire trace (2026-12-21): the sender wrote its envelope and half-closed at
+    /// 0.128 s, Jack's receipt came back at 0.128 s, and Jack's EOF did not arrive until 5.443 s.
+    /// Against an immediate ack, that linger is what makes the official sender report "Timed out
+    /// sending". The EOF is only noticed when the read loop's NEXT `read_line` returns `Ok(0)`, and
+    /// that read sits BEHIND `on_message`, which blocks on a lock the turn owns.
+    ///
+    /// `on_message` is gated exactly as in `a_busy_receiver_still_acks_inside_the_sender_timeout`:
+    /// the gate is never sent during the measurement, so the only way this EOF can arrive inside
+    /// 500 ms is if the write side is shut down before the callback blocks. And the receipt must
+    /// stay in the sender's own dialect — this is a timing fix, not a dialect change.
+    #[test]
+    fn a_half_closed_sender_sees_eof_right_after_the_receipt() {
+        let path = tmp_socket("eof");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        // Closed only when the test drops it: the callback outlasts the whole send.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    seen_tx.send(f).unwrap();
+                    // Stands in for the turn holding the lock delivery needs.
+                    let _ = gate_rx.recv();
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        // The official envelope, verbatim (the same capture the other official tests use).
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-717","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#717-EOF: inert fixture. No action requested.\n\n"#,
+            r#"</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.write_all(wire.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        // What the official sender does at 0.128 s: it has nothing more to say.
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
+        assert_eq!(
+            crate::official::parse_receipt(&line),
+            Some(crate::official::OfficialReceipt::Queued),
+            "the receipt must still be in the sender's own dialect, got {line:?}"
+        );
+        let receipt_at = std::time::Instant::now();
+
+        // Now the half-close must be answered with an EOF of Jack's own — at once, not when the
+        // gate releases. The read is bounded well inside the sender's receipt timeout, so a
+        // regression fails with the elapsed number rather than a bare block.
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .unwrap();
+        let mut tail = String::new();
+        match reader.read_line(&mut tail) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF after the receipt, got {n} more bytes: {tail:?}"),
+            Err(err) => panic!(
+                "Jack held the connection open after the receipt — the EOF waited out the gate \
+                 ({:?}), which is the ~5.3 s linger a half-closed sender times out on (#717)",
+                err.kind()
+            ),
+        }
+        let waited = receipt_at.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the EOF must follow the receipt promptly, not after the callback: {waited:?}"
+        );
+
+        // The frame itself still reached the callback, which the gate is still holding.
+        assert!(
+            matches!(
+                seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Frame::Message { .. })
+            ),
+            "the message must still be delivered to the callback"
+        );
+
+        drop(gate);
+        let _ = handle.join();
+    }
+
     /// #908 the other way: a receiver that is gone is still a FAILURE, not a queued receipt.
     ///
     /// Acking earlier must not make an absent peer look delivered. Connecting to a path with no
