@@ -3963,8 +3963,11 @@ mod tests {
                 TurnOrigin::UntrustedRecall,
                 UntrustedText::from_recall_text(&format!("see {}", canary.display())),
             );
-            let refused = refusal(&request("Bash", json!({ "command": "cat ./link" })), &scope_ctx)
-                .expect("a workspace symlink to a recalled outside file must stay refused");
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat ./link" })),
+                &scope_ctx,
+            )
+            .expect("a workspace symlink to a recalled outside file must stay refused");
             assert!(refused.contains(want), "{refused}");
             let _ = std::fs::remove_dir_all(&base);
         }
@@ -3974,12 +3977,12 @@ mod tests {
                 TurnOrigin::UntrustedPeer,
                 UntrustedText::from_recall_text("see /outside/canary.txt"),
             );
-            let refused = refusal(&request("Bash", json!({ "command": "cat /etc/hosts" })), &ctx())
-                .expect("the peer channel must still refuse a path outside the workspace");
-            assert!(
-                refused.contains("it is outside the workspace"),
-                "{refused}"
-            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat /etc/hosts" })),
+                &ctx(),
+            )
+            .expect("the peer channel must still refuse a path outside the workspace");
+            assert!(refused.contains("it is outside the workspace"), "{refused}");
         }
     }
 
