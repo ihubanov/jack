@@ -85,7 +85,7 @@ pub(crate) fn summary(messages: &[Message]) -> Option<String> {
                 let Some((id, status)) = report_header(unit) else {
                     continue;
                 };
-                if !reported.iter().any(|seen| *seen == id) {
+                if !reported.contains(&id) {
                     continue;
                 }
                 // #463/#697: a non-terminal window is a progress `update`, read off the header
