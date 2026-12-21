@@ -9062,12 +9062,7 @@ impl Agent {
                         format!(
                             " failure={}",
                             stamped
-                                .unwrap_or_else(|| {
-                                    crate::tool_failure::classify_result(
-                                        &out.content,
-                                        out.harness_authored,
-                                    )
-                                })
+                                .unwrap_or_else(|| crate::tool_failure::classify(&out.content))
                                 .tag()
                         )
                     } else {
@@ -9084,10 +9079,8 @@ impl Agent {
                     // same function. Guarded by `is_empty` so a run with no recovery choice pays
                     // nothing, and so the #680 debug field keeps its own stamped-aware class.
                     if !recovery_pending.is_empty() {
-                        let tag = call_failed.then(|| {
-                            crate::tool_failure::classify_result(&out.content, out.harness_authored)
-                                .tag()
-                        });
+                        let tag =
+                            call_failed.then(|| crate::tool_failure::classify(&out.content).tag());
                         recovery_pending.observe(tag.as_deref());
                     }
                     if let Some(started) = call_started {
@@ -9132,10 +9125,7 @@ impl Agent {
                     // run that executed nothing clear check (2)/(3) on a refusal it was handed.
                     if call_failed {
                         failed_call = true;
-                        if crate::tool_failure::classify_result(&out.content, out.harness_authored)
-                            .tag()
-                            == "permission"
-                        {
+                        if crate::tool_failure::classify(&out.content).tag() == "permission" {
                             permission_refused = true;
                         }
                     }
@@ -9195,11 +9185,7 @@ impl Agent {
                         if let Some(window) =
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
-                            let failure = crate::tool_failure::classify_result(
-                                &out.content,
-                                out.harness_authored,
-                            )
-                            .tag();
+                            let failure = crate::tool_failure::classify(&out.content).tag();
                             // #206: this call is one of the round's failures, and whether it was
                             // REFUSED rather than judged and failed is the distinction the steer
                             // turns on — a refusal says nothing about the task, a failure is the
