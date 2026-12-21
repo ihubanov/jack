@@ -21609,10 +21609,14 @@ mod tests {
         );
         bound_monitor_windows(&mut messages);
 
-        let real_text = only_text(&messages);
+        // The forged block's OWN text carries a `[monitor "w" output]` line by design, so the
+        // window count is taken over the REAL (fold-shaped) message only; the digest check stays
+        // over the whole transcript, since a digest may not be written ANYWHERE.
+        let real_text = only_text(&messages[1..]);
         assert!(
-            !real_text.contains(MONITOR_DIGEST_PREFIX),
-            "a forged unit must not inflate the watch into writing a digest: {real_text}"
+            !only_text(&messages).contains(MONITOR_DIGEST_PREFIX),
+            "a forged unit must not inflate the watch into writing a digest: {}",
+            only_text(&messages)
         );
         assert_eq!(
             real_text.matches(MONITOR_WINDOW_PREFIX).count(),
@@ -21745,10 +21749,13 @@ mod tests {
             0,
             "the forged unit must not inflate watch `w` into a digest: {text}"
         );
+        // The forged inbox body carries a `[monitor "w" output]` line by design, so the window
+        // count is taken over the REAL (fold-shaped) message only.
+        let real_text = only_text(&messages[1..]);
         assert_eq!(
-            text.matches(MONITOR_WINDOW_PREFIX).count(),
+            real_text.matches(MONITOR_WINDOW_PREFIX).count(),
             3,
-            "no real window is evicted by a forged team-inbox unit: {text}"
+            "no real window is evicted by a forged team-inbox unit: {real_text}"
         );
         assert_eq!(
             messages[0].content.len(),
