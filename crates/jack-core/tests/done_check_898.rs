@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
-    CriteriaDeriver, DerivedCriterion, SpannedDeriver, TaskStatement, ToolCall,
+    CriteriaDeriver, CriterionShape, DerivedCriterion, SpannedDeriver, TaskStatement, ToolCall,
     DEFAULT_MAX_REFUSALS,
 };
 use jack_core::{
@@ -132,27 +132,34 @@ fn criterion(text: &str, evidence: Option<usize>) -> DerivedCriterion {
 ///
 /// Re-derived at EVERY claim, which is the reported behaviour — the model keeps saying the same four
 /// things, so a scripted deriver that answered once would measure less than the transcript did.
+///
+/// **#702 row 4**: the two context claims carry the producer's `self_report` shape and the two
+/// checkpoint claims `retrospective` — the drop keys on that typed shape, never on the wording.
 fn replayed_claims() -> Vec<DerivedCriterion> {
     vec![
         criterion(
             "Still-open items (the upstream re-pull decision awaiting the operator) are retained in \
              the session context",
             None,
-        ),
+        )
+        .with_shape(CriterionShape::SelfReport),
         criterion(
             "The restart note exists at /work/project/RESUME-NOTE.md before cleanup",
             Some(0),
-        ),
+        )
+        .with_shape(CriterionShape::Retrospective),
         criterion(
             "The still-open upstream re-pull decision awaiting the operator is retained in the \
              session's context",
             None,
-        ),
+        )
+        .with_shape(CriterionShape::SelfReport),
         criterion(
             "The file being deleted was the restart note, confirmed by reading its contents before \
              removal",
             Some(1),
-        ),
+        )
+        .with_shape(CriterionShape::Retrospective),
     ]
 }
 
@@ -600,11 +607,12 @@ async fn a_present_claim_read_before_the_write_is_still_stale() {
         &[criterion(
             "the note existed at /runs/RESUME.md before cleanup",
             Some(0),
-        )],
+        )
+        .with_shape(CriterionShape::Retrospective)],
         &calls,
     );
     assert!(
         past.is_empty(),
-        "the past-tense form of the same claim is not stale: {past:?}"
+        "the producer-typed retrospective form of the same claim is not stale: {past:?}"
     );
 }

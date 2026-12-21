@@ -1230,6 +1230,63 @@ impl Evidence {
     }
 }
 
+/// **#702 row 4**: what the PRODUCER of a criterion said the criterion IS.
+///
+/// A criterion's feel is not evidence about it. Before this, whether a criterion could be dropped
+/// from the finish gate, or forgiven its aged citation, was decided by lowercasing its TEXT and
+/// scanning for marker substrings ([`SELF_REPORT_MARKERS`], [`RETROSPECT_MARKERS`],
+/// [`PAST_MARKERS`]) — so a plain end-state claim that merely quoted a tool result or a recalled
+/// note containing `" was "` or `in memory` or `before cleanup` was judged self-evident and
+/// silently dropped, and the run could end without ever proving it.
+///
+/// The decision now rides on THIS typed field, which only the producer sets: the deriver's own
+/// `shape` in [`parse_derived`], or a constructor / [`DerivedCriterion::with_shape`] in code. Absent
+/// a classification the shape is [`Self::Provable`] — nothing is dropped on a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CriterionShape {
+    /// The default: an ordinary criterion, judged only by its citation.
+    #[default]
+    Provable,
+    /// The producer says the claim is about the agent's own context, memory or intentions — no call
+    /// can print it, so an uncited one is dropped and a cited one is never refused.
+    SelfReport,
+    /// The producer says the claim names a moment the run deliberately left (a file the request
+    /// asked to delete). Uncited it is dropped, and a later write does not age its citation out.
+    Retrospective,
+    /// The producer says the claim is explicitly about a PAST state, so the staleness question is
+    /// the wrong one — but it is still a real claim, so an uncited one is NOT dropped.
+    Past,
+}
+
+impl CriterionShape {
+    /// Whether an UNCITED criterion of this shape is dropped from the finish gate.
+    #[must_use]
+    pub fn is_droppable(self) -> bool {
+        matches!(self, Self::SelfReport | Self::Retrospective)
+    }
+
+    /// Whether the stale arm is forgiven for this shape: the question staleness asks ("may the work
+    /// after the cited call have invalidated what it showed?") is the wrong one for a claim that was
+    /// never about how things stand now.
+    #[must_use]
+    pub fn forgives_staleness(self) -> bool {
+        matches!(self, Self::Past | Self::Retrospective)
+    }
+
+    /// Read the producer's own name for the shape, tolerantly: anything unrecognised is
+    /// [`Self::Provable`], the shape that drops nothing — misreading a reply must never *invent* a
+    /// classification that discards a criterion.
+    #[must_use]
+    pub fn from_token(token: &str) -> Self {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "self_report" | "self-report" | "self report" => Self::SelfReport,
+            "retrospective" => Self::Retrospective,
+            "past" => Self::Past,
+            _ => Self::Provable,
+        }
+    }
+}
+
 /// One acceptance criterion the deriver recovered from the original request.
 ///
 /// `PartialEq` only (not `Eq`) because [`Self::claim`] may carry a measured [`f64`]. Nothing in this
@@ -1241,6 +1298,10 @@ pub struct DerivedCriterion {
     /// The [`ToolCall::id`] whose output shows the criterion holds, or `None` when the deriver
     /// found nothing in the log that shows it.
     pub evidence: Option<usize>,
+    /// **#702 row 4**: the shape the PRODUCER gave this criterion — what decides whether it can be
+    /// dropped or forgiven staleness. [`CriterionShape::Provable`] (nothing classified) drops
+    /// nothing; see [`CriterionShape`] for why this is a field and not a text scan.
+    pub shape: CriterionShape,
     /// **#609 §4**: what the goal-closing claim rests on, when the deriver classified it.
     ///
     /// `None` is the pre-#609 shape — a bare citation with no evidence kind — and it keeps the
@@ -1260,6 +1321,7 @@ impl DerivedCriterion {
         Self {
             text: text.into(),
             evidence,
+            shape: CriterionShape::Provable,
             claim: None,
         }
     }
@@ -1270,8 +1332,19 @@ impl DerivedCriterion {
         Self {
             text: text.into(),
             evidence: Some(claim.id()),
+            shape: CriterionShape::Provable,
             claim: Some(claim),
         }
+    }
+
+    /// **#702 row 4**: tag this criterion with the producer's [`CriterionShape`].
+    ///
+    /// The only way a criterion becomes droppable or staleness-forgiven is through this field (the
+    /// derivation JSON's `shape`, or this call); no prose is scanned for it.
+    #[must_use]
+    pub fn with_shape(mut self, shape: CriterionShape) -> Self {
+        self.shape = shape;
+        self
     }
 }
 
@@ -1589,24 +1662,20 @@ const ABSENCE_MARKERS: &[&str] = &[
 // the file is deliberately GONE by the time the claim is graded — so "check it now" asks the model
 // to re-observe something that no longer exists, and it re-runs `ls` to no effect.
 //
-// The fix has two independent halves, in the file's standing shape: a keyword test in
-// [`is_self_evident`], which drops an UNCITED criterion of either shape, and a text test on the
-// [`Unverified::Stale`] arm, which forgives a CITED one whose citation the later write aged out.
-// Neither is a blanket waiver — see each list for what it is deliberately not allowed to match.
+// The fix has two independent halves, in the file's standing shape: a check of the criterion's
+// producer-set [`CriterionShape`], which drops an UNCITED criterion of the self-report or
+// retrospective shape, and the same shape on the [`Unverified::Stale`] arm, which forgives a CITED
+// one whose citation the later write aged out. **#702 row 4** moved this OFF the criterion's prose:
+// these marker lists no longer decide anything, so a criterion that merely quotes a tool result or
+// a recalled note containing `" was "` or `in memory` or `before cleanup` is not dropped.
 
-/// **#898**: words that make a criterion a claim about the agent's own context, memory or
-/// intentions — the run's own bookkeeping rather than anything a tool produced.
-///
-/// These are the ONE family that bypasses the [`MEASURABLE_MARKERS`] veto, and the reason is the
-/// veto's own reason: the veto exists because a named artifact makes a claim re-openable, so a
-/// negative that names one ("no errors in the log") is worth keeping. A claim about the session
-/// context is not re-openable whatever else it names — the context rides in the request, and no
-/// call can print it — so the veto would only be right about a subject the criterion does not
-/// actually have.
-///
-/// Matched on the lowercased text, and kept narrow to the nominal forms so an ordinary workspace
-/// criterion ("the config file") cannot be swept in: this decides whether evidence is asked for.
-const SELF_REPORT_MARKERS: &[&str] = &[
+// The lists below are kept as **hints only** — how a criterion of each shape usually reads, for
+// the deriver's prompt and for readers — and the gate reads NONE of them to decide anything.
+// A criterion's fate is decided by [`CriterionShape`], never by a substring of its prose.
+
+/// **#898 hint**: words a criterion of the [`CriterionShape::SelfReport`] shape usually carries
+/// ("the decision is retained in the session context"). Read by the prompt only.
+pub const SELF_REPORT_MARKERS: &[&str] = &[
     "session context",
     "session's context",
     "own context",
@@ -1621,18 +1690,9 @@ const SELF_REPORT_MARKERS: &[&str] = &[
     "remembers that",
 ];
 
-/// **#898**: phrases that make a criterion a claim about a PAST state — true at a moment the run
-/// already passed, rather than about how things stand now.
-///
-/// This is the test on the [`Unverified::Stale`] arm. Staleness asks "may the work after the cited
-/// call have invalidated what it showed?", which is the right question for a present-tense claim and
-/// the wrong one for a past-tense claim: "the note was there before cleanup" is not made false by
-/// the cleanup — the removal *is what created the pastness*. Refusing it as stale asks the run to
-/// re-check a state it deliberately left.
-///
-/// The bare copulas carry spaces so `was` cannot match inside another word. Nothing here is
-/// sufficient on its own to drop a criterion: only [`RETROSPECT_MARKERS`] does that.
-const PAST_MARKERS: &[&str] = &[
+/// **#898 hint**: phrases a criterion of the [`CriterionShape::Past`] shape usually carries. Read by
+/// nothing in the decision; the stale arm keys on [`CriterionShape::forgives_staleness`].
+pub const PAST_MARKERS: &[&str] = &[
     " was ",
     " were ",
     " had ",
@@ -1645,15 +1705,9 @@ const PAST_MARKERS: &[&str] = &[
     "formerly",
 ];
 
-/// **#898**: the retrospective anchors that make an UNCITED past claim droppable.
-///
-/// A past claim cites an earlier call and is forgiven on the stale arm; an uncited one has nothing
-/// to forgive, so it would be refused as `NoEvidence` for a state the run can no longer show. Only a
-/// claim that names a checkpoint ("before cleanup", "earlier in the turn") is dropped, which is what
-/// keeps the bare past copula honest: "the tests passed" names an engineering end-state the suite
-/// can be re-run for, so it stays a criterion, while "the note was the restart note, confirmed
-/// before removal" names a moment.
-const RETROSPECT_MARKERS: &[&str] = &[
+/// **#898 hint**: anchors a criterion of the [`CriterionShape::Retrospective`] shape usually
+/// carries ("the note exists … before cleanup"). Read by nothing in the decision.
+pub const RETROSPECT_MARKERS: &[&str] = &[
     "before cleanup",
     "before removal",
     "before the removal",
@@ -1668,31 +1722,6 @@ const RETROSPECT_MARKERS: &[&str] = &[
     "had been read",
     "had been verified",
 ];
-
-/// **#898**: is this criterion about the agent's own context, memory or intentions?
-#[must_use]
-pub fn is_self_report(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    SELF_REPORT_MARKERS
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
-
-/// **#898**: is this criterion an explicitly past-tense claim (see [`PAST_MARKERS`])?
-#[must_use]
-pub fn is_past_claim(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    PAST_MARKERS.iter().any(|needle| lower.contains(needle))
-}
-
-/// **#898**: is this criterion a past claim anchored to a checkpoint, so an uncited one is dropped?
-#[must_use]
-fn is_retrospective(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    RETROSPECT_MARKERS
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
 
 /// Words that make a criterion MEASURABLE — something a call can print, count or open.
 ///
@@ -1733,21 +1762,22 @@ const MEASURABLE_MARKERS: &[&str] = &[
 
 /// **#803: is this criterion satisfied by an absence or by process prose, so no call can cite it?**
 ///
-/// A criterion qualifies on any of three arms:
+/// A criterion qualifies on either arm:
 ///
-/// 0. **#898** it is about the agent's own context/memory (`is_self_report`), or it is a past claim
-///    anchored to a checkpoint (`is_retrospective`) — see both, including why these two and not the
-///    whole of [`PAST_MARKERS`] bypass the veto; or
 /// 1. a [`SHAPE_MARKERS`] phrase — process-and-nothing-else ("run in a single thread", "no
 ///    fan-out"); or
 /// 2. a [`PROCESS_MARKERS`] word **and** an [`ABSENCE_MARKERS`] word — "no subtasks were spawned",
 ///    "no background agents were launched".
 ///
-/// For arms 1 and 2 the [`MEASURABLE_MARKERS`] veto applies: it is what keeps "no failing tests" and
-/// "no errors in the build log" — negatives that are entirely provable — from being dropped. It is
-/// applied as a veto rather than as a third required signal so a criterion naming a count stays even
-/// when its wording is otherwise process-shaped. Arm 0 runs before it, for the reason given at the
-/// top of that list.
+/// The [`MEASURABLE_MARKERS`] veto applies: it is what keeps "no failing tests" and "no errors in
+/// the build log" — negatives that are entirely provable — from being dropped. It is applied as a
+/// veto rather than as a third required signal so a criterion naming a count stays even when its
+/// wording is otherwise process-shaped.
+///
+/// **#702 row 4**: the #898 self-report / retrospective arms that used to live here — and ran
+/// BEFORE the veto — are gone. Those shapes are now decided by the producer-set [`CriterionShape`]
+/// and never by a substring of the criterion's text; a criterion that merely mentions `in memory`
+/// or `before cleanup` is no longer judged self-evident for it.
 ///
 /// **What it can wrongly drop:** a criterion that mixes an unprovable clause with a provable one
 /// ("no subagent was launched"). That is a missed catch, never a false refusal — the same direction
@@ -1758,15 +1788,6 @@ const MEASURABLE_MARKERS: &[&str] = &[
 #[must_use]
 pub fn is_self_evident(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    // **#898 first, and BEFORE the veto.** A self-report ("… retained in the session context") or a
-    // past claim anchored to a checkpoint ("… before cleanup") names no re-openable artifact however
-    // many [`MEASURABLE_MARKERS`] its prose happens to contain, so it cannot be defeated by the veto
-    // — "retained in the session context" would otherwise be kept on the strength of containing
-    // nothing measurable at all, which is luck rather than a rule. Both tests are narrow on purpose
-    // (see their own docs) so the ordinary workspace criterion is not swept in beside them.
-    if is_self_report(&lower) || is_retrospective(&lower) {
-        return true;
-    }
     if MEASURABLE_MARKERS
         .iter()
         .any(|needle| lower.contains(needle))
@@ -2022,8 +2043,22 @@ pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
         // usually the very check the refusal then demands again (`glab mr view` showing `opened`),
         // so leaving it to #600 keeps the block alive for a state the run cannot change.
         .filter(|criterion| !depends_on_outside_actor(&criterion.text))
-        .filter(|criterion| criterion.evidence.is_some() || !is_self_evident(&criterion.text))
+        .filter(|criterion| {
+            criterion.evidence.is_some()
+                || !(criterion.shape.is_droppable() || is_self_evident(&criterion.text))
+        })
         .collect()
+}
+
+/// **#702 row 4**: does the producer's [`CriterionShape`] say this text is droppable?
+///
+/// [`Unverified`] carries only the criterion's text, so the shape is looked up in the criteria the
+/// pass was handed. A text with no matching criterion is not droppable — the same direction the
+/// rest of this fix errs in: an unknown criterion is never silently discarded.
+fn item_is_droppably_shaped(text: &str, criteria: &[DerivedCriterion]) -> bool {
+    criteria
+        .iter()
+        .any(|criterion| criterion.text == text && criterion.shape.is_droppable())
 }
 
 // --- #906: a claim the reply never MADE is not a claim the turn owes -------------------------
@@ -3342,7 +3377,10 @@ fn check_citations_inner(
             // caller that hands criteria straight to `prove_goal_in` (a test seam, or a future
             // path that skipped the filter) still cannot be refused on one. Inert on the shipped
             // path, where the filter has already dropped these.
-            if is_self_evident(&criterion.text) || depends_on_outside_actor(&criterion.text) {
+            if criterion.shape.is_droppable()
+                || is_self_evident(&criterion.text)
+                || depends_on_outside_actor(&criterion.text)
+            {
                 continue;
             }
             // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
@@ -3411,10 +3449,10 @@ fn check_citations_inner(
             // The citation is real and successful by construction here (the `find` above and the
             // `!failed` arm are what let this be reached at all), so the claim is exactly what
             // acceptance (2) says it is — a past state already shown by an in-turn tool result, whose
-            // evidence is that result rather than the present. See [`PAST_MARKERS`] for what counts
-            // and, deliberately, for what does not: a bare present-tense claim keeps the stale rule
-            // untouched, which is what stops this being "stop checking".
-            && !is_past_claim(&criterion.text)
+            // evidence is that result rather than the present. **#702 row 4**: the forgiveness keys
+            // on the PRODUCER-set [`CriterionShape`], never on the criterion's prose — past-sounding
+            // wording alone no longer forgives a stale citation.
+            && !criterion.shape.forgives_staleness()
         {
             unverified.push(Unverified::Stale {
                 text: criterion.text.clone(),
@@ -4278,7 +4316,13 @@ fn prove_goal_inner(
     // where it was right, and only its *failure* is forgiven. The turn's answer is what matters:
     // "no subtasks were spawned (the cited call was stale)" is not a fact the model can fix by
     // running anything, so it must not block.
-    unverified.retain(|item| !is_self_evident(item.text()));
+    //
+    // **#702 row 4**: the #898 shapes ride the same final filter but key on the PRODUCER-set
+    // [`CriterionShape`] looked up by text in the in-scope `criteria` (an `Unverified` item carries
+    // only its text), never on a marker in the criterion's own prose.
+    unverified.retain(|item| {
+        !item_is_droppably_shaped(item.text(), criteria) && !is_self_evident(item.text())
+    });
     // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
     // never what ends the turn, on any arm that produced it.
     unverified.retain(|item| !depends_on_outside_actor(item.text()));
@@ -4448,7 +4492,9 @@ fn prove_goal_in_inner(
     // below, so the surface arm would happily put an absence criterion straight back. Kept before
     // the coherence push — that gap is a property of the repository, named by the code rather than
     // derived from the model, so it is always provable and must never be filtered here.
-    unverified.retain(|item| !is_self_evident(item.text()));
+    unverified.retain(|item| {
+        !item_is_droppably_shaped(item.text(), criteria) && !is_self_evident(item.text())
+    });
     // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
     // never what ends the turn, on any arm that produced it.
     unverified.retain(|item| !depends_on_outside_actor(item.text()));
@@ -5439,7 +5485,7 @@ the list of tool calls a run has made, each with an `id`.\n\
 \n\
 Reply with ONE JSON object and nothing else:\n\
 {\"criteria\":[{\"text\":\"...\",\"evidence\":12,\"evidence_kind\":\"observation\",\"confidence\":\
-\"observed\",\"source\":\"test_runner\"}]}\n\
+\"observed\",\"source\":\"test_runner\",\"shape\":\"self_report\"}]}\n\
 \n\
 Rules:\n\
 - Each criterion is a check the request implies, in one short line. State the end-state the request \
@@ -5474,7 +5520,10 @@ cite the call that observed it, which is enough.\n\
 already shows, reply {\"criteria\":[]}.";
 
 /// Parse a deriver's reply into criteria. The wire shape is one JSON object —
-/// `{"criteria":[{"text":"…","evidence":12}]}` — with `evidence` an id, `null`, or absent.
+/// `{"criteria":[{"text":"…","evidence":12,"shape":"…"}]}` — with `evidence` an id, `null`, or
+/// absent, and `shape` optional: one of `self_report`, `retrospective`, `past`, or absent for an
+/// ordinary criterion (**#702 row 4** — the producer's typed word for what the criterion is; see
+/// [`CriterionShape`]).
 ///
 /// **Never throws, never demands a clean reply**: a local model wraps its answer in prose or a code
 /// fence, so the scan reads the balanced `{…}` spans last-first (a reasoning model answers last) and
@@ -5500,6 +5549,13 @@ pub fn parse_derived(reply: &str) -> Option<Vec<DerivedCriterion>> {
             Some(DerivedCriterion {
                 text: one_line(text),
                 evidence,
+                // **#702 row 4**: the producer's own shape, from the `shape` field only. Absent or
+                // unrecognised is `Provable`, which drops nothing — the gate must never decide a
+                // criterion's fate from its prose.
+                shape: item
+                    .get("shape")
+                    .and_then(Value::as_str)
+                    .map_or(CriterionShape::Provable, CriterionShape::from_token),
                 // #609: a reply that also says WHAT its evidence is gets classified. A reply that
                 // does not (today's prompt) stays `None`, which `prove_goal` judges by the #600
                 // citation rules alone — so adding this cannot refuse a claim the deriver never
@@ -8780,51 +8836,61 @@ mod tests {
         }
     }
 
-    /// **#898 acceptance (1)**: the four strings the operator's transcript actually refused on, plus
-    /// the nominal self-report shapes beside them. None of these names anything a later call can
-    /// answer: the context rides in the request, and the file is gone by design.
+    /// **#898 acceptance (1)**, re-expressed on the **#702 row 4** typed shape: the four reported
+    /// strings plus the nominal neighbours are dropped when the PRODUCER types them self-report or
+    /// retrospective — and NOT for their wording alone (the row-4 RED tests in
+    /// `tests/done_check_702_row4.rs` pin that direction).
     #[test]
     fn a_self_report_or_a_past_checkpoint_claim_is_self_evident() {
-        for text in [
-            "Still-open items (the upstream re-pull decision awaiting the operator) are retained in \
-             the session context",
-            "The still-open upstream re-pull decision awaiting the operator is retained in the \
-             session's context",
-            "The restart note exists at /work/project/RESUME-NOTE.md before cleanup",
-            "The file being deleted was the restart note, confirmed by reading its contents before \
-             removal",
-            // The nominal neighbours, so the arm is a family rather than four strings.
-            "The open decision is retained in memory",
-            "The run intends to re-pull upstream later",
-            "The note had been read before the removal",
-            "The lane was idle prior to cleanup",
+        for (text, shape) in [
+            (
+                "Still-open items (the upstream re-pull decision awaiting the operator) are retained \
+                 in the session context",
+                CriterionShape::SelfReport,
+            ),
+            (
+                "The still-open upstream re-pull decision awaiting the operator is retained in the \
+                 session's context",
+                CriterionShape::SelfReport,
+            ),
+            (
+                "The restart note exists at /work/project/RESUME-NOTE.md before cleanup",
+                CriterionShape::Retrospective,
+            ),
+            (
+                "The file being deleted was the restart note, confirmed by reading its contents \
+                 before removal",
+                CriterionShape::Retrospective,
+            ),
+            ("The open decision is retained in memory", CriterionShape::SelfReport),
+            ("The run intends to re-pull upstream later", CriterionShape::SelfReport),
+            ("The note had been read before the removal", CriterionShape::Retrospective),
+            ("The lane was idle prior to cleanup", CriterionShape::Retrospective),
         ] {
-            assert!(is_self_evident(text), "should be self-evident: {text:?}");
+            let kept = keep_provable(vec![DerivedCriterion::citing(text, None).with_shape(shape)]);
+            assert!(
+                kept.is_empty(),
+                "a producer-typed {shape:?} criterion is dropped uncited: {text:?}"
+            );
         }
     }
 
-    /// The classification the stale arm uses, in both directions. A past claim is forgiven a stale
-    /// citation; an ordinary present-tense claim is not, which is what keeps the forgiveness from
-    /// becoming "stop checking".
+    /// **#702 row 4**: the shape is the PRODUCER's word, in both directions. A past-shaped claim is
+    /// forgiven a stale citation; an ordinary present-tense claim is not, which is what keeps the
+    /// forgiveness from becoming "stop checking".
     #[test]
     fn only_an_explicitly_past_claim_is_past_tense() {
-        for text in [
-            "The restart note exists at /runs/RESUME.md before cleanup",
-            "The file being deleted was the restart note",
-            "The note had been read before the removal",
-            "The lane was idle earlier",
-            "Office1 was re-pulled previously",
-            "The check ran prior to the edit",
-        ] {
-            assert!(is_past_claim(text), "should read as past: {text:?}");
+        for word in ["past", "retrospective", "retrospective "] {
+            assert!(
+                CriterionShape::from_token(word).forgives_staleness(),
+                "{word:?} forgives staleness"
+            );
         }
-        for text in [
-            "the file exists",
-            "the report is at report.html",
-            "the tests pass",
-            "hello.html is served on port 8080",
-        ] {
-            assert!(!is_past_claim(text), "should read as present: {text:?}");
+        for word in ["", "provable", "self_report", "utterly-unknown"] {
+            assert!(
+                !CriterionShape::from_token(word).forgives_staleness(),
+                "{word:?} does not forgive staleness"
+            );
         }
     }
 
@@ -8839,7 +8905,8 @@ mod tests {
         ];
         assert_eq!(
             check_citations(
-                &[citing("the note was read before removal", Some(0))],
+                &[citing("the note was read before removal", Some(0))
+                    .with_shape(CriterionShape::Past)],
                 &calls
             ),
             Vec::new(),
