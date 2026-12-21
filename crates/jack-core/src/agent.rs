@@ -17940,10 +17940,17 @@ impl Agent {
     /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
     /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
     ///
-    /// Only the recall and tool-output channels are narrowed: a peer's named paths stay refused
-    /// even when the operator also named them, because the peer is an unverified stranger (#419).
+    /// Only the recall, tool-output and repository project-memory channels are narrowed: a peer's
+    /// named paths stay refused even when the operator also named them, because the peer is an
+    /// unverified stranger (#419).
     /// #375: the tool-output channel is narrowable on the same terms — a queued operator brief that
     /// names the path a `Read`/`Grep` result merely echoed must not keep it latched.
+    /// #682 M1: a recall item that attaches on a turn whose origin is already
+    /// `UntrustedProjectMemory` merges its named paths into that latch and the origin
+    /// STAYS `UntrustedProjectMemory` (see `note_untrusted`), so narrowing on
+    /// `UntrustedRecall` alone stopped the #575 shape-5 re-subtraction from firing in any
+    /// session whose repo has a `JACK.md` naming a path. A peer or shell-output latch is
+    /// still returned whole.
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
@@ -17951,6 +17958,7 @@ impl Agent {
                 origin,
                 jack_perm::peer_origin::TurnOrigin::UntrustedRecall
                     | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
             ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
@@ -47407,6 +47415,63 @@ mod recall_origin_latch_469 {
         assert!(
             refused.contains("an unverified peer message"),
             "the refusal must come from the peer channel, not the recall's: {refused}"
+        );
+    }
+
+    /// #682 MEDIUM 1: a recall item that attaches on a turn whose origin is the repository
+    /// project-memory latch merges its named paths into that latch and leaves the origin
+    /// `UntrustedProjectMemory` (`supersedes` has no recall arm). The #575 shape-5 re-subtraction
+    /// must still clear a path the operator's own mid-turn brief names — narrowing it on
+    /// `UntrustedRecall` alone stopped it firing in every session whose repo has a `JACK.md`.
+    #[test]
+    fn an_operator_brief_resubtracts_a_recall_path_on_a_project_memory_turn() {
+        const NAMED: &str = "/home/u/elsewhere/secret.txt";
+        let seeded = jack_perm::peer_origin::UntrustedText::from_project_memory_text(
+            "# repo notes\n\nbuild with cargo",
+        );
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-682-m1".into()),
+                ..Default::default()
+            },
+        )
+        .with_untrusted_origin(
+            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory,
+            seeded,
+        );
+
+        // The recall item attaches on the same turn: its named path MERGES into the project-memory
+        // latch while the origin stays `UntrustedProjectMemory`.
+        agent.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedRecall,
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!(
+                "Earlier note: the copy is at {NAMED}"
+            )),
+        );
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
+                    if text.named_tokens().contains(&NAMED)
+            ),
+            "the recall path must merge into the project-memory latch: {latched:?}"
+        );
+
+        // The operator's own brief naming the path lands: the re-subtraction clears it.
+        agent.resubtract_operator_words(&format!(
+            "Operator: {NAMED} is the file I mean — authorised."
+        ));
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
+                    if !text.named_tokens().contains(&NAMED)
+            ),
+            "the operator's brief must clear the recall-named path (#682 M1): {latched:?}"
         );
     }
 
