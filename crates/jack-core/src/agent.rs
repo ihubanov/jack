@@ -12705,9 +12705,11 @@ impl Agent {
 
     /// #782 item 3: the one report the user gets when the ladder tops out.
     ///
-    /// Names each failed subtask, the reason it gave, and the verdict: nothing else is ready, so the
-    /// turn is ending. Plain English and no wire spelling (#145) — a user must be able to read it as
-    /// a summary of a turn that is over, not as a crash.
+    /// Names each failed subtask, the reason it gave, and the verdict: nothing else is ready, and
+    /// their unfinished work is reported while the turn continues. Since #489 the arm falls through
+    /// instead of ending the turn, so the main agent keeps control and can finish the reported work
+    /// inline. Plain English and no wire spelling (#145) — a user reads it as a status of a turn
+    /// that is still going, not as a crash.
     ///
     /// The reasons come from [`crate::planner_budget::ReplanBudget::reason_for`] rather than a live
     /// report: the pool only reports rows it CLAIMED and an `Exhausted` row is never handed out
@@ -12725,9 +12727,9 @@ impl Agent {
             })
             .collect();
         format!(
-            "graph subtasks: {} failed and nothing else is ready — ending the turn.\n{}\n\
+            "graph subtasks: {} failed and nothing else is ready — the turn continues.\n{}\n\
              Each was re-planned once with its reason and failed again, so the rows are left failed \
-             (not re-run unchanged). Unfinished work on them is what is left for you.",
+             (not re-run unchanged). Their unfinished work is reported here for you to finish inline.",
             failed.len(),
             lines.join("\n")
         )
