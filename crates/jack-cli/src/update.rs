@@ -680,10 +680,8 @@ pub fn verify_asset(bytes: &[u8], asset: &Asset) -> Result<()> {
 /// already handles redirects and TLS, and the live-transport HTTP stack is feature-gated off in
 /// the default build. `--fail` makes an HTTP error an error instead of a saved error page.
 ///
-/// UNBOUNDED — no `--max-time`. Only a caller that is NOT holding a launch up may use it (the
-/// explicit `jack update`); anything on the launch path must use [`fetch_within`] with a finite
-/// cap, because the stall case (an ESTABLISHED connection that stops moving) is bounded by nothing
-/// else (#714 review M3).
+/// Unbounded: an install is already slow and is not holding a launch up. A caller that cannot
+/// afford to wait uses [`fetch_within`] instead.
 pub fn fetch(url: &str, dest: &Path) -> Result<()> {
     fetch_within(url, dest, None)
 }
@@ -1403,12 +1401,7 @@ pub fn install_and_flip(
     // the second launch delete the tree the first was still unpacking.
     let pid = std::process::id();
     let tarball = layout.versions().join(format!(".{version}.{pid}.download"));
-    // #714 M3: BOUNDED. `update_on_launch` reaches this function inline, before any session starts,
-    // so the download is holding a LAUNCH up — `fetch` is unbounded (curl with no `--max-time`), and
-    // a mirror that accepts the connection and then stops sending would hold that launch forever.
-    // The cap is generous (an install may be large) but finite; on a timeout the launch proceeds on
-    // the installed build.
-    fetch_within(&asset.url, &tarball, Some(ASSET_BUDGET))?;
+    fetch(&asset.url, &tarball)?;
     let bytes = fs::read(&tarball)?;
     verify_asset(&bytes, asset)?;
 
@@ -1701,255 +1694,6 @@ fn next_staged(layout: &Layout) -> Option<(String, String)> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// #709: update ON LAUNCH — the newest signed build runs in THIS launch, with no polling
-// ---------------------------------------------------------------------------------------------
-//
-// The operator ask (2026-12-21): "I just want to have updated jack on restart", on every install.
-// The launch seam therefore checks the signed manifest BEFORE the session starts, and when it
-// names a newer build it installs, flips and RE-EXECS into it, so this launch already runs the
-// newest release. Everything is fail-open: an offline machine, a stalled mirror, a bad signature
-// or a failed smoke test leaves the installed build running. `JACK_AUTO_UPDATE=0` makes NO network
-// call at all. The once-a-day background pass is kept only as the offline fallback: a launch that
-// could not reach the mirror asks nothing of it, and a build it stages later still flips on the
-// next launch through [`flip_staged_on_launch`].
-
-/// How a launch-time manifest fetch went, split so the caller can be QUIET about an outage and LOUD
-/// about a verification failure.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-enum LaunchManifest {
-    /// A signature-verified manifest, with the exact bytes and signature it came from.
-    Signed { bytes: Vec<u8>, signature: String },
-    /// The mirror could not be read: offline, stalled, or a failed transfer. Fail-open and quiet.
-    Unreachable(String),
-    /// The mirror answered with something that failed verification. Logged loudly.
-    Refused(String),
-}
-
-/// Fetch and signature-verify the manifest under [`CHECK_BUDGET`].
-///
-/// The signature is checked HERE rather than left to [`install_and_flip`] because the two outcomes
-/// deserve different voices: an unreachable mirror is a routine outage and says nothing, a
-/// signature that does not verify is loud. [`check_manifest`] folds both into `Unavailable`, which
-/// is right for a one-line reminder and wrong for a launch that is about to install code.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn fetch_launch_manifest(url: &str) -> LaunchManifest {
-    let dir = match ManifestDir::new() {
-        Ok(dir) => dir,
-        Err(e) => return LaunchManifest::Unreachable(format!("no private manifest dir: {e}")),
-    };
-    let (tmp, sig_tmp) = match (dir.manifest(), dir.signature()) {
-        (Ok(tmp), Ok(sig_tmp)) => (tmp, sig_tmp),
-        (Err(e), _) | (_, Err(e)) => {
-            return LaunchManifest::Unreachable(format!("could not claim a manifest path: {e}"))
-        }
-    };
-    if let Err(e) = fetch_within(url, &tmp, Some(CHECK_BUDGET)) {
-        return LaunchManifest::Unreachable(e.to_string());
-    }
-    if let Err(e) = fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)) {
-        return LaunchManifest::Unreachable(format!("could not fetch the signature: {e}"));
-    }
-    let bytes = match fs::read(&tmp) {
-        Ok(bytes) => bytes,
-        Err(e) => return LaunchManifest::Unreachable(format!("could not read the manifest: {e}")),
-    };
-    let signature = fs::read_to_string(&sig_tmp).unwrap_or_default();
-    if let Err(e) = verify_manifest(&bytes, &signature) {
-        return LaunchManifest::Refused(e.to_string());
-    }
-    LaunchManifest::Signed { bytes, signature }
-}
-
-/// The stamp recording when the last launch-time manifest check STARTED (#714 M4).
-///
-/// UNGATED: `--rollback` clears it in every build, so the next launch of an install that has just
-/// been rolled back is never throttled past the refusal it must reach.
-fn launch_check_stamp(layout: &Layout) -> PathBuf {
-    layout.root().join("launch-check")
-}
-
-/// Time since the Unix epoch.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn unix_now() -> Duration {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-}
-
-/// Whether this launch should run the manifest check, claiming the interval when it does
-/// (#714 M4).
-///
-/// The stamp is written BEFORE the fetch, so the interval is spent even when the check fails or
-/// stalls: a dead mirror costs one [`CHECK_BUDGET`] wait per interval rather than one per launch.
-/// A missing or unreadable stamp reads as "never checked", which fails open into running the check.
-/// A clock that stepped backwards (a stamp in the future) also runs the check rather than wedging
-/// the feature off. `now` is a parameter so the interval is testable without a clock.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn claim_launch_check(layout: &Layout, now: Duration) -> bool {
-    let stamp = launch_check_stamp(layout);
-    let last = fs::read_to_string(&stamp)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .map(Duration::from_secs);
-    let throttled =
-        last.is_some_and(|recorded| now >= recorded && now - recorded < LAUNCH_CHECK_INTERVAL);
-    if throttled {
-        return false;
-    }
-    let _ = fs::write(&stamp, now.as_secs().to_string());
-    true
-}
-
-/// One line about an update this launch is about to apply (#709, TTY-gated by #714 L1).
-///
-/// On a TTY the operator sees it; off a TTY — `-p`, a held session, `stream-json` — stderr stays
-/// byte-quiet, because those consumers' contracts are asserted byte-exact. The line always reaches
-/// the debug sink, so nothing is lost for diagnosis.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-fn launch_notice(msg: &str) {
-    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-        eprintln!("jack: {msg}");
-    }
-    jack_provider::debug::log(&format!("jack-update: {msg}"));
-}
-
-/// #709: check the signed manifest and run a newer build in THIS launch.
-///
-/// Runs on every real launch (interactive, held and `-p`), before the session starts. The manifest
-/// fetch is bounded by [`CHECK_BUDGET`]; a newer build is installed through [`install_and_flip`]
-/// (signature, sha256, length, unpack, atomic flip, smoke test, rollback on smoke failure) and the
-/// process is then replaced by the new binary with the SAME argv and environment, so the rest of
-/// this launch runs it.
-///
-/// The cost is TWO sequential [`CHECK_BUDGET`] fetches (manifest + signature), so a mirror that
-/// blackholes packets rather than refusing them adds up to ~10 s before the session starts
-/// (#714 review M4). The check is therefore THROTTLED to one attempt per [`LAUNCH_CHECK_INTERVAL`]
-/// per install — short enough that a restart a few minutes after a publish still runs the new build
-/// in that launch, long enough that a burst of scripted launches pays one round-trip rather than
-/// one each. `JACK_AUTO_UPDATE=0` remains the hard off switch and makes NO network call at all; the
-/// fetch and the asset download are both bounded ([`CHECK_BUDGET`] and [`ASSET_BUDGET`]), so the
-/// check can never hold a launch indefinitely.
-///
-/// The floor for "newer" is what `current` NAMES rather than the stamp of the running binary: after
-/// the re-exec the new build reads its own `current`, finds the version it already runs, and stops.
-/// Comparing against the running stamp instead would re-install forever on a build that cannot name
-/// its own version.
-///
-/// Returns whether this launch installed and re-exec'd into a newer build. Fail-open throughout: a
-/// verification failure is logged loudly, a broken pipe or failed smoke is logged and skipped, and
-/// nothing here ever refuses the launch.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-pub fn update_on_launch(layout: &Layout) -> bool {
-    // The operator's off switch: `JACK_AUTO_UPDATE=0` makes no network call at all.
-    if !unattended_enabled() {
-        return false;
-    }
-    // A dev build with no release repo and no `JACK_UPDATE_URL` has nothing to check; staying
-    // silent keeps every ordinary launch free of a configuration complaint.
-    let Ok(url) = manifest_url() else {
-        return false;
-    };
-    // #714 M4: at most one launch check per LAUNCH_CHECK_INTERVAL per install, so a burst of
-    // scripted launches (and the re-exec'd image of an updating launch) pays one round trip rather
-    // than one each, and a blackholed mirror cannot add ~10 s to every launch. The stamp is claimed
-    // BEFORE the fetch, so a check that fails or stalls spends the interval too.
-    if !claim_launch_check(layout, unix_now()) {
-        jack_provider::debug::log(
-            "jack-update: launch check throttled; last check is inside the interval",
-        );
-        return false;
-    }
-    let (bytes, signature) = match fetch_launch_manifest(&url) {
-        LaunchManifest::Signed { bytes, signature } => (bytes, signature),
-        LaunchManifest::Unreachable(reason) => {
-            jack_provider::debug::log(&format!("jack-update: launch check failed open: {reason}"));
-            return false;
-        }
-        LaunchManifest::Refused(reason) => {
-            eprintln!("jack: update failed: {reason}");
-            return false;
-        }
-    };
-    let manifest: Manifest = match serde_json::from_slice(&bytes) {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            eprintln!("jack: update failed: the manifest is not valid JSON: {e}");
-            return false;
-        }
-    };
-    let offered = match checked_version(&manifest.version) {
-        Ok(version) => version,
-        Err(e) => {
-            eprintln!("jack: update failed: {e}");
-            return false;
-        }
-    };
-    let installed = layout
-        .current_version()
-        .unwrap_or_else(|| running_version().to_owned());
-    if !is_newer(&offered, &installed) {
-        return false;
-    }
-    // #714 M2: a `jack update --rollback` refuses the version it rolled back FROM until a NEWER one
-    // appears, by marking that tree bad ([`mark_bad`]). Until this check existed the launch seam
-    // re-installed and re-exec'd straight back into the build the operator had just rejected: the
-    // rollback survived exactly ONE launch, and a build bad in a way the smoke test does not catch
-    // re-installed on every restart. Quiet, not loud: a bad mark is a deliberate refusal, not a
-    // fault, so it is debug-logged and the launch proceeds on the installed build.
-    if is_bad(&layout.version_dir(&offered)) {
-        jack_provider::debug::log(&format!(
-            "jack-update: launch update skipped: {offered} is marked bad; waiting for a newer version"
-        ));
-        return false;
-    }
-    // Refuse to flip `current` out from under another live Jack process — the #299 safety property
-    // a staged flip already keeps. Our own pid is excluded (this launch runs from that directory),
-    // and a launch that cannot flip simply keeps the installed build: fail-open, and the next
-    // launch retries.
-    if let Some(current) = layout.current_version() {
-        if live_versions_except(layout, Some(std::process::id())).contains(&current) {
-            jack_provider::debug::log(&format!(
-                "jack-update: launch update skipped: another jack process still runs {current}"
-            ));
-            return false;
-        }
-    }
-    launch_notice(&format!("updating to v{offered}"));
-    match install_and_flip(layout, &bytes, &signature) {
-        Ok(applied) => {
-            launch_notice(&format!("now on v{}", applied.version));
-            let bin = layout
-                .version_dir(&applied.version)
-                .join("bin")
-                .join("jack");
-            reexec(&bin);
-            true
-        }
-        // `install_and_flip` has already rolled back and marked the build bad on a smoke failure,
-        // so the installed build is intact: say why and launch it.
-        Err(e) => {
-            eprintln!("jack: update failed: {e}");
-            false
-        }
-    }
-}
-
-/// Replace this process with `bin`, keeping argv and the environment, so the rest of THIS launch
-/// runs the build just installed. A failed exec is logged and the launch continues on the installed
-/// build.
-#[cfg(all(any(feature = "tui", feature = "live-transport"), unix))]
-fn reexec(bin: &Path) {
-    use std::os::unix::process::CommandExt as _;
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let err = Command::new(bin).args(&args).exec();
-    eprintln!("jack: could not run {}: {err}", bin.display());
-}
-
-/// The default build starts no session, so nothing reaches the launch seam there.
-#[cfg(all(any(feature = "tui", feature = "live-transport"), not(unix)))]
-fn reexec(_bin: &Path) {}
-
 /// Flip the version a previous launch staged: the unattended update's NEXT-LAUNCH half.
 ///
 /// Runs on every real launch (interactive and `-p`), BEFORE the session starts, and does only the
@@ -2214,28 +1958,11 @@ fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     }
     let lock = FlipLock::acquire(&layout.root());
-    // #714 M2: mark the version we are rolling back FROM as bad, so the launch seam does not put it
-    // straight back. `update_on_launch` runs on every launch and would otherwise see the rejected
-    // build still offered, still `is_newer` than the version just restored, and re-install and
-    // re-exec into it — a rollback that survives exactly one launch, and a self-reinstalling loop
-    // whenever the fault is one the smoke test cannot catch. A bad mark is "refuse until a NEWER
-    // version appears", which is the same rule a failed smoke test already records.
-    //
-    // Read under the same lock as the flip, so a racing launch cannot move `current` between the
-    // read and the point.
-    let abandoned = layout.current_version();
     if let Err(e) = point_current(layout, &previous) {
         eprintln!("jack update: {e}");
         return std::process::ExitCode::from(1);
     }
     drop(lock);
-    if let Some(abandoned) = abandoned {
-        let _ = mark_bad(&layout.version_dir(&abandoned));
-    }
-    // #714 M4: clear the launch-check throttle so the next launch reaches the refusal above at
-    // once. Without this a launch inside the interval would be throttled before it ever read the
-    // bad mark, and the operator would have to wait the interval out to see the refusal honoured.
-    let _ = fs::remove_file(launch_check_stamp(layout));
     let _ = record_previous(layout, None);
     println!("jack: rolled back to {previous} — restart to run it");
     std::process::ExitCode::SUCCESS
@@ -2319,26 +2046,6 @@ pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 /// only thing that bounds a stalled connection, which is the case that actually happens on a bad
 /// network.
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
-
-/// The wall-clock cap for the ASSET download inside [`install_and_flip`] (#714 M3).
-///
-/// Generous — an install may ship a large binary and a slow link is not an error — but FINITE.
-/// `update_on_launch` reaches that download INLINE, before any session starts, so an unbounded
-/// fetch there lets a mirror that accepts the connection and then stops sending hold every launch
-/// forever; only curl's `--max-time` bounds that case.
-const ASSET_BUDGET: Duration = Duration::from_secs(300);
-
-/// The minimum gap between two launch-time manifest checks, per install (#714 M4).
-///
-/// Without a throttle every `jack -p …`, held session and herdr launch paid two sequential
-/// [`CHECK_BUDGET`] fetches before the session started — up to ~10 s added to EACH launch when the
-/// mirror blackholes packets rather than refusing them. Five minutes keeps "a restart runs the
-/// newest build" honest (a restart a few minutes after a publish still installs it in that launch)
-/// while a burst of scripted launches pays one round trip rather than one each. The stamp is
-/// written BEFORE the check, so a check that fails or stalls spends the interval too: a dead mirror
-/// costs one wait per interval, not one per launch.
-#[cfg(any(feature = "tui", feature = "live-transport"))]
-const LAUNCH_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
 /// What one manifest check found, with a reason when it could not complete.
 ///
@@ -3618,52 +3325,6 @@ mod tests {
         assert_eq!(recorded_previous(&layout), None);
         fs::write(previous_record(&layout), "v0.2.5\n").unwrap();
         assert_eq!(recorded_previous(&layout).as_deref(), Some("0.2.5"));
-    }
-
-    /// #714 M4: the launch-time manifest check is throttled to one attempt per interval.
-    ///
-    /// A burst of scripted launches against one install pays ONE round trip rather than one each,
-    /// and a blackholed mirror costs one `CHECK_BUDGET` wait per interval instead of ~10 s per
-    /// launch. The clock is a parameter, so the interval is testable without sleeping.
-    #[cfg(any(feature = "tui", feature = "live-transport"))]
-    #[test]
-    fn the_launch_check_is_throttled_to_one_attempt_per_interval() {
-        let (_d, layout) = layout();
-        layout.ensure().unwrap();
-        let t0 = Duration::from_secs(1_000_000);
-
-        assert!(
-            claim_launch_check(&layout, t0),
-            "the first launch must claim the check"
-        );
-        assert!(
-            !claim_launch_check(&layout, t0 + Duration::from_secs(1)),
-            "a launch inside the interval must be throttled"
-        );
-        assert!(
-            !claim_launch_check(&layout, t0 + LAUNCH_CHECK_INTERVAL - Duration::from_secs(1)),
-            "the last second of the interval is still inside it"
-        );
-        assert!(
-            claim_launch_check(&layout, t0 + LAUNCH_CHECK_INTERVAL),
-            "the interval expiring must re-arm the check"
-        );
-
-        // A stamp in the FUTURE means the clock stepped backwards; run the check rather than
-        // wedging the feature off until the clock catches up.
-        fs::write(
-            launch_check_stamp(&layout),
-            (t0 + Duration::from_secs(100_000)).as_secs().to_string(),
-        )
-        .unwrap();
-        assert!(
-            claim_launch_check(&layout, t0),
-            "a backwards clock must not wedge the check off"
-        );
-
-        // A missing stamp (fresh or cleaned install) reads as "never checked".
-        let _ = fs::remove_file(launch_check_stamp(&layout));
-        assert!(claim_launch_check(&layout, t0), "no stamp means check now");
     }
 
     /// The next patch above a derived version, for the comparison test above.

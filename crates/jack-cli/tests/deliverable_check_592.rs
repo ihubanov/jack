@@ -250,32 +250,24 @@ fn run_once(
     (run, home)
 }
 
-/// Acceptance: a named output file that was never written ⇒ the re-entry names it, bounded by the
-/// run's ONE refusal budget.
-///
-/// **#509 (2)**: the budget is `verify.max_refusals` (default 3), not the old one-shot latch. The
-/// latch let the run end on `ok` over a missing file after a single hand-back; the bound is a
-/// budget, not a loop: `reentries() == BOUND` is the whole assertion, and a single extra re-entry
-/// would mean the bound was not read.
+/// Acceptance: a named output file that was never written ⇒ exactly ONE re-entry naming it.
 #[test]
 fn a_missing_named_file_triggers_exactly_one_reentry() {
-    let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
     let (run, home) = run_once("missing", Some("1"), Some("0"), false);
 
     assert_eq!(
         run.reentries(),
-        bound,
-        "a missing deliverable must re-enter exactly up to the run's refusal budget — a budget, \
-         not a loop. calls={} stderr={}\nrequests={:#?}",
+        1,
+        "a missing deliverable must re-enter EXACTLY once — a budget, not a loop. calls={} \
+         stderr={}\nrequests={:#?}",
         run.calls,
         run.stderr,
         run.requests
     );
     assert_eq!(
-        run.calls,
-        bound + 1,
-        "one ask plus one re-entry per unit of budget, and then it stops: the budget must bound a \
-         run that never writes the file. stderr={}",
+        run.calls, 2,
+        "one ask plus one re-entry, and then it accepts: the latch must stop a second re-entry. \
+         stderr={}",
         run.stderr
     );
     assert!(
@@ -304,27 +296,18 @@ fn a_missing_named_file_triggers_exactly_one_reentry() {
 /// therefore absent in exactly the configuration the product ships.
 ///
 /// The gate is ON here and the judge stub answers nothing, so the gate must not be able to hide the
-/// re-entry: the check is ordered ahead of it. **#509 (2)**: the re-entry is bounded by the run's
-/// refusal budget (`verify.max_refusals`, default 3), so the assertion is "it re-entered, at least a
-/// full budget's worth": zero would mean the gate preempted the accept site again.
-///
-/// The EXACT count is deliberately not asserted in this arm. With the gate ON the gate's own refusal
-/// spends the same budget, and #821's regrant (`REFUSAL_REGRANTS_UNDECLARED`, agent.rs:2606) hands
-/// it back — the witness run logged `grant 1 of 3`, `2 of 3`, `3 of 3`, giving 12 re-entries and
-/// `calls=16`. The exact bound is pinned by the gate-OFF arm above (`reentries() == BOUND`,
-/// `calls == BOUND + 1`), where no gate refusal competes for the budget.
+/// re-entry: the check is ordered ahead of it. One re-entry is the whole assertion — a second would
+/// mean the latch leaked, and zero would mean the gate preempted it again.
 #[test]
 fn a_missing_named_file_reenters_with_the_verify_gate_at_its_default() {
-    let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
     let (run, home) = run_once("missing-default-gate", Some("1"), None, false);
 
-    assert!(
-        run.reentries() >= bound,
-        "with JACK_VERIFY_GATE UNSET (the shipped default, gate ON) the deliverable check must \
-         still re-enter, at least a full refusal budget's worth — zero means the verify gate \
-         preempted the accept site again. reentries={} bound={} calls={} stderr={}\nrequests={:#?}",
+    assert_eq!(
         run.reentries(),
-        bound,
+        1,
+        "with JACK_VERIFY_GATE UNSET (the shipped default, gate ON) the deliverable check must \
+         still re-enter exactly once — anything else means the verify gate preempted the accept \
+         site again. calls={} stderr={}\nrequests={:#?}",
         run.calls,
         run.stderr,
         run.requests

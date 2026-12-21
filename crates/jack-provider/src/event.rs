@@ -59,18 +59,6 @@ pub enum TranscriptEvent {
     Reported {
         /// The spawn id whose report arrived.
         id: String,
-        /// Index of the `ContentBlock::Text` in the folded message that carries the report's
-        /// rendered text. `Agent::fold_background_reports` appends one text block and one record
-        /// per spawn beside it, **merging into a trailing user turn** when one is open — so the
-        /// same message can also hold text no harness wrote. The report ledger (#407) scans only
-        /// the block this index names, so text beside the fold cannot be lifted into the
-        /// authoritative `<reports>` frame (#697).
-        ///
-        /// `None` in a transcript written before the index existed: the block cannot be
-        /// identified there, so the ledger scans a block only where the message holds exactly one
-        /// text block to be ambiguous about.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        block_index: Option<usize>,
     },
     /// The resume note naming the in-process teammates that ended with a restart was folded.
     ///

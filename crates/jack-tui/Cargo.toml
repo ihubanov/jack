@@ -16,14 +16,6 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# #718: the `irc` continuation indents (`prompt_cont`, `assistant_cont`) are measured in DISPLAY
-# columns, not chars — a CJK/emoji nick is one char and two cells. This module (`src/irc.rs`) is
-# compiled WITHOUT the `tui` feature, so ratatui's own `Span::width()` is not available there; this
-# is the same width table ratatui uses (already in the resolved graph at this exact version, via
-# ratatui 0.29), named directly so the ungated default build can measure a label. Pure, no
-# transitive weight beyond what the `tui` stack already carries.
-unicode-width = "0.2"
-
 # ratatui + crossterm, behind the `tui` feature (off by default): a heavier terminal stack
 # gated like the other heavy deps (jack-provider's live-transport, jack-sandbox's linux-sandbox).
 # The `Ui` contract itself stays runtime/terminal-agnostic, so the default build stays lean. [#73]

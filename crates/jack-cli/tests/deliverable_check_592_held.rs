@@ -492,14 +492,12 @@ fn held_driver_reenters_once_for_a_missing_named_file() {
         "the FIRST request must never carry the re-entry: {}",
         ran.bodies[0]
     );
-    let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
-    let expected: Vec<usize> = (1..=bound).collect();
     assert_eq!(
         ran.reentries(),
-        expected,
-        "the re-entry must fire on the request after each claim, up to the run's refusal budget \
-         ({bound}) — a budget, not a loop, and an empty list here means `run_held` did not arm the \
-         check, which is the #592 held-path defect. {} requests in {:.1}s\nstdout:\n{}",
+        vec![1],
+        "exactly one re-entry, on the request after the model claimed done — a budget, not a loop. \
+         An empty list here means `run_held` did not arm the check, which is the #592 held-path \
+         defect. {} requests in {:.1}s\nstdout:\n{}",
         ran.bodies.len(),
         ran.wall.as_secs_f64(),
         ran.stdout
