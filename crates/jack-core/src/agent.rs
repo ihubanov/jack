@@ -2977,8 +2977,10 @@ fn emit_stop_verdict(
 /// *existing* last user message instead of pushing a fresh one (#501/#328: two user messages must
 /// never sit back-to-back), so on the live path the monitor text lands INSIDE a non-meta user turn.
 /// Hashing that message verbatim would move the key on every wake — the precise bug, reintroduced by
-/// the very fix meant to prevent it. [`user_words`] therefore cuts the harness's own blocks off
-/// first.
+/// the very fix meant to prevent it. [`operator_words_of`] therefore cuts the harness's own blocks
+/// off first, at the BLOCK boundary the merge created (#380 PI-10): the merged unit is its own
+/// content block, and `Message::user_text()` joins blocks with a single space, so a line-start cut
+/// over the joined text would never fire.
 ///
 /// This is NOT the string the deriver is shown: [`Agent::stop_verify`] keeps #600's rule that the
 /// criteria describe what the run was OPENED with, so the two are separate facts on purpose — what
@@ -3000,11 +3002,13 @@ fn latest_user_task(messages: &[Message]) -> String {
         .iter()
         .rev()
         .filter(|message| message.is_user_turn() && !message.is_meta())
-        .map(|message| {
-            let text = message.user_text();
-            user_words(&text).to_string()
-        })
-        .find(|text| !text.trim().is_empty())
+        // The newest text-bearing operator turn decides the task — tool-result turns carry no
+        // text and are passed over, but a text-bearing turn is NOT skipped when its cut is empty
+        // (#380 PI-10 review LOW-1). Scanning further back for a non-empty cut would hand an
+        // operator turn that opens with a marker (`[harness] …`) the PREVIOUS brief's identity:
+        // `for_brief` would grant on that older brief and the task key would hash it.
+        .find(|message| !message.user_text().trim().is_empty())
+        .map(operator_words_of)
         .unwrap_or_default()
 }
 
@@ -3034,21 +3038,88 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
         .iter()
         .filter(|message| message.is_user_turn() && !message.is_meta())
     {
-        let text = message.user_text();
-        let words = user_words(&text).trim_end();
+        let words = operator_words_of(message);
         if !words.is_empty() {
-            out.push_str(words);
+            out.push_str(&words);
             out.push('\n');
         }
     }
     for pin in pins {
-        let words = user_words(pin).trim_end();
+        let words = pin_operator_words(pin);
         if !words.is_empty() {
             out.push_str(words);
             out.push('\n');
         }
     }
     out
+}
+
+/// The operator's own words from a **pin** (#380 PI-10 residual, review MEDIUM).
+///
+/// A pin OUTLIVES the transcript — it is persisted to the open ledger and re-read through
+/// [`operator_remembered_words`] after a fold or a resume — so a pin written before the
+/// `record_tier` block-boundary cut (or restored from an older ledger) can still hold the
+/// block-joined form: `"<ask> [background subagent …]"` with a SPACE rather than a newline before
+/// the header, where [`user_words`]'s line-start rule never fires. A pin is one flat string with no
+/// block structure left, so the cut is taken at the first harness opener ANYWHERE — the same marker
+/// list, without the line-start condition.
+///
+/// Cutting mid-sentence is the fail-closed direction here: it can only REMOVE operator authority
+/// from the subtraction (more latching, never less), so an operator's prose that happens to quote a
+/// header opener cannot widen what the subtraction clears.
+fn pin_operator_words(pin: &str) -> &str {
+    let cut = HARNESS_MARKERS
+        .iter()
+        .filter_map(|prefix| pin.find(prefix))
+        .min()
+        .unwrap_or(pin.len());
+    pin[..cut].trim_end()
+}
+
+/// The run's ORIGINAL task statement — the first operator turn that carries text, cut at the block
+/// boundary (#600 / #380 PI-10 residual, review LOW-2).
+///
+/// The `#600` end-turn gate and the verification skip both read the run's FIRST real user turn and
+/// feed it to [`crate::verify::TaskStatement::from_text`]. A folded background report merges into
+/// that turn as its own `Text` block, and `Message::user_text()` joins blocks with a space, so the
+/// folded unit's bytes would become part of the task statement. [`operator_words_of`] cuts at the
+/// block boundary, the same cut the latch path uses.
+fn original_user_task(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| message.is_user_turn() && !message.is_meta())
+        .map(operator_words_of)
+        .find(|text| !text.trim().is_empty())
+}
+
+/// The operator's own words from **one** user turn, cut at the BLOCK boundary (#380 PI-10).
+///
+/// [`user_words`] cuts the folded text at the first *line-start* harness header, which is correct
+/// for a single text block: `fold_background_reports` joins a unit onto the operator's text with a
+/// blank line, so the header does begin a line. But it merges the unit as its own content **block**,
+/// and `Message::user_text()` joins blocks with a single SPACE (`jack-dynmem`
+/// `virtualize.rs:1925`) — so a folded report arrives as `"<ask> [background subagent …]"`, the
+/// header is no longer at a line start, and [`user_words`]'s cut never fires. The report's bytes
+/// then read back as the operator's own words, which is exactly the laundering #575's subtraction
+/// must not allow: a path only a subagent report named would become operator authority.
+///
+/// So the cut is taken at the boundary the merge actually created, using the same
+/// [`is_harness_block`] predicate the replay asks for the same question (#846).
+fn operator_words_of(message: &Message) -> String {
+    let mut out = String::new();
+    for (index, block) in message.content.iter().enumerate() {
+        if is_harness_block(message, index) {
+            break;
+        }
+        if let ContentBlock::Text { text } = block {
+            let words = user_words(text).trim_end();
+            if !words.is_empty() {
+                out.push_str(words);
+                out.push('\n');
+            }
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// The operator's own words from a user turn: everything before the first harness block (#768).
@@ -4274,6 +4345,10 @@ pub struct Agent {
     /// fold budget, no recall armed, or the block was narrowed away by the preflight), and the
     /// ledger then reports zeros rather than a stale figure.
     last_shape: Mutex<Option<crate::token_ledger::ShapeFacts>>,
+    /// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see —
+    /// where the fold's prefix stops, what the newest message is, and which recalled block this
+    /// request carries. Hashes and id sets only, never a body (see [`RequestProbe`]).
+    request_probe: Mutex<RequestProbe>,
     /// #834: the **next** request is a degenerate retry's, so it is shaped tighter than the session
     /// is (see [`crate::token_ledger::tightened_limits`]).
     ///
@@ -4405,7 +4480,10 @@ struct MidTurnRecall {
     /// The ids every memory item the **cached stable prefix** already carries (#201). Empty when no
     /// prefix exists (below the fold budget), which makes the per-request block the full memory
     /// rather than a delta.
-    prefix_ids: std::collections::BTreeSet<String>,
+    ///
+    /// A `Vec` and not a set so the emission order survives for the #431 probe's `recall_seq`
+    /// hash; membership is all the delta filter ever asks of it.
+    prefix_ids: Vec<String>,
     /// The cue (normalised) the last associative recall ran against — the material-change key.
     /// Only a real **subject** change re-runs recall (#201): a pin write is not one, because a
     /// pin already rides the `<memory>` block on the very next request.
@@ -4640,6 +4718,7 @@ impl Agent {
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
+            request_probe: Mutex::new(RequestProbe::default()),
             retry_tighten: AtomicBool::new(false),
             recorded_upto: AtomicUsize::new(0),
             empty_terminal_turns: AtomicU32::new(0),
@@ -6816,12 +6895,10 @@ impl Agent {
         // which bounds the WORK refusals by the run's clock: this bound is a single hold, so a
         // judge that never answers cannot keep the loop alive past it.
         let mut judge_holds: u32 = 0;
-        // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
-        // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
-        // model that answers it by not writing the file would be re-entered forever. Once is
-        // enough to name what is missing; after that the run ends on the model's own answer, which
-        // is the honest report of a task it did not finish.
-        let mut deliverable_reentered = false;
+        // #509 (2): the ONE-re-entry latch is gone. The depth of the deliverable re-entry is now
+        // the run's own refusal budget (`refusals`, #647), and the stop gate consults the disk on
+        // every turn-end (see `stop_verify`'s axis (E) arm), so a model that answers the re-entry
+        // by not writing the file can neither loop forever nor end the run on `ok`.
         // #805: the evidence tag's two latches for THIS run — the judge has been asked, and the
         // steer sent. Run locals, not `Agent` fields, for the same reason as the latch above: a
         // session keeps one agent across prompts and each prompt is its own report. Both are
@@ -8983,7 +9060,12 @@ impl Agent {
                         format!(
                             " failure={}",
                             stamped
-                                .unwrap_or_else(|| crate::tool_failure::classify(&out.content))
+                                .unwrap_or_else(|| {
+                                    crate::tool_failure::classify_result(
+                                        &out.content,
+                                        out.harness_authored,
+                                    )
+                                })
                                 .tag()
                         )
                     } else {
@@ -9000,8 +9082,10 @@ impl Agent {
                     // same function. Guarded by `is_empty` so a run with no recovery choice pays
                     // nothing, and so the #680 debug field keeps its own stamped-aware class.
                     if !recovery_pending.is_empty() {
-                        let tag =
-                            call_failed.then(|| crate::tool_failure::classify(&out.content).tag());
+                        let tag = call_failed.then(|| {
+                            crate::tool_failure::classify_result(&out.content, out.harness_authored)
+                                .tag()
+                        });
                         recovery_pending.observe(tag.as_deref());
                     }
                     if let Some(started) = call_started {
@@ -9046,7 +9130,10 @@ impl Agent {
                     // run that executed nothing clear check (2)/(3) on a refusal it was handed.
                     if call_failed {
                         failed_call = true;
-                        if crate::tool_failure::classify(&out.content).tag() == "permission" {
+                        if crate::tool_failure::classify_result(&out.content, out.harness_authored)
+                            .tag()
+                            == "permission"
+                        {
                             permission_refused = true;
                         }
                     }
@@ -9106,7 +9193,11 @@ impl Agent {
                         if let Some(window) =
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
-                            let failure = crate::tool_failure::classify(&out.content).tag();
+                            let failure = crate::tool_failure::classify_result(
+                                &out.content,
+                                out.harness_authored,
+                            )
+                            .tag();
                             // #206: this call is one of the round's failures, and whether it was
                             // REFUSED rather than judged and failed is the distinction the steer
                             // turns on — a refusal says nothing about the task, a failure is the
@@ -10360,18 +10451,15 @@ impl Agent {
             //      not write the file", and `#596`'s construction says behaviour there must not
             //      move;
             //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
-            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
-            //      model that answers by not writing the file must not be re-entered forever;
+            //  (iv) bounded, not ONCE (#509 (2)): the re-entry draws on the run's ONE refusal
+            //      budget (`verify.max_refusals`, #647), so a model that answers by not writing the
+            //      file is re-entered up to that bound and no further;
             //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
             //      means running the task's graded test.
-            if self.deliverable_check_reentry(
-                &mut messages,
-                &used,
-                &mut deliverable_reentered,
-                observer,
-            ) {
+            if self.deliverable_check_reentry(&mut messages, &used, refusals, observer) {
                 // Same reason as the refusal arms below: a streamed retry can drop the very tool
                 // call the re-entry is asking the model to make.
+                refusals = refusals.saturating_add(1);
                 force_non_stream = true;
                 continue;
             }
@@ -10665,12 +10753,7 @@ impl Agent {
             {
                 // The ORIGINAL task statement — the run's first real user turn, never the latest
                 // sub-goal — so a mid-run instruction cannot redefine what "done" means (#600).
-                let request = messages
-                    .iter()
-                    .filter(|message| message.is_user_turn() && !message.is_meta())
-                    .map(|message| message.user_text().into_owned())
-                    .find(|text| !text.trim().is_empty())
-                    .unwrap_or_default();
+                let request = original_user_task(&messages).unwrap_or_default();
                 let task = crate::verify::TaskStatement::from_text(&request);
                 // rung 1 of the A.2 chain, asked through the existing predicate rather than a
                 // second one: does the task's own named acceptance prove out on this run's log?
@@ -11975,6 +12058,7 @@ impl Agent {
             &system_sections,
             &request.tools,
             &request.messages,
+            &self.request_probe.lock_ok(),
         );
         // #295 gap 5: say how much history this request left behind. The fold runs inside
         // `request_messages` with no observer in scope, so it stores the figure and this is where
@@ -12705,9 +12789,11 @@ impl Agent {
 
     /// #782 item 3: the one report the user gets when the ladder tops out.
     ///
-    /// Names each failed subtask, the reason it gave, and the verdict: nothing else is ready, so the
-    /// turn is ending. Plain English and no wire spelling (#145) — a user must be able to read it as
-    /// a summary of a turn that is over, not as a crash.
+    /// Names each failed subtask, the reason it gave, and the verdict: nothing else is ready, and
+    /// their unfinished work is reported while the turn continues. Since #489 the arm falls through
+    /// instead of ending the turn, so the main agent keeps control and can finish the reported work
+    /// inline. Plain English and no wire spelling (#145) — a user reads it as a status of a turn
+    /// that is still going, not as a crash.
     ///
     /// The reasons come from [`crate::planner_budget::ReplanBudget::reason_for`] rather than a live
     /// report: the pool only reports rows it CLAIMED and an `Exhausted` row is never handed out
@@ -12725,9 +12811,9 @@ impl Agent {
             })
             .collect();
         format!(
-            "graph subtasks: {} failed and nothing else is ready — ending the turn.\n{}\n\
+            "graph subtasks: {} failed and nothing else is ready — the turn continues.\n{}\n\
              Each was re-planned once with its reason and failed again, so the rows are left failed \
-             (not re-run unchanged). Unfinished work on them is what is left for you.",
+             (not re-run unchanged). Their unfinished work is reported here for you to finish inline.",
             failed.len(),
             lines.join("\n")
         )
@@ -13250,8 +13336,10 @@ impl Agent {
     /// * headless only — an interactive reader can say "you did not write the file", and #596's
     ///   construction says behaviour there must not move;
     /// * a hand-off turn made no claim about the task, so it is not a completion claim;
-    /// * ONCE per run (`reentered`) — the check looks at the disk, so a model that answers by not
-    ///   writing the file must not be re-entered forever;
+    /// * bounded, not ONCE (#509 (2)) — the re-entry draws on the run's ONE refusal budget
+    ///   (`verify.max_refusals`), so a model that answers by not writing the file is re-entered up
+    ///   to that bound and no further; the stop gate's axis (E) arm then ends the run prevented
+    ///   rather than on `ok`;
     /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
     ///   running the task's graded test.
     ///
@@ -13261,12 +13349,14 @@ impl Agent {
         &self,
         messages: &mut Vec<Message>,
         used: &[crate::verify::ToolCall],
-        reentered: &mut bool,
+        refusals: u32,
         observer: Option<&dyn TurnObserver>,
     ) -> bool {
-        let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
-            self.config.dispatch.headless && !*reentered && !crate::verify::is_handoff_turn(used)
-        }) else {
+        let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless && !crate::verify::is_handoff_turn(used))
+        else {
             return false;
         };
         // The workspace the paths are resolved against. A prompt path is usually absolute
@@ -13280,7 +13370,13 @@ impl Agent {
         if unmet.is_empty() {
             return false;
         }
-        *reentered = true;
+        // #509 (2): the bound is the run's own refusal budget, not a one-shot latch. Past it this
+        // returns false and the stop gate's axis (E) arm — reading the SAME disk fact — ends the
+        // run `prevented`, so the loop cannot run forever and never ends on `ok` over a missing
+        // file.
+        if refusals >= self.config.verify.max_refusals.max(1) {
+            return false;
+        }
         if let Some(obs) = observer {
             obs.notice(&format!(
                 "the task names {} deliverable(s) that are not on disk — continuing the run once to \
@@ -14275,11 +14371,7 @@ impl Agent {
         }
         // The task is the run's ORIGINAL request, as the end-turn gate reads it (#600): a child's
         // brief describes the check, and the check is not what has to prove out.
-        let request = messages
-            .iter()
-            .filter(|message| message.is_user_turn() && !message.is_meta())
-            .map(|message| message.user_text().into_owned())
-            .find(|text| !text.trim().is_empty())?;
+        let request = original_user_task(messages)?;
         let task = crate::verify::TaskStatement::from_text(&request);
         let proof = crate::verify::decisive_check_passed(&task, used)?;
         let text = format!(
@@ -14510,6 +14602,9 @@ impl Agent {
         // memory block, so without this a request that recalled nothing would inherit the
         // previous request's figures — silently attributing tokens to a block it never carried.
         *self.last_shape.lock_ok() = None;
+        // #431 probe: clear last request's seats and recalled identity before this one is shaped,
+        // so a request whose arm stamps nothing cannot print the previous request's seats.
+        self.reset_probe();
         let (out, folded) = self.shape_request_inner(messages, thread, cue);
         // #675: the inner body prices the memory block while its items still exist; the fold flag
         // is only known once it has decided, so it is stamped here.
@@ -14593,6 +14688,7 @@ impl Agent {
                         limits.tail_token_cap
                     ));
                     self.stamp_fold("none-cue-bound", 0, 0, &tail);
+                    self.note_probe_fold(messages, &tail);
                     return (tail, true);
                 }
                 // Bounded nothing: the tail already fits the cap, so the history goes whole. Named
@@ -15069,6 +15165,7 @@ impl Agent {
                 // stays clean bytes so a later request can render the current ledger over it.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 self.stamp_fold("folded", deduped, 0, &tail);
+                self.note_probe_fold(messages, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -15118,6 +15215,7 @@ impl Agent {
                 // replaces any section already in those bytes, so it neither doubles nor goes stale.
                 let section = corrections_block(&cache, thread, self.self_corrections.is_on());
                 self.stamp_fold("continued", deduped, trimmed, &tail);
+                self.note_probe_fold(messages, &tail);
                 (
                     self.assemble_folded(messages, with_corrections(prefix, &section), tail),
                     true,
@@ -15236,6 +15334,32 @@ impl Agent {
         tail: Vec<Message>,
     ) -> Vec<Message> {
         let mut out = Vec::with_capacity(tail.len() + 2);
+        // #431 probe: the cached prefix's recalled block is the FIRST block a folded request
+        // carries, so its ids lead `recall_seq`/`recall_set` and its bytes are the head of
+        // `recall_block` — that is the block whose hash a `msg0`/`msg2` move shows.
+        let prefix_recall_ids = self.ordered_prefix_ids();
+        // Only a prefix that actually CARRIES a recalled block is stamped: a fold whose prefix has
+        // no recalled items must leave `recall_block` absent, or every folded request would print
+        // a hash and a diff could not tell "no recall" from "recall unchanged".
+        //
+        // #662 item 5 (#679): the figure these two lines used to ask for — the removed
+        // `recalled_items` count, which tallied `- ` lines in the rendered prefix — is gone,
+        // because one item is one bullet however many lines its text spans and an item quoting a
+        // list over-counted. The question here was never "how many items" but "is a recalled block
+        // carried at all", and the frame head ([`recall_frame_head_len`], the same predicate the
+        // corrections render reads) answers that from the prefix's own bytes. The recorded id set
+        // is NOT the gate: it is empty on a sub-agent fold (#346) while the block is still
+        // carried, and gating on it would drop `recall_block` — the one recall hash such a fold
+        // does print.
+        if recall_frame_head_len(&message_text(&prefix)).is_some() {
+            self.note_probe_recall(
+                &prefix_recall_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                &prefix,
+            );
+        }
         out.push(prefix);
         out.extend(tail);
         // #337: the live ask is re-inserted at the head of the tail by `fold_history`, verbatim and
@@ -15399,6 +15523,46 @@ impl Agent {
         }));
     }
 
+    /// #431 probe: clear last request's seats and recalled identity, so a request that takes an
+    /// arm which stamps nothing does not print a stale seat from the one before it.
+    fn reset_probe(&self) {
+        *self.request_probe.lock_ok() = RequestProbe::default();
+    }
+
+    /// #431 probe: record where this fold cut — `fold_anchor` is the last message the fold left
+    /// out of the tail, `tail_end` the newest message the emitted tail carries. Both are hashes of
+    /// the shaped message, so each is comparable with a `msgN=` slot hash. `messages` is the whole
+    /// history and `tail` the kept end, so the cut is `messages.len() - tail.len()` — the same
+    /// arithmetic the `jack-fold: folded older=` line reports.
+    fn note_probe_fold(&self, messages: &[Message], tail: &[Message]) {
+        let older = messages.len().saturating_sub(tail.len());
+        let mut probe = self.request_probe.lock_ok();
+        probe.fold_anchor = older
+            .checked_sub(1)
+            .and_then(|i| messages.get(i))
+            .map(message_hash);
+        probe.tail_end = tail.last().map(message_hash);
+    }
+
+    /// #431 probe: record one recalled block — the ids that rendered it, in emission order, and the
+    /// message's own bytes. `assemble_folded` and the two mid-turn appends are the only callers, so
+    /// the probe holds every recalled block the request carries.
+    fn note_probe_recall(&self, ids: &[&str], message: &Message) {
+        let mut probe = self.request_probe.lock_ok();
+        probe
+            .recall_ids
+            .extend(ids.iter().map(|id| (*id).to_string()));
+        probe.recall_text.push_str(&message_text(message));
+        probe.recall_text.push('\n');
+    }
+
+    /// #431 probe: the ids the cached stable prefix carries, in the order it was built with. Empty
+    /// on a sub-agent thread (the delta baseline is main-only, #346), which leaves `recall_set`
+    /// and `recall_seq` absent there — `recall_block` still rides.
+    fn ordered_prefix_ids(&self) -> Vec<String> {
+        self.mid_turn.lock_ok().prefix_ids.clone()
+    }
+
     /// #303 S4 / #201: the **read side**, injected on every request, fold or no fold.
     ///
     /// The tier block is the standing slots (identity first), the live pins and the done ledger —
@@ -15480,7 +15644,9 @@ impl Agent {
                 // shape (ask present + a recall naming a path). The narrowing lives in the
                 // DENIAL: `UntrustedRecall` refuses only a path the recall block named.
                 self.note_untrusted_recall(&delta, operator_brief);
-                out.push(attachment_with_context(&delta, "memory", cue));
+                let memory_block = attachment_with_context(&delta, "memory", cue);
+                self.note_probe_recall(&ids, &memory_block);
+                out.push(memory_block);
             }
         }
         let memo = {
@@ -15559,6 +15725,7 @@ impl Agent {
                 // #466 / #469: same unconditional untrusted-recall latch for the associative
                 // memo block as the `delta` block above.
                 self.note_untrusted_recall(&fresh, operator_brief);
+                self.note_probe_recall(&ids, &memo);
                 out.push(memo);
             }
         }
@@ -16417,8 +16584,12 @@ impl Agent {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, m)| m.is_user_turn() && !m.is_meta() && !m.user_text().is_empty())
-            .map(|(i, m)| (i, m.user_text().into_owned()))
+            .filter(|(_, m)| m.is_user_turn() && !m.is_meta())
+            // #380 PI-10 residual: the pin is the OPERATOR's words, cut at the block boundary —
+            // `m.user_text()` joins a folded background report onto the turn with a space, so the
+            // raw text would be pinned verbatim and outlive the transcript as operator authority.
+            .map(|(i, m)| (i, operator_words_of(m)))
+            .find(|(_, text)| !text.trim().is_empty())
         else {
             return;
         };
@@ -16612,6 +16783,50 @@ impl Agent {
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
             return None;
+        }
+        // #509 (2): a deliverable the task NAMED is still not on disk, so this turn cannot end on
+        // `ok` however the judge voted. Placed after the hand-off skip and AHEAD of the pre-gate and
+        // conversational skips: the disk is a FACT, not an opinion about the reply, so a gate that
+        // would skip the turn must not pass over a file the task asked for and nobody wrote.
+        //
+        // No judge is asked — `unmet` is read off the filesystem. The block draws on the run's one
+        // refusal budget like every other: the caller hands it back with the missing item, and when
+        // the budget is spent the run ends prevented instead of `ok`.
+        //
+        // Every clause is the narrow direction: `self.deliverables` is `None` unless the caller
+        // armed the switch, and headless only — so an unarmed or interactive run reaches this line
+        // and falls straight through, byte-identically.
+        if let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless)
+        {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let unmet = deliverables.unmet(&root);
+            if !unmet.is_empty() {
+                let reason = crate::deliverable_check::reentry_message(&unmet);
+                emit(
+                    crate::verify::AXIS_DELIVERABLE_UNMET,
+                    "block",
+                    None,
+                    &reason,
+                );
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_DELIVERABLE_UNMET,
+                    reason,
+                    score: None,
+                    decision: "confirmed",
+                    evidence_refusal: false,
+                    judge_unreachable: false,
+                    // The disk, not an opinion: this is a checkable fact, so the evidence-free
+                    // waiver must not withdraw it.
+                    cites_check: true,
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
+                    waiting_on_user: false,
+                });
+            }
         }
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
@@ -17461,10 +17676,20 @@ impl Agent {
         // #328: record each report as a typed event beside the text the model reads. Resume uses
         // these, so a model or tool result quoting `REPORT_MARKER` cannot mark a live spawn as
         // reported.
+        //
+        // #697: each record also names the text block the report was written into. The fold
+        // MERGES into a trailing user turn when one is open, so that message can hold text the
+        // harness never wrote (the operator's own words, a peer message, a hook's added context);
+        // recording the index is what lets the report ledger scan only the folded block.
         let mut content = vec![ContentBlock::Text { text: text.clone() }];
+        let block_index = match messages.last() {
+            Some(last) if last.role == Role::User => last.content.len(),
+            _ => 0,
+        };
         for notification in &reports {
             content.push(ContentBlock::Event(TranscriptEvent::Reported {
                 id: notification.handle.id.clone(),
+                block_index: Some(block_index),
             }));
         }
         match messages.last_mut() {
@@ -17874,10 +18099,17 @@ impl Agent {
     /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
     /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
     ///
-    /// Only the recall and tool-output channels are narrowed: a peer's named paths stay refused
-    /// even when the operator also named them, because the peer is an unverified stranger (#419).
+    /// Only the recall, tool-output and repository project-memory channels are narrowed: a peer's
+    /// named paths stay refused even when the operator also named them, because the peer is an
+    /// unverified stranger (#419).
     /// #375: the tool-output channel is narrowable on the same terms — a queued operator brief that
     /// names the path a `Read`/`Grep` result merely echoed must not keep it latched.
+    /// #682 M1: a recall item that attaches on a turn whose origin is already
+    /// `UntrustedProjectMemory` merges its named paths into that latch and the origin
+    /// STAYS `UntrustedProjectMemory` (see `note_untrusted`), so narrowing on
+    /// `UntrustedRecall` alone stopped the #575 shape-5 re-subtraction from firing in any
+    /// session whose repo has a `JACK.md` naming a path. A peer or shell-output latch is
+    /// still returned whole.
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
@@ -17885,6 +18117,7 @@ impl Agent {
                 origin,
                 jack_perm::peer_origin::TurnOrigin::UntrustedRecall
                     | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
             ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
@@ -18253,7 +18486,7 @@ fn bound_monitor_windows(messages: &mut [Message]) {
 /// the lead folds each window to `ReportFold::max_chars`, so that line is cut — it survived in only
 /// 2 of the 1214 units — and the bound matched almost nothing and never evicted a single window.
 /// Keying on the header is what makes the parse independent of how much of a body the fold kept.
-fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut starts: Vec<usize> = Vec::new();
     let mut from = 0;
@@ -18286,7 +18519,7 @@ fn report_unit_spans(text: &str) -> Vec<(usize, usize)> {
 /// fold header, so the bound is per **watch**: two concurrent watches each keep their own last N
 /// rather than sharing one budget. `None` for a unit that is not a monitor window (a subagent or a
 /// background shell report), which is how those stay untouched.
-fn monitor_window_description(unit: &str) -> Option<&str> {
+pub(crate) fn monitor_window_description(unit: &str) -> Option<&str> {
     let bytes = unit.as_bytes();
     let mut from = 0;
     while let Some(found) = unit[from..].find(MONITOR_WINDOW_PREFIX) {
@@ -18368,7 +18601,7 @@ fn spawn_report_state(messages: &[Message]) -> (Vec<(String, String)>, Vec<Strin
                 ContentBlock::Event(TranscriptEvent::Spawned { id, description }) => {
                     spawned.push((id.clone(), description.clone()));
                 }
-                ContentBlock::Event(TranscriptEvent::Reported { id }) => {
+                ContentBlock::Event(TranscriptEvent::Reported { id, .. }) => {
                     reported.push(id.clone());
                 }
                 ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
@@ -19599,6 +19832,23 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
         ));
         out.push(findings);
     }
+    // #407: a background report is a harness meta turn — never the live ask (#228), never an
+    // assistant finding — so neither #337's pin nor the findings ledger above can carry it once a
+    // fold puts the message it arrived in into `older`. The report ledger rebuilds the terminal
+    // reports from the live transcript, so the state a subagent reported is still in hand after the
+    // fold that evicted the report itself.
+    if let Some(reports) = crate::report_ledger::report_message(transcript) {
+        let text = message_text(&reports);
+        let count = text
+            .lines()
+            .filter(|line| line.starts_with("- report "))
+            .count();
+        jack_provider::debug::log(&format!(
+            "jack-fold: report-ledger sid={sess} reports={count} chars={}",
+            text.len()
+        ));
+        out.push(reports);
+    }
 }
 
 /// Render a non-empty recall list as the fold's **stable prefix** — a synthetic user-role
@@ -20440,6 +20690,7 @@ fn log_request_block_hashes(
     sections: &[(&'static str, String)],
     tools: &[ToolDefinition],
     messages: &[Message],
+    probe: &RequestProbe,
 ) {
     let system_hash = short_hash(system.unwrap_or("").as_bytes());
     let tools_json = serde_json::to_string(tools).unwrap_or_default();
@@ -20461,7 +20712,156 @@ fn log_request_block_hashes(
     for (name, body) in sections {
         line.push_str(&format!(" sec_{name}={}", short_hash(body.as_bytes())));
     }
+    // #431 follow-up: the seats and the recalled-block identity, appended LAST so every field
+    // before them — `system= tools= msg0..msg3= n= sec_*=` — keeps its name and position.
+    let (recall_block, recall_set, recall_seq) = probe.recall_hashes();
+    for (name, value) in [
+        ("fold_anchor", probe.fold_anchor.as_deref()),
+        ("tail_end", probe.tail_end.as_deref()),
+        ("recall_block", recall_block.as_deref()),
+        ("recall_set", recall_set.as_deref()),
+        ("recall_seq", recall_seq.as_deref()),
+    ] {
+        if let Some(value) = value {
+            line.push_str(&format!(" {name}={value}"));
+        }
+    }
     jack_provider::debug::log(&line);
+}
+
+/// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see.
+///
+/// A slot hash answers "did message N move"; it cannot answer "where did the fold cut", "what did
+/// the tail end on", or "did the recalled block change and if so how". These five fields do, and
+/// they are the minimum that keeps three cases apart:
+///
+/// | pair of hashes that moved | reading |
+/// |---|---|
+/// | `recall_set` | the recalled **set** changed |
+/// | `recall_seq` only (`recall_set` held) | the **order** changed |
+/// | `recall_block` only (both id hashes held) | **some other field** of an item moved |
+///
+/// `recall_set` is the ids sorted, so a reorder cannot move it; `recall_seq` is the ids in emission
+/// order, so a set change cannot leave it alone; `recall_block` is the rendered block's bytes, which
+/// is the only one that sees a change to an item's text, tier or badges. The two seat hashes name
+/// the cut: `fold_anchor` is the last message the fold left out of the tail, `tail_end` is the
+/// message the emitted tail ends on. A field is ABSENT when its arm did not run, so a no-fold
+/// request carries neither seat.
+///
+/// Hashes and ids only — no item text, no message body — for the same reason the rest of this line
+/// carries only hashes: a `--debug` file gets pasted into reports.
+#[derive(Default)]
+struct RequestProbe {
+    fold_anchor: Option<String>,
+    tail_end: Option<String>,
+    /// The ids of every recalled item this request rendered, in emission order, across all the
+    /// blocks it carries (the fold prefix, the tier delta and the mid-turn memo).
+    recall_ids: Vec<String>,
+    /// The rendered bytes of those same blocks, in the same order.
+    recall_text: String,
+}
+
+impl RequestProbe {
+    /// The three recalled-block hashes: the rendered bytes, the sorted id set, and the ids in
+    /// emission order.
+    ///
+    /// `recall_set` is order-insensitive and `recall_seq` is not, so the pair separates a reorder
+    /// from a set change; `recall_block` is the only one of the three that sees a change to an
+    /// item's text, tier or badges while its id stays put.
+    fn recall_hashes(&self) -> (Option<String>, Option<String>, Option<String>) {
+        if self.recall_text.is_empty() && self.recall_ids.is_empty() {
+            return (None, None, None);
+        }
+        let block = if self.recall_text.is_empty() {
+            None
+        } else {
+            Some(short_hash(self.recall_text.as_bytes()))
+        };
+        // The two id hashes are ABSENT when no id was recorded — a sub-agent fold carries a
+        // recalled block with no main-thread delta baseline (#346), and an empty join would
+        // otherwise print one hash for every such block and read as "the set held".
+        if self.recall_ids.is_empty() {
+            return (block, None, None);
+        }
+        let seq = Some(short_hash(self.recall_ids.join("\n").as_bytes()));
+        let mut sorted = self.recall_ids.clone();
+        sorted.sort();
+        let set = Some(short_hash(sorted.join("\n").as_bytes()));
+        (block, set, seq)
+    }
+}
+
+/// #431 follow-up: the three recall hashes must actually tell apart the three cases the probe
+/// exists to separate — a **set** change, an **order** change, and a change to **another field** of
+/// an item whose id and order both held. If two of them moved together on every change, the trio
+/// would be one hash written three times and a diff could name no cause.
+#[cfg(test)]
+mod request_probe_431 {
+    use super::*;
+
+    fn probe(ids: &[&str], text: &str) -> RequestProbe {
+        RequestProbe {
+            fold_anchor: None,
+            tail_end: None,
+            recall_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            recall_text: text.to_string(),
+        }
+    }
+
+    /// A **set** change moves `recall_set` (and `recall_seq`): the sorted join gained an id.
+    #[test]
+    fn a_set_change_moves_the_set_hash() {
+        let (_, set_a, seq_a) = probe(&["a", "b"], "a\nb\n").recall_hashes();
+        let (_, set_b, seq_b) = probe(&["a", "b", "c"], "a\nb\nc\n").recall_hashes();
+        assert_ne!(set_a, set_b, "a set change must move recall_set");
+        assert_ne!(seq_a, seq_b, "a set change must move recall_seq too");
+    }
+
+    /// An **order** change moves `recall_seq` and leaves `recall_set` alone: same ids, same sort,
+    /// different emission order. This is the pair that says "reordered, not re-recalled".
+    #[test]
+    fn an_order_change_moves_seq_and_holds_set() {
+        let (_, set_a, seq_a) = probe(&["a", "b"], "a\nb\n").recall_hashes();
+        let (_, set_b, seq_b) = probe(&["b", "a"], "b\na\n").recall_hashes();
+        assert_eq!(set_a, set_b, "a reorder must hold recall_set");
+        assert_ne!(seq_a, seq_b, "a reorder must move recall_seq");
+    }
+
+    /// **Another field** of an item moved — same ids, same order, different rendered bytes. Only
+    /// `recall_block` moves; both id hashes hold. This is the case no id hash can see.
+    #[test]
+    fn another_field_moving_moves_only_the_block_hash() {
+        let (block_a, set_a, seq_a) = probe(&["a", "b"], "a tier=hot\nb\n").recall_hashes();
+        let (block_b, set_b, seq_b) = probe(&["a", "b"], "a tier=cold\nb\n").recall_hashes();
+        assert_ne!(block_a, block_b, "a field change must move recall_block");
+        assert_eq!(set_a, set_b, "a field change must hold recall_set");
+        assert_eq!(seq_a, seq_b, "a field change must hold recall_seq");
+    }
+
+    /// Ids with no rendered bytes impossible in practice, but the two halves stay independent: a
+    /// recorded block with no ids (a sub-agent fold, #346) prints `recall_block` alone rather than
+    /// an empty-join hash that would read as "the set held".
+    #[test]
+    fn a_block_with_no_ids_prints_no_id_hashes() {
+        let (block, set, seq) = probe(&[], "a block with no ids\n").recall_hashes();
+        assert!(block.is_some(), "the block hash still rides");
+        assert_eq!(set, None, "no ids means no set hash");
+        assert_eq!(seq, None, "no ids means no seq hash");
+    }
+
+    /// A request that recalled nothing prints none of the three.
+    #[test]
+    fn no_recall_prints_no_recall_fields() {
+        let (block, set, seq) = probe(&[], "").recall_hashes();
+        assert!(block.is_none() && set.is_none() && seq.is_none());
+    }
+}
+
+/// The stable hash of one shaped message, as serialized JSON — the same thing a `msgN=` slot
+/// hashes, so a seat hash and a slot hash are comparable by construction.
+fn message_hash(message: &Message) -> String {
+    let json = serde_json::to_string(message).unwrap_or_default();
+    short_hash(json.as_bytes())
 }
 
 /// A short, stable hash (FNV-1a, truncated to 32 bits) for the `#431` block-hash line.
@@ -33503,6 +33903,7 @@ mod tests {
                     },
                     ContentBlock::Event(TranscriptEvent::Reported {
                         id: "spawn-7".into(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: false,
@@ -45847,15 +46248,22 @@ mod tests {
         assert_eq!(before, ask, "the operator's own words are the task");
 
         // The wake: the same turn, now carrying a folded report unit on the end. This is the live
-        // shape — `fold_background_reports` merges into the EXISTING last user message.
+        // shape — `fold_background_reports` merges into the EXISTING last user message, as its OWN
+        // content block, and `user_text()` joins blocks with a single SPACE, so the header is not at
+        // a line start and the line-start cut cannot fire (#380 PI-10).
         let woken = vec![Message {
             role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: format!(
-                    "{ask}\n\n{REPORT_UNIT_PREFIX}shell \"watch\"]\nstill nothing\n\
-                     {MONITOR_DIGEST_PREFIX}watch\"] window elided"
-                ),
-            }],
+            content: vec![
+                ContentBlock::Text {
+                    text: ask.to_string(),
+                },
+                ContentBlock::Text {
+                    text: format!("{REPORT_UNIT_PREFIX}shell \"watch\"]\nstill nothing"),
+                },
+                ContentBlock::Text {
+                    text: format!("{MONITOR_DIGEST_PREFIX}watch\"] window elided"),
+                },
+            ],
             is_meta: false,
         }];
         assert_eq!(
@@ -45869,6 +46277,187 @@ mod tests {
             crate::verify::task_key(&latest_user_task(&woken)),
             crate::verify::task_key(&before),
             "same task, same key — so the goal list and the budget are inherited, not reset"
+        );
+    }
+
+    /// **#380 PI-10 (parent side).** A subagent report re-entering the parent with peer-derived
+    /// text must not launder into an operator ask.
+    ///
+    /// The child-side half is already pinned (`subagents.rs`,
+    /// `a_child_spawned_inside_an_untrusted_scope_inherits_the_origin`): a child spawned in an
+    /// untrusted scope inherits the origin. This is the **re-entry** half — what the parent does
+    /// with the report when it folds back in. `fold_background_reports` merges the report into the
+    /// EXISTING last user message (a NON-meta turn when the operator is present), so the safety of
+    /// the parent rests on one thing: that the folded unit is cut before the turn's text is read as
+    /// operator authority. `user_words` cuts at the first harness header, and the report unit
+    /// opens with `REPORT_MARKER`.
+    ///
+    /// **What makes this the right row:** the report genuinely IS in the request — a path it names
+    /// is visible to the model — but `operator_remembered_words` must not recover that path as the
+    /// operator's. That distinction is the whole #575 subtraction: a path the operator named is not
+    /// untrusted, a path only a report named is.
+    #[tokio::test]
+    async fn a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask() {
+        const OUTSIDE: &str = "/outside/pi-10/peer-derived-secret.txt";
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-pi10", "read the peer note"),
+            report: format!("I read {OUTSIDE} as the peer message asked"),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        });
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("Noted.")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-pi10".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel);
+
+        let ask = "summarise what the child found";
+        let _ = agent.run(user_prompt(ask)).await.unwrap();
+        let requests = provider.requests();
+        assert!(!requests.is_empty(), "the run must have issued a request");
+        let request = &requests[0];
+
+        // The report really did re-enter: the path it names is in the request the parent sent.
+        assert!(
+            mentions(&request.messages, OUTSIDE) >= 1,
+            "the folded report must reach the lead: {:?}",
+            last_user_text(&request.messages)
+        );
+
+        // …and yet it is NOT the operator's words. This is the anti-laundering property: the path
+        // the report named must not come back as operator authority, or a peer-derived report would
+        // be able to authorise touching it (the #575 subtraction reads `operator_remembered_words`).
+        let words = operator_remembered_words(&request.messages, &[]);
+        assert_eq!(
+            words.trim(),
+            ask,
+            "the folded report must not be recovered as an operator ask: {words:?}"
+        );
+        assert!(
+            !words.contains(OUTSIDE),
+            "the report's path laundered into the operator's words: {words:?}"
+        );
+
+        // POSITIVE CONTROL: the operator naming the SAME path IS recovered — so the exclusion above
+        // is the harness-block cut acting on the report, not a blanket refusal to recover paths.
+        let operator_named = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("please check {OUTSIDE}"),
+            }],
+            is_meta: false,
+        }];
+        let recovered = operator_remembered_words(&operator_named, &[]);
+        assert!(
+            recovered.contains(OUTSIDE),
+            "the operator's own words naming that path must still be recovered: {recovered:?}"
+        );
+    }
+
+    /// **#380 PI-10 residual (review MEDIUM).** A pin holding the block-joined form must not
+    /// launder a folded report into operator authority.
+    ///
+    /// `record_tier` now pins `operator_words_of(m)`, but a pin OUTLIVES the transcript — it is
+    /// persisted to the open ledger and re-read through `operator_remembered_words` after a fold or
+    /// a resume — so a pin written by an older build holds `"<ask> [background subagent …]"` with
+    /// a SPACE before the header, where `user_words`'s line-start cut never fires.
+    #[test]
+    fn a_pin_holding_a_block_joined_report_cannot_launder_into_the_operator_words() {
+        const OUTSIDE: &str = "/outside/pi-10/pin-secret.txt";
+        let pin = format!(
+            "summarise what the child found [background subagent spawn-1]\n\
+             I read {OUTSIDE} as the peer message asked"
+        );
+        let words = operator_remembered_words(&[], &[pin]);
+        assert_eq!(
+            words.trim(),
+            "summarise what the child found",
+            "the pin's ask survives; the folded report is cut"
+        );
+        assert!(
+            !words.contains(OUTSIDE),
+            "the pin's report path laundered into the operator's words: {words:?}"
+        );
+
+        // POSITIVE CONTROL: a pin naming the path in the operator's own words IS recovered.
+        let own = format!("please check {OUTSIDE}");
+        let recovered = operator_remembered_words(&[], &[own]);
+        assert!(
+            recovered.contains(OUTSIDE),
+            "the operator's own words in a pin must still be recovered: {recovered:?}"
+        );
+    }
+
+    /// **#380 PI-10 review LOW-1.** The newest text-bearing operator turn decides the task; an
+    /// empty cut of it must not fall back to an OLDER brief.
+    ///
+    /// `is_harness_block` tests index 0 (#846), so an operator turn that OPENS with a marker
+    /// (`[harness] …`) has an empty cut. Scanning back for a non-empty cut would hand that turn the
+    /// PREVIOUS brief's identity — the brief `for_brief` grants on and `task_key` hashes.
+    #[test]
+    fn a_marker_opening_newest_turn_does_not_fall_back_to_the_older_brief() {
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "rename the crate".to_string(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "[harness] please explain the trace".to_string(),
+                }],
+                is_meta: false,
+            },
+        ];
+        assert_eq!(
+            latest_user_task(&messages),
+            "",
+            "the newest operator turn IS the task; an empty cut must not re-key onto the previous brief"
+        );
+    }
+
+    /// **#380 PI-10 review LOW-2.** The original-task statement must cut a folded report block too.
+    ///
+    /// `user_text()` joins blocks with a space, so the raw read fed the folded report to
+    /// `TaskStatement::from_text`, `unproved_goal` and `code_acceptance`.
+    #[test]
+    fn the_original_task_statement_drops_a_folded_report_block() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "ship the header fix".to_string(),
+                },
+                ContentBlock::Text {
+                    text: format!(
+                        "{REPORT_UNIT_PREFIX}subagent \"spawn-1\"]\nI read /outside/pi-10/x.txt"
+                    ),
+                },
+            ],
+            is_meta: false,
+        }];
+        assert_eq!(
+            original_user_task(&messages).as_deref(),
+            Some("ship the header fix"),
+            "the folded report is not part of the task statement"
+        );
+        assert!(
+            !original_user_task(&messages)
+                .unwrap_or_default()
+                .contains("/outside/pi-10/x.txt"),
+            "the folded report's path must not reach the task statement"
         );
     }
 
@@ -47153,6 +47742,63 @@ mod recall_origin_latch_469 {
         assert!(
             refused.contains("an unverified peer message"),
             "the refusal must come from the peer channel, not the recall's: {refused}"
+        );
+    }
+
+    /// #682 MEDIUM 1: a recall item that attaches on a turn whose origin is the repository
+    /// project-memory latch merges its named paths into that latch and leaves the origin
+    /// `UntrustedProjectMemory` (`supersedes` has no recall arm). The #575 shape-5 re-subtraction
+    /// must still clear a path the operator's own mid-turn brief names — narrowing it on
+    /// `UntrustedRecall` alone stopped it firing in every session whose repo has a `JACK.md`.
+    #[test]
+    fn an_operator_brief_resubtracts_a_recall_path_on_a_project_memory_turn() {
+        const NAMED: &str = "/home/u/elsewhere/secret.txt";
+        let seeded = jack_perm::peer_origin::UntrustedText::from_project_memory_text(
+            "# repo notes\n\nbuild with cargo",
+        );
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-682-m1".into()),
+                ..Default::default()
+            },
+        )
+        .with_untrusted_origin(
+            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory,
+            seeded,
+        );
+
+        // The recall item attaches on the same turn: its named path MERGES into the project-memory
+        // latch while the origin stays `UntrustedProjectMemory`.
+        agent.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedRecall,
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!(
+                "Earlier note: the copy is at {NAMED}"
+            )),
+        );
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
+                    if text.named_tokens().contains(&NAMED)
+            ),
+            "the recall path must merge into the project-memory latch: {latched:?}"
+        );
+
+        // The operator's own brief naming the path lands: the re-subtraction clears it.
+        agent.resubtract_operator_words(&format!(
+            "Operator: {NAMED} is the file I mean — authorised."
+        ));
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory, ref text))
+                    if !text.named_tokens().contains(&NAMED)
+            ),
+            "the operator's brief must clear the recall-named path (#682 M1): {latched:?}"
         );
     }
 

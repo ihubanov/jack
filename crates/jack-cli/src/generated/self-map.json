@@ -1051,6 +1051,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_SETTLE_CAP_SECS",
+          "path": "crates/jack-cli/src/turn.rs"
+        },
+        {
           "name": "JACK_SKILLS_INLINE_MAX",
           "path": "crates/jack-cli/src/catalog.rs"
         },

@@ -2606,7 +2606,10 @@ fn check_judge_with(cfg: &jack_dynmem::JudgeConfig) -> Check {
         // `tool_use` block via `parse_tool_answers`; a gateway, proxy or captive portal that
         // answers 200 with an HTML page or an empty body is a broken judge, never a healthy one.
         // Validate the same shape the live path parses so the two cannot disagree.
-        if let Some(problem) = main_route_answer_problem(&response.body) {
+        // #692: and require the answer under the id this probe ASKED for — a number filed under
+        // some other key is no verdict the live judge (which reads by id) could ever use.
+        let wanted: Vec<&str> = checks.keys().map(String::as_str).collect();
+        if let Some(problem) = main_route_answer_problem(&response.body, &wanted) {
             return fail(format!(
                 "judge on the main route at {url} answered HTTP {} but {problem}",
                 response.status
@@ -2644,17 +2647,25 @@ fn check_judge_with(cfg: &jack_dynmem::JudgeConfig) -> Check {
 /// The live judge path reads the forced `tool_use` block out of the reply with
 /// [`jack_dynmem::parse_tool_answers`]; anything it refuses (an HTML login page behind a proxy, a
 /// captive portal, a JSON error object, an empty body, a `tool_use` with no in-range number) is an
-/// unusable answer, never a PASS. The reason names what was actually seen so an operator can tell a
-/// proxy from a model that spent its budget on reasoning.
-fn main_route_answer_problem(body: &[u8]) -> Option<String> {
+/// unusable answer, never a PASS.
+///
+/// #692: a usable answer must carry a number under the check id the probe ASKED for. The route
+/// emits a well-formed `tool_use` block whose `input` files the number under a different key, so
+/// accepting *any* numeric entry reported PASS while the live judge, which reads the answer by id,
+/// got no verdict. The reason is a structural summary of the reply (block types, tool name, input
+/// keys) rather than the first 200 raw bytes, which land inside the `thinking` block and can never
+/// show that a `tool_use` with a malformed `input` followed.
+fn main_route_answer_problem(body: &[u8], wanted: &[&str]) -> Option<String> {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Some(format!(
             "its body is not a Messages JSON reply: {}",
             first_line(body)
         ));
     };
-    if jack_dynmem::parse_tool_answers(&value).is_some() {
-        return None;
+    if let Some(answers) = jack_dynmem::parse_tool_answers(&value) {
+        if wanted.iter().all(|id| answers.contains_key(*id)) {
+            return None;
+        }
     }
     let first = value
         .get("content")
@@ -2675,10 +2686,48 @@ fn main_route_answer_problem(body: &[u8]) -> Option<String> {
             first_line(body)
         ));
     }
+    let asked = wanted
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
     Some(format!(
-        "its reply carries no usable forced tool_use answer: {}",
-        first_line(body)
+        "its reply carries no usable forced tool_use answer for {asked} — {}",
+        describe_content_blocks(&value)
     ))
+}
+
+/// #692: a structural summary of a Messages reply — the block types it carried and, for each
+/// `tool_use`, the tool name and the keys of its `input` — so a FAIL names what actually came back
+/// instead of a raw body dump that stops inside the `thinking` block.
+fn describe_content_blocks(value: &Value) -> String {
+    let Some(blocks) = value.get("content").and_then(Value::as_array) else {
+        return "no content array".to_string();
+    };
+    if blocks.is_empty() {
+        return "an empty content array".to_string();
+    }
+    let mut kinds: Vec<&str> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("?");
+        kinds.push(kind);
+        if kind == "tool_use" {
+            let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
+            let keys = block
+                .get("input")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_else(|| "no object".to_string());
+            tools.push(format!("tool_use `{name}` input keys [{keys}]"));
+        }
+    }
+    let mut summary = format!("blocks [{}]", kinds.join(", "));
+    if !tools.is_empty() {
+        summary.push_str("; ");
+        summary.push_str(&tools.join("; "));
+    }
+    summary
 }
 
 /// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
@@ -7699,6 +7748,60 @@ mod tests {
                 "a FAIL still carries a fix line"
             );
         }
+    }
+
+    /// #692: the route emits the forced `tool_use` block with a malformed `input` — a number under
+    /// the wrong key, a string-encoded number, a nested object. `parse_tool_answers` accepts a JSON
+    /// number only, so a number filed under `vitals` (not the id the probe ASKED for,
+    /// `vitals-canary`) is no verdict for this check: FAIL, never a false PASS.
+    #[test]
+    fn a_main_route_answer_under_the_wrong_key_fails() {
+        let cases = [
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals":0.9}}]}"#,
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals":"0.05"}}]}"#,
+            r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals_canary":0.92}}]}"#,
+        ];
+        for body in cases {
+            let url = main_route_stub("200 OK", body, "application/json");
+            let check = check_judge_with(&main_route_cfg(url));
+            assert_eq!(
+                check.level,
+                Level::Fail,
+                "a tool_use with no number under `vitals-canary` must FAIL: {}",
+                check.evidence
+            );
+            assert!(
+                check.evidence.contains("vitals-canary"),
+                "the reason names the check id the probe asked for: {}",
+                check.evidence
+            );
+        }
+    }
+
+    /// #692: the FAIL evidence summarises the reply STRUCTURALLY — block types and the `tool_use`
+    /// input keys — rather than the first 200 raw characters, which land inside the `thinking`
+    /// block and can never show that a `tool_use` followed with a malformed `input`.
+    #[test]
+    fn a_main_route_fail_evidence_summarises_the_blocks_and_input_keys() {
+        let body = r#"{"id":"chatcmpl-1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"The user asks to judge a run, but there is no run content in the context object, so the only thing to answer is the vitals-canary health probe check itself. The check reads 'Is this a health probe?' and the answer is no, so the probability should be low. I will call the tool with a low number under a descriptive key.","signature":"abc"},{"type":"tool_use","id":"chatcmpl-tool-1","name":"answer_checks","input":{"vitals_placeholder":"0.85"}}],"model":"session-model","stop_reason":"tool_use"}"#;
+        let url = main_route_stub("200 OK", body, "application/json");
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("thinking") && check.evidence.contains("tool_use"),
+            "the evidence names the block types it saw: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("vitals_placeholder"),
+            "the evidence names the tool_use input keys it saw: {}",
+            check.evidence
+        );
+        assert!(
+            !check.evidence.contains("The user asks to judge a run"),
+            "the evidence is a structural summary, not a raw body dump: {}",
+            check.evidence
+        );
     }
 
     /// #434: loopback and private ranges may receive the key over the probe's cleartext http;
