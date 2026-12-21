@@ -34,7 +34,7 @@ use crate::agent::{
     Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
     TurnObserver, SPAWNED_MARKER,
 };
-use crate::dispatch::{classify_specialist, ordered_verb_matches, words, Specialist};
+use crate::dispatch::ordered_verb_matches;
 use crate::hooks::SubagentHookSeam;
 use crate::prompt::MemoryFile;
 use crate::stop::TurnOutcome;
@@ -2335,8 +2335,19 @@ impl SubagentSpec {
 /// the refusal names the capability, not the wording.
 ///
 /// Derived from [`is_read_only_subagent`] (itself derived from [`tool_allowlist`]) and
-/// [`classify_specialist`] — the same two judges the rest of the harness uses, so this cannot drift
+/// [`asks_for_change`] — the same two judges the rest of the harness uses, so this cannot drift
 /// from the fence it describes and there is no second keyword list.
+///
+/// **#729: the trigger is a requested WRITE, not a vocabulary match.** Until #729 the condition was
+/// `asks_for_change(prompt) || classify_specialist(prompt) == Specialist::Plan`, and a read-only
+/// review brief tripped the second half on words like `fix` ("the smallest fix for each") or
+/// `commit` ("review the diff since commit de9f5"), and the first half on `patch`/`update` used as
+/// nouns and on `write` inside a prohibition ("do not write any files"). 37 production refusals in
+/// ~17 days (#722) were this false positive and the gate offered no route: its only remedy was
+/// `general-purpose`, which a lane's auto-dispatch rule forbade. The `classify_specialist` half is
+/// gone — its implementation verbs are folded into [`asks_for_change`]'s request-position list, so
+/// #601's "create a WireGuard peer" is still refused and "read X and report findings; do not edit"
+/// is not.
 ///
 /// **`verification` is exempt on purpose.** It is read-only by allowlist, but the lead's own system
 /// prompt tells it to hand the verifier "the original task" — an implementation brief — so refusing
@@ -2351,7 +2362,7 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
     if !is_read_only_subagent(Some(agent_type)) {
         return None;
     }
-    if !asks_for_change(&spec.prompt) && classify_specialist(&spec.prompt) != Specialist::Plan {
+    if !asks_for_change(&spec.prompt) {
         return None;
     }
     // The type that can do this work: get it from the allowlist, not a hardcoded name.
@@ -2363,52 +2374,232 @@ pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
     Some(format!(
         "this Agent call was NOT run: `subagent_type=\"{agent_type}\"` is a READ-ONLY agent — it \
          cannot edit, write, or commit — but the brief asks for changes. It would have returned a \
-         plan and no change, after several minutes. Re-issue the SAME brief with \
-         `subagent_type=\"{write_capable}\"` to actually make the change (or keep \
-         `\"{agent_type}\"` only if you really do want a plan back)."
+         plan and no change, after several minutes.\n\nTwo routes, pick one:\n  - to actually make \
+         the change: re-issue the SAME brief with `subagent_type=\"{write_capable}\"`; or\n  - to \
+         keep `\"{agent_type}\"`: re-issue a READ-ONLY brief that asks for a plan or a report and \
+         names no write — e.g. \"read <paths> and report findings as text; do not edit anything\"."
     ))
 }
 
-/// #744: whether `prompt` asks for something to be CHANGED (created, modified, deleted, deployed,
-/// pushed, written), as opposed to read, inspected or explained.
+/// #729: whether `prompt` actually **requests a write** — a change to the tree or a deliverable
+/// (`commit`, `push`, `MR`), as opposed to describing, reviewing or reporting one.
 ///
-/// This is the second judge [`read_only_dispatch_refusal`] consults, and it exists because #601's
-/// judge could not see the incident #744 was filed for. [`classify_specialist`] counts
-/// `implement/add/fix/refactor/build` as implementation verbs, so "create a WireGuard peer over
-/// SSH" — a clear write task, handed to the read-only `Explore` agent, which then stalled 54 tool
-/// calls — classified as *exploration* and passed. The verbs below are the ones that name a change
-/// directly, so they are asked first and independently.
+/// The #744 judge scanned every word for a bare stem, so a read-only review brief tripped it on
+/// vocabulary: the word `patch`, `commit` or `update` inside a *naming* ("review the diff since
+/// commit X", "this patch", "the missing update"), or `write` in a prohibition ("do not write any
+/// files"). 37 production refusals in ~17 days were of this shape (#722). This asks the grammatical
+/// question the incident actually posed: is the write word the **verb of a request**?
 ///
-/// **It errs toward refusing.** A bare stem or its `-ing` form counts, so "create a peer" is a
-/// change; the passive and the past tense do not, so "how is the peer created" and "the config that
-/// was modified" stay read-only questions — the property #601 depends on.
+/// A hit counts only when the write word is in **request position** in its own clause:
 ///
-/// One honest limit: a bare stem carries no part of speech, so a noun use of `deploy` ("where does
-/// the deploy script live") reads as a change too. That direction is the cheap one — the refusal is
-/// one turn with a corrective message naming the write-capable type, and `general-purpose` answers
-/// a read question perfectly well — whereas the expensive direction is the incident: 54 tool calls
-/// spent discovering a read-only agent cannot write.
+/// - it opens the clause (an imperative — "Edit the file", "create a peer"), or
+/// - it follows a request lead-in (`to`, `please`, `then`, `and`, `should`, … — "… to add the
+///   gate", "then commit and push"), or
+/// - it is a **deliverable** word (`commit`, `push`, `mr`, `branch`, `merge request`, `snapshot
+///   gate`) right after a creation determiner (`a`, `an`, `one`, `new`, … — "one MR with a snapshot
+///   gate"), where the brief names what to produce without naming a verb.
+///
+/// Two vetoes keep the read-only direction:
+///
+/// - a **negator** among the two tokens before it in the same clause ("do not edit anything",
+///   "without modifying", "no changes");
+/// - `to` after a question word ("how to update the peer config", "explain how to configure").
+///
+/// **It errs toward refusing** wherever a change IS requested. The bare stem and its `-ing` form
+/// count ([`ordered_verb_matches`]), so "create a peer" and "fixing the pty test" are changes; the
+/// passive and the past tense do not, so "how is the peer created" and "the config that was
+/// modified" stay read-only questions — the property #601 depends on. The incident #601 depends on
+/// ("create a WireGuard peer over SSH") is still refused: `create` opens its clause.
 #[must_use]
 pub fn asks_for_change(prompt: &str) -> bool {
-    const WRITE_VERBS: &[&str] = &[
-        "create",
-        "modify",
-        "delete",
-        "deploy",
-        "push",
-        "write",
-        "remove",
-        "rename",
-        "install",
-        "update",
-        "patch",
-        "commit",
-        "merge",
-        "migrate",
-        "provision",
-        "configure",
-    ];
-    words(prompt).any(|word| ordered_verb_matches(&word, WRITE_VERBS))
+    let tokens = clause_words(prompt);
+    for (at, (word, _)) in tokens.iter().enumerate() {
+        let deliverable = CHANGE_DELIVERABLES.contains(&word.as_str())
+            || CHANGE_DELIVERABLE_PHRASES
+                .iter()
+                .any(|phrase| phrase_at(&tokens, at, phrase));
+        if !deliverable && !ordered_verb_matches(word, CHANGE_WRITE_VERBS) {
+            continue;
+        }
+        if in_request_position(&tokens, at, deliverable) {
+            return true;
+        }
+    }
+    false
+}
+
+/// #729 — the verbs that name a write: the former `WRITE_VERBS` list plus the implementation verbs
+/// `classify_specialist` used to contribute (`implement`/`add`/`fix`/`refactor`/`build`), so
+/// removing that judge from [`read_only_dispatch_refusal`] dropped no ordered verb.
+const CHANGE_WRITE_VERBS: &[&str] = &[
+    "create",
+    "modify",
+    "delete",
+    "deploy",
+    "push",
+    "write",
+    "remove",
+    "rename",
+    "install",
+    "update",
+    "patch",
+    "commit",
+    "merge",
+    "migrate",
+    "provision",
+    "configure",
+    "edit",
+    "implement",
+    "add",
+    "fix",
+    "refactor",
+    "build",
+];
+/// #729 — words that name a **deliverable** rather than an action; in request position they count
+/// even for the "one MR" shape that names no verb (#390).
+const CHANGE_DELIVERABLES: &[&str] = &[
+    "mr", "commit", "push", "branch", "rebase", "patch", "by-jack",
+];
+/// #729 — two-word deliverables (#390: "one MR with a snapshot gate").
+const CHANGE_DELIVERABLE_PHRASES: &[&[&str]] = &[&["merge", "request"], &["snapshot", "gate"]];
+/// #729 — tokens that turn the next word into a request ("then commit", "to add").
+const CHANGE_REQUEST_LEAD_INS: &[&str] = &[
+    "and", "then", "also", "please", "now", "next", "so", "first", "finally", "just", "you", "to",
+    "must", "should", "shall", "will", "can", "need", "needs", "want", "wants", "let", "lets",
+    "go", "do",
+];
+/// #729 — determiners before a deliverable noun ("one MR", "a new branch").
+const CHANGE_CREATION_LEAD_INS: &[&str] = &["a", "an", "one", "new", "another", "each", "every"];
+/// #729 — the weakest request lead-ins: a conjunction may introduce a noun phrase rather than an
+/// order ("the commit messages", "and commit history"), so these are vetoed by a modifier noun.
+const CHANGE_CONTINUATION_LEAD_INS: &[&str] = &["and", "so", "first", "finally"];
+/// #729 — nouns that, right after a write word, make it a modifier rather than a request.
+const CHANGE_MODIFIER_NOUNS: &[&str] = &[
+    "messages",
+    "message",
+    "history",
+    "log",
+    "logs",
+    "sha",
+    "shas",
+    "count",
+    "date",
+    "ids",
+    "id",
+    "list",
+    "body",
+    "notes",
+    "note",
+    "hash",
+    "hashes",
+    "style",
+    "convention",
+    "conventions",
+    "format",
+    "author",
+];
+/// #729 — words introducing a question rather than an order ("how to update …").
+const CHANGE_QUESTION_WORDS: &[&str] = &[
+    "how", "what", "where", "when", "why", "whether", "which", "who", "whom",
+];
+/// #729 — words that negate the write word they precede ("do not edit", "without modifying").
+const CHANGE_NEGATORS: &[&str] = &[
+    "not", "no", "never", "without", "nor", "none", "dont", "don't", "won't", "cannot", "can't",
+    "avoid",
+];
+
+/// #729: whether `tokens[at]` is the **object of a request**, in its own clause.
+///
+/// Request position is: the clause opens with it, a request lead-in word precedes it (not after a
+/// question word — "how to update" is a question, not an order), or — for a **deliverable** — a
+/// creation determiner precedes it ("one MR"). A negator in the two tokens before it vetoes.
+fn in_request_position(tokens: &[(String, usize)], at: usize, deliverable: bool) -> bool {
+    let clause = tokens[at].1;
+    // Words before `at` in the same clause, nearest first.
+    let mut before: Vec<&str> = Vec::new();
+    let mut j = at;
+    while j > 0 && tokens[j - 1].1 == clause {
+        j -= 1;
+        before.push(tokens[j].0.as_str());
+    }
+    if before
+        .iter()
+        .take(2)
+        .any(|word| CHANGE_NEGATORS.contains(word))
+    {
+        return false;
+    }
+    let Some(prev) = before.first().copied() else {
+        return true; // the clause opens with the write word: an imperative
+    };
+    if CHANGE_REQUEST_LEAD_INS.contains(&prev) {
+        if prev == "to"
+            && before
+                .get(1)
+                .is_some_and(|word| CHANGE_QUESTION_WORDS.contains(word))
+        {
+            return false; // "how to update the peer config" asks, it does not order
+        }
+        // A conjunction is the weakest lead-in: "and commit messages" names no write, so a
+        // modifier noun right after the write word vetoes it.
+        if CHANGE_CONTINUATION_LEAD_INS.contains(&prev)
+            && tokens.get(at + 1).is_some_and(|(next, cl)| {
+                *cl == clause && CHANGE_MODIFIER_NOUNS.contains(&next.as_str())
+            })
+        {
+            return false;
+        }
+        return true;
+    }
+    deliverable && CHANGE_CREATION_LEAD_INS.contains(&prev)
+}
+
+/// #729: the words of `prompt`, each tagged with the **clause** it sits in (0-based; a comma, full
+/// stop, semicolon, colon, newline or dash ends a clause). Lowercased; a hyphen between two word
+/// characters stays inside its token (`read-only`, `by-jack`), and a `.` inside a token (`x.rs`)
+/// does not end a clause.
+fn clause_words(prompt: &str) -> Vec<(String, usize)> {
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut out = Vec::new();
+    let mut clause = 0usize;
+    let mut cur = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_alphanumeric() {
+            cur.extend(ch.to_lowercase());
+            continue;
+        }
+        if ch == '-' && !cur.is_empty() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) {
+            cur.push('-');
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push((std::mem::take(&mut cur), clause));
+        }
+        let boundary = match ch {
+            ',' | ';' | ':' | '!' | '?' | '\n' | '\u{2014}' | '\u{2013}' => true,
+            '.' => !chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()),
+            _ => false,
+        };
+        if boundary {
+            clause += 1;
+        }
+    }
+    if !cur.is_empty() {
+        out.push((cur, clause));
+    }
+    out
+}
+
+/// #729: whether the multi-word `phrase` sits at `tokens[at]`, inside one clause.
+fn phrase_at(tokens: &[(String, usize)], at: usize, phrase: &[&str]) -> bool {
+    let Some(window) = tokens.get(at..at + phrase.len()) else {
+        return false;
+    };
+    let clause = tokens[at].1;
+    window
+        .iter()
+        .zip(phrase)
+        .all(|((word, cl), stem)| *cl == clause && word.as_str() == *stem)
 }
 
 /// #744: the redirect when the `Skill` tool is given a name that is really an **agent**.
@@ -5085,6 +5276,128 @@ mod tests {
         assert!(!asks_for_change("read the config and tell me what it says"));
         // Nothing write-shaped at all.
         assert!(!asks_for_change("summarise this directory"));
+    }
+
+    /// #729 — the production false positive: a READ-AND-REPORT review brief to `Explore` must be
+    /// ACCEPTED. Pre-fix it was refused three times, with every edit verb stripped, because the
+    /// #744 word scan matched the *naming* vocabulary (`patch`, `commit`, `update`) and the
+    /// prohibition (`do not write any files`), and `classify_specialist` matched `fix` in "the
+    /// smallest fix for each". 37 such refusals in ~17 days (#722). None of these asks for a write.
+    #[test]
+    fn a_read_only_review_brief_is_not_refused() {
+        let spec = |prompt: &str| SubagentSpec {
+            description: "review the change".into(),
+            prompt: prompt.into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        for brief in [
+            // The issue's own minimal shape.
+            "Read crates/x.rs and y.rs and report findings as text; do not edit anything.",
+            // The real review-brief vocabulary: review / findings / report.
+            "Review crates/jack-core/src/agents.rs and report findings as text. Do not edit anything.",
+            "Read-only review: read crates/x.rs and y.rs and report findings as text; do not edit anything.",
+            "Review the branch by-jack/729-review and report findings as text; do not make changes.",
+            "Review the diff since commit de9f59532 and report findings as text; do not edit anything.",
+            "Review this patch and report findings as text; do not edit anything.",
+            "Read the change and report findings, with the smallest fix for each. Do not edit anything.",
+            "Review the diff and report findings by severity; do not write any files.",
+            "Read crates/x.rs and report findings. Suggest an update to the docs if needed.",
+            "Review the branch and report findings. Mention any missing update to the docs.",
+            "read the config and report findings without modifying anything",
+            "Read the file and report what you find; no changes needed.",
+        ] {
+            assert!(
+                !asks_for_change(brief),
+                "#729: `{brief}` asks for no write"
+            );
+            assert!(
+                read_only_dispatch_refusal(&spec(brief)).is_none(),
+                "#729: Explore must ACCEPT the read-only brief `{brief}`, got {:?}",
+                read_only_dispatch_refusal(&spec(brief))
+            );
+        }
+    }
+
+    /// #729 — the vetoes must not swallow a real order: a brief that asks to edit a named file, or
+    /// to make a deliverable, is STILL refused for `Explore`. #601's "create a WireGuard peer" is
+    /// the property the guard exists for, and its implementation verbs (`implement`/`add`/`fix`/
+    /// `refactor`/`build`) are folded into the request-position list so removing the
+    /// `classify_specialist` half did not drop them.
+    #[test]
+    fn a_write_brief_naming_a_file_is_still_refused() {
+        let spec = |prompt: &str| SubagentSpec {
+            description: "make the change".into(),
+            prompt: prompt.into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        for brief in [
+            "Edit crates/jack-core/src/agents.rs to add the gate, then commit and push.",
+            "Edit crates/x.rs",
+            "In crates/x.rs, add a gate.",
+            "create a WireGuard peer over SSH and add it to the config",
+            "fix the failing pty test and open an MR",
+            "implement the fix and open an MR",
+            "modify the config and push it",
+            "Please commit the change and push the branch",
+            "Read the file. Then update the docs.",
+            "read the diff; write the new test",
+            // #390's reproduced brief names the deliverable with no verb at all.
+            "Supervisor: !1181 (#295 gap 1: prompt tokens on the live row) merged after review. \
+             Next: gap 2 from your ranked list on #295, again one MR with a snapshot gate.",
+        ] {
+            assert!(asks_for_change(brief), "#729: `{brief}` asks for a write");
+            let refusal = read_only_dispatch_refusal(&spec(brief))
+                .unwrap_or_else(|| panic!("#729: Explore must REFUSE `{brief}`"));
+            assert!(refusal.contains("READ-ONLY"), "{refusal}");
+        }
+    }
+
+    /// #729 — the refusal must name a route the caller can ACTUALLY take. Before, its only remedy
+    /// was `general-purpose`; it now also says how to keep the read-only type (re-issue a brief
+    /// that names no write), which is the route the stalled lane needed.
+    #[test]
+    fn the_refusal_names_a_route_the_caller_can_take() {
+        let spec = SubagentSpec {
+            description: "make the change".into(),
+            prompt: "Edit crates/jack-core/src/agents.rs to add the gate, then commit and push."
+                .into(),
+            subagent_type: Some("Explore".into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+        let refusal =
+            read_only_dispatch_refusal(&spec).expect("a write brief to Explore is refused");
+        assert!(
+            refusal.contains("general-purpose"),
+            "the route that can do the work is named: {refusal}"
+        );
+        assert!(
+            refusal.contains("Two routes"),
+            "the refusal offers more than one way through: {refusal}"
+        );
+        assert!(
+            refusal.contains("do not edit anything"),
+            "the refusal shows the read-only shape that keeps Explore: {refusal}"
+        );
     }
 
     /// #744 — the `Skill` tool given an agent's name. The point is that the message names the other
