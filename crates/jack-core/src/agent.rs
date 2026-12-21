@@ -19606,7 +19606,10 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
     // fold that evicted the report itself.
     if let Some(reports) = crate::report_ledger::report_message(transcript) {
         let text = message_text(&reports);
-        let count = text.lines().filter(|line| line.starts_with("- report ")).count();
+        let count = text
+            .lines()
+            .filter(|line| line.starts_with("- report "))
+            .count();
         jack_provider::debug::log(&format!(
             "jack-fold: report-ledger sid={sess} reports={count} chars={}",
             text.len()
