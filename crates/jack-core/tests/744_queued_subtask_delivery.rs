@@ -29,7 +29,7 @@
 //! Nothing sleeps to paper over a race: the executor's wait is bounded, so a still-blocked wait
 //! fails the assertion instead of hanging the suite.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,8 @@ use jack_core::graph_workers::{GraphExecute, SubtaskRun};
 use jack_core::planner::PlannerSettings;
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{
-    Agent, AgentConfig, PromptQueue, QueuedPrompt, ToolOutput, ToolRunner, TurnOutcome,
+    Agent, AgentConfig, PromptQueue, QueuedPrompt, ToolOutput, ToolRunner, TurnObserver,
+    TurnOutcome,
 };
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
@@ -347,6 +348,312 @@ async fn a_queued_operator_message_reaches_the_lead_while_the_pool_round_is_bloc
          requests={} elapsed_ms={} outcome=end-turn",
         provider.requests().len(),
         elapsed.as_millis()
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Records the pool-wait bracket, in arrival order.
+///
+/// A list rather than two counters so the test can tell a bracket apart from a bare arm: an arm
+/// that is never cleared leaves the renderer's "waiting on N subtasks" row up for good.
+struct PoolWaitObserver(std::sync::Mutex<Vec<String>>);
+
+impl TurnObserver for PoolWaitObserver {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+    }
+    fn pool_wait_started(&self, subtasks: usize) {
+        self.0.lock().unwrap().push(format!("started:{subtasks}"));
+    }
+    fn pool_wait_cleared(&self) {
+        self.0.lock().unwrap().push("cleared".to_string());
+    }
+}
+
+impl PoolWaitObserver {
+    fn events(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// `two_reader_journal` generalised to any number of reader subtasks, so a round can have rows left
+/// over after its width is filled.
+fn readers_journal(dir: &std::path::Path, ids: &[&str]) -> Journal {
+    let journal = Journal::new(dir.join("744.graph.jsonl"));
+    const ARRIVAL: u64 = 10;
+    const CREATED: u64 = 15;
+    const TOUCHED: u64 = 20;
+    journal
+        .append(&GraphEvent::Brief { ts: ARRIVAL })
+        .expect("arrival");
+    journal
+        .append(&GraphEvent::Node {
+            id: "goal".to_string(),
+            kind: NodeKind::Goal,
+            ts: CREATED,
+            fields: json!({ "summary": "audit the release gate" }),
+        })
+        .expect("goal node");
+    for id in ids {
+        journal
+            .append(&GraphEvent::Node {
+                id: (*id).to_string(),
+                kind: NodeKind::Subtask,
+                ts: CREATED,
+                fields: json!({ "summary": format!("gate note {id}"), "write_set": [] }),
+            })
+            .expect("subtask node");
+        journal
+            .append(&GraphEvent::Edge {
+                from: "goal".to_string(),
+                to: (*id).to_string(),
+                kind: EdgeKind::Spawns,
+            })
+            .expect("spawn edge");
+        journal
+            .append(&GraphEvent::State {
+                id: (*id).to_string(),
+                state: NodeState::Open,
+                ts: TOUCHED,
+            })
+            .expect("open state");
+    }
+    journal
+}
+
+/// **#744 finding 1.** A run that ends while its pool round is still in flight still accounts for
+/// that round and still clears the pool-wait row it armed.
+///
+/// The shape: a two-reader round runs on its own thread; the first subtask queues the operator
+/// question, the wait yields, the lead answers `EndTurn` and `run_with` returns — while both
+/// subtasks are still inside their bounded wait. The round then ends with nobody left to collect
+/// its report, unless the teardown collects it.
+///
+/// Two facts are asserted, both off ground the code cannot fake:
+///
+/// * `worker_runs` (read off `Agent::graph_counts`, the same counter the terminal frame reports)
+///   equals the number of subtasks the executor closure really ran — so the round was accounted;
+/// * the observer saw a `pool_wait_started` and a `pool_wait_cleared` after it — so the wait row is
+///   not left standing when the run ended through a path other than the pool site's own clear.
+///
+/// Before the fix both fail: the report is dropped with the handle and the clear only runs on the
+/// normal exit of the pool block.
+#[tokio::test]
+async fn a_run_that_ends_mid_round_still_accounts_for_the_round_and_clears_the_wait() {
+    arm_env();
+
+    /// How long a subtask stays in flight. Long enough that the lead's one stub model call wins the
+    /// race and the run really does end mid-round; short enough to keep the suite quick.
+    const SUBTASK_HOLD: Duration = Duration::from_millis(700);
+
+    let dir = scratch("account");
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate rejects stale locks")),
+    );
+
+    let queue = PromptQueue::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+
+    let execute: GraphExecute = {
+        let queue = queue.clone();
+        let executions = executions.clone();
+        Arc::new(
+            move |id: &str,
+                  _brief: &str,
+                  _writes: Option<Vec<String>>,
+                  _iso: Option<jack_core::agents::Isolation>| {
+                let nth = executions.fetch_add(1, Ordering::SeqCst);
+                if nth == 0 {
+                    queue.enqueue(QueuedPrompt::operator(QUEUED_TEXT));
+                }
+                std::thread::sleep(SUBTASK_HOLD);
+                SubtaskRun::done(format!("{id}: held {SUBTASK_HOLD:?} then reported"), 10)
+            },
+        )
+    };
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            ..Default::default()
+        },
+    )
+    .with_queued_prompts(queue.clone())
+    .with_graph_journal(Some(readers_journal(&dir, &["s0", "s1"])))
+    .with_graph_workers(execute, dir.join("claims"))
+    // Needs no tools: the round runs at the top of the first iteration, the wait yields, and the
+    // lead's own answer ends the run.
+    .with_planner_settings(PlannerSettings { planner: true });
+
+    let observer = PoolWaitObserver(std::sync::Mutex::new(Vec::new()));
+    let run = agent
+        .run_with(vec![user(ASK)], Some(&observer))
+        .await
+        .expect("the run terminates");
+    assert_eq!(run.outcome, TurnOutcome::EndTurn, "the lead's own answer ends the run");
+
+    // THE assertions: the round is accounted for even though the run ended mid-round, and the wait
+    // row it armed was cleared on the way out.
+    let execs = executions.load(Ordering::SeqCst);
+    let (_, worker_runs, max_width, _) = agent.graph_counts();
+    let events = observer.events();
+
+    assert!(
+        execs > 0,
+        "the round must have started executing before the run ended: {execs} subtasks ran"
+    );
+    assert_eq!(
+        worker_runs as usize, execs,
+        "#744 finding 1: a round that ends with the run must still be tallied — the executor ran \
+         {execs} subtasks but `graph_counts` reports worker_runs={worker_runs} (max_width={max_width})"
+    );
+    assert!(
+        max_width >= 1,
+        "the pool's measured width must survive the teardown, got {max_width}"
+    );
+    assert!(
+        events.iter().any(|event| event.starts_with("started:")),
+        "the pool wait must have been armed: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event == "cleared"),
+        "#744 finding 1: the armed pool-wait row must be cleared on the run's exit path, \
+         observed: {events:?}"
+    );
+
+    witness(&format!(
+        "WITNESS #744 finding-1 account: subtasks={execs} worker_runs={worker_runs} \
+         max_width={max_width} events={events:?}"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **#744 finding 2.** The round's thread is not orphaned when the run ends: it is cancelled and
+/// joined, and a row it has not claimed yet is never claimed afterwards.
+///
+/// A three-reader round at width two leaves one row unclaimed while the first two execute. The run
+/// ends mid-round (same yield shape as the finding above), and the test then asserts:
+///
+/// * no executor is still running when `run_with` returns (the thread was joined, not detached);
+/// * no row is claimed after the run returned — observed for a bounded window afterwards, long
+///   enough for a detached round to have picked the remaining row up and run it.
+///
+/// Before the fix the round's thread is detached: executors are still in flight at the return and
+/// the third row is claimed and run afterwards.
+#[tokio::test]
+async fn a_run_that_ends_mid_round_joins_the_thread_and_claims_no_further_row() {
+    arm_env();
+
+    const SUBTASK_HOLD: Duration = Duration::from_millis(350);
+
+    let dir = scratch("join");
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate rejects stale locks")),
+    );
+
+    let queue = PromptQueue::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let run_returned = Arc::new(AtomicBool::new(false));
+    let claims_after_return = Arc::new(AtomicUsize::new(0));
+
+    let execute: GraphExecute = {
+        let queue = queue.clone();
+        let executions = executions.clone();
+        let in_flight = in_flight.clone();
+        let run_returned = run_returned.clone();
+        let claims_after_return = claims_after_return.clone();
+        Arc::new(
+            move |id: &str,
+                  _brief: &str,
+                  _writes: Option<Vec<String>>,
+                  _iso: Option<jack_core::agents::Isolation>| {
+                // Entering the executor is the observable proof that the row was CLAIMED: the pool
+                // claims (CAS) before it executes.
+                if run_returned.load(Ordering::SeqCst) {
+                    claims_after_return.fetch_add(1, Ordering::SeqCst);
+                }
+                in_flight.fetch_add(1, Ordering::SeqCst);
+                let nth = executions.fetch_add(1, Ordering::SeqCst);
+                if nth == 0 {
+                    queue.enqueue(QueuedPrompt::operator(QUEUED_TEXT));
+                }
+                std::thread::sleep(SUBTASK_HOLD);
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                SubtaskRun::done(format!("{id}: held {SUBTASK_HOLD:?} then reported"), 10)
+            },
+        )
+    };
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            ..Default::default()
+        },
+    )
+    .with_queued_prompts(queue.clone())
+    .with_graph_journal(Some(readers_journal(&dir, &["s0", "s1", "s2"])))
+    .with_graph_workers(execute, dir.join("claims"))
+    .with_planner_settings(PlannerSettings { planner: true });
+
+    let run = agent
+        .run_with(vec![user(ASK)], None)
+        .await
+        .expect("the run terminates");
+    assert_eq!(run.outcome, TurnOutcome::EndTurn, "the lead's own answer ends the run");
+
+    // Ground truth at the instant the run returned: no executor is still in flight, because the
+    // teardown joined the round's thread (and the pool's own workers) before returning.
+    let in_flight_at_return = in_flight.load(Ordering::SeqCst);
+    run_returned.store(true, Ordering::SeqCst);
+
+    // Give a detached round all the room it would need to pick up the row it had not claimed yet.
+    let settle = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < settle && in_flight.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The window above can end while a detached worker is still sleeping between rows; a second
+    // bounded wait covers the gap between one row's report and the next claim.
+    if claims_after_return.load(Ordering::SeqCst) == 0 {
+        let extra = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < extra && claims_after_return.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let execs = executions.load(Ordering::SeqCst);
+    let after = claims_after_return.load(Ordering::SeqCst);
+
+    assert_eq!(
+        in_flight_at_return, 0,
+        "#744 finding 2: the round's thread must be joined by the time `run_with` returns — \
+         {in_flight_at_return} subtask executor(s) were still running"
+    );
+    assert_eq!(
+        after, 0,
+        "#744 finding 2: a cancelled round must claim no further row — {after} subtask(s) were \
+         claimed and executed after the run returned (total executions={execs}, rows=3, width=2)"
+    );
+    assert!(
+        execs >= 1 && execs <= 2,
+        "only the rows claimed before the run ended may have run, got {execs} executions"
+    );
+
+    witness(&format!(
+        "WITNESS #744 finding-2 join: executions={execs} in_flight_at_return={in_flight_at_return} \
+         claims_after_return={after}"
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
