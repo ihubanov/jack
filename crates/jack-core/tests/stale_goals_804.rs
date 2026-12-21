@@ -425,9 +425,19 @@ fn fold_a_long_session(messages: &mut [Message], description: &str) {
         ContentBlock::Text { text } => std::mem::take(text),
         other => panic!("expected the operator's text block, got {other:?}"),
     };
-    messages[last].content = vec![ContentBlock::Text {
-        text: format!("{operator_ask}\n\n{}", windows.join("\n\n")),
-    }];
+    // #702 row 3 / Finding 2: the bound's eligibility test is the producer's typed `Reported`
+    // record (`fold_background_reports` writes it immediately after its report text), NOT
+    // `is_meta`. The record is what makes this block harness-authored, so `bound_monitor_windows`
+    // really does elide the oldest window and write the typed digest production writes.
+    messages[last].content = vec![
+        ContentBlock::Text { text: operator_ask },
+        ContentBlock::Text {
+            text: windows.join("\n\n"),
+        },
+        ContentBlock::Event(jack_provider::TranscriptEvent::Reported {
+            id: format!("monitor-{description}-1"),
+        }),
+    ];
     bound_monitor_windows(messages);
 }
 
