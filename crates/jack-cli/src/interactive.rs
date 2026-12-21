@@ -1822,9 +1822,7 @@ fn install_panic_restore_hook() {
         // locks and writes), so a panic INSIDE this write would re-enter the hook and recurse. The
         // swap claims the line before writing, so a re-entry returns from the hook instead.
         if !PANIC_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            jack_provider::debug::log(
-                "jack-tty-restore: the panic hook is giving the terminal back (cause=panic)",
-            );
+            jack_provider::debug::log(&panic_hook_line(info.payload(), info.location()));
         }
         restore_line_settings(RestoreCaller::PanicHook);
         // #791: fd 2 goes back before the panic text is printed, so the message lands on the real
@@ -1833,6 +1831,208 @@ fn install_panic_restore_hook() {
         crate::stderr_capture::restore();
         previous(info);
     }));
+}
+
+/// #695: the one-shot `--debug` line the panic hook writes, naming the **cause** — the panic
+/// payload and the location it came from.
+///
+/// The pre-fix line said only `cause=panic`, so a panic that gave the terminal back mid-session
+/// (the `jack-tty-restore` row in the log) told the next reader nothing about WHAT panicked and
+/// where: the operator's evidence for #695 was that row followed by a silent `subagent-bg-drop`.
+/// Everything after `(cause=panic)` is new; the prefix is kept byte-for-byte because other readers
+/// key on it.
+///
+/// A separate function rather than an inline format so the hook body stays one statement per step
+/// and the payload/location handling is readable next to the comment explaining its rules. The hook
+/// calls exactly this function with `info.payload()` and `info.location()`; the tests drive the
+/// installed hook itself rather than this function, because the emitted line is the behaviour.
+///
+/// The payload is `&(dyn Any + Send)`: `&str` and `String` are the two shapes rustc produces, and
+/// anything else renders a fixed marker — the hook must never panic (a panic inside it is a second
+/// panic, and the once-only swap has already been claimed). The text goes through
+/// [`jack_core::redact::redact_for_log`], which bounds it to [`jack_core::redact::LOG_COMMAND_CAP`]
+/// (200 characters, cut at a token boundary) and scrubs credential shapes: this line lands in the
+/// operator's persistent `--debug` file, the same surface that function exists for (#680). 200 is
+/// the cap that keeps a whole ordinary panic message legible while bounding what one panic can add
+/// to the file. The location is Rust's own `file:line:column` rendering (`Location`'s `Display`),
+/// so no format of our own is invented.
+fn panic_hook_line(
+    payload: &(dyn std::any::Any + Send),
+    location: Option<&std::panic::Location<'_>>,
+) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .map(str::to_owned)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "<panic payload was not a string>".to_string());
+    let at = location.map_or_else(
+        || "at unknown location".to_string(),
+        |loc| format!("at {loc}"),
+    );
+    format!(
+        "jack-tty-restore: the panic hook is giving the terminal back (cause=panic) payload={:?} {at}",
+        jack_core::redact::redact_for_log(&text),
+    )
+}
+
+/// #695 RED/GREEN: the panic hook's debug line must carry the panic's cause.
+///
+/// Every case drives the REAL hook (the one `Screen::enter` arms) and the REAL process-wide debug
+/// sink, because the emitted line IS what #695 reports. A caught panic on a worker thread is the
+/// smallest honest driver: the hook runs on the panicking thread before the unwind reaches
+/// `catch_unwind`, so joining the thread guarantees the line was written, and the test needs no pty
+/// and no injection into the shipped binary.
+///
+/// Gated with `live-transport` because the shared test sink (`deferred::tests::captured_lines`) is:
+/// a default-feature build compiles no linear sink to read.
+#[cfg(all(test, feature = "live-transport"))]
+mod panic_hook_line_tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Write one panic through the installed hook and return the `jack-tty-restore` line it emitted,
+    /// once `verify` accepts one.
+    ///
+    /// `PANIC_LOGGED` is the hook's re-entrancy guard AND its once-per-process latch, so any other
+    /// `catch_unwind` in this test binary may claim the line first. The latch is cleared before each
+    /// attempt and an attempt whose line does not satisfy `verify` is retried, so this test is not
+    /// ordered against the rest of the binary.
+    fn hook_line_for(
+        panic_fn: Arc<dyn Fn() + Send + Sync>,
+        verify: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        // Prime the process-wide, first-wins sink before anything logs into it.
+        let _ = crate::deferred::tests::captured_lines();
+        // `PANIC_HOOK_ARMED` makes every call after the first a no-op, so this arms the hook when no
+        // earlier test did.
+        super::install_panic_restore_hook();
+        for _ in 0..8 {
+            let before = crate::deferred::tests::captured_lines().len();
+            super::PANIC_LOGGED.store(false, Ordering::SeqCst);
+            let panics = Arc::clone(&panic_fn);
+            std::thread::spawn(move || {
+                // The worker catches its own panic, so the hook has run and the unwind does not
+                // escape the thread (and a second panic inside the hook would surface here).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| panics()));
+            })
+            .join()
+            .expect("a caught panic must not unwind the worker thread, nor the hook around it");
+            let lines = crate::deferred::tests::captured_lines();
+            if let Some(line) = lines
+                .iter()
+                .skip(before)
+                .find(|line| line.contains("jack-tty-restore") && verify(line))
+            {
+                return Some(line.clone());
+            }
+        }
+        None
+    }
+
+    fn panic_with_str_payload() {
+        panic!("panic-hook witness, string literal payload (#695)");
+    }
+
+    fn panic_with_string_payload() {
+        panic!(
+            "{}",
+            format!("String payload from format_args (#695) {}", "row")
+        );
+    }
+
+    fn panic_with_non_string_payload() {
+        std::panic::panic_any(7u32);
+    }
+
+    fn panic_with_a_long_payload() {
+        std::panic::panic_any(format!("start {} end", "x".repeat(2000)));
+    }
+
+    /// RED: the one-shot line the hook writes must name the panic payload AND its location.
+    ///
+    /// The pre-fix hook wrote the literal `(cause=panic)` and dropped both, so a `jack-tty-restore`
+    /// row in the operator's log could not say what panicked or where — which is why the #695
+    /// occurrence is still unexplained. `panic!` with a literal string yields a `&str` payload.
+    #[test]
+    fn the_emitted_debug_line_names_the_panic_payload_and_its_location() {
+        const MARKER: &str = "panic-hook witness, string literal payload (#695)";
+        let at = format!("{}:", file!());
+        let line = hook_line_for(Arc::new(panic_with_str_payload), |line| {
+            line.contains(MARKER) && line.contains(&at)
+        });
+        let line = match line {
+            Some(line) => line,
+            None => panic!(
+                "the panic hook wrote no `jack-tty-restore` line naming its panic payload and \
+                 location, so the next occurrence still cannot say WHAT panicked or WHERE (#695); \
+                 captured: {:?}",
+                crate::deferred::tests::captured_lines()
+            ),
+        };
+        assert!(
+            line.contains("(cause=panic)"),
+            "the existing `cause=panic` key other readers grep on must survive: {line:?}"
+        );
+        assert!(
+            line.contains(&at),
+            "the line must name where the panic came from ({at}): {line:?}"
+        );
+    }
+
+    /// RED: a `String` payload — what `panic!("{value}")` produces — must reach the line too.
+    #[test]
+    fn the_emitted_debug_line_names_a_string_payload() {
+        const MARKER: &str = "String payload from format_args (#695)";
+        let line = hook_line_for(Arc::new(panic_with_string_payload), |line| {
+            line.contains(MARKER)
+        });
+        assert!(
+            line.is_some(),
+            "a `String` panic payload never reached the hook's debug line (#695); captured: {:?}",
+            crate::deferred::tests::captured_lines()
+        );
+    }
+
+    /// A payload need not be a string, and a long one must not be written whole: the line goes into
+    /// the operator's persistent `--debug` file. A non-string payload must not panic the hook (the
+    /// worker thread joining proves no second panic escaped, and the line still arrives naming the
+    /// location), and a long payload is bounded by `jack_core::redact::redact_for_log`'s
+    /// 200-character cap.
+    #[test]
+    fn a_non_string_payload_does_not_panic_the_hook_and_a_long_one_is_bounded() {
+        let at = format!("{}:", file!());
+        let line = hook_line_for(Arc::new(panic_with_non_string_payload), |line| {
+            line.contains("(cause=panic)") && line.contains(&at)
+        });
+        assert!(
+            line.is_some(),
+            "a non-string panic payload lost the hook's debug line (#695); captured: {:?}",
+            crate::deferred::tests::captured_lines()
+        );
+
+        let bounded = hook_line_for(Arc::new(panic_with_a_long_payload), |line| {
+            line.contains("start") && line.contains(&at)
+        });
+        let bounded = match bounded {
+            Some(line) => line,
+            None => panic!(
+                "a long panic payload never reached the hook's debug line (#695); captured: {:?}",
+                crate::deferred::tests::captured_lines()
+            ),
+        };
+        assert!(
+            !bounded.contains(&"x".repeat(300)),
+            "a 2000-character payload must be capped, not written whole into the --debug file: {} \
+             chars",
+            bounded.len()
+        );
+        assert!(
+            bounded.len() < 400,
+            "the capped line must stay small; got {} chars: {bounded:?}",
+            bounded.len()
+        );
+    }
 }
 
 /// Restore `ECHO`/`ICANON` and give every terminal mode back. Unix uses **async-signal-safe**
