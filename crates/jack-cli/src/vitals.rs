@@ -2609,9 +2609,45 @@ fn check_judge_with(cfg: &jack_dynmem::JudgeConfig) -> Check {
         // #692: and require the answer under the id this probe ASKED for — a number filed under
         // some other key is no verdict the live judge (which reads by id) could ever use.
         let wanted: Vec<&str> = checks.keys().map(String::as_str).collect();
-        if let Some(problem) = main_route_answer_problem(&response.body, &wanted) {
+        // #692: ONE retry on an unusable reply. The route's unusable answer is intermittent
+        // (2 FAIL / 6 runs), so a single transient blip must not read as a FAIL — but a retry
+        // that also comes back unusable is a real fault, reported with the retry named so the
+        // operator can see one blip was already absorbed.
+        if let Some(first_problem) = main_route_answer_problem(&response.body, &wanted) {
+            let second_problem =
+                match http_call(&url, "POST", &headers, body.to_string().as_bytes()) {
+                    Ok(retry) if (200..300).contains(&retry.status) => {
+                        match main_route_answer_problem(&retry.body, &wanted) {
+                            // The retry answered: say so, so a PASS is not read as a clean route.
+                            None => {
+                                let model = cfg.model.as_deref().unwrap_or("the session model");
+                                return Check::pass(
+                                    expectation,
+                                    format!(
+                                    "judge rides the main route ({model}) at {url} — retried once \
+                                     after an unusable reply ({first_problem})"
+                                ),
+                                )
+                                .with_fix(format!(
+                                    "none needed — the judge rides the main route at {}",
+                                    cfg.url
+                                ));
+                            }
+                            Some(second) => {
+                                format!("{second} (retried once after: {first_problem})")
+                            }
+                        }
+                    }
+                    Ok(retry) => format!(
+                        "the retry answered HTTP {} (retried once after: {first_problem})",
+                        retry.status
+                    ),
+                    Err(err) => format!(
+                        "the retry could not be asked: {err} (retried once after: {first_problem})"
+                    ),
+                };
             return fail(format!(
-                "judge on the main route at {url} answered HTTP {} but {problem}",
+                "judge on the main route at {url} answered HTTP {} but {second_problem}",
                 response.status
             ));
         }
@@ -2697,8 +2733,9 @@ fn main_route_answer_problem(body: &[u8], wanted: &[&str]) -> Option<String> {
     ))
 }
 
-/// #692: a structural summary of a Messages reply — the block types it carried and, for each
-/// `tool_use`, the tool name and the keys of its `input` — so a FAIL names what actually came back
+/// #692: a structural summary of a Messages reply — the block types it carried, the reply's
+/// `stop_reason`, and, for each `tool_use`, the tool name plus a **bounded** rendering of its
+/// `input` object (keys and values, each truncated) — so a FAIL names what actually came back
 /// instead of a raw body dump that stops inside the `thinking` block.
 fn describe_content_blocks(value: &Value) -> String {
     let Some(blocks) = value.get("content").and_then(Value::as_array) else {
@@ -2714,12 +2751,17 @@ fn describe_content_blocks(value: &Value) -> String {
         kinds.push(kind);
         if kind == "tool_use" {
             let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
-            let keys = block
+            let input = block
                 .get("input")
                 .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={}", render_bounded_value(v, 40)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
                 .unwrap_or_else(|| "no object".to_string());
-            tools.push(format!("tool_use `{name}` input keys [{keys}]"));
+            tools.push(format!("tool_use `{name}` input {{{input}}}"));
         }
     }
     let mut summary = format!("blocks [{}]", kinds.join(", "));
@@ -2727,7 +2769,28 @@ fn describe_content_blocks(value: &Value) -> String {
         summary.push_str("; ");
         summary.push_str(&tools.join("; "));
     }
+    let stop_reason = value
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("absent");
+    summary.push_str(&format!("; stop_reason={stop_reason}"));
     summary
+}
+
+/// #692: one `tool_use` input value, rendered for the FAIL evidence and truncated to `limit`
+/// characters — a long string (or a nested object) must not rebuild the raw-body dump the
+/// structural summary exists to replace.
+fn render_bounded_value(value: &Value, limit: usize) -> String {
+    let rendered = match value {
+        Value::String(s) => format!("{s:?}"),
+        other => other.to_string(),
+    };
+    if rendered.chars().count() <= limit {
+        rendered
+    } else {
+        let head: String = rendered.chars().take(limit).collect();
+        format!("{head}…")
+    }
 }
 
 /// The managed-judge endpoint a restart REPORTED in this process, keyed by the node address that
@@ -7607,54 +7670,90 @@ mod tests {
 
     // ---- #434: the main-route judge check validates the answer, not just the status -----------
 
-    /// #434: one-loopback HTTP stub serving a fixed response for the main-route probe.
-    fn main_route_stub(status: &str, body: &'static str, content_type: &str) -> String {
+    /// #434: one-loopback HTTP stub serving the main-route probe's reply.
+    ///
+    /// The reply is served on EVERY connection, so a probe that retries an unusable answer gets
+    /// the same answer back (#692). Returns the base URL; see [`main_route_stub_seq`] for a stub
+    /// that walks a scripted sequence and counts the requests it answered.
+    fn main_route_stub(
+        status: &'static str,
+        body: &'static str,
+        content_type: &'static str,
+    ) -> String {
+        main_route_stub_for(vec![(status, body, content_type)], true).0
+    }
+
+    /// #692: a stub that answers `replies` in order, one per connection, and counts them — so a
+    /// test can assert the probe retried exactly once rather than looping.
+    fn main_route_stub_seq(
+        replies: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        main_route_stub_for(replies, false)
+    }
+
+    fn main_route_stub_for(
+        replies: Vec<(&'static str, &'static str, &'static str)>,
+        repeat_last: bool,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a stub gateway");
         let addr = listener.local_addr().expect("stub address");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&served);
         std::thread::spawn(move || {
-            let Ok((mut sock, _)) = listener.accept() else {
-                return;
-            };
-            // Read the WHOLE request (headers + Content-Length body) before answering: closing
-            // with unread request bytes waiting resets the connection, which reaches the client as
-            // a transport error instead of the response under test.
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 8192];
-            let mut need = None::<usize>;
+            let mut next = 0usize;
             loop {
-                let Ok(n) = sock.read(&mut chunk) else {
+                let Some((status, body, content_type)) = replies
+                    .get(next)
+                    .or_else(|| if repeat_last { replies.last() } else { None })
+                    .copied()
+                else {
                     return;
                 };
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if need.is_none() {
-                    if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
-                        let len = head
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        need = Some(split + 4 + len);
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                // Read the WHOLE request (headers + Content-Length body) before answering: closing
+                // with unread request bytes waiting resets the connection, which reaches the client
+                // as a transport error instead of the response under test.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut need = None::<usize>;
+                while let Ok(n) = sock.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if need.is_none() {
+                        if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            need = Some(split + 4 + len);
+                        }
+                    }
+                    if need.is_some_and(|total| buf.len() >= total) {
+                        break;
                     }
                 }
-                if need.is_some_and(|total| buf.len() >= total) {
-                    break;
-                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                counter.fetch_add(1, Ordering::SeqCst);
+                next += 1;
             }
-            let _ = sock.write_all(response.as_bytes());
-            let _ = sock.flush();
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), served)
     }
 
     fn main_route_cfg(url: String) -> jack_dynmem::JudgeConfig {
@@ -7801,6 +7900,116 @@ mod tests {
             !check.evidence.contains("The user asks to judge a run"),
             "the evidence is a structural summary, not a raw body dump: {}",
             check.evidence
+        );
+    }
+
+    /// #692 (2): the FAIL evidence shows what the `tool_use` INPUT actually HELD and the reply's
+    /// `stop_reason` — keys alone cannot tell a wrong-key number from a string-encoded one, and
+    /// `stop_reason` is the field that says the route DID emit a tool_use. The rendering is
+    /// bounded, so a long input value is truncated and cannot rebuild the raw body dump.
+    #[test]
+    fn a_main_route_fail_evidence_renders_bounded_input_values_and_the_stop_reason() {
+        let body = r#"{"id":"chatcmpl-4","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"some reasoning that is long enough to be past any naive raw slice of two hundred characters, and it keeps going and going"},{"type":"tool_use","id":"chatcmpl-tool-4","name":"answer_checks","input":{"vitals":"0.05","vitals_note":"x"}}],"model":"session-model","stop_reason":"tool_use"}"#;
+        let url = main_route_stub("200 OK", body, "application/json");
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.contains(r#""0.05""#),
+            "the input VALUE is rendered, so a string-encoded number is visible: {}",
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains("stop_reason") && check.evidence.contains("tool_use"),
+            "the stop reason is named: {}",
+            check.evidence
+        );
+        assert!(
+            !check
+                .evidence
+                .contains("some reasoning that is long enough"),
+            "the thinking text is not dumped: {}",
+            check.evidence
+        );
+        // Bounded: a long value is truncated rather than copied whole.
+        let long_value = "y".repeat(400);
+        let body = format!(
+            r#"{{"content":[{{"type":"tool_use","name":"answer_checks","input":{{"vitals":"{long_value}"}}}}],"stop_reason":"tool_use"}}"#
+        );
+        let leaked: &'static str = Box::leak(body.into_boxed_str());
+        let url = main_route_stub("200 OK", leaked, "application/json");
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.len() < 600,
+            "a long input value is truncated, not copied whole (len {}): {}",
+            check.evidence.len(),
+            check.evidence
+        );
+        assert!(
+            check.evidence.contains('…') || check.evidence.contains("..."),
+            "the truncation is marked: {}",
+            check.evidence
+        );
+    }
+
+    /// #692 (2): the probe judges like production — ONE retry on an unusable reply before FAIL.
+    /// A transient unusable answer followed by a good one PASSes and SAYS a retry happened; when
+    /// both answers are unusable the FAIL still says a retry was attempted, so the operator knows
+    /// a transient blip was already absorbed.
+    #[test]
+    fn a_main_route_probe_retries_an_unusable_reply_once_and_says_so() {
+        use std::sync::atomic::Ordering;
+
+        // Unusable (wrong key) first, usable second: PASS, retry stated, exactly 2 requests.
+        let unusable = r#"{"content":[{"type":"thinking","thinking":"reasoning"},{"type":"tool_use","name":"answer_checks","input":{"vitals":0.9}}],"stop_reason":"tool_use"}"#;
+        let usable = r#"{"content":[{"type":"tool_use","name":"answer_checks","input":{"vitals-canary":0.9}}],"stop_reason":"tool_use"}"#;
+        let (url, served) = main_route_stub_seq(vec![
+            ("200 OK", unusable, "application/json"),
+            ("200 OK", usable, "application/json"),
+        ]);
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("retried"),
+            "the PASS states the retry that was needed: {}",
+            check.evidence
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            2,
+            "the probe asked exactly twice — one retry, no loop"
+        );
+
+        // Two unusable answers: FAIL, retry stated, exactly 2 requests (not more).
+        let (url, served) = main_route_stub_seq(vec![
+            ("200 OK", unusable, "application/json"),
+            ("200 OK", unusable, "application/json"),
+            ("200 OK", usable, "application/json"),
+        ]);
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Fail, "{}", check.evidence);
+        assert!(
+            check.evidence.contains("retried"),
+            "the FAIL states a retry was attempted before giving up: {}",
+            check.evidence
+        );
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            2,
+            "one retry only — the probe must not loop on an unusable reply"
+        );
+
+        // A first answer that is usable costs no retry at all.
+        let (url, served) = main_route_stub_seq(vec![
+            ("200 OK", usable, "application/json"),
+            ("200 OK", unusable, "application/json"),
+        ]);
+        let check = check_judge_with(&main_route_cfg(url));
+        assert_eq!(check.level, Level::Pass, "{}", check.evidence);
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            1,
+            "a usable first answer is not retried"
         );
     }
 
