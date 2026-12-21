@@ -499,7 +499,65 @@ fn a_bad_manifest_signature_is_refused_loudly_and_installs_nothing() {
     );
 }
 
-/// `JACK_AUTO_UPDATE=0` makes the LAUNCH check make no network call at all: the counting mirror
+/// #714 review M2: a `--rollback` must not be undone by the very next launch.
+///
+/// The launch seam now runs on EVERY launch, so without a refusal the next launch sees the
+/// rolled-back-from version still offered and still newer than `current`, re-installs it and
+/// re-execs straight back into the build the operator just rejected — a rollback that survives
+/// exactly one launch, and a self-reinstalling loop when the fault is one the smoke test cannot
+/// catch. `--rollback` therefore marks the abandoned version bad, and the seam refuses it until a
+/// newer one appears. RED before the fix: the second launch prints `NEW-BUILD-RAN` and `current`
+/// goes back to 99.0.0.
+#[test]
+fn a_rollback_is_not_undone_by_the_next_launch() {
+    let _s = serial();
+    let home = Home::new();
+    trust(&home);
+    seed_current(&home, "0.2.0");
+    let url = publish("v99.0.0", &new_build_tarball("99.0.0"));
+
+    // First launch: the seam installs and re-execs into 99.0.0, recording 0.2.0 as `.previous`.
+    let first = jack(&home, &["-p", "hi"], &[("JACK_UPDATE_URL", url.as_str())]);
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("99.0.0"),
+        "the first launch must install and run the new build: stdout={} stderr={}",
+        first.stdout,
+        first.stderr
+    );
+
+    // The operator rejects it.
+    let rolled = jack(&home, &["update", "--rollback"], &[("JACK_UPDATE_URL", url.as_str())]);
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("0.2.0"),
+        "--rollback must restore the previous version: stdout={} stderr={}",
+        rolled.stdout,
+        rolled.stderr
+    );
+
+    // Next launch: the same manifest is still offered. It must be REFUSED, not reinstalled.
+    let second = jack(&home, &["-p", "hi"], &[("JACK_UPDATE_URL", url.as_str())]);
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("0.2.0"),
+        "the launch seam must not put the rejected build back: stdout={} stderr={}",
+        second.stdout,
+        second.stderr
+    );
+    assert!(
+        !second.stderr.contains("NEW-BUILD-RAN"),
+        "the rejected build must not be executed again: {}",
+        second.stderr
+    );
+    assert!(
+        !second.stderr.contains("jack: updating to v99.0.0"),
+        "the rejected build must not be announced as an update: {}",
+        second.stderr
+    );
+}
+
+
 /// sees zero connections and nothing is installed.
 ///
 /// The once-a-day REMINDER is a separate gate (#299's documented contract), so it is switched off

@@ -680,8 +680,10 @@ pub fn verify_asset(bytes: &[u8], asset: &Asset) -> Result<()> {
 /// already handles redirects and TLS, and the live-transport HTTP stack is feature-gated off in
 /// the default build. `--fail` makes an HTTP error an error instead of a saved error page.
 ///
-/// Unbounded: an install is already slow and is not holding a launch up. A caller that cannot
-/// afford to wait uses [`fetch_within`] instead.
+/// UNBOUNDED — no `--max-time`. Only a caller that is NOT holding a launch up may use it (the
+/// explicit `jack update`); anything on the launch path must use [`fetch_within`] with a finite
+/// cap, because the stall case (an ESTABLISHED connection that stops moving) is bounded by nothing
+/// else (#714 review M3).
 pub fn fetch(url: &str, dest: &Path) -> Result<()> {
     fetch_within(url, dest, None)
 }
@@ -1401,7 +1403,12 @@ pub fn install_and_flip(
     // the second launch delete the tree the first was still unpacking.
     let pid = std::process::id();
     let tarball = layout.versions().join(format!(".{version}.{pid}.download"));
-    fetch(&asset.url, &tarball)?;
+    // #714 M3: BOUNDED. `update_on_launch` reaches this function inline, before any session starts,
+    // so the download is holding a LAUNCH up — `fetch` is unbounded (curl with no `--max-time`), and
+    // a mirror that accepts the connection and then stops sending would hold that launch forever.
+    // The cap is generous (an install may be large) but finite; on a timeout the launch proceeds on
+    // the installed build.
+    fetch_within(&asset.url, &tarball, Some(ASSET_BUDGET))?;
     let bytes = fs::read(&tarball)?;
     verify_asset(&bytes, asset)?;
 
@@ -1762,6 +1769,14 @@ fn fetch_launch_manifest(url: &str) -> LaunchManifest {
 /// process is then replaced by the new binary with the SAME argv and environment, so the rest of
 /// this launch runs it.
 ///
+/// The cost is TWO sequential [`CHECK_BUDGET`] fetches per launch (manifest + signature), so a
+/// mirror that blackholes packets rather than refusing them adds up to ~10 s before the session
+/// starts (#714 review M4). That is deliberate, not an oversight: the ask is that a restart runs
+/// the newest build, ON EVERY install, with no polling — a once-a-day or once-an-hour stamp would
+/// mean the first launch after a publish still runs the old build. `JACK_AUTO_UPDATE=0` is the only
+/// off switch and makes NO network call at all; the fetch and the asset download are both bounded
+/// ([`CHECK_BUDGET`] and [`ASSET_BUDGET`]), so the check can never hold a launch indefinitely.
+///
 /// The floor for "newer" is what `current` NAMES rather than the stamp of the running binary: after
 /// the re-exec the new build reads its own `current`, finds the version it already runs, and stops.
 /// Comparing against the running stamp instead would re-install forever on a build that cannot name
@@ -1810,6 +1825,18 @@ pub fn update_on_launch(layout: &Layout) -> bool {
         .current_version()
         .unwrap_or_else(|| running_version().to_owned());
     if !is_newer(&offered, &installed) {
+        return false;
+    }
+    // #714 M2: a `jack update --rollback` refuses the version it rolled back FROM until a NEWER one
+    // appears, by marking that tree bad ([`mark_bad`]). Until this check existed the launch seam
+    // re-installed and re-exec'd straight back into the build the operator had just rejected: the
+    // rollback survived exactly ONE launch, and a build bad in a way the smoke test does not catch
+    // re-installed on every restart. Quiet, not loud: a bad mark is a deliberate refusal, not a
+    // fault, so it is debug-logged and the launch proceeds on the installed build.
+    if is_bad(&layout.version_dir(&offered)) {
+        jack_provider::debug::log(&format!(
+            "jack-update: launch update skipped: {offered} is marked bad; waiting for a newer version"
+        ));
         return false;
     }
     // Refuse to flip `current` out from under another live Jack process — the #299 safety property
@@ -2123,11 +2150,24 @@ fn rollback_to_previous(layout: &Layout) -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     }
     let lock = FlipLock::acquire(&layout.root());
+    // #714 M2: mark the version we are rolling back FROM as bad, so the launch seam does not put it
+    // straight back. `update_on_launch` runs on every launch and would otherwise see the rejected
+    // build still offered, still `is_newer` than the version just restored, and re-install and
+    // re-exec into it — a rollback that survives exactly one launch, and a self-reinstalling loop
+    // whenever the fault is one the smoke test cannot catch. A bad mark is "refuse until a NEWER
+    // version appears", which is the same rule a failed smoke test already records.
+    //
+    // Read under the same lock as the flip, so a racing launch cannot move `current` between the
+    // read and the point.
+    let abandoned = layout.current_version();
     if let Err(e) = point_current(layout, &previous) {
         eprintln!("jack update: {e}");
         return std::process::ExitCode::from(1);
     }
     drop(lock);
+    if let Some(abandoned) = abandoned {
+        let _ = mark_bad(&layout.version_dir(&abandoned));
+    }
     let _ = record_previous(layout, None);
     println!("jack: rolled back to {previous} — restart to run it");
     std::process::ExitCode::SUCCESS
@@ -2211,6 +2251,14 @@ pub const ENV_KEYS: &[&str] = &["JACK_BACKGROUND_UPDATE_CHECK"];
 /// only thing that bounds a stalled connection, which is the case that actually happens on a bad
 /// network.
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
+
+/// The wall-clock cap for the ASSET download inside [`install_and_flip`] (#714 M3).
+///
+/// Generous — an install may ship a large binary and a slow link is not an error — but FINITE.
+/// `update_on_launch` reaches that download INLINE, before any session starts, so an unbounded
+/// fetch there lets a mirror that accepts the connection and then stops sending hold every launch
+/// forever; only curl's `--max-time` bounds that case.
+const ASSET_BUDGET: Duration = Duration::from_secs(300);
 
 /// What one manifest check found, with a reason when it could not complete.
 ///
