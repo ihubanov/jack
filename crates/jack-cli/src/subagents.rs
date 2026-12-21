@@ -3713,8 +3713,7 @@ mod tests {
             notification.report
         );
         assert!(
-            notification.report.contains("unusable")
-                && notification.report.contains("no answer"),
+            notification.report.contains("unusable") && notification.report.contains("no answer"),
             "the sentence is the outcome's own plain-English cause: {:?}",
             notification.report
         );
