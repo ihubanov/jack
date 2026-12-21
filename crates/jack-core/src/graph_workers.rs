@@ -783,6 +783,98 @@ fn result_count(graph: &Graph, subtask: &str) -> usize {
 /// How much of a brief a reason line quotes (see [`failure_evidence`]).
 const ATTEMPT_BRIEF_CHARS: usize = 400;
 
+/// #744: one pool round running on its own OS thread, so the turn loop can await it **and yield**.
+///
+/// The loop used to call [`run_graph_workers`] inline, which blocked the turn thread for the whole
+/// round — 15+ minutes in the #744 session. The only seam that surfaces a queued operator prompt
+/// (`peek_queued_prompts`) sits BELOW that call, so a question typed into a busy REPL could not
+/// reach the model until every subtask had finished. Running the round on a thread of its own and
+/// awaiting it with a yield point lets the loop answer the operator and come back for the report
+/// while the subtasks keep running.
+///
+/// `jack-core`'s library carries no tokio on purpose (see [`SubtaskRun`]), so the wake is an
+/// [`AtomicWaker`] and the waiting is a `poll_fn` — the same shape `tasks::wait_for_task` uses.
+#[derive(Clone)]
+pub struct BackgroundRound {
+    state: std::sync::Arc<RoundState>,
+}
+
+/// What the round's thread and the loop's await exchange.
+struct RoundState {
+    /// Set (after the report is stored) by the round's own thread: tells the await to collect.
+    done: std::sync::atomic::AtomicBool,
+    /// The awaiting task's waker, woken when the round ends.
+    waker: futures_util::task::AtomicWaker,
+    /// The report, stored before `done` is set so a reader that sees `done` sees the report.
+    report: std::sync::Mutex<Option<RunReport>>,
+}
+
+/// What [`BackgroundRound::poll`] saw (#744).
+pub enum RoundPoll {
+    /// The round is still executing.
+    Running,
+    /// The round is over. `None` is a store or journal fault, swallowed to "nothing ran" exactly as
+    /// the blocking path does — a claim-store fault must not end a turn.
+    Done(Option<RunReport>),
+}
+
+impl BackgroundRound {
+    /// Register the awaiting task's waker so the round's thread can wake it when it ends.
+    pub fn register(&self, waker: &std::task::Waker) {
+        self.state.waker.register(waker);
+    }
+
+    /// Has the round finished? `Done` exactly once; a second poll a finished round answers
+    /// `Done(None)`, which is why the caller removes the handle when it reads a report.
+    #[must_use]
+    pub fn poll(&self) -> RoundPoll {
+        if !self.state.done.load(std::sync::atomic::Ordering::SeqCst) {
+            return RoundPoll::Running;
+        }
+        let taken = self
+            .state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        RoundPoll::Done(taken)
+    }
+}
+
+/// #744: start one pool round on its own OS thread and hand back a handle to await.
+///
+/// [`run_graph_workers`] is taken by value here — the journal is a path and the executor is an
+/// `Arc` — which is what makes the round a thread the caller does not have to drain before it can
+/// go on and deliver an operator's message.
+#[must_use]
+pub fn spawn_graph_workers(
+    journal: Journal,
+    claims_dir: PathBuf,
+    execute: GraphExecute,
+) -> BackgroundRound {
+    let state = std::sync::Arc::new(RoundState {
+        done: std::sync::atomic::AtomicBool::new(false),
+        waker: futures_util::task::AtomicWaker::new(),
+        report: std::sync::Mutex::new(None),
+    });
+    let thread_state = std::sync::Arc::clone(&state);
+    std::thread::spawn(move || {
+        let report = run_graph_workers(&journal, claims_dir, move |id, brief, writes, iso| {
+            execute(id, brief, writes, iso)
+        })
+        .ok();
+        *thread_state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = report;
+        thread_state
+            .done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        thread_state.waker.wake();
+    });
+    BackgroundRound { state }
+}
+
 /// Run this session's ready subtasks through a pool, one sub-agent per subtask.
 ///
 /// This is the arm the loop calls when [`pool_workers`] is greater than one. `execute` is the
