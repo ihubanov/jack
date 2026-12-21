@@ -5122,7 +5122,7 @@ impl<B: Backend> TuiUi<B> {
                     let elapsed_ms = (self.splash_frame.load(std::sync::atomic::Ordering::Relaxed)
                         as u64)
                         * 1000
-                        / (crate::splash::ANIM_FPS as u64);
+                        / crate::splash::ANIM_FPS;
                     let step = self.startup_step.lock().unwrap().clone();
                     Row::starting_with(step.as_deref(), elapsed_ms)
                 }
