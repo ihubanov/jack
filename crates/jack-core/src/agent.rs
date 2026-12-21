@@ -2289,6 +2289,28 @@ const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
 /// number rather than a copied literal.
 pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 
+/// #700: how many times ONE turn may auto-continue after the whole transport ladder is spent.
+///
+/// The fast ladder (#621) plus the escape ladder (#169) hold an unattended run for ~166 s of sleeps
+/// (~198-208 s of wall time) before ending on `action=end-transport`. Measured on the spec lane
+/// (2026-12-21 12:21Z-14:18Z): of 9 ended turns, 6 had a working route again within 5-35 s of the
+/// ending — the ladder simply stopped too soon. So the run gets ONE more attempt, after a longer
+/// backoff, instead of ending and idling until a human nudges it.
+///
+/// One, not a second ladder: the 2 of 9 turns that sat through a ~10 minute outage needed a human
+/// nudge in between, and a rung that repeats forever is the overnight idle loop §3.5 forbids. The
+/// ending that follows still names the transport allowance, so the worst case is one extra model
+/// call and ~2 minutes of backoff per turn.
+pub const EMPTY_TRANSPORT_RECOVERIES_MAX: u32 = 1;
+
+/// #700: the single wait before the auto-continue above, in ms.
+///
+/// Two minutes, the order the issue asks for: the measured gap from `action=end-transport` to the
+/// next successful model call was 5-35 s in 6 of 9 bursts, so ~2 min outlasts the blip with a wide
+/// margin, and the 2 bursts that sat through a ~10 minute outage are still left to the human nudge
+/// rather than being chased by a loop.
+const EMPTY_TRANSPORT_RECOVER_MS: u64 = 120_000;
+
 /// #169 §3.5: the allowance named on the terminal outcome of a spent unattended empty burst.
 ///
 /// A burst that walked the whole escape ladder and still got nothing is NOT a clean finish: every
@@ -6734,6 +6756,13 @@ impl Agent {
         // run ever spends one, so an interactive turn is byte-identical — a reader is present there
         // to answer, the same construction #815's cap escape uses.
         let mut empty_escapes = 0u32;
+        // #700: how many AUTO-CONTINUES this turn has spent after the whole transport ladder
+        // (fast + escape) was exhausted. PER TURN and one-shot ([`EMPTY_TRANSPORT_RECOVERIES_MAX`]):
+        // a turnaround that recovers must not reset the ladder itself, and a permanently dead
+        // gateway must still end the turn instead of looping all night. Only ever spent by an
+        // unattended or headless run (the split the escape ladder uses), so an attended turn is
+        // byte-identical.
+        let mut transport_recovers = 0u32;
         // #169 §3.5: how many RECOVERY rungs this turn has spent. The escape ladder above re-fires
         // the SAME request, which does not help a model drowning in its own folded context; this
         // bounds a second, smaller rung that clears the transcript and re-asks the bare task, so a
@@ -8111,6 +8140,59 @@ impl Agent {
                     self.backoff_sleep(wait).await;
                     continue;
                 }
+                // #700: the fast ladder AND the escape ladder are spent and the run has no reader.
+                // Measured on the spec lane (2026-12-21): 6 of 9 `action=end-transport` endings had
+                // a working route within 5-35 s of the ending, so ending the turn here is what makes
+                // the lane sit idle until a human nudges it. ONE automatic continue, after a longer
+                // backoff ([`EMPTY_TRANSPORT_RECOVER_MS`]), instead of the ending —
+                // [`EMPTY_TRANSPORT_RECOVERIES_MAX`] bounds it so a permanently dead gateway still
+                // ends the turn, and the `unattended || headless` split keeps an ATTENDED
+                // interactive turn byte-for-byte unchanged (a reader is present to say "go on").
+                let can_recover_transport = (self.config.unattended
+                    || self.config.dispatch.headless)
+                    && transport_recovers < EMPTY_TRANSPORT_RECOVERIES_MAX;
+                // The escape arm above has already spent its own bound before this point (it
+                // `continue`s while `empty_escapes < EMPTY_ESCAPE_ROUNDS`), so the recovery only
+                // runs once the WHOLE ladder is spent — the ordering the issue asks for.
+                if transport_spent && can_recover_transport {
+                    self.empty_stream.note_retry();
+                    transport_recovers += 1;
+                    let wait = EMPTY_TRANSPORT_RECOVER_MS.saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=continue-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recovery={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX} \
+                         wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: the retries and the escape ladder are spent, \
+                             waiting {}s and continuing once instead of ending",
+                            wait / 1000
+                        ));
+                    }
+                    // Same merge as the two ladders above: this runs before the assistant message
+                    // is pushed, so `messages` still ends on the user's own turn.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_ESCAPE_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    self.backoff_sleep(wait).await;
+                    continue;
+                }
                 // #430: the transport ladder (and, unattended, the escape ladder above it) is
                 // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
                 // failures, not the refusal gate's budget. Falls through for no reader either, so
@@ -8124,7 +8206,8 @@ impl Agent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
                          retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
-                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recoveries={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -32668,6 +32751,22 @@ mod tests {
                 .all(|pair| pair[0] <= pair[1]),
             "the waits must not shrink: {:?}",
             EMPTY_REPLY_RETRY_WAITS_MS
+        );
+    }
+
+    /// #700: the single recovery wait must outlast the blip it was measured against, and the
+    /// recovery must be ONE (a second rung would be the overnight idle loop §3.5 forbids).
+    #[test]
+    fn the_single_transport_recovery_wait_outlasts_the_measured_blip() {
+        // The measured gap from `action=end-transport` to the next successful model call was
+        // 5-35 s in 6 of 9 bursts on the spec lane — so the wait has to be comfortably longer.
+        assert!(
+            EMPTY_TRANSPORT_RECOVER_MS >= 60_000,
+            "the recovery wait must outlast a 35 s blip with margin: {EMPTY_TRANSPORT_RECOVER_MS} ms"
+        );
+        assert_eq!(
+            EMPTY_TRANSPORT_RECOVERIES_MAX, 1,
+            "ONE automatic continue per turn, so a dead gateway still ends the turn"
         );
     }
 
