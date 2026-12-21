@@ -934,7 +934,7 @@ mod tests {
             .call(json!({ "file_path": "/no/such/jack-file" }), &ctx(&cwd))
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert_eq!(
                     message,
                     "File does not exist. Note: your current working directory is /tmp."

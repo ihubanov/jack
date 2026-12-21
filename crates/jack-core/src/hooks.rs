@@ -1135,6 +1135,13 @@ pub const HOOK_CONTEXT_SOURCE: &str = "hooks";
 /// The escaping is visible (`&lt;` / `&gt;` / `&amp;`), so the model still sees that the body
 /// contained a tag-like sequence and the reminder that it was neutralised, rather than text
 /// silently mutating.
+///
+/// The function itself is defined in `jack_provider::event`, because the two wire adapters that
+/// render the `<tool_output>` frame live in the provider crate and `jack-provider` cannot depend on
+/// `jack-core` (`jack-core` depends on `jack-provider`, so the reverse edge would be a cycle). One
+/// definition there, re-exported here, means every frame renderer in the tree — in either crate —
+/// calls the same escape rather than a second copy that could drift (#662/#665/#375). Seen from
+/// this crate the path is unchanged: `crate::hooks::escape_frame_tags`.
 pub use jack_provider::escape_frame_tags;
 
 /// #662 item 5 (c3) / #378 LOW: escape a value interpolated into a **quoted frame attribute**
@@ -1558,6 +1565,7 @@ mod tests {
             }
             std::fs::write(&self.tool_marker, "the tool ran").expect("write tool marker");
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1580,6 +1588,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             std::fs::write(&self.marker, "the tool ran").expect("write tool marker");
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1674,6 +1683,7 @@ mod tests {
                 .lock_ok()
                 .push(input["command"].as_str().unwrap_or_default().to_owned());
             ToolOutput {
+                harness_authored: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
