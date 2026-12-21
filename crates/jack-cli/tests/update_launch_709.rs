@@ -246,7 +246,9 @@ struct Run {
     stderr: String,
 }
 
-fn jack(home: &Home, args: &[&str], env: &[(&str, &str)]) -> Run {
+/// The shipped binary, configured the way every test in this file runs it: a throwaway `$HOME`,
+/// the fixture public key, and no host env that could steer the launch at the real release.
+fn jack_command(home: &Home, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.args(args)
         .env("HOME", home.path())
@@ -263,6 +265,11 @@ fn jack(home: &Home, args: &[&str], env: &[(&str, &str)]) -> Run {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    cmd
+}
+
+fn jack(home: &Home, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut cmd = jack_command(home, args, env);
     let out = cmd.output().expect("run jack");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -324,14 +331,17 @@ fn a_launch_with_a_newer_manifest_runs_the_new_build_in_the_same_launch() {
         run.stdout,
         run.stderr
     );
+    // #714 L1: this is a `-p` launch on pipes, so the two informational lines are TTY-gated and
+    // must NOT be on stderr. The re-exec itself is proven by the NEW-BUILD-RAN marker above and by
+    // `current` below; the tty arm of the same gate is `on_a_tty_the_update_lines_are_printed`.
     assert!(
-        run.stderr.contains("jack: updating to v99.0.0"),
-        "the launch must announce the update: {}",
+        !run.stderr.contains("jack: updating to"),
+        "a piped launch must not print the update line: {}",
         run.stderr
     );
     assert!(
-        run.stderr.contains("jack: now on v99.0.0"),
-        "the launch must say which build it is now on: {}",
+        !run.stderr.contains("jack: now on v"),
+        "a piped launch must not print the flip line: {}",
         run.stderr
     );
     assert_eq!(
@@ -592,6 +602,128 @@ fn auto_update_zero_makes_no_network_call() {
         run.stderr
     );
     assert_eq!(home.current_version().as_deref(), Some("0.2.0"));
+}
+
+/// #714 M4: the launch check is throttled. Two launches against the same install inside the
+/// interval make ONE round trip to the mirror, not one each — a burst of scripted launches no
+/// longer pays ~10 s per launch behind a blackholed mirror. RED before the fix: the second launch
+/// hits the mirror too (2 connections, and 4 for manifest+signature pairs).
+#[test]
+fn a_second_launch_inside_the_interval_does_not_reach_the_mirror() {
+    let _s = serial();
+    let home = Home::new();
+    trust(&home);
+    seed_current(&home, "0.2.0");
+    let (hits, url) = counting_mirror();
+
+    let env = [
+        ("JACK_UPDATE_URL", url.as_str()),
+        ("JACK_BACKGROUND_UPDATE_CHECK", "0"),
+    ];
+    let first = jack(&home, &["-p", "hi"], &env);
+    let after_first = hits.load(Ordering::SeqCst);
+    assert!(
+        after_first >= 1,
+        "the first launch must reach the mirror: stdout={} stderr={}",
+        first.stdout,
+        first.stderr
+    );
+
+    let second = jack(&home, &["-p", "hi"], &env);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        after_first,
+        "a launch inside the throttle interval must not reach the mirror again: \
+         stdout={} stderr={}",
+        second.stdout,
+        second.stderr
+    );
+    assert_eq!(home.current_version().as_deref(), Some("0.2.0"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A real pty, so `is_terminal(stderr)` is TRUE — the TTY arm of the #714 L1 gate
+// ---------------------------------------------------------------------------------------------
+
+/// An (master, slave) pty pair. Writing the launch's stderr to the slave is what makes
+/// `is_terminal(&stderr())` true; a pipe takes a different branch and would prove nothing.
+fn open_pty() -> (std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd) {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    let mut master = 0;
+    let mut slave = 0;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+}
+
+/// Run jack with its STDERR on a pty — so the launch sees a terminal on the stream the two #714 L1
+/// lines are gated on — and return everything it wrote there.
+fn jack_on_tty(home: &Home, args: &[&str], env: &[(&str, &str)]) -> Run {
+    use std::fs::File;
+    let (master, slave) = open_pty();
+    let mut cmd = jack_command(home, args, env);
+    // Handing the slave fd to the child: `Command` owns the `File` for its whole life, so the
+    // parent's copy of the slave must be closed explicitly after spawn — otherwise the master
+    // never sees EOF (Linux EIO) and the reader below blocks forever.
+    cmd.stderr(Stdio::from(File::from(slave)));
+    let child = cmd.spawn().expect("spawn jack on a tty");
+    drop(cmd);
+    let master = File::from(master);
+    let reader = std::thread::spawn(move || {
+        let mut file = master;
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let out = child.wait_with_output().expect("wait for jack on a tty");
+    let stderr = reader.join().expect("pty reader thread");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr,
+    }
+}
+
+/// #714 L1, the TTY arm: on a terminal the operator still sees both lines, so the gate that keeps
+/// `-p`/held/stream-json quiet does not silence the interactive launch.
+#[test]
+fn on_a_tty_the_update_lines_are_printed() {
+    let _s = serial();
+    let home = Home::new();
+    trust(&home);
+    seed_current(&home, "0.2.0");
+    let url = publish("v99.0.0", &new_build_tarball("99.0.0"));
+
+    let run = jack_on_tty(&home, &["-p", "hi"], &[("JACK_UPDATE_URL", url.as_str())]);
+
+    assert!(
+        run.stderr.contains("jack: updating to v99.0.0"),
+        "the updating line must be printed on a tty: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("jack: now on v99.0.0"),
+        "the flipped-to line must be printed on a tty: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("NEW-BUILD-RAN"),
+        "the new build must have run in this launch: {}",
+        run.stderr
+    );
+    assert_eq!(
+        home.current_version().as_deref(),
+        Some("99.0.0"),
+        "the launch must have installed the new build: {}",
+        run.stderr
+    );
 }
 
 /// The positive control for the test above: with the switch UNSET the same mirror IS contacted, so

@@ -375,14 +375,18 @@ fn a_launch_with_a_reachable_newer_release_installs_it_in_the_same_launch() {
         first.stdout,
         first.stderr
     );
+    // #714 L1: this is a `-p` launch on pipes, so the two informational lines are TTY-gated and
+    // must not appear on stderr — the byte-quiet contract those consumers assert elsewhere. The
+    // install is proven by `current` above and by the absence of a staged tree below; the tty arm
+    // of the same gate is `on_a_tty_the_update_lines_are_printed` in `update_launch_709.rs`.
     assert!(
-        first.stderr.contains("jack: updating to v99.0.0"),
-        "the update must be announced: {}",
+        !first.stderr.contains("jack: updating to"),
+        "a piped launch must not print the update line: {}",
         first.stderr
     );
     assert!(
-        first.stderr.contains("jack: now on v99.0.0"),
-        "the flip must be announced: {}",
+        !first.stderr.contains("jack: now on v"),
+        "a piped launch must not print the flip line: {}",
         first.stderr
     );
     assert!(
