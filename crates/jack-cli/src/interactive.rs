@@ -4609,6 +4609,14 @@ pub async fn run_interactive(
         Some(capture) => agent.with_memory_capture(capture.clone()),
         None => agent,
     };
+    // #682: a repository-supplied project memory file (`<cwd>/JACK.md`, model-visible by design)
+    // arms the named-paths-only untrusted latch for EVERY turn of this session, so a path the file
+    // names outside the workspace is refused. Seeded through `with_untrusted_origin` (the
+    // inherited slot) rather than a per-turn latch, so the reset in `run_with_inner` keeps it.
+    let agent = match crate::session_facts::untrusted_project_memory(&facts) {
+        Some((origin, text)) => agent.with_untrusted_origin(origin, text),
+        None => agent,
+    };
     let agent = Arc::new(agent);
     crate::startup_overlap::log_step("agent-build", "end", Some(agent_build_step.elapsed()));
 
