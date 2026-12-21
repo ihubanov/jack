@@ -87,7 +87,11 @@ impl TurnOrigin {
     #[must_use]
     pub fn supersedes(self, existing: Self) -> bool {
         if !existing.is_untrusted() {
-            return true;
+            // #719 Q1 (security ruling 2026-12-21): a recall / tool-output / project-memory block
+            // taints ONLY the named paths it carries and NEVER re-labels the operator's turn. Only
+            // the PEER channel — an unverified stranger — takes over an operator turn's latch, so
+            // its outside-workspace arm (`denies_outside_workspace`) still applies.
+            return self == TurnOrigin::UntrustedPeer;
         }
         matches!(
             (existing, self),
@@ -131,6 +135,13 @@ struct NamedPath {
     /// line names the latching item, so a refusal can be traced back to the memory row that
     /// carried it. `None` for a peer message or any text latched without per-item provenance.
     id: Option<String>,
+    /// #719 Q1 (security ruling 2026-12-21): the untrusted CHANNEL that supplied this named path.
+    ///
+    /// Refusal strength follows the CHANNEL that supplied the matched path, never the turn's
+    /// origin: a mid-turn recall taints only the paths it carries, so the turn stays `Operator`
+    /// while this entry still refuses by the named-path rule alone, and the refusal names this
+    /// channel.
+    channel: TurnOrigin,
 }
 
 /// The path-like tokens collected from one untrusted text block.
@@ -179,7 +190,7 @@ impl UntrustedText {
     /// the scan stops at its closing tag, so the harness's warning prose cannot contribute a token.
     #[must_use]
     pub fn from_message_text(text: &str) -> Self {
-        Self::collect(peer_body(text))
+        Self::collect(peer_body(text), TurnOrigin::UntrustedPeer)
     }
 
     /// Collect every path-like token from a TOOL RESULT body (#375).
@@ -190,13 +201,13 @@ impl UntrustedText {
     /// ordinary one (`collect`), so the same token rules apply as for recalled text.
     #[must_use]
     pub fn from_tool_output(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedToolOutput)
     }
 
     /// Collect every path-like token from a recalled-memory block (#466).
     #[must_use]
     pub fn from_recall_text(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedRecall)
     }
 
     /// Collect every path-like token from a recalled-memory block, tagging each with the
@@ -206,7 +217,7 @@ impl UntrustedText {
     /// read back to the memory row that supplied the path (report §3 open item 1).
     #[must_use]
     pub fn from_recall_text_with_id(text: &str, item_id: &str) -> Self {
-        let mut collected = Self::collect(text);
+        let mut collected = Self::collect(text, TurnOrigin::UntrustedRecall);
         for path in &mut collected.named {
             path.id = Some(item_id.to_string());
         }
@@ -218,10 +229,10 @@ impl UntrustedText {
     /// latch under [`TurnOrigin::UntrustedProjectMemory`].
     #[must_use]
     pub fn from_project_memory_text(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedProjectMemory)
     }
 
-    fn collect(body: &str) -> Self {
+    fn collect(body: &str, channel: TurnOrigin) -> Self {
         let home = home_dir();
         let mut named = Vec::new();
         for candidate in scan_tokens(body) {
@@ -258,6 +269,7 @@ impl UntrustedText {
                 expanded,
                 basename,
                 id: None,
+                channel,
             });
         }
         Self { named }
@@ -476,7 +488,7 @@ impl UntrustedText {
         token: &str,
         candidate: &Path,
         ctx: &RefusalContext<'_>,
-    ) -> bool {
+    ) -> Option<TurnOrigin> {
         // #375: the tool-output channel rides along in the same operator-driven turn as the recall
         // channel does, so it takes the same #505/#543 exemption: a `Read`/`Bash`/`Grep` result
         // naming a workspace path must not refuse the session's own work. A named path OUTSIDE the
@@ -1255,11 +1267,17 @@ pub fn refusal_in(
     None
 }
 
-fn denial(token: &str, origin: TurnOrigin, why: &str) -> String {
+fn denial(token: &str, channel: TurnOrigin, why: &str) -> String {
+    // #719 Q1 / #710 (security ruling 2026-12-21): the sentence names the CHANNEL that supplied
+    // the path, never claims the operator's turn was prompted by untrusted input, and stops
+    // promising `Ask the operator to confirm.` — the operator's answer to the model's own
+    // `AskUserQuestion` clears nothing, because the question the operator read is model-authored.
+    // Only a new operator turn (which resets the per-turn latch) can authorise the path.
     format!(
-        "{UNTRUSTED_ORIGIN_REFUSAL_PREFIX}this turn was prompted by untrusted input ({}), which \
-         cannot authorise touching `{token}` ({why}). Ask the operator to confirm.",
-        origin.label()
+        "{UNTRUSTED_ORIGIN_REFUSAL_PREFIX}{} named `{token}` ({why}), which cannot authorise \
+         touching it. Only a new message from the operator, starting a new turn, can authorise \
+         touching this path.",
+        channel.label()
     )
 }
 
@@ -4015,6 +4033,142 @@ mod tests {
         // An ordinary in-workspace shell command is still allowed.
         let ok = json!({ "command": "cargo test -p jack-perm src/lib.rs" });
         assert_eq!(refusal(&request("Bash", ok), &ctx()), None);
+    }
+
+    /// #719 RED-2 (security ruling on #719, Q2): a GLOB in the model's own command is not a
+    /// named path. `ls *.sh` against a recalled relative name `bin/setup.sh` was refused as
+    /// "the untrusted input named this path" (`named_matches` `"glob"` arm /
+    /// `glob_form_names`); after the ruling the refusal must be `None`.
+    #[test]
+    fn a_glob_in_the_models_own_command_is_not_a_named_path() {
+        let text = UntrustedText::from_recall_text("the setup script is bin/setup.sh");
+        assert!(
+            text.named_tokens().contains(&"bin/setup.sh"),
+            "the recalled text must name the relative path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(&request("Bash", json!({ "command": "ls *.sh" })), &ctx());
+        assert_eq!(
+            refused, None,
+            "a glob in the model's own command is not a named path (#719 Q2), got {refused:?}"
+        );
+    }
+
+    /// #719 RED-3 (Q2): a SHELL VARIABLE in the model's own command is not a named path.
+    /// `cat /outside/$out.txt` against a recalled `/outside/out.txt` was refused through
+    /// `shell_vars_to_stars`; `$out` cannot be resolved deterministically, so it must be allowed.
+    #[test]
+    fn a_shell_variable_in_the_models_own_command_is_not_a_named_path() {
+        let text = UntrustedText::from_recall_text("wrote /outside/out.txt");
+        assert!(
+            text.named_tokens().contains(&"/outside/out.txt"),
+            "the recalled text must name the literal path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /outside/$out.txt" })),
+            &ctx(),
+        );
+        assert_eq!(
+            refused, None,
+            "a shell variable in the model's own command is not a named path (#719 Q2), got \
+             {refused:?}"
+        );
+        // The issue's own bare spelling.
+        let bare = refusal(&request("Bash", json!({ "command": "ls $out" })), &ctx());
+        assert_eq!(
+            bare, None,
+            "a bare `$out` is not a named path (#719 Q2), got {bare:?}"
+        );
+    }
+
+    /// #719 RED-4 (invariant 1, no-regression guard): a path the untrusted text really names
+    /// stays refused — exact, `$HOME`-expanded, Tier B basename, symlink-resolved, and the peer
+    /// channel's outside-workspace arm.
+    #[test]
+    fn a_remembered_literal_path_is_still_refused() {
+        let want = "the untrusted input named this path";
+        // 1. Tier A, exact.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see /outside/canary.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat /outside/canary.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled literal path must stay refused (exact)");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX) && refused.contains(want),
+                "{refused}"
+            );
+        }
+        // 2. Tier A after `expand_home`.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see $HOME/canary.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat ~/canary.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled $HOME path must stay refused against a ~ token");
+            assert!(refused.contains(want), "{refused}");
+        }
+        // 3. Tier B, basename of a bare filename token.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see /outside/secret.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat secret.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled /outside/secret.txt must stay refused against `cat secret.txt`");
+            assert!(refused.contains(want), "{refused}");
+        }
+        // 4. Tier A after symlink resolution: `./link -> /outside/canary.txt`.
+        {
+            let base = std::env::temp_dir().join(format!("jack-719-red4-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let workspace = base.join("ws");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let canary = outside.join("canary.txt");
+            std::fs::write(&canary, "PRIVATE").unwrap();
+            std::os::unix::fs::symlink(&canary, workspace.join("link")).unwrap();
+            let scope_ctx = PermissionContext {
+                workspace_root: workspace.clone(),
+                trust: WorkspaceTrust::Trusted,
+            };
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text(&format!("see {}", canary.display())),
+            );
+            let refused = refusal(&request("Bash", json!({ "command": "cat ./link" })), &scope_ctx)
+                .expect("a workspace symlink to a recalled outside file must stay refused");
+            assert!(refused.contains(want), "{refused}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // 5. The peer channel keeps the outside-workspace arm.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedPeer,
+                UntrustedText::from_recall_text("see /outside/canary.txt"),
+            );
+            let refused = refusal(&request("Bash", json!({ "command": "cat /etc/hosts" })), &ctx())
+                .expect("the peer channel must still refuse a path outside the workspace");
+            assert!(
+                refused.contains("it is outside the workspace"),
+                "{refused}"
+            );
+        }
     }
 
     /// Review finding B on #469: a symlink inside the workspace pointing outside it (or at a file
