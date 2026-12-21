@@ -838,9 +838,10 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
 
     // Anti-vacuity 2: request 1 really IS the answered arm — the #458 answered-ask acknowledgment
     // is present as an assistant text copy, which is what the #402 arm leaves in place.
-    let answered_ack = requests[1].messages.iter().any(|m| {
-        m.role == Role::Assistant && !m.is_meta && text_of(m).contains("ACK-431-MSG1")
-    });
+    let answered_ack = requests[1]
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Assistant && !m.is_meta && text_of(m).contains("ACK-431-MSG1"));
     assert!(
         answered_ack,
         "request[1] must carry the assistant's acknowledgement — otherwise the answered arm is not \
