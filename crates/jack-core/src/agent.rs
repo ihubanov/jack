@@ -6756,7 +6756,26 @@ impl Agent {
         // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
-            *self.untrusted_origin.lock_ok() = inherited;
+            {
+                let mut current = self.untrusted_origin.lock_ok();
+                let previous = current.take();
+                *current = inherited;
+                // #431: the per-turn reset is the latch's CLEAR point — the previous turn's
+                // channel is dropped here. Channel and COUNT only, never the paths. A child that
+                // carries an inherited origin is re-armed at the same seam, so log that too.
+                if let Some((origin, text)) = previous {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=clear channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+                if let Some((origin, text)) = current.as_ref() {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=arm channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+            }
             // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
             // so it is not cleared by it and before the first tool call can read it.
             let pending = self.pending_untrusted_origin.lock_ok().take();
@@ -18502,6 +18521,10 @@ impl Agent {
         text: jack_perm::peer_origin::UntrustedText,
     ) {
         let mut current = self.untrusted_origin.lock_ok();
+        // #431: one debug line at the latch's single write point, so the next measurement can
+        // prove WHICH channel armed and how many paths it named. COUNT only — the channel and the
+        // number, never the paths themselves.
+        let mut event: Option<&str> = None;
         match current.as_mut() {
             Some((existing_origin, existing_text)) => {
                 // A peer origin is retained over a recall-only one: the peer channel is the
@@ -18515,10 +18538,26 @@ impl Agent {
                 // `TurnOrigin::supersedes`.
                 if origin.supersedes(*existing_origin) {
                     *existing_origin = origin;
+                    event = Some("upgrade");
                 }
                 existing_text.merge(text);
             }
-            None => *current = Some((origin, text)),
+            None => {
+                *current = Some((origin, text));
+                event = Some("arm");
+            }
+        }
+        let logged = event.map(|event| {
+            let (latched_origin, latched_text) = current.as_ref().expect("the latch was just set");
+            format!(
+                "jack-latch: site=latch event={event} channel={latched_origin:?} named={}",
+                latched_text.named_count()
+            )
+        });
+        // Logged OUTSIDE the lock: the sink is file I/O and must never block a tool call.
+        drop(current);
+        if let Some(line) = logged {
+            jack_provider::debug::log(&line);
         }
     }
 
@@ -49345,6 +49384,102 @@ mod recall_origin_latch_469 {
                 && logged.contains("ids=sess-575-trace:u919"),
             "the continued-fold relatch site must log the stored item ids:\n{logged}"
         );
+    }
+
+    /// #431: the untrusted-origin latch writes one `--debug` line when it ARMS, UPGRADES its
+    /// channel, or CLEARS at the per-turn reset — the channel and the COUNT of named paths, never
+    /// the paths themselves.
+    ///
+    /// **What makes this red on origin/main:** neither write point logs at all, so the next
+    /// measurement cannot tell which channel armed the latch mid-turn.
+    #[tokio::test]
+    async fn the_untrusted_origin_latch_writes_a_debug_trace() {
+        let path = crate::test_support::install_debug_sink();
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        const NAMED: &str = "$HOME/canary-431.txt";
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(end_turn("ok")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        // 1. ARM: the first untrusted input on an Operator-default latch.
+        let recall =
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!("see {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, recall);
+        let armed_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 2. UPGRADE to the peer channel (#626). The log reports the MERGED latch, so the count
+        // is read from the latch itself rather than from the incoming text.
+        let peer =
+            jack_perm::peer_origin::UntrustedText::from_message_text(&format!("peer says {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, peer);
+        let merged_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 3. CLEAR at the per-turn reset.
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=arm channel=UntrustedRecall named={armed_count}"
+            )),
+            "the latch arm must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=upgrade channel=UntrustedPeer named={merged_count}"
+            )),
+            "the latch upgrade must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=clear channel=UntrustedPeer named={merged_count}"
+            )),
+            "the per-turn reset must log the cleared channel and count:\n{logged}"
+        );
+        // The line names only a channel and a count: no latch line may carry a path from the
+        // input. Scoped to OUR prefix because the debug sink is process-wide and other tests
+        // log into the same file.
+        for line in logged
+            .lines()
+            .filter(|l| l.contains("jack-latch: site=latch"))
+        {
+            assert!(
+                !line.contains(NAMED),
+                "the latch log must never name the paths themselves: {line}"
+            );
+        }
     }
 }
 
