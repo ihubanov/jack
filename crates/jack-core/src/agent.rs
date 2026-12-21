@@ -2133,8 +2133,11 @@ pub struct LastTurnFacts {
 
 impl LastTurnFacts {
     /// The stop reason in wire spelling — diagnostic detail, never UI text.
+    ///
+    /// #722: public so the transcript write sites (`jack-cli`) can stamp an assistant record with
+    /// the turn's stop word, mirroring how #520 hands them `model`.
     #[must_use]
-    pub(crate) fn stop_word(&self) -> &'static str {
+    pub fn stop_word(&self) -> &'static str {
         match self.stop_reason {
             Some(StopReason::EndTurn) => "end_turn",
             Some(StopReason::MaxTokens) => "max_tokens",
@@ -17676,10 +17679,20 @@ impl Agent {
         // #328: record each report as a typed event beside the text the model reads. Resume uses
         // these, so a model or tool result quoting `REPORT_MARKER` cannot mark a live spawn as
         // reported.
+        //
+        // #697: each record also names the text block the report was written into. The fold
+        // MERGES into a trailing user turn when one is open, so that message can hold text the
+        // harness never wrote (the operator's own words, a peer message, a hook's added context);
+        // recording the index is what lets the report ledger scan only the folded block.
         let mut content = vec![ContentBlock::Text { text: text.clone() }];
+        let block_index = match messages.last() {
+            Some(last) if last.role == Role::User => last.content.len(),
+            _ => 0,
+        };
         for notification in &reports {
             content.push(ContentBlock::Event(TranscriptEvent::Reported {
                 id: notification.handle.id.clone(),
+                block_index: Some(block_index),
             }));
         }
         match messages.last_mut() {
@@ -18591,7 +18604,7 @@ fn spawn_report_state(messages: &[Message]) -> (Vec<(String, String)>, Vec<Strin
                 ContentBlock::Event(TranscriptEvent::Spawned { id, description }) => {
                     spawned.push((id.clone(), description.clone()));
                 }
-                ContentBlock::Event(TranscriptEvent::Reported { id }) => {
+                ContentBlock::Event(TranscriptEvent::Reported { id, .. }) => {
                     reported.push(id.clone());
                 }
                 ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
@@ -33893,6 +33906,7 @@ mod tests {
                     },
                     ContentBlock::Event(TranscriptEvent::Reported {
                         id: "spawn-7".into(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: false,

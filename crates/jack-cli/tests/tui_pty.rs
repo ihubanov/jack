@@ -6318,12 +6318,24 @@ fn gate82_a_stray_tty_write_does_not_survive_an_idle_redraw() {
         "the `!` command's settle notice never rendered (#440):\n{}",
         sess.grid_text()
     );
-    // The stray bytes reached the pty at the composer caret. A redraw after them must clear it.
+    // #735: the idle redraw no longer erases, so the stray bytes that reached the pty at the
+    // composer caret are NOT painted away by the settle frame any more. The operator's explicit
+    // redraw chord `Ctrl-L` (#745 `redraw_screen` -> `request_full_repaint`) is the repair path.
+    witness(&format!(
+        "440-idle-stray: survived the settle frame = {}",
+        sess.grid_text().contains("jay440MARK")
+    ));
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("jay440MARK")),
+        "a stray tty write survived the operator's `Ctrl-L` redraw (#440/#735):\n{}",
+        sess.grid_text()
+    );
     let grid = sess.grid_text();
     assert!(
         !grid.contains("jay440MARK"),
-        "a stray tty write survived an idle redraw (#440) — the diff never repainted the cells \
-         it corrupted; grid:\n{grid}"
+        "a stray tty write survived an explicit redraw (#440/#735) — the diff never repainted \
+         the cells it corrupted; grid:\n{grid}"
     );
     sess.quit();
 }
@@ -14795,12 +14807,15 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
         sess.grid_text()
     );
 
-    // A keystroke while idle repaints the frame. The echo is the event that proves one landed;
-    // no sleep and no retry.
-    sess.send(b"x");
+    // #735: an idle KEYSTROKE no longer erases the surface — that was the per-key `ESC[2J`
+    // the operator report was about, and it is gone. So the repair trigger is the operator's
+    // explicit redraw chord `Ctrl-L` (#745 `redraw_screen` -> `request_full_repaint`, the one
+    // remaining `term.clear()` in the steady state). The old pin (a plain keystroke erasing)
+    // was itself the #735 defect, which is why it is re-pointed here rather than dropped.
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
     await_or_block!(
-        sess.wait_until(|s| s.composer_row().contains('x')),
-        "the composer never echoed the keystroke, so no redraw landed:\n{}",
+        sess.wait_until(|s| !s.grid_text().contains("GARBLE440TOKEN")),
+        "the stray write survived the operator's `Ctrl-L` redraw (#440/#735):\n{}",
         sess.grid_text()
     );
     let grid = sess.grid_text();
@@ -14925,11 +14940,16 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
         sess.grid_text()
     );
 
-    // The property: some frame repaints the rule row away. The awaited condition IS the fix — on
-    // the pre-fix tree nothing ever clears during the child's run, so this expires and the gate
-    // fails (#244: a blocked wait is a RED, not a shrug).
+    // #735: no steady-state frame erases any more (neither an idle redraw nor a child frame),
+    // so the repair is the operator's explicit redraw chord `Ctrl-L` (#745 `redraw_screen` ->
+    // `request_full_repaint`). The gate asserts the repair still reaches the rule row WHILE the
+    // child is running — the one state #440 said nothing covered.
+    sess.send(&[0x0c]); // Ctrl-L, the operator's explicit redraw chord
     await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains(STRAY)),
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            !g.contains(STRAY) && g.lines().any(|l| l.contains("\u{21e2} agent:"))
+        }),
         "a stray write outside the renderer survived a child's whole run (#440) — the lead is \
          idle, so every frame it painted was a child frame and none repainted the corrupted row. \
          served={} of {} scripted replies:\n{}",
@@ -26603,6 +26623,71 @@ fn relay_91_probe_lands_in_the_debug_sink() {
     sess.quit();
 }
 
+/// #727: an IDLE session must not write a `relay-91 guard` line on every idle pass.
+///
+/// The probe sat at the turn-loop head, so every re-entry re-logged it. With a background shell
+/// alive the footer chip animates and the idle `select!` wakes at `CHIP_ANIM_TICK` (30 fps) — the
+/// operator's session wrote 993,279 identical lines (110 MB) in 5 h with nothing changing, the
+/// 30 fps cadence showing up as ~33 ms. The 500 ms inbox poll re-enters the same head too.
+///
+/// The probe now logs only when the tuple of its four terms CHANGES, so an idle stretch of N
+/// seconds leaves at most a few lines. `sleep 10` outlives the measurement window, so the job
+/// cannot finish (and turn a relay on) inside it, and the session is genuinely idle throughout.
+#[test]
+fn an_idle_session_does_not_flood_the_relay_guard_line() {
+    let _serial = pty_lock();
+    // A `run_in_background` Bash job is what arms the fast chip tick (#133) while the session is
+    // idle — the exact state the operator's 5 h session sat in.
+    let call = serde_json::json!({
+        "command": "sleep 10",
+        "run_in_background": true,
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c727", "Bash", &call),
+        text_turn_body("SPAWNED_727"),
+    ]);
+    let home = private_home("727-guard-flood");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+
+    let sess = boot_accept(&base, &home, &[], &["--debug-file", debug_s.as_str()]);
+    sess.submit_prompt("start the slow job");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SPAWNED_727")),
+        "the lead's turn never ended, so the session was never idle:\n{}",
+        sess.grid_text()
+    );
+
+    // Idle with a live background job for a fixed window: the loop outlives hundreds of chip ticks.
+    let window = Duration::from_secs(4);
+    std::thread::sleep(window);
+    let log = std::fs::read_to_string(&debug).unwrap_or_default();
+    let guard: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("relay-91 guard:"))
+        .collect();
+    // The probe must still be ROUTED: a deleted line would make the bound vacuous.
+    assert!(
+        !guard.is_empty(),
+        "#727: the relay probe never reached the --debug-file sink, so this gate would be vacuous"
+    );
+    assert!(
+        guard.len() <= 5,
+        "#727: an idle session wrote {} `relay-91 guard` line(s) in {:?}, expected at most 5 — the \
+         probe is logging per idle loop pass, not per state change. First 20:\n{}",
+        guard.len(),
+        window,
+        guard.iter().take(20).copied().collect::<Vec<_>>().join("\n")
+    );
+    witness(&format!(
+        "idle session with a live background job wrote {} `relay-91 guard` line(s) in {:?} (bound 5)",
+        guard.len(),
+        window
+    ));
+    sess.quit();
+}
+
 /// GATE 928 (#546) — `/version` IS `/status` in the interactive TUI.
 ///
 /// The registry carries `/version` as a row aliasing `/status`, and the dispatcher resolves its
@@ -26825,5 +26910,86 @@ fn gate547_bang_review_lands_as_a_suggestion_row_accepted_by_ctrl_y() {
         sess.grid_text()
     );
     witness("`!` review landed as a suggestion row and `ctrl+y` accepted it into the composer");
+    sess.quit();
+}
+
+/// GATE 735 — a keystroke in an idle session must not erase the screen and repaint it whole.
+///
+/// The operator report: in a plain gnome-terminal tab typing takes 1-2 s per key, while the same
+/// session in herdr is fast. Measured on a pty (200x50, 7 MB of transcript): EVERY keystroke wrote
+/// a complete frame of ~11.4 KB that opened with `ESC[2J` — erase whole display — and then repainted
+/// every cell. VTE pushes the screen it is told to erase into the scrollback, so each per-key erase
+/// grew a scrollback that was already large; by the end of a session the terminal was copying
+/// megabytes of history for one letter.
+///
+/// The cause is the renderer's steady-state erase: an idle session with no child drew
+/// `take_full_repaint() || (working.is_none() && (!child_frame || cadence_expired))`
+/// (`crates/jack-tui/src/tui.rs`), whose second disjunct is true on EVERY input redraw. A keystroke
+/// only changes the composer row, so ratatui's own diff can carry it in a few hundred bytes.
+///
+/// The gate types ten keys into an idle session and asserts, per keystroke frame:
+///   (a) it carries no `ESC[2J` — the display is never erased for input;
+///   (b) it is under 1024 bytes — small enough to be a diff, an order of magnitude under the
+///       measured 11 KB clear-and-repaint;
+///   (c) the typed characters really reached the screen, so (a)+(b) cannot pass on a dead session.
+#[test]
+fn gate735_no_clear_on_keystroke() {
+    let _serial = pty_lock();
+    let home = private_home("735-clear");
+    let sess = boot_accept(&serve_sse("ok"), &home, &[], &[]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(READY_ROW)),
+        "the session never reached `{READY_ROW}`:\n{}",
+        sess.grid_text()
+    );
+
+    const KEYS: &str = "hello ther"; // ten plain keys, one keystroke frame each
+    const MAX_FRAME: usize = 1024;
+    let mut typed = String::new();
+    let mut prev = sess.raw_bytes().len();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut cleared: Vec<usize> = Vec::new();
+    for (i, ch) in KEYS.chars().enumerate() {
+        typed.push(ch);
+        sess.send(&[ch as u8]);
+        let want = typed.clone();
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row().contains(&want)),
+            "keystroke {i} ({ch:?}) never echoed into the composer; composer row = {:?}",
+            sess.composer_row()
+        );
+        let raw = sess.raw_bytes();
+        let frame = &raw[prev..];
+        sizes.push(frame.len());
+        if contains(frame, b"\x1b[2J") {
+            cleared.push(i);
+        }
+        prev = raw.len();
+    }
+
+    // (c) the typed text really is on the composer row — the per-key waits above prove this, but
+    // assert it once more at the end so a session that died mid-typing cannot pass (a) and (b)
+    // vacuously. The RAW BYTE stream is not the right place to look: the renderer interleaves
+    // cursor-positioning between echoed characters, so the contiguous string is not present there.
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains(KEYS)),
+        "the typed keys never landed on the composer row; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        cleared.is_empty(),
+        "GATE 735: a keystroke erased the whole display (`ESC[2J`); offending keystrokes = \
+         {cleared:?}; measured bytes per keystroke = {sizes:?}"
+    );
+    let worst = sizes.iter().copied().max().unwrap_or(0);
+    assert!(
+        worst < MAX_FRAME,
+        "GATE 735: a keystroke wrote {worst} bytes (bound {MAX_FRAME}); measured bytes per \
+         keystroke = {sizes:?} — the renderer is still clearing and repainting the whole screen \
+         for one key"
+    );
+    witness(&format!(
+        "10 keystrokes on an idle session: no ESC[2J, per-key bytes = {sizes:?} (worst {worst})"
+    ));
     sess.quit();
 }

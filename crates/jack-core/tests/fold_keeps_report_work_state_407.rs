@@ -65,6 +65,7 @@ fn report(state: &str) -> Message {
             },
             ContentBlock::Event(jack_provider::TranscriptEvent::Reported {
                 id: "spawn-6".into(),
+                block_index: Some(0),
             }),
         ],
         // Harness feedback, not the user's words: never a cue and never a pin (#228).

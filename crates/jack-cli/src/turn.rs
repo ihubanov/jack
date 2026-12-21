@@ -1499,6 +1499,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // #520: stamp the assistant rows with the model the provider reported for this turn.
             if let Some(session) = prep.session.as_mut() {
                 session.set_effective_model(result.last_turn.model.as_deref());
+                // #722: and with the turn's own stop word, so a blank or truncated reply is
+                // diagnosable from the transcript alone.
+                session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
             }
             if let Err(err) = finish_turn(
                 prep.session.as_mut(),
@@ -1605,6 +1608,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // and an unconditional top-of-loop emit would write a SECOND frame for the turn that
             // already reported — the duplicate the ruling forbids.
             let mut needs_frame = true;
+            // #699 note 3 follow-up: the instant the answer turn now in `result` completed, which
+            // is what the `-p` settle bound is measured from. Stamped where `needs_frame` is
+            // cleared (a completed turn) and read in the park, so the deadline survives the park's
+            // per-wake re-entry instead of being restarted on every chatty-child tick.
+            let mut settle_clock = std::time::Instant::now();
             loop {
                 if needs_frame {
                     // #678 (ruling A, note 34987): a turn that COMPLETED writes its terminal frame
@@ -1648,6 +1656,17 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                         // synthesize a second one (the signal and park arms both consult this).
                         result_written.store(true, Ordering::SeqCst);
                     }
+                    // #699 note 3 follow-up: the `-p` settle bound is anchored to the completion
+                    // of the turn `result` holds right now, NOT re-stamped on each park re-entry.
+                    // `relay_wake` fires on every registry change (a chatty shell's log growing
+                    // stamps `touch` about once a second), the park's `&mut notified => break`
+                    // arm falls through to `continue`, and control re-enters this loop — so a
+                    // deadline stamped inside the park restarted a full `min(opt-in, cap)` window
+                    // on every tick and a chatty child held `-p` open forever, which is the hole
+                    // note 3 exists to close. Anchoring here gives the same single bound the held
+                    // driver's `relay_background` gets, measured from the answer turn; the frame
+                    // is owed once per completed turn, so the anchor moves per relay the same way.
+                    settle_clock = std::time::Instant::now();
                     needs_frame = false;
                 }
                 // #468: fold any newly-arrived team message onto the queued-prompt channel, so the
@@ -1708,7 +1727,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     let cap = settle_cap();
                     let settle_wait = settle_bound.map_or(cap, |wait| wait.min(cap));
                     let cap_is_the_bound = settle_bound.is_none_or(|wait| cap <= wait);
-                    let settle_at = std::time::Instant::now() + settle_wait;
+                    // #699 note 3 follow-up: anchored to when the answer turn completed, not to
+                    // this park re-entry — `relay_wake` fires on every chatty-child tick and
+                    // re-enters the park, so a fresh `now()` here restarted the whole window and
+                    // the bound never fired (see `settle_clock`'s declaration).
+                    let settle_at = settle_clock + settle_wait;
                     // Armed only while a background TASK holds this park: a monitor carries its own
                     // `timeoutSeconds` (#467) and must keep the behaviour it already had.
                     let deadline_armed = prep.tasks.running() > 0;
@@ -1904,6 +1927,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for the relay turn, not the configured one.
                     session.set_effective_model(relay.last_turn.model.as_deref());
+                    // #722: the relay turn's own stop word, for the same reason.
+                    session.set_turn_stop_reason(Some(relay.last_turn.stop_word()));
                     for message in &relay.messages[start..] {
                         if let Err(err) = session.record_message(message) {
                             eprintln!("error: session: {err}");
@@ -2927,6 +2952,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for this turn, not the configured one.
                     session.set_effective_model(result.last_turn.model.as_deref());
+                    // #722: and this turn's own stop word.
+                    session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
                             // #661 item 5 (note 34806): close the marker as FAILED, not absent.
@@ -8205,6 +8232,40 @@ mod engine_tests {
 
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// #699 note 2 follow-up: the SHIPPED DEFAULT of `JACK_SETTLE_CAP_SECS` is the 300 s stall
+    /// budget, and a malformed value falls back to it rather than to "no cap". The acceptance test
+    /// (`held_settle_cap_699.rs`) sets the knob to 10 s, so without this nothing pins what an
+    /// operator actually gets on an unset environment — the default-behaviour change the review
+    /// flagged as asserted nowhere.
+    #[test]
+    fn the_settle_cap_defaults_to_the_stall_budget_and_falls_back_on_garbage() {
+        let _guard = env_guard();
+        // Unset: the shipped default is the per-child no-output budget, not an unbounded wait.
+        std::env::remove_var("JACK_SETTLE_CAP_SECS");
+        assert_eq!(
+            settle_cap(),
+            std::time::Duration::from_secs(jack_core::tasks::DEFAULT_STALL_SECS),
+            "an unset JACK_SETTLE_CAP_SECS must yield the 300 s stall budget, so the settle is \
+             bounded with no operator opt-in"
+        );
+        // A malformed value falls back to the same default rather than to zero (which would
+        // abandon on the first park) or to no bound at all.
+        std::env::set_var("JACK_SETTLE_CAP_SECS", "not-a-number");
+        assert_eq!(
+            settle_cap(),
+            std::time::Duration::from_secs(jack_core::tasks::DEFAULT_STALL_SECS),
+            "a malformed JACK_SETTLE_CAP_SECS must fall back to the default cap"
+        );
+        // An explicit value is honoured verbatim.
+        std::env::set_var("JACK_SETTLE_CAP_SECS", "10");
+        assert_eq!(
+            settle_cap(),
+            std::time::Duration::from_secs(10),
+            "an explicit JACK_SETTLE_CAP_SECS must be the cap"
+        );
+        std::env::remove_var("JACK_SETTLE_CAP_SECS");
     }
 
     /// `--no-guardrails` (resolved to `bypassPermissions`) is allow-all, overriding
