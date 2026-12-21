@@ -6,8 +6,9 @@ real store and by reading the tests that pin it; **no reference source was read*
 
 Both defects lived in the one `Role::Assistant` arm of `Session::record_message`
 (`crates/jack-core/src/session.rs:1368-1410` on the fixed tree), which the CLI writers reach by
-looping every message of a turn (`crates/jack-cli/src/interactive.rs:7869-7876`,
-`crates/jack-cli/src/turn.rs:1503-1512`).
+looping every message of a turn (`crates/jack-cli/src/interactive.rs:9729-9730`,
+`crates/jack-cli/src/interactive.rs:9238-9239`, `crates/jack-cli/src/turn.rs:630-631`,
+`crates/jack-cli/src/turn.rs:1912-1913`, `crates/jack-cli/src/turn.rs:2922-2923`).
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
