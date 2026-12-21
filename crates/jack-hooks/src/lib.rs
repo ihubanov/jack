@@ -1553,7 +1553,7 @@ mod tests {
             outcomes[0],
             HookOutcome::Blocked {
                 reason: "denied by guard".into(),
-                hook: None,
+                hook: Some("command".into()),
             }
         );
         // Empty stderr → the default reason.
@@ -1575,7 +1575,7 @@ mod tests {
             outcomes[0],
             HookOutcome::Blocked {
                 reason: "blocked by hook (exit 2)".into(),
-                hook: None,
+                hook: Some("command".into()),
             }
         );
     }
@@ -2009,7 +2009,7 @@ mod tests {
             outcomes[0],
             HookOutcome::Blocked {
                 reason: "nope".into(),
-                hook: None,
+                hook: Some("command".into()),
             }
         );
     }
