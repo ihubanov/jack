@@ -95,8 +95,12 @@ NOT_PORTED_ALLOWED = {"windows-msvc-check"}
 # Not GitLab jobs: Actions-side jobs that exist only because GitHub cannot express a GitLab
 # feature. `changes` computes the per-job path flags (`on:` cannot carry a per-job `changes:`),
 # and `actions-parity` runs this checker.
+# `pi-model-tier` (#380 step 6) is the third: the model-level prompt-injection tier needs the
+# private model gateway, which only the self-hosted Jetson runner reaches, so it is a
+# dispatch + weekly-cron job in this workflow. It is NOT a merge gate in either pipeline and
+# GitLab has no twin, so it gets no mapping row.
 # They are exempt from the orphan rule but must never be given a mapping row.
-SYNTHETIC = {"changes", "actions-parity"}
+SYNTHETIC = {"changes", "actions-parity", "pi-model-tier"}
 
 TSV_SEP = "\t"
 
