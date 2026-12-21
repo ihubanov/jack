@@ -254,6 +254,10 @@ mod progress_ledger;
 // command ran, never what was concluded from them, so the fold left the model with no way to
 // recall its own findings and it re-read the same files over and over.
 mod findings_ledger;
+// #407: the per-turn report ledger — the background subagent/shell reports the turn has already
+// received, rebuilt from the live transcript so a fold that evicts the message they arrived in
+// cannot make the model re-derive the work state a report already carried.
+mod report_ledger;
 // #774: the per-USER-TASK re-plan budget, the refusal to re-plan over an unfinished step, and the
 // stall latch. The planner's two injection sites both spend from it; before this the only bound was
 // `agent`'s per-RUN `PLANNER_TURNS_MAX`, which is about model calls and not about interruptions.
