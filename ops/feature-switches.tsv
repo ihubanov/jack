@@ -185,6 +185,7 @@ JACK_SCRATCH_TMPDIR	experimental		on	none	stray temp files left in the repo with
 JACK_SELF_CORRECTIONS	proven	1	on	none	corrections that persisted vs repeated next session	
 JACK_SELF_HEAL	proven	1	on	none	failures recovered without a model turn	
 JACK_SESSION_SETUP_OVERLAP	proven	1	on	none	time to first request, overlapped vs serial	
+JACK_SETTLE_CAP_SECS	never		300	none		hard cap on how long a settle stays open after its result was written; it ends a run by abandoning an unrelayed report
 JACK_SKILLS_INLINE_MAX	never		unset	none		value knob: unset means no override
 JACK_SKILLS_INLINE_MAX_TOKENS	never		unset	none		value knob: unset means no override
 JACK_SPINNER	never		unset	none		selects a spinner
