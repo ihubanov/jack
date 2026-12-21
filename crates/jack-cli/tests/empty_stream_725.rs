@@ -26,6 +26,16 @@
 //! prompted long before. `retries=` counts BOTH ladders (the escape `note_retry()`s too, so the
 //! number keeps telling the same story whichever ladder served the try).
 //!
+//! `#700` adds ONE automatic continue BEHIND both: once the fast and the escape ladders are spent,
+//! a run with no reader waits `EMPTY_TRANSPORT_RECOVER_MS` and asks once more, because a gateway
+//! blip that outlasted the seven steps was measured to clear within 5-35 s. It cannot know in
+//! advance that the next call will answer, so it fires on a PERMANENTLY silent gateway too — that
+//! is what [`RECOVERIES`] bounds (one), and the ending after it is the SAME visible error. The
+//! stranded arm therefore spends `TRIES + ESCAPES + RECOVERIES` retries on top of the first ask.
+//! The ending this file asserts — a non-zero exit, the visible "model produced no content",
+//! `stranded=1` — is unchanged in KIND by the extra rung, which is the whole point: a dead gateway
+//! still ends the turn.
+//!
 //! [`unattended`]: jack_core::agent::AgentConfig
 //! The gateway answers with the recorded empty-no-stop-reason shape: `message_start` then
 //! `message_stop`, no `message_delta`, so no stop reason ever arrives. Both bodies are INLINE
@@ -231,6 +241,11 @@ const TRIES: usize = jack_core::EMPTY_REPLY_RETRY_MAX as usize;
 /// same reason: the two ladders are separate budgets and either may be retuned.
 const ESCAPES: usize = 3;
 
+/// How many automatic CONTINUES a run with no reader gets after BOTH ladders are spent (`#700`,
+/// `EMPTY_TRANSPORT_RECOVERIES_MAX` on the product side). Derived the same way as [`TRIES`] and
+/// [`ESCAPES`]: the bound is the product's, not a number pinned here.
+const RECOVERIES: usize = jack_core::EMPTY_TRANSPORT_RECOVERIES_MAX as usize;
+
 /// Acceptance (a): empty stream then a normal reply ⇒ the turn COMPLETES on the first retry.
 #[test]
 fn an_empty_stream_is_retried_and_the_turn_completes() {
@@ -277,10 +292,11 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
 
     assert_eq!(
         run.calls,
-        TRIES + ESCAPES + 1,
+        TRIES + ESCAPES + RECOVERIES + 1,
         "every call is empty, so the WHOLE budget is spent — {TRIES} fast retries, then the \
-         {ESCAPES} backed-off escape rounds #169 gives a run with no reader, on top of the first \
-         ask — and the turn ends rather than re-asking forever. stderr={}\n{}",
+         {ESCAPES} backed-off escape rounds #169 gives a run with no reader, then the {RECOVERIES} \
+         automatic continue #700 adds behind both, all on top of the first ask — and the turn ends \
+         with the visible error rather than re-asking forever. stderr={}\n{}",
         run.stderr,
         run.debug
     );
@@ -308,15 +324,23 @@ fn a_second_empty_stream_ends_with_the_visible_error() {
         "the trace must show the escape ladder fully spent, not just the fast one: {}",
         run.debug
     );
-    // Both ladders are walked and the count spans BOTH: the escape `note_retry()`s too, so the
-    // number still equals the calls made minus the first ask. Pinning `TRIES` alone would also pass
-    // on a run that never escaped, which is the #169 bug itself.
+    // All three rungs are walked and the count spans ALL of them: the escape and the recovery both
+    // `note_retry()` too, so the number still equals the calls made minus the first ask. Pinning
+    // `TRIES` alone would also pass on a run that never escaped, which is the #169 bug itself.
     assert!(
         run.debug.contains(&format!(
             "empty-stream retries={} stranded=1",
-            TRIES + ESCAPES
+            TRIES + ESCAPES + RECOVERIES
         )),
-        "the exit summary must count every spent try on BOTH ladders, and the stranding: {}",
+        "the exit summary must count every spent try on every rung, and the stranding: {}",
+        run.debug
+    );
+    // The recovery rung must be visible in the trace, so a silent gateway's ending is countable
+    // and says which bound it hit (#700).
+    assert!(
+        run.debug
+            .contains(&format!("recoveries={RECOVERIES}/{RECOVERIES}")),
+        "the trace must show the automatic continue spent, not just the two ladders: {}",
         run.debug
     );
 }
