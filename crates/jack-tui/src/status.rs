@@ -554,9 +554,28 @@ pub struct WaitingOn {
 /// row identical to a busy session's could not be.
 pub const WAITING_FOR_YOU: &str = "waiting for you";
 
+/// #730: the verb the footer row carries while the session is still coming up, before the
+/// `jack ready` row lands. Spelled like the live row's verbs (`Working…`, `Thinking…`) so the
+/// footer reads as the SAME mark breathing rather than a one-off indicator.
+pub const STARTING_VERB: &str = "starting\u{2026}";
+
 /// What the status row is showing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
+    /// #730: the session is still starting — the launch has not reached its `jack ready` row.
+    ///
+    /// The defect this row fixes: between launch and `jack ready` the footer showed only the idle
+    /// chrome, so a launch that spends seconds in SAGE join / MCP connects / index checks looked
+    /// frozen or ready when it was neither. Drawn with the live row's own frames, in the same
+    /// footer slot, and gone the moment startup settles.
+    Starting {
+        /// The startup step the launch is waiting on, when it knows one (`joining memory`,
+        /// `connecting MCP: <name>`, `checking index`). `None` still draws the mark and the verb,
+        /// so a launch that reports no steps is not silent.
+        step: Option<String>,
+        /// How long the startup has been running, for the spinner frame.
+        elapsed_ms: u64,
+    },
     /// T-33 — nothing is running.
     Idle {
         /// Key hints, **derived from the keymap**, not written here.
@@ -694,6 +713,19 @@ impl Row {
         }
     }
 
+    /// #730: the row between launch and `jack ready` — the spinner, `starting…`, and the step the
+    /// launch is currently waiting on when it knows one.
+    ///
+    /// `elapsed_ms` drives the frame exactly as it does on the live row, so the mark advances while
+    /// the launch's own timer repaints.
+    #[must_use]
+    pub fn starting_with(step: Option<&str>, elapsed_ms: u64) -> Self {
+        Row::Starting {
+            step: step.filter(|s| !s.is_empty()).map(str::to_string),
+            elapsed_ms,
+        }
+    }
+
     /// #767: mark the idle row as **waiting for the operator** — the last turn ended and nothing is
     /// running. A no-op on the working row (there is nothing to wait for while a turn runs).
     ///
@@ -799,6 +831,9 @@ impl Row {
             Row::Idle { monitors: slot, .. } | Row::Working { monitors: slot, .. } => {
                 *slot = monitors;
             }
+            // #730: the starting row is a transient launch state and carries none of these
+            // session-level suffixes — a no-op keeps that explicit rather than silent.
+            Row::Starting { .. } => {}
         }
         self
     }
@@ -828,6 +863,8 @@ impl Row {
             } => {
                 *slot = labels;
             }
+            // #730: a launch-time row carries no session-level monitor suffixes.
+            Row::Starting { .. } => {}
         }
         self
     }
@@ -846,6 +883,9 @@ impl Row {
             } => {
                 *slot = background_tasks;
             }
+            // #730: the starting row draws no detached-child count — nothing has been launched
+            // yet, and the row is replaced the moment startup settles.
+            Row::Starting { .. } => {}
         }
         self
     }
@@ -863,6 +903,9 @@ impl Row {
             } => {
                 *slot = marker.map(str::to_string);
             }
+            // #730: the starting row draws no memory-hold marker — the memory layer has not even
+            // been joined yet, so a hold reading here would name a state that does not exist.
+            Row::Starting { .. } => {}
         }
         self
     }
@@ -1121,6 +1164,39 @@ impl Row {
                     segs.push(Segment {
                         text: format!(" · {hint}"),
                         token: Token::Hint,
+                        shade: None,
+                    });
+                }
+                segs
+            }
+            // #730: the launch-time row. Same speaker prefix, same per-cell scanline frames as the
+            // live row, so the mark the operator already knows is the one that breathes here. The
+            // verb is `starting…` (never a turn verb — no turn is in flight) and the step, when the
+            // launch knows one, follows in the dim detail token so it reads as context rather than
+            // a second claim.
+            Row::Starting { step, elapsed_ms } => {
+                let variant = Spinner::from_env();
+                let mut segs = vec![Segment {
+                    text: "jack \u{25b8} ".to_string(),
+                    token: Token::SpeakerJack,
+                    shade: None,
+                }];
+                for (glyph, shade) in variant.cells(*elapsed_ms) {
+                    segs.push(Segment {
+                        text: glyph.to_string(),
+                        token: Token::SpinnerGlyph,
+                        shade: Some(shade),
+                    });
+                }
+                segs.push(Segment {
+                    text: format!(" {STARTING_VERB}"),
+                    token: Token::Spinner,
+                    shade: None,
+                });
+                if let Some(step) = step {
+                    segs.push(Segment {
+                        text: format!(" \u{b7} {step}"),
+                        token: Token::DimDetail,
                         shade: None,
                     });
                 }
