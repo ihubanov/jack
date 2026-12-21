@@ -18571,7 +18571,7 @@ fn block_report_ids(message: &Message, block_ix: usize) -> Vec<&str> {
     let mut ids: Vec<&str> = Vec::new();
     for block in message.content.iter().skip(block_ix + 1) {
         match block {
-            ContentBlock::Event(TranscriptEvent::Reported { id }) => ids.push(id.as_str()),
+            ContentBlock::Event(TranscriptEvent::Reported { id, .. }) => ids.push(id.as_str()),
             _ => break,
         }
     }
@@ -21684,6 +21684,7 @@ mod tests {
             seen.push(id);
             content.push(ContentBlock::Event(TranscriptEvent::Reported {
                 id: id.to_string(),
+                block_index: Some(0),
             }));
         }
         vec![Message {
@@ -21744,6 +21745,7 @@ mod tests {
                     ContentBlock::Text { text: real },
                     ContentBlock::Event(TranscriptEvent::Reported {
                         id: "monitor-w-1".to_string(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: true,
@@ -21802,6 +21804,7 @@ mod tests {
         });
         typed_windows.push(ContentBlock::Event(TranscriptEvent::Reported {
             id: "monitor-typed-1".to_string(),
+            block_index: Some(1),
         }));
         let mut merged = vec![Message {
             role: Role::User,
@@ -21877,6 +21880,7 @@ mod tests {
                     ContentBlock::Text { text: real },
                     ContentBlock::Event(TranscriptEvent::Reported {
                         id: "monitor-w-1".to_string(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: true,
@@ -21953,9 +21957,11 @@ mod tests {
                 },
                 ContentBlock::Event(TranscriptEvent::Reported {
                     id: "spawn-real-1".to_string(),
+                    block_index: Some(0),
                 }),
                 ContentBlock::Event(TranscriptEvent::Reported {
                     id: "monitor-w-1".to_string(),
+                    block_index: Some(0),
                 }),
             ],
             is_meta: true,
@@ -47286,6 +47292,7 @@ mod tests {
                     },
                     jack_provider::ContentBlock::Event(TranscriptEvent::Reported {
                         id: "spawn-9".to_string(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: true,
@@ -47357,6 +47364,7 @@ mod tests {
                 // (Finding 2 on #707 dropped the `is_meta` fallback), so the fixture carries it.
                 jack_provider::ContentBlock::Event(TranscriptEvent::Reported {
                     id: format!("monitor-{description}-1"),
+                    block_index: Some(0),
                 }),
             ],
             is_meta: true,

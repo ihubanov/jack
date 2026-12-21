@@ -436,6 +436,7 @@ fn fold_a_long_session(messages: &mut [Message], description: &str) {
         },
         ContentBlock::Event(jack_provider::TranscriptEvent::Reported {
             id: format!("monitor-{description}-1"),
+            block_index: Some(1),
         }),
     ];
     bound_monitor_windows(messages);
