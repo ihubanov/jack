@@ -273,12 +273,13 @@ impl TurnOutcome {
                      wake the session when it reports, and nothing is wrong"
                         .to_string(),
                 ),
-                // Nothing is asked and nothing of ours is armed: say so rather than promise a wake.
-                // The #381 overlay's rule is that whoever resumes must be named, so this arm names
-                // the next prompt as the resumer.
+                // #738: the operator read the old sentence ("work still outstanding; nothing was
+                // put to anyone and no watcher is armed") and it meant nothing to him and said
+                // nothing about what he could do. The footer now speaks to a reader, not to the
+                // stop gate: it names the state and the one action that resumes the work.
                 WaitingOn::Outstanding => Some(
-                    "the turn ended with work still outstanding; nothing was put to anyone and no \
-                     watcher is armed, so it resumes on the next prompt"
+                    "the turn ended with work left to do — reply to continue and it picks up from \
+                     there"
                         .to_string(),
                 ),
             },

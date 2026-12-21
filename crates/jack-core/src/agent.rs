@@ -6835,6 +6835,14 @@ impl Agent {
         // `narration::MAX_CONTINUATIONS` the other continuation arms use, so a model that never
         // hands off still ends the run instead of spinning.
         let mut handoff_continues: u32 = 0;
+        // #738: how many times THIS run has re-prompted a reply that ended on a "Left unverified"
+        // list. Two arms share the shape — (a) the list names work the agent can just run, so the
+        // turn is continued to run it (#442: a budget never stops the job); (b) the list names
+        // something genuinely not runnable, so the turn is blocked and the reply itself owes the
+        // reader a plain ask. Each keeps its own `narration::MAX_CONTINUATIONS` bound, so a model
+        // that only ever lists leftovers still ends the run instead of spinning.
+        let mut unverified_continues: u32 = 0;
+        let mut plain_ask_continues: u32 = 0;
         // #767: an error RESULT anywhere in this user turn is a blocking condition — the model owes
         // a reaction to it (a fix, a re-plan, or a question) and a next-step announcement beside one
         // is already explained. A refusal before execution (#378 read budget, §11.5 dispatch guard)
@@ -10249,6 +10257,74 @@ impl Agent {
             let background_outstanding = self.tasks.running() > 0
                 || report_folded
                 || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
+            // #738: the operator's 0.2.4859 report. A tool-free reply ended on a "Left unverified: …"
+            // list naming two checks the agent could have run itself, and the footer then had to
+            // explain the gap in stop-gate words. Ordered AHEAD of the narration arms so the
+            // specific continuation wins: those arms own "announced work and stopped", this one
+            // owns "listed leftover work as unverified". Two disjoint arms, each bounded by
+            // `narration::MAX_CONTINUATIONS`, and both stand down for a reply that already puts a
+            // question to the user (#863: an ask is the user's turn, never ours to override):
+            //  (a) the list names work the agent can just run — #442's standing rule is that a
+            //      budget never stops the job, so the turn is continued to run it;
+            //  (b) the list names something genuinely not runnable — the turn is blocked, and the
+            //      reply itself owes the reader what is blocked, why, and the one thing they can do.
+            let leftover_said = turn_text(&turn.blocks);
+            if unverified_continues < crate::narration::MAX_CONTINUATIONS
+                && !background_outstanding
+                && !crate::narration::asks_plainly(&leftover_said)
+                && crate::narration::lists_runnable_unverified(&leftover_said)
+            {
+                unverified_continues += 1;
+                jack_provider::debug::log(&format!(
+                    "unverified-runnable-round={turns} continues={unverified_continues} \
+                     action=continue"
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the reply listed checks it can run itself — continuing the run \
+                         ({unverified_continues}/{})",
+                        crate::narration::MAX_CONTINUATIONS
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: crate::narration::UNVERIFIED_CONTINUE.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                force_non_stream = true;
+                continue;
+            }
+            if plain_ask_continues < crate::narration::MAX_CONTINUATIONS
+                && !background_outstanding
+                && !crate::narration::asks_plainly(&leftover_said)
+                && crate::narration::lists_unverified(&leftover_said)
+            {
+                plain_ask_continues += 1;
+                jack_provider::debug::log(&format!(
+                    "blocked-without-plain-ask round={turns} continues={plain_ask_continues} \
+                     action=continue"
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the turn is blocked but the reply names no next move — continuing the run \
+                         ({plain_ask_continues}/{})",
+                        crate::narration::MAX_CONTINUATIONS
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: crate::narration::PLAIN_ASK_CONTINUE.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                force_non_stream = true;
+                continue;
+            }
             if self.config.dispatch.headless
                 && !background_outstanding
                 && narration_continues < crate::narration::MAX_CONTINUATIONS
@@ -11022,7 +11098,7 @@ impl Agent {
                         } else {
                             (
                                 crate::stop::WaitingOn::Outstanding,
-                                "the turn ended with work still outstanding".to_string(),
+                                "the turn ended with work left to do".to_string(),
                             )
                         };
                         let what = unproven
@@ -11035,10 +11111,10 @@ impl Agent {
                                 runs: live,
                                 on,
                             },
-                            format!(
-                                "{wait}, so no correction round was spent on it — {}",
-                                decision.reason
-                            ) + &what,
+                            // #738: the operator read "no correction round was spent on it" and
+                            // said it meant nothing to him. The ending states the wait and the
+                            // reason, and nothing about the harness's internal accounting.
+                            format!("{wait} — {}", decision.reason) + &what,
                         )
                     } else {
                         (
