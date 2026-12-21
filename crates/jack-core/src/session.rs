@@ -1132,11 +1132,6 @@ pub struct Session {
     /// into every assistant row written from it, so the transcript shows what actually served the
     /// turn (after any `/model` switch). `None` leaves the row without a `model`, as before.
     effective_model: Option<String>,
-    /// #722: the wire's stop word for the turn currently being recorded. Stamped into every
-    /// assistant row written from it, so a blank or truncated reply can be diagnosed from the
-    /// transcript alone (the record previously carried only `content`/`model`/`role`). `None`
-    /// leaves the row without a `stop_reason`, which is byte-identical to the pre-#722 shape.
-    turn_stop_reason: Option<String>,
     /// #753: this session's exclusive open lock, held for as long as this handle lives.
     ///
     /// Shared with [`Session::peer_writer`] clones by `Arc`: the peer writer is the SAME process
@@ -1234,7 +1229,6 @@ impl Session {
             git_branch,
             prompt_id: new_session_id(),
             effective_model: None,
-            turn_stop_reason: None,
             lock,
         })
     }
@@ -1349,16 +1343,6 @@ impl Session {
             .map(str::to_string);
     }
 
-    /// #722: set the wire's stop word for the turn currently being recorded, stamped into every
-    /// assistant row written from it as `message.stop_reason`. Pass `None` (or a blank word) to
-    /// leave subsequent assistant rows without the key, which is the pre-#722 byte shape.
-    pub fn set_turn_stop_reason(&mut self, stop: Option<&str>) {
-        self.turn_stop_reason = stop
-            .map(str::trim)
-            .filter(|word| !word.is_empty())
-            .map(str::to_string);
-    }
-
     /// Append one loop-produced message: an `assistant` record, a plain `user` text record, or a
     /// tool-result `user` record (spec §4).
     ///
@@ -1368,38 +1352,10 @@ impl Session {
     pub fn record_message(&mut self, message: &Message) -> io::Result<()> {
         match message.role {
             Role::Assistant => {
-                // #722: an assistant message with NO content blocks is the absence of a reply, not
-                // a message. The field review found 358 `{role: assistant, content: []}` rows in a
-                // production transcript, each directly after an `is_meta` user record. The meta
-                // user record is a real turn fact and the `Role::User` arm below still writes it;
-                // only this empty row is dropped. Nothing is lost on resume: a zero-block assistant
-                // turn is invalid on the wire anyway (see the #313 follow-up in `agent.rs`), so it
-                // is never replayed to the model.
-                if message.content.is_empty() {
-                    return Ok(());
-                }
                 let uuid = new_session_id();
                 let mut record = self.envelope("assistant", message);
                 if let Some(model) = &self.effective_model {
                     record["message"]["model"] = json!(model);
-                }
-                // #722 item 2: carry the model call's stop word on the record, so a blank or
-                // truncated reply can be diagnosed from the transcript alone (the record held only
-                // `content`/`model`/`role`). A message carrying a `tool_use` block ended that model
-                // call on `tool_use` — not the turn's final word — so derive that from the message
-                // itself and let the turn's own stop word label the terminal assistant record.
-                // Omitted when neither is known, which keeps the pre-#722 byte shape.
-                let stop_word = if message
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
-                {
-                    Some("tool_use")
-                } else {
-                    self.turn_stop_reason.as_deref()
-                };
-                if let Some(stop) = stop_word {
-                    record["message"]["stop_reason"] = json!(stop);
                 }
                 record["uuid"] = json!(uuid);
                 self.link_and_write(&record)?;
@@ -1483,7 +1439,6 @@ impl Session {
             git_branch: self.git_branch.clone(),
             prompt_id: new_session_id(),
             effective_model: self.effective_model.clone(),
-            turn_stop_reason: self.turn_stop_reason.clone(),
             // #753: the peer writer is this SAME process on this SAME transcript, so it shares
             // the one lock rather than taking a second (which would deadlock against ourselves).
             lock: self.lock.clone(),
@@ -2193,179 +2148,6 @@ mod tests {
             session.path().display()
         );
         std::fs::remove_dir_all(&base).ok();
-    }
-
-    /// Every `message` object of every `assistant` record in the transcript at `path`, in order.
-    ///
-    /// A transcript that was never created (no record written yet, #896) has none.
-    fn assistant_message_objects(path: &Path) -> Vec<Value> {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-            Err(err) => panic!("open transcript: {err:?}"),
-        };
-        let mut out = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line.unwrap();
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: Value = serde_json::from_str(&line).unwrap();
-            if record.get("type").and_then(Value::as_str) == Some("assistant") {
-                if let Some(message) = record.get("message") {
-                    out.push(message.clone());
-                }
-            }
-        }
-        out
-    }
-
-    /// #722 item 1: an assistant turn that generated NOTHING must not leave a record behind.
-    ///
-    /// The field review found 358 `{role: assistant, content: []}` rows in a production transcript,
-    /// each one directly after an `is_meta` user record. The user prompt that precedes a turn is a
-    /// real fact and still gets its own `user` record; an assistant row with zero content blocks is
-    /// the absence of a message and must not be written at all.
-    #[test]
-    fn an_empty_assistant_message_writes_no_transcript_record() {
-        let home = scratch("empty-assistant");
-        let cwd = home.join("cwd");
-        let store = SessionStore::new(home.clone(), cwd);
-        let id = new_session_id();
-        let mut session = store.create(&id).unwrap();
-
-        // The meta user turn and the user prompt are real records; only the empty assistant one
-        // must be skipped. Recording a user prompt also proves the file exists either way.
-        session.record_prompt("do the thing").unwrap();
-        session
-            .record_message(&Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "meta continuation".into(),
-                }],
-                is_meta: true,
-            })
-            .unwrap();
-        session
-            .record_message(&Message {
-                role: Role::Assistant,
-                content: Vec::new(),
-                is_meta: false,
-            })
-            .unwrap();
-
-        let assistants = assistant_message_objects(session.path());
-        assert!(
-            assistants.is_empty(),
-            "no assistant record may be written when nothing was generated, got {assistants:?}"
-        );
-        // The meta user record that preceded it is still on disk (it is a real turn fact).
-        let messages = store.load_messages(&id).unwrap();
-        assert!(
-            messages.iter().any(|m| m.is_meta && m.role == Role::User),
-            "the meta user record must still be written: {messages:?}"
-        );
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    /// #722 item 2: the assistant record carries the turn's `stop_reason`.
-    ///
-    /// The field review could not tell a blank reply from a truncated one after the fact: the
-    /// record held only `content`/`model`/`role`. `stop_reason` is the wire's own word and belongs
-    /// on the record so a turn can be diagnosed from the transcript alone.
-    #[test]
-    fn an_assistant_record_carries_the_turns_stop_reason() {
-        let home = scratch("assistant-stop-reason");
-        let cwd = home.join("cwd");
-        let store = SessionStore::new(home.clone(), cwd);
-        let id = new_session_id();
-        let mut session = store.create(&id).unwrap();
-
-        session.record_prompt("say something").unwrap();
-        // The CLI write sites set the turn's stop word right before recording its messages.
-        session.set_turn_stop_reason(Some("end_turn"));
-        session
-            .record_message(&Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: "ok".into() }],
-                is_meta: false,
-            })
-            .unwrap();
-
-        let assistants = assistant_message_objects(session.path());
-        assert_eq!(assistants.len(), 1, "one assistant record was written");
-        let message = &assistants[0];
-        assert_eq!(
-            message.get("stop_reason").and_then(Value::as_str),
-            Some("end_turn"),
-            "the assistant record must carry the turn's stop_reason, got {message}"
-        );
-        // An intermediate tool_use round ends its model call on `tool_use`, never the turn's own
-        // final word — the derivation must not mislabel it.
-        session
-            .record_message(&Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: "t1".into(),
-                    name: "Bash".into(),
-                    input: json!({"command": "ls"}),
-                }],
-                is_meta: false,
-            })
-            .unwrap();
-        let assistants = assistant_message_objects(session.path());
-        assert_eq!(
-            assistants.last().and_then(|m| m.get("stop_reason")),
-            Some(&json!("tool_use")),
-            "a tool_use round is labelled tool_use, not the turn's final word: {assistants:?}"
-        );
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    /// #722: an old transcript record with NO `stop_reason` still reads and resumes.
-    ///
-    /// The pre-change assistant message held only `content`/`model`/`role`. Reading it must not
-    /// depend on the new key, so a resumed session keeps working across the format change.
-    #[test]
-    fn a_pre_change_record_without_stop_reason_reads_and_resumes() {
-        let home = scratch("old-record");
-        let cwd = home.join("cwd");
-        let store = SessionStore::new(home.clone(), cwd);
-        let id = new_session_id();
-        let layout = store.project_dir().join(format!("{id}.jsonl"));
-        std::fs::create_dir_all(layout.parent().unwrap()).unwrap();
-        // The exact pre-#722 assistant message shape: role + content + model, no stop_reason.
-        let line = json!({
-            "type": "assistant",
-            "uuid": "u1",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "old reply"}],
-                "model": "old-model"
-            }
-        });
-        std::fs::write(&layout, format!("{line}\n")).unwrap();
-
-        let messages = store.load_messages(&id).unwrap();
-        assert_eq!(messages.len(), 1, "the old record reads back");
-        assert_eq!(messages[0].role, Role::Assistant);
-        // Resume reopens the session and can append a new turn without tripping on the old shape.
-        let mut resumed = store.resume(&id).unwrap();
-        resumed
-            .record_message(&Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "next".into(),
-                }],
-                is_meta: false,
-            })
-            .unwrap();
-        assert_eq!(
-            store.load_messages(&id).unwrap().len(),
-            2,
-            "resume appended to an old-shape transcript"
-        );
-        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

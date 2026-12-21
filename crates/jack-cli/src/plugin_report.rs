@@ -71,13 +71,26 @@ impl CompatibilityReport {
     }
 }
 
-/// Variables a hook command may reference and still resolve under Jack.
+/// Variables a hook command may reference and still resolve under Jack that come from the
+/// **inherited** environment rather than from Jack's own export list.
 ///
-/// Deliberately small and explicit: anything NOT on this list is reported, because a hook written
-/// for another tool commonly interpolates that tool's own root or config variable, and Jack sets
-/// neither. Reporting the unknown name (rather than guessing at its meaning) keeps the module free
-/// of any claim about how another product behaves — the clean-room rule the interop documents.
+/// Deliberately small and explicit: anything NOT covered here or by
+/// [`jack_core::hooks::PLUGIN_ROOT_ENVS`] is reported, because a hook written for another tool
+/// commonly interpolates that tool's own root or config variable, and Jack sets neither. Reporting
+/// the unknown name (rather than guessing at its meaning) keeps the module free of any claim about
+/// how another product behaves — the clean-room rule the interop documents.
 const JACK_ENV: &[&str] = &["HOME", "PATH", "PWD", "JACK_CONFIG_DIR"];
+
+/// Whether Jack sets `name` for a hook command (#736).
+///
+/// The plugin-root names are **derived from** [`jack_core::hooks::PLUGIN_ROOT_ENVS`] — the same
+/// constant `merge_plugin_hooks` expands and exports into the hook's command line — so this report
+/// and the executor cannot drift on a rename or a second spelling. They used to be a hand-written
+/// list here, which is how `jack plugin install` came to warn that `JACK_PLUGIN_ROOT` was "not
+/// set" by the very code that exports it.
+fn jack_sets(name: &str) -> bool {
+    JACK_ENV.contains(&name) || jack_core::hooks::PLUGIN_ROOT_ENVS.contains(&name)
+}
 
 /// Build the report for the plugin root at `root` (#741).
 ///
@@ -266,7 +279,7 @@ fn collect_commands(event: &str, value: &serde_json::Value, out: &mut Vec<(Strin
     }
 }
 
-/// Environment variables a command interpolates that [`JACK_ENV`] does not cover.
+/// Environment variables a command interpolates that [`jack_sets`] does not cover.
 fn unset_variables(command: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let bytes: Vec<char> = command.chars().collect();
@@ -302,7 +315,7 @@ fn unset_variables(command: &str) -> Vec<String> {
         };
         i = next.max(i + 1);
         // An empty name is a bare `$` — punctuation, not a variable, so it contributes nothing.
-        if !name.is_empty() && !JACK_ENV.contains(&name.as_str()) && !names.contains(&name) {
+        if !name.is_empty() && !jack_sets(&name) && !names.contains(&name) {
             names.push(name);
         }
     }
@@ -472,5 +485,51 @@ mod tests {
         // A bare `$` and an unterminated `${` are not variables.
         assert!(unset_variables("costs $5").is_empty());
         assert!(unset_variables("a ${UNTERMINATED").is_empty());
+    }
+
+    /// #736: `jack plugin install` warned that the plugin-root variable was "not set" by the very
+    /// code that exports it (`jack_core::hooks::PLUGIN_ROOT_ENVS`). Both spellings Jack exports
+    /// must NOT be flagged in either `$NAME` or `${NAME}` form; a truly unknown name still must be.
+    #[test]
+    fn the_plugin_root_variables_are_not_flagged_and_a_real_unknown_still_is() {
+        let root_envs = jack_core::hooks::PLUGIN_ROOT_ENVS;
+        assert_eq!(
+            root_envs.len(),
+            2,
+            "the two plugin-root spellings are what this pins"
+        );
+        for name in root_envs {
+            let brace = unset_variables(&format!("run --root ${{{name}}}/x"));
+            let bare = unset_variables(&format!("run --root ${name}/x"));
+            assert!(
+                brace.is_empty(),
+                "`{name}` IS set by Jack; `${{{name}}}` must not warn"
+            );
+            assert!(
+                bare.is_empty(),
+                "`{name}` IS set by Jack; `${name}` must not warn"
+            );
+        }
+        // The control: a name Jack does NOT set is still reported, in both spellings.
+        for command in [
+            "run --root ${SOME_UNSET_VAR}/x",
+            "run --root $SOME_UNSET_VAR/x",
+        ] {
+            assert_eq!(
+                unset_variables(command),
+                vec!["SOME_UNSET_VAR"],
+                "`{command}`"
+            );
+        }
+        // The whole command: the unknown name alone survives, so the warning names exactly it.
+        let command = format!(
+            "a ${{{}}}/x b ${}/y c $SOME_UNSET_VAR",
+            root_envs[0], root_envs[1]
+        );
+        assert_eq!(
+            unset_variables(&command),
+            vec!["SOME_UNSET_VAR"],
+            "`{command}`"
+        );
     }
 }

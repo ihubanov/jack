@@ -1644,26 +1644,10 @@ Ask, in one message, and wait for the answers:
 - Which components? A plugin may carry any of: an `agents/<name>.md`, a `skills/<name>/SKILL.md`,
   a `commands/<name>.md`, an `output-styles/<name>.md`, a `hooks/hooks.json`, or a `.mcp.json`. Name
   the smallest set that does the job.
-- Project plugin or user plugin? A project plugin lives under `<cwd>/plugins/<name>/`; a user
-  plugin under `~/.jack/plugin-src/<name>/` (see "Where a new plugin lives").
+- Where should it live? An existing directory, or a new one.
 
 If the ask already answers a question, do not ask it again. Do not interview when asked to fix an
 existing plugin: read it first and say what is wrong.
-
-## Where a new plugin lives — one root per plugin
-
-Every plugin gets its OWN root, named after the plugin:
-
-- a PROJECT plugin: `<cwd>/plugins/<name>/`
-- a USER plugin: `~/.jack/plugin-src/<name>/`
-
-Never build into `<cwd>/.jack/plugin/`. That is the project's single built-in slot: it loads on
-every session, it holds ONE plugin, and a second plugin written there collides with the first —
-the manifests clash, the skills mix, and neither can be enabled, disabled, versioned or shared on
-its own. Use it only when the operator explicitly asks for the project's built-in slot.
-
-If the target root already exists and its manifest names a DIFFERENT plugin, do not write into
-it — choose a new root. Two plugins must never merge into one tree.
 
 ## Layout — the only shape that loads
 
@@ -1687,13 +1671,10 @@ warned about at load, so do not add stray directories.
 ## Prove it before you hand it back
 
 1. `jack plugin validate <root>` — must exit 0. Fix what it reports; never suppress it.
-2. `jack plugin install <root> --scope project` (or `--scope user` for a user plugin) — this pins the
-   plugin under its own name. `jack plugin list` must show the pin it just wrote.
-3. `jack plugin enable <name> --scope project` (or `user`) and check the plugin loads from the
-   INSTALLED PIN, not only via `--plugin-dir`: the components you wrote must appear in a session's
-   `--dump-skills` (or `--dump-agents`). A plugin that does not show up there is not wired.
-4. Run the trigger: start a session and say the user's own sentence. The skill or agent must be the
-   thing that answers.
+2. `jack --plugin-dir <root> --dump-skills` (or `--dump-agents`) — the components you wrote must
+   appear. A plugin that does not show up there is not wired.
+3. Run the trigger: start a session with `--plugin-dir <root>` and say the user's own sentence. The
+   skill or agent must be the thing that answers.
 
 ## Rules
 

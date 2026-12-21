@@ -1793,14 +1793,6 @@
         "site": "crates/jack-cli/src/plugin_install.rs:969",
         "sources": "local directory only"
       },
-      "new_plugin_root": {
-        "install_refuses_foreign_root": "an install REFUSES to write into a root whose manifest already names a different plugin (plugin_install::refuse_foreign_root)",
-        "never": "<cwd>/.jack/plugin/ unless the operator explicitly asks for the project's built-in slot",
-        "pin": "jack plugin install <root> --scope project  (or --scope user) — each plugin is then pinned separately and can be enabled or disabled on its own",
-        "project": "<cwd>/plugins/<name>/",
-        "rule": "one root per plugin, named after the plugin — two plugins must never merge into one tree",
-        "user": "~/.jack/plugin-src/<name>/"
-      },
       "not_supported": [
         {
           "detail": "no settings key of this name is read; a plugin is loaded by its ROOT, not enabled by a settings flag",

@@ -217,14 +217,11 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 /// The notice `/plugin-builder` prints as it hands the turn to the agent (#301) — it says what is
 /// happening, because the line the user typed is replaced by the one the builder receives.
 ///
-/// #736: it names the two plugin ROOTS and the pin, so the one thing the operator reads before the
-/// builder starts is that this is a new root of its own, not the project's single auto-loaded slot.
-///
 /// Feature-gated like `help_usage` below: the only caller is `interactive`, which is `#[cfg(feature
 /// = "tui")]`, so building without the feature made this dead code that clippy (-D warnings, all
 /// targets) rejected.
 #[cfg(feature = "tui")]
-pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-builder agent — the new plugin gets its own root (<cwd>/plugins/<name>/ for a project plugin, ~/.jack/plugin-src/<name>/ for a user plugin), never <cwd>/.jack/plugin/, and is pinned by scope with `jack plugin install <root> --scope project|user`";
+pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-builder agent";
 
 /// The prompt `/plugin-builder [ask]` submits (#301).
 ///
@@ -233,24 +230,16 @@ pub(crate) const PLUGIN_BUILDER_NOTICE: &str = "handing this to the plugin-build
 /// verbatim, so the same sentence a user would have typed to the builder survives the rewrite. Left
 /// bare it still works — the builder's own first step is its interview, and that is the prompt.
 ///
-/// #736: it also carries the one-root-per-plugin rule into the turn, so the model does not have to
-/// remember it from the system prompt alone — each plugin gets its OWN root
-/// (`<cwd>/plugins/<name>/` for a project plugin, `~/.jack/plugin-src/<name>/` for a user plugin),
-/// never `<cwd>/.jack/plugin/`, and is pinned by scope with `jack plugin install <root> --scope
-/// project|user`.
-///
 /// Feature-gated with the notice above, for the same reason: its only caller is `interactive`.
 #[cfg(feature = "tui")]
 #[must_use]
 pub(crate) fn plugin_builder_prompt(ask: &str) -> String {
-    let rule = "Give the new plugin its own root (<cwd>/plugins/<name>/ for a project plugin, \
-                ~/.jack/plugin-src/<name>/ for a user plugin) — never <cwd>/.jack/plugin/ — and pin \
-                it by scope with `jack plugin install <root> --scope project|user`.";
     let ask = ask.trim();
     if ask.is_empty() {
-        format!("Use the plugin-builder agent to build me a Jack plugin. Start with the interview. {rule}")
+        "Use the plugin-builder agent to build me a Jack plugin. Start with the interview."
+            .to_string()
     } else {
-        format!("Use the plugin-builder agent to build me a Jack plugin: {ask}. {rule}")
+        format!("Use the plugin-builder agent to build me a Jack plugin: {ask}")
     }
 }
 

@@ -2133,11 +2133,8 @@ pub struct LastTurnFacts {
 
 impl LastTurnFacts {
     /// The stop reason in wire spelling — diagnostic detail, never UI text.
-    ///
-    /// #722: public so the transcript write sites (`jack-cli`) can stamp an assistant record with
-    /// the turn's stop word, mirroring how #520 hands them `model`.
     #[must_use]
-    pub fn stop_word(&self) -> &'static str {
+    pub(crate) fn stop_word(&self) -> &'static str {
         match self.stop_reason {
             Some(StopReason::EndTurn) => "end_turn",
             Some(StopReason::MaxTokens) => "max_tokens",

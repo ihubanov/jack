@@ -1107,18 +1107,6 @@ fn plugin_loading_section() -> Value {
         // `--plugin-dir` spelling of the same path is re-sorted into that slot (`main.rs:1858`),
         // not loaded a second time.
         "project_tier_discovery": "the project tier loads whenever <cwd>/.jack/plugin exists: the assembly pushes it directly (main.rs:1863) and re-sorts a launch wrapper's --plugin-dir spelling of the same path into that slot",
-        // #736: one root per plugin. The question this answers is "where does a NEW plugin go",
-        // which the three load tiers above do not, because they describe where an EXISTING plugin is
-        // read from. The project's `.jack/plugin` slot is ONE plugin that loads on every session, so
-        // a second plugin written there would collide with the first.
-        "new_plugin_root": {
-            "rule": "one root per plugin, named after the plugin — two plugins must never merge into one tree",
-            "project": "<cwd>/plugins/<name>/",
-            "user": "~/.jack/plugin-src/<name>/",
-            "never": "<cwd>/.jack/plugin/ unless the operator explicitly asks for the project's built-in slot",
-            "pin": "jack plugin install <root> --scope project  (or --scope user) — each plugin is then pinned separately and can be enabled or disabled on its own",
-            "install_refuses_foreign_root": "an install REFUSES to write into a root whose manifest already names a different plugin (plugin_install::refuse_foreign_root)",
-        },
         "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
         // #332 phase 3 follow-up: how a plugin is SCOPED to one project — the question the eval
         // scored "no mechanism named", because the artifact carried the project PATHS but never
@@ -1705,35 +1693,6 @@ mod tests {}
         let rendered = section.to_string();
         assert!(rendered.contains(".jack/plugin"), "{rendered}");
         assert!(rendered.contains(".jack/plugins"), "{rendered}");
-    }
-
-    /// #736: "where does a NEW plugin go?" is not answered by the three load tiers, which describe
-    /// where an existing plugin is READ from. The section must state one-root-per-plugin and both
-    /// roots, and name `.jack/plugin` as the one slot a new plugin must not take.
-    #[test]
-    fn plugin_loading_states_the_one_root_per_plugin_rule() {
-        let section = plugin_loading_section();
-        let rule = &section["new_plugin_root"];
-        let rendered = rule.to_string();
-        assert!(rendered.contains("<cwd>/plugins/<name>/"), "{rendered}");
-        assert!(
-            rendered.contains("~/.jack/plugin-src/<name>/"),
-            "{rendered}"
-        );
-        assert!(
-            rule["never"]
-                .as_str()
-                .expect("never is a string")
-                .contains(".jack/plugin"),
-            "the built-in slot must be named as the thing NOT to write into: {rendered}"
-        );
-        assert!(
-            rule["pin"]
-                .as_str()
-                .expect("pin is a string")
-                .contains("--scope"),
-            "the install-by-scope step must be spelled out: {rendered}"
-        );
     }
 
     /// The project tier is emitted as paths under the real constant, so a rename of the tier carries

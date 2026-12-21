@@ -307,16 +307,6 @@ mod tests {
                         "values": ["user", "project"],
                         "usage": "jack plugin install --scope project <name>",
                     },
-                    // #736: one root per plugin. A NEW project plugin goes in its own root under
-                    // `<cwd>/plugins/<name>/`, a user plugin under `~/.jack/plugin-src/<name>/` —
-                    // never the single `<cwd>/.jack/plugin` slot, which holds one plugin only.
-                    "new_plugin_root": {
-                        "rule": "one root per plugin, named after the plugin",
-                        "project": "<cwd>/plugins/<name>/",
-                        "user": "~/.jack/plugin-src/<name>/",
-                        "never": "<cwd>/.jack/plugin/ unless the operator explicitly asks",
-                        "pin": "jack plugin install <root> --scope project|user",
-                    },
                 },
                 "settings_layers": {"paths": []},
                 "hooks": {"events": []},
