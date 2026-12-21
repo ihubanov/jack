@@ -5260,14 +5260,31 @@ fn proves_an_absence(calls: &[ToolCall], goals: &[String]) -> bool {
 /// to an earlier success would excuse it.
 ///
 /// **#821**: unless the last error is a *proof* — see [`proves_an_absence`].
+///
+/// **#722 (3b)**: a state-changing call that FAILED is not excused by a later call that changed
+/// nothing. The defect was a `Write` refused with `Read-only file system` followed by a harmless
+/// `Read` and a reply that still said done: check (1) looked only at the last call, so the trailing
+/// read hid the failure and the claim went out unrefused. Only a LATER state-changing call that
+/// SUCCEEDED repairs a failed write, and that is not this arm — the last state-changing call then
+/// succeeds and this returns `None`.
 fn terminal_error(calls: &[ToolCall], goals: &[String]) -> Option<EvidenceRefusal> {
-    let last = calls.last()?;
-    if !last.failed || proves_an_absence(calls, goals) {
+    if proves_an_absence(calls, goals) {
         return None;
     }
-    Some(EvidenceRefusal::TerminalError {
-        tool: last.name.clone(),
-    })
+    let last = calls.last()?;
+    if last.failed {
+        return Some(EvidenceRefusal::TerminalError {
+            tool: last.name.clone(),
+        });
+    }
+    calls
+        .iter()
+        .rev()
+        .find(|call| call.wrote)
+        .filter(|call| call.failed)
+        .map(|call| EvidenceRefusal::TerminalError {
+            tool: call.name.clone(),
+        })
 }
 
 /// (2) The previous turn had a parse error and no command ran in it.
