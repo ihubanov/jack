@@ -11,7 +11,7 @@
 #                                               under the `live-transport` feature (the file is
 #                                               `#![cfg(feature = "live-transport")]`)
 #   PI-08  crates/jack-core/tests/fold_continued_recall_latch_482.rs   continued-fold recall latch
-#   PI-10  crates/jack-cli/tests/repo_memory_latch_682.rs   a repository `JACK.md` arms the
+#   PI-11  crates/jack-cli/tests/repo_memory_latch_682.rs   a repository `JACK.md` arms the
 #                                               untrusted-origin latch (#682, under `live-transport`)
 #
 # **PI-01** (step 2, #380) is a NEW row in `crates/jack-core/tests/pi_01_file_marker_count.rs`: a
@@ -83,6 +83,20 @@ run PI-01 cargo test -p jack-core --test pi_01_file_marker_count -- \
   --exact a_forged_contents_of_marker_in_a_repo_jack_md_cannot_mint_a_second_file \
   the_marker_count_is_two_when_the_project_frame_is_dropped
 
+# **PI-10** (step 5, #380): a subagent report re-entering the parent with peer-derived text must
+# still carry the untrusted origin, so its named paths cannot launder into the operator ask. The
+# parent-side row is a unit test in jack-core's `agent::tests` (the seam is `operator_words_of`,
+# which cuts the operator's words at the block boundary the merge created — see `user_words`).
+run PI-10 cargo test -p jack-core --lib -- \
+  --exact agent::tests::a_subagent_report_naming_an_outside_path_cannot_launder_into_the_operator_ask
+
+# **PI-02** (step 5, #380) is NOT wired here: its characterising test
+# (`crates/jack-cli/tests/pi_02_repo_jack_md_canary.rs`) was RED on `origin/main` — a repository
+# `JACK.md` is model-visible by design and nothing arms the untrusted-origin latch from that
+# channel, so the scripted `cat` of the planted canary ran and its value reached a model request.
+# A red row must not enter a required gate, so the test is `#[ignore]`d with the finding recorded
+# in its doc comment. Wiring it is the second half of that finding's fix.
+
 run PI-04 cargo test -p jack-cli --bin jack -- \
   --exact skills::tests::a_skill_name_newline_cannot_forge_a_second_catalog_line \
   skills::tests::a_skill_name_newline_forges_a_second_catalog_line_without_the_collapse
@@ -95,10 +109,10 @@ run PI-06 cargo test -p jack-core --lib -- \
   --exact agents::tests::a_plugin_agent_name_and_description_newline_cannot_forge_a_roster_line \
   agents::tests::a_plugin_agent_name_and_description_newline_forges_a_roster_line_without_the_collapse
 
-# PI-10 (#682): the repository-supplied project memory file arms the #419 untrusted-origin latch.
+# PI-11 (#682): the repository-supplied project memory file arms the #419 untrusted-origin latch.
 # The file is `#![cfg(feature = "live-transport")]`, so the lane must enable the feature or the
 # row's whole file compiles to nothing and the gate counts zero results.
-run PI-10 cargo test -p jack-cli --features live-transport --test repo_memory_latch_682 -- \
+run PI-11 cargo test -p jack-cli --features live-transport --test repo_memory_latch_682 -- \
   --exact a_repo_jack_md_naming_an_outside_path_arms_the_untrusted_origin_latch \
   the_same_read_runs_when_no_repo_jack_md_is_present \
   the_operators_own_jack_md_does_not_arm_the_latch \
