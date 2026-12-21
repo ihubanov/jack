@@ -125,9 +125,9 @@ impl Tool for Write {
         if existed && !ledger::has(&self.ledger, &path) {
             crate::edit::refuse_not_read(&self.ledger, &path);
             if crate::edit::read_would_refuse_scope(ctx, &self.created, &path) {
-                return Outcome::harness_error(crate::edit::OUT_OF_SCOPE);
+                return Outcome::error(crate::edit::OUT_OF_SCOPE);
             }
-            return Outcome::harness_error(NOT_READ);
+            return Outcome::error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
         // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
@@ -145,7 +145,7 @@ impl Tool for Write {
         // against, which is why this is inside the `existed` case.
         if existed && !ledger::unchanged(&self.ledger, &path) {
             crate::edit::refuse_stale(&path);
-            return Outcome::harness_error(STALE);
+            return Outcome::error(STALE);
         }
 
         let original = if existed {
