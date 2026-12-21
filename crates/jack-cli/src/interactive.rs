@@ -89,6 +89,35 @@ const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis
 /// for `jack ready` - the prefix belongs to the theme, not to the gate.
 const READY_ROW: &str = "jack ready";
 
+/// #730: the human label the footer's startup row shows for a launch step that `log_step` already
+/// names. ONE mapping, so the debug log's step name and the footer's word can never drift apart:
+/// the same `log_step` site supplies both. A step with no operator-facing phrase returns the step
+/// name itself, which still names the work rather than inventing a phrase nobody owns.
+fn startup_step_label(step: &str) -> String {
+    match step {
+        // The SAGE join and the surface it builds.
+        "sage-surface" | "startup-notices" => "joining memory".to_string(),
+        // The dynmem index open / backfill check.
+        "vector-store-open" | "resume-transcript-load" => "checking index".to_string(),
+        // The hunch judge smoke — part of the memory layer from the operator's side.
+        "hunch-smoke" => "joining memory".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// #730: the MCP-connect step's label — `connecting MCP: <name>` for a single server, and the
+/// count for several, so a launch waiting on more than one does not name just the first and
+/// pretend the rest finished.
+fn startup_step_label_mcp<'a>(servers: impl Iterator<Item = &'a str>) -> String {
+    let mut names: Vec<&str> = servers.collect();
+    names.sort_unstable();
+    match names.as_slice() {
+        [] => "connecting MCP".to_string(),
+        [one] => format!("connecting MCP: {one}"),
+        many => format!("connecting MCP: {} ({} servers)", many[0], many.len()),
+    }
+}
+
 /// The most a SINGLE-LINE paste may carry before it is stored out of band behind a placeholder
 /// (**T-15**, spec §3.4). The spec's example keys on the line COUNT (`[pasted #id, N lines]`); a
 /// single very long line (minified JSON, a bundled URL) is just as unreadable in a one-row
@@ -2675,6 +2704,11 @@ pub async fn run_interactive(
             return ExitCode::from(1);
         }
     };
+    // #730: the launch is under way — the footer draws the animated startup row (`jack ▸ … starting…`)
+    // from the first frame until the `jack ready` row lands, so the seconds spent in SAGE join, MCP
+    // connects and the dynmem index no longer look frozen. Cleared at the ready row below, at
+    // `splash_loaded` as a fail-safe, and by the first operator keystroke (#881).
+    ui.begin_startup();
     // 3. From here the renderer owns the terminal. The reranker is probed from a BACKGROUND thread
     //    mid-turn and used to write its line straight to stderr, which landed on the composer row
     //    (#436 p8082). While this flag is set those lines wait for the transcript status path at
@@ -3996,7 +4030,12 @@ pub async fn run_interactive(
     // capture talk through the same client.
     let sage_step = std::time::Instant::now();
     crate::startup_overlap::log_step("sage-surface", "start", None);
+    // #730: the same step, on the footer's startup row. The `log_step` calls in this function are
+    // the launch's own record of what it is doing; the footer reads the step names off the same
+    // sites through `startup_step_label` so the two can never disagree about what is running.
+    ui.set_startup_step(Some(&startup_step_label("sage-surface")));
     let sage_surface = crate::sage::session_surface();
+    ui.set_startup_step(None);
     crate::startup_overlap::log_step("sage-surface", "end", Some(sage_step.elapsed()));
     crate::sage::register_with(&mut set, sage_surface.clone());
     // #680: same withholding as the `--print` launcher, from the same session surface.
@@ -4053,6 +4092,10 @@ pub async fn run_interactive(
     } else {
         // One string, connected once: the bridge keys servers off this map, so per-server
         // `env`/`type`/`url` survive (the flattened listing shape drops them).
+        // #730: the MCP connect is the step the operator actually sees during a slow launch, so
+        // name it and the servers being waited on — a slow one is then identifiable on the footer.
+        let mcp_step =
+            startup_step_label_mcp(discovered_servers.iter().map(|(name, _)| name.as_str()));
         let cfg = serde_json::json!({
             "mcpServers": discovered_servers
                 .into_iter()
@@ -4061,6 +4104,7 @@ pub async fn run_interactive(
         .to_string();
         // #694: read the eager declarations off the string about to be connected.
         config_eager.extend(crate::turn::config_eager_specs(&cfg));
+        ui.set_startup_step(Some(&mcp_step));
         match crate::turn::connect_mcp_servers(&cfg).await {
             Ok(connected) => {
                 mcp_sessions.extend(connected.sessions);
@@ -4072,6 +4116,7 @@ pub async fn run_interactive(
             }
         }
     };
+    ui.set_startup_step(None);
     // #315: the built-in roster, resolved from the settings layers read above (local → project →
     // user). `Default` hands over descriptors only — no process starts until a tool call needs it.
     let mut builtin_mcp: Option<Arc<crate::builtin_mcp::Lazy>> = None;
@@ -4369,8 +4414,10 @@ pub async fn run_interactive(
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem_step = std::time::Instant::now();
     crate::startup_overlap::log_step("vector-store-open", "start", None);
+    ui.set_startup_step(Some(&startup_step_label("vector-store-open")));
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
         .with_workspace(cwd.to_string_lossy().into_owned());
+    ui.set_startup_step(None);
     crate::startup_overlap::log_step("vector-store-open", "end", Some(dynmem_step.elapsed()));
     // #714: the dense tier's counters, reported ONCE at session end. The store handle is duplicated
     // here because `dynmem` itself is moved into the agent's builder far below
@@ -5311,6 +5358,10 @@ pub async fn run_interactive(
                     message: READY_ROW.to_string(),
                 });
             }
+            // #730: the `jack ready` row has landed, so the footer's startup mark is no longer
+            // honest. Cleared here as well as at `splash_loaded` because this is the exact
+            // boundary the issue names — the row goes away ON `jack ready`.
+            ui.mark_startup_settled();
             // #428: the settle is over — the notices are delivered, the vitals thread is joined
             // and the ready row (if owed) has been sent. This is the last line of the hook.
             crate::startup_overlap::log_step("startup-settle", "end", Some(settle_step.elapsed()));
@@ -5433,6 +5484,11 @@ pub async fn run_interactive(
     // the obligation alive. Positional rather than a counter, so it cannot drift from the queue:
     // the forward PEEKS, so every entry is still there for the owed turn to fold.
     let mut relayed_by_turn = 0usize;
+    // #727: the last term tuple the `relay-91 guard` probe reported, so the line is emitted only
+    // when the relay state CHANGES. It used to log at the turn-loop head on EVERY pass, which the
+    // 30 fps chip tick and the 500 ms inbox poll re-entered while the session sat idle — 993k
+    // identical lines (110 MB) in 5 h. `None` until the first pass, so the baseline still lands.
+    let mut last_guard: Option<(usize, usize, usize, bool)> = None;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -5500,13 +5556,22 @@ pub async fn run_interactive(
         // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
         // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
         // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
-        jack_provider::debug::log(&format!(
-            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+        // #727: and it is emitted only when the tuple CHANGES — the loop head runs on every idle
+        // wake (the 30 fps chip tick, the 500 ms inbox poll), so an unconditional log here wrote
+        // ~30 identical lines a second (993k lines / 110 MB in 5 h) while nothing was happening.
+        let guard = (
             reports_inbox.count(),
             relayed_by_turn,
             relayed_upto,
             ui.composer_text().trim().is_empty(),
-        ));
+        );
+        if last_guard != Some(guard) {
+            last_guard = Some(guard);
+            jack_provider::debug::log(&format!(
+                "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                guard.0, guard.1, guard.2, guard.3,
+            ));
+        }
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             // #400: a turn taken off the queue is the operator's own only when the prompt came from
@@ -7109,6 +7174,8 @@ pub async fn run_interactive(
                         // #520: start each turn with no model; the provider names this turn's.
                         let mut journaled = session.lock_ok();
                         journaled.set_effective_model(None);
+                        // #722: likewise no stop word until this turn's own provider word arrives.
+                        journaled.set_turn_stop_reason(None);
                         TurnJournal {
                             session: Arc::clone(session),
                             written: Arc::clone(&written),
@@ -7855,6 +7922,9 @@ pub async fn run_interactive(
                             // #520: the provider's model for this turn, so the rows the observer
                             // has not already journaled carry it too.
                             session.set_effective_model(result.last_turn.model.as_deref());
+                            // #722: stamp this turn's stop word on the assistant rows written
+                            // here, so a blank/truncated reply is diagnosable from the transcript.
+                            session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
                             // The observer already journaled every completed tool round; resume at
                             // its high-water mark so nothing is written twice. A user turn's
                             // opening message was written by `record_prompt` (at `start`), so its
@@ -8470,6 +8540,11 @@ pub async fn run_interactive(
     // after a turn that settled on its own. `None` reasoning (the window could not be armed) and
     // `None` ending (a session that never even started a turn) still write nothing; the helper's own
     // switch test covers the default-off case.
+    // #711: the session is exiting, so no held submit may sleep through the held-retry schedule
+    // while a human waits on the exit. Every write below (the lesson write, the session-end
+    // observation, the exit drain) then spools a held answer to the outbox at once for the next
+    // session instead of retrying 2+4+6 s per submit.
+    sage_surface.begin_exit();
     if let (Some(window), Some((outcome, verified, final_state, turns))) =
         (reasoning.as_ref(), last_ending)
     {
@@ -8514,6 +8589,16 @@ pub async fn run_interactive(
         if failed.is_none() {
             sage_surface.drain_outbox_on_exit();
         }
+    }
+    // #711: one line, after the exit-path writes and the exiting drain, saying how many facts are
+    // waiting in the durable outbox for the next session. `begin_exit` above made every held submit
+    // in those writes spool at once instead of sleeping through the held-retry schedule, so this is
+    // the count the next session's startup drain will pick up.
+    let queued = sage_surface.outbox_pending_on_exit();
+    if queued > 0 {
+        crate::notice_sink::emit(&format!(
+            "memory: {queued} facts queued for the next session"
+        ));
     }
     // #714: the dense tier's counters, once per session and only when the switch is on. The summary
     // is `None` with `JACK_TRANSCRIPT_DENSE` off, so the default costs no line at all rather than a

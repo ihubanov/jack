@@ -2133,8 +2133,11 @@ pub struct LastTurnFacts {
 
 impl LastTurnFacts {
     /// The stop reason in wire spelling — diagnostic detail, never UI text.
+    ///
+    /// #722: public so the transcript write sites (`jack-cli`) can stamp an assistant record with
+    /// the turn's stop word, mirroring how #520 hands them `model`.
     #[must_use]
-    pub(crate) fn stop_word(&self) -> &'static str {
+    pub fn stop_word(&self) -> &'static str {
         match self.stop_reason {
             Some(StopReason::EndTurn) => "end_turn",
             Some(StopReason::MaxTokens) => "max_tokens",
@@ -7005,12 +7008,10 @@ impl Agent {
         // which bounds the WORK refusals by the run's clock: this bound is a single hold, so a
         // judge that never answers cannot keep the loop alive past it.
         let mut judge_holds: u32 = 0;
-        // #592: whether this headless run has already spent its ONE deliverable re-entry. A latch
-        // rather than a budget of 2 like the two counters above: the check looks at the DISK, so a
-        // model that answers it by not writing the file would be re-entered forever. Once is
-        // enough to name what is missing; after that the run ends on the model's own answer, which
-        // is the honest report of a task it did not finish.
-        let mut deliverable_reentered = false;
+        // #509 (2): the ONE-re-entry latch is gone. The depth of the deliverable re-entry is now
+        // the run's own refusal budget (`refusals`, #647), and the stop gate consults the disk on
+        // every turn-end (see `stop_verify`'s axis (E) arm), so a model that answers the re-entry
+        // by not writing the file can neither loop forever nor end the run on `ok`.
         // #805: the evidence tag's two latches for THIS run — the judge has been asked, and the
         // steer sent. Run locals, not `Agent` fields, for the same reason as the latch above: a
         // session keeps one agent across prompts and each prompt is its own report. Both are
@@ -10563,18 +10564,15 @@ impl Agent {
             //      not write the file", and `#596`'s construction says behaviour there must not
             //      move;
             //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
-            //  (iv) ONCE per run (`deliverable_reentered`) — the check looks at the disk, so a
-            //      model that answers by not writing the file must not be re-entered forever;
+            //  (iv) bounded, not ONCE (#509 (2)): the re-entry draws on the run's ONE refusal
+            //      budget (`verify.max_refusals`, #647), so a model that answers by not writing the
+            //      file is re-entered up to that bound and no further;
             //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
             //      means running the task's graded test.
-            if self.deliverable_check_reentry(
-                &mut messages,
-                &used,
-                &mut deliverable_reentered,
-                observer,
-            ) {
+            if self.deliverable_check_reentry(&mut messages, &used, refusals, observer) {
                 // Same reason as the refusal arms below: a streamed retry can drop the very tool
                 // call the re-entry is asking the model to make.
+                refusals = refusals.saturating_add(1);
                 force_non_stream = true;
                 continue;
             }
@@ -13451,8 +13449,10 @@ impl Agent {
     /// * headless only — an interactive reader can say "you did not write the file", and #596's
     ///   construction says behaviour there must not move;
     /// * a hand-off turn made no claim about the task, so it is not a completion claim;
-    /// * ONCE per run (`reentered`) — the check looks at the disk, so a model that answers by not
-    ///   writing the file must not be re-entered forever;
+    /// * bounded, not ONCE (#509 (2)) — the re-entry draws on the run's ONE refusal budget
+    ///   (`verify.max_refusals`), so a model that answers by not writing the file is re-entered up
+    ///   to that bound and no further; the stop gate's axis (E) arm then ends the run prevented
+    ///   rather than on `ok`;
     /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
     ///   running the task's graded test.
     ///
@@ -13462,12 +13462,14 @@ impl Agent {
         &self,
         messages: &mut Vec<Message>,
         used: &[crate::verify::ToolCall],
-        reentered: &mut bool,
+        refusals: u32,
         observer: Option<&dyn TurnObserver>,
     ) -> bool {
-        let Some(deliverables) = self.deliverables.as_ref().filter(|_| {
-            self.config.dispatch.headless && !*reentered && !crate::verify::is_handoff_turn(used)
-        }) else {
+        let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless && !crate::verify::is_handoff_turn(used))
+        else {
             return false;
         };
         // The workspace the paths are resolved against. A prompt path is usually absolute
@@ -13481,7 +13483,13 @@ impl Agent {
         if unmet.is_empty() {
             return false;
         }
-        *reentered = true;
+        // #509 (2): the bound is the run's own refusal budget, not a one-shot latch. Past it this
+        // returns false and the stop gate's axis (E) arm — reading the SAME disk fact — ends the
+        // run `prevented`, so the loop cannot run forever and never ends on `ok` over a missing
+        // file.
+        if refusals >= self.config.verify.max_refusals.max(1) {
+            return false;
+        }
         if let Some(obs) = observer {
             obs.notice(&format!(
                 "the task names {} deliverable(s) that are not on disk — continuing the run once to \
@@ -16891,6 +16899,50 @@ impl Agent {
             emit("-", "skipped", None, "hand-off turn");
             return None;
         }
+        // #509 (2): a deliverable the task NAMED is still not on disk, so this turn cannot end on
+        // `ok` however the judge voted. Placed after the hand-off skip and AHEAD of the pre-gate and
+        // conversational skips: the disk is a FACT, not an opinion about the reply, so a gate that
+        // would skip the turn must not pass over a file the task asked for and nobody wrote.
+        //
+        // No judge is asked — `unmet` is read off the filesystem. The block draws on the run's one
+        // refusal budget like every other: the caller hands it back with the missing item, and when
+        // the budget is spent the run ends prevented instead of `ok`.
+        //
+        // Every clause is the narrow direction: `self.deliverables` is `None` unless the caller
+        // armed the switch, and headless only — so an unarmed or interactive run reaches this line
+        // and falls straight through, byte-identically.
+        if let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless)
+        {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let unmet = deliverables.unmet(&root);
+            if !unmet.is_empty() {
+                let reason = crate::deliverable_check::reentry_message(&unmet);
+                emit(
+                    crate::verify::AXIS_DELIVERABLE_UNMET,
+                    "block",
+                    None,
+                    &reason,
+                );
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_DELIVERABLE_UNMET,
+                    reason,
+                    score: None,
+                    decision: "confirmed",
+                    evidence_refusal: false,
+                    judge_unreachable: false,
+                    // The disk, not an opinion: this is a checkable fact, so the evidence-free
+                    // waiver must not withdraw it.
+                    cites_check: true,
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
+                    waiting_on_user: false,
+                });
+            }
+        }
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
@@ -17739,10 +17791,20 @@ impl Agent {
         // #328: record each report as a typed event beside the text the model reads. Resume uses
         // these, so a model or tool result quoting `REPORT_MARKER` cannot mark a live spawn as
         // reported.
+        //
+        // #697: each record also names the text block the report was written into. The fold
+        // MERGES into a trailing user turn when one is open, so that message can hold text the
+        // harness never wrote (the operator's own words, a peer message, a hook's added context);
+        // recording the index is what lets the report ledger scan only the folded block.
         let mut content = vec![ContentBlock::Text { text: text.clone() }];
+        let block_index = match messages.last() {
+            Some(last) if last.role == Role::User => last.content.len(),
+            _ => 0,
+        };
         for notification in &reports {
             content.push(ContentBlock::Event(TranscriptEvent::Reported {
                 id: notification.handle.id.clone(),
+                block_index: Some(block_index),
             }));
         }
         match messages.last_mut() {
@@ -18776,7 +18838,7 @@ fn spawn_report_state(messages: &[Message]) -> (Vec<(String, String)>, Vec<Strin
                 ContentBlock::Event(TranscriptEvent::Spawned { id, description }) => {
                     spawned.push((id.clone(), description.clone()));
                 }
-                ContentBlock::Event(TranscriptEvent::Reported { id }) => {
+                ContentBlock::Event(TranscriptEvent::Reported { id, .. }) => {
                     reported.push(id.clone());
                 }
                 ContentBlock::Event(TranscriptEvent::TeamsEnded { .. }) => {}
@@ -34448,6 +34510,7 @@ mod tests {
                     },
                     ContentBlock::Event(TranscriptEvent::Reported {
                         id: "spawn-7".into(),
+                        block_index: Some(0),
                     }),
                 ],
                 is_meta: false,

@@ -1793,6 +1793,14 @@
         "site": "crates/jack-cli/src/plugin_install.rs:969",
         "sources": "local directory only"
       },
+      "new_plugin_root": {
+        "install_refuses_foreign_root": "an install REFUSES to write into a root whose manifest already names a different plugin (plugin_install::refuse_foreign_root)",
+        "never": "<cwd>/.jack/plugin/ unless the operator explicitly asks for the project's built-in slot",
+        "pin": "jack plugin install <root> --scope project  (or --scope user) — each plugin is then pinned separately and can be enabled or disabled on its own",
+        "project": "<cwd>/plugins/<name>/",
+        "rule": "one root per plugin, named after the plugin — two plugins must never merge into one tree",
+        "user": "~/.jack/plugin-src/<name>/"
+      },
       "not_supported": [
         {
           "detail": "no settings key of this name is read; a plugin is loaded by its ROOT, not enabled by a settings flag",
@@ -2040,6 +2048,138 @@
       ]
     },
     "subcommands": {
+      "cli_flags": {
+        "--add-dir": "Additional directories tools may read. Repeatable",
+        "--add-write-dir": "Additional directories tools may write. Repeatable",
+        "--allow-no-guardrails": "Offer bypassing permission checks as an available option",
+        "--allowed-tools": "Pre-approve tools for this session (a pre-approval list, not a whitelist)",
+        "--append-system-prompt": "Append text to the default system prompt for this session",
+        "--continue": "Continue the most recent conversation in the current directory",
+        "--debug": "Enable debug mode, optionally filtered by category",
+        "--debug-file": "Write debug logs to this file (implies --debug)",
+        "--disable-slash-commands": "Disable all skills",
+        "--disallowed-tools": "Remove tools from this session",
+        "--effort": "Effort level for this session: low, medium, high, or max",
+        "--fallback-model": "Model to retry against when the default model is overloaded",
+        "--fork-session": "When resuming, create a new session ID (copy the parent transcript)",
+        "--include-hook-events": "Include hook lifecycle events in the output stream",
+        "--include-partial-messages": "Include partial message chunks in the output stream",
+        "--input-format": "Input format: `text` (default) or `stream-json` (realtime streaming input; held session)",
+        "--json-schema": "JSON Schema for validating structured output",
+        "--max-turns": "Stop the run after this many turns (default: unbounded)",
+        "--mcp-config": "MCP servers: a JSON object or a file with an mcpServers map",
+        "--messaging-socket-path": "Unix socket path for the session messaging server",
+        "--model": "Model alias (`sonnet`, `opus`) or full name",
+        "--name": "Display name for this session",
+        "--no-guardrails": "Bypass all permission checks",
+        "--no-session-persistence": "Disable session persistence (only with `--print`)",
+        "--output-format": "Output format: `text` (default), `json`, or `stream-json`",
+        "--permission-mode": "Permission mode: acceptEdits, bypassPermissions, default, dontAsk, or plan",
+        "--plugin-dir": "Load plugins from a directory for this session. Repeatable",
+        "--print": "Print the response and exit (non-interactive)",
+        "--provider": "Provider wire adapter: openai-compat, or the default Messages API",
+        "--replay-user-messages": "Re-emit user messages read from stdin back onto stdout (only with `--input-format=stream-json` + `--output-format=stream-json`)",
+        "--resume": "Resume a session by ID, or (with no ID) pick one from this folder",
+        "--session-id": "Use a specific session ID (must be a valid UUID)",
+        "--setting-sources": "Comma-separated settings sources to load: user, project, local",
+        "--settings": "Settings file path or inline JSON",
+        "--strict-mcp-config": "Use only the MCP servers in --mcp-config",
+        "--system-prompt": "Replace the default system prompt for this session",
+        "--theme": "TUI colour theme: toxic (the default), dark, light or mono. `irc` is an alias for `toxic`",
+        "--trust-workspace": "Trust the current directory and exit",
+        "--verbose": "Override verbose mode from config. Accepted, and required by the stream-json output contract; Jack does not gate its own output on it",
+        "--version": "Output the version number"
+      },
+      "detail": {
+        "agents": {
+          "about": "List configured agents",
+          "flags": {
+            "--setting-sources": "Comma-separated settings sources: user, project, local"
+          }
+        },
+        "commands": {
+          "about": "List the slash commands a session serves and where each came from",
+          "flags": {
+            "--json": "Emit the machine-readable listing (one JSON object) instead of the grouped text form"
+          }
+        },
+        "config": {
+          "about": "Install or report a bundled settings profile",
+          "verbs": {
+            "profile": "Install a bundled profile, or report the active one when no name is given"
+          }
+        },
+        "doctor": {
+          "about": "Not supported: `doctor` health-checks a native auto-updater, a subsystem Jack has not"
+        },
+        "hooks": {
+          "about": "List the hook entries a session runs and where each came from",
+          "flags": {
+            "--json": "Emit the machine-readable listing (one JSON object) instead of the grouped text form"
+          }
+        },
+        "install": {
+          "about": "Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater"
+        },
+        "mcp": {
+          "about": "Inspect and manage MCP servers",
+          "verbs": {
+            "add": "Add an MCP server",
+            "add-json": "Add a server from a JSON object",
+            "get": "Print a server's configuration",
+            "list": "List MCP servers and their connection health (`Checking MCP server health...`)",
+            "remove": "Remove an MCP server",
+            "reset-project-choices": "Reset all project-scoped (`.mcp.json`) server approvals and rejections",
+            "serve": "Run Jack as an MCP server"
+          }
+        },
+        "plugin": {
+          "about": "Manage plugins",
+          "verbs": {
+            "disable": "Disable a plugin: it stays installed, but no later session loads it",
+            "enable": "Enable a plugin, so later sessions load it",
+            "install": "Install a plugin",
+            "list": "List plugins",
+            "marketplace": "Manage plugin marketplaces (not supported)",
+            "uninstall": "Uninstall a plugin",
+            "update": "Update a plugin",
+            "validate": "Validate a plugin root"
+          }
+        },
+        "setup-token": {
+          "about": "Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint"
+        },
+        "skills": {
+          "about": "List the skills a session loads and where each came from",
+          "flags": {
+            "--json": "Emit the machine-readable listing (one JSON object) instead of the grouped text form"
+          }
+        },
+        "takeover": {
+          "about": "Import work from an upstream CLI installation (read-only on the source)",
+          "verbs": {
+            "config": "Copy agents, skills, commands and hooks into Jack",
+            "detect": "Report what the source install holds, without writing anything",
+            "merge": "Port the source's newer edits onto the adopted plugin, by 3-way merge",
+            "plugins": "List and install the source install's plugins",
+            "session": "List, inspect or copy recorded sessions"
+          }
+        },
+        "update": {
+          "about": "Update Jack from a signed release (#299). Checks, downloads, verifies, flips, rolls back",
+          "flags": {
+            "--check": "Only report whether a newer version exists; never install",
+            "--now": "Apply an update now, ignoring `JACK_AUTO_UPDATE=0`",
+            "--rollback": "Put the previous version back"
+          }
+        },
+        "vitals": {
+          "about": "Check Jack's own subsystems and report what is broken",
+          "flags": {
+            "--json": "Emit the machine-readable report (one JSON object) instead of one line per check"
+          }
+        }
+      },
       "top_level": [
         "agents",
         "auth",

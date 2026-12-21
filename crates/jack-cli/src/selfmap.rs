@@ -1019,21 +1019,113 @@ fn hooks_section() -> Value {
 
 // --- subcommands (#332) -----------------------------------------------------------------------
 
-/// Every top-level subcommand, from the clap registry itself.
+/// Every top-level subcommand, from the clap registry itself, with the facts the registry carries.
 ///
 /// `clap` implements `CommandFactory` for any type deriving `Parser` (clap `_derive/mod.rs:531`), so
 /// `Cli::command()` is the enumeration the parser will actually accept — not a list retyped here
 /// that drifts the first time a command is added.
+///
+/// #332: the NAME list alone answers "what can Jack run" but not "how do I update", "can I check
+/// without installing", "is takeover read-only" or "how do I resume a session" — the four eval
+/// questions (`update-command`, `update-check-only`, `takeover-scope`, `resume-session`) that
+/// scored "no mechanism named". Every word those answers need is ALREADY in the registry: a `///`
+/// doc comment on a `TopSubcommand` variant is that subcommand's `about` (e.g. `update` at
+/// `main.rs:1136`, `takeover` at `main.rs:1273`), the same comment on an `#[arg(long)]` field is
+/// that flag's help (`--check` at `main.rs:1138`, `--resume` at `main.rs:1038`), and the takeover
+/// verbs' abouts come from `takeover/mod.rs:71-84`. Reading them off `Command` here rather than
+/// restating them is what makes a rename in `main.rs` move the map with it.
+///
+/// `get_about()`/`get_help()` hand back clap's `StyledStr`, whose `Display` is colour-unaware
+/// (`clap_builder/src/builder/styled_str.rs:213`), so `to_string()` is the plain sentence a reader
+/// sees in `--help` — no escape codes in the artifact.
+///
+/// `hide = true` flags are deliberately NOT emitted. #312 hid the accept-and-ignore compatibility
+/// flags from every help surface, and this map is a help surface; the same filter also drops the
+/// hidden subcommands' flags and abouts (their NAMES stay in `top_level`, which is the shape that
+/// list always had). That is also what keeps a vendor word out of the artifact: a hidden command's
+/// own doc comment is not Jack's public voice, and the shipped `herdr install-kind --label` help
+/// (`herdr_cmd.rs:47`) names one — an artifact cannot be allowlisted, so it must never carry it.
 fn subcommands_section() -> Value {
     use clap::CommandFactory;
-    let mut names: Vec<String> = crate::Cli::command()
-        .get_subcommands()
-        .filter(|c| c.get_name() != "help")
-        .map(|c| c.get_name().to_owned())
-        .collect();
+    let root = crate::Cli::command();
+    let mut names: Vec<String> = Vec::new();
+    let mut detail = serde_json::Map::new();
+    for cmd in root.get_subcommands() {
+        if cmd.get_name() == "help" {
+            continue;
+        }
+        names.push(cmd.get_name().to_owned());
+        // Only a VISIBLE subcommand describes itself in the map — see the note above on the vendor
+        // word a hidden command's help carries.
+        if !cmd.is_hide_set() {
+            detail.insert(cmd.get_name().to_owned(), command_row(cmd));
+        }
+    }
     names.sort();
     names.dedup();
-    json!({ "top_level": names })
+
+    // Object keys sort alphabetically on their own: nothing in this workspace enables serde_json's
+    // `preserve_order` (see `crates/jack-core/src/lesson_embed.rs:128`), so a `Map` is a `BTreeMap`
+    // and its written order IS the sorted order #314's canonical output requires.
+    let mut row = serde_json::Map::new();
+    row.insert("cli_flags".into(), Value::Object(flag_entries(&root)));
+    row.insert("detail".into(), Value::Object(detail));
+    row.insert("top_level".into(), json!(names));
+    Value::Object(row)
+}
+
+/// One subcommand's facts: its `about`, its own long flags and its verbs — all from the registry.
+///
+/// A key is omitted rather than written empty, so the map carries no blank row and stays small.
+fn command_row(cmd: &clap::Command) -> Value {
+    let mut row = serde_json::Map::new();
+    if let Some(about) = cmd.get_about() {
+        row.insert("about".into(), json!(about.to_string()));
+    }
+    let flags = flag_entries(cmd);
+    if !flags.is_empty() {
+        row.insert("flags".into(), Value::Object(flags));
+    }
+    let mut verbs = serde_json::Map::new();
+    for verb in cmd.get_subcommands() {
+        if verb.get_name() == "help" || verb.is_hide_set() {
+            continue;
+        }
+        if let Some(about) = verb.get_about() {
+            verbs.insert(verb.get_name().to_owned(), json!(about.to_string()));
+        }
+    }
+    if !verbs.is_empty() {
+        row.insert("verbs".into(), Value::Object(verbs));
+    }
+    Value::Object(row)
+}
+
+/// A command's own long flags as `--long` → the flag's help sentence, read from the registry.
+///
+/// Skipped: hidden flags (see [`subcommands_section`]), positionals (no `long`), and clap's own
+/// generated `help`. A flag carrying no help text still gets its row, with an empty sentence, so
+/// the flag's existence is never hidden by a missing doc comment.
+fn flag_entries(cmd: &clap::Command) -> serde_json::Map<String, Value> {
+    let mut flags = serde_json::Map::new();
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() {
+            continue;
+        }
+        let Some(long) = arg.get_long() else {
+            continue;
+        };
+        if long == "help" {
+            continue;
+        }
+        // `get_help` is the flag's one-line help; `get_long_help` holds any further paragraphs.
+        let help = arg
+            .get_help()
+            .or_else(|| arg.get_long_help())
+            .map_or_else(String::new, std::string::ToString::to_string);
+        flags.insert(format!("--{long}"), json!(help));
+    }
+    flags
 }
 
 // --- project layout (#332) --------------------------------------------------------------------
@@ -1107,6 +1199,18 @@ fn plugin_loading_section() -> Value {
         // `--plugin-dir` spelling of the same path is re-sorted into that slot (`main.rs:1858`),
         // not loaded a second time.
         "project_tier_discovery": "the project tier loads whenever <cwd>/.jack/plugin exists: the assembly pushes it directly (main.rs:1863) and re-sorts a launch wrapper's --plugin-dir spelling of the same path into that slot",
+        // #736: one root per plugin. The question this answers is "where does a NEW plugin go",
+        // which the three load tiers above do not, because they describe where an EXISTING plugin is
+        // read from. The project's `.jack/plugin` slot is ONE plugin that loads on every session, so
+        // a second plugin written there would collide with the first.
+        "new_plugin_root": {
+            "rule": "one root per plugin, named after the plugin — two plugins must never merge into one tree",
+            "project": "<cwd>/plugins/<name>/",
+            "user": "~/.jack/plugin-src/<name>/",
+            "never": "<cwd>/.jack/plugin/ unless the operator explicitly asks for the project's built-in slot",
+            "pin": "jack plugin install <root> --scope project  (or --scope user) — each plugin is then pinned separately and can be enabled or disabled on its own",
+            "install_refuses_foreign_root": "an install REFUSES to write into a root whose manifest already names a different plugin (plugin_install::refuse_foreign_root)",
+        },
         "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
         // #332 phase 3 follow-up: how a plugin is SCOPED to one project — the question the eval
         // scored "no mechanism named", because the artifact carried the project PATHS but never
@@ -1340,7 +1444,7 @@ mod tests {
     use super::{
         crates_section, dev_only_crate_names, dynmem_section, hooks_section, hunch_section,
         is_shipped_source, lock_str, plugin_loading_section, project_layout_section, sage_section,
-        test_module_start,
+        subcommands_section, test_module_start,
     };
     use serde_json::json;
     use std::path::Path;
@@ -1695,6 +1799,35 @@ mod tests {}
         assert!(rendered.contains(".jack/plugins"), "{rendered}");
     }
 
+    /// #736: "where does a NEW plugin go?" is not answered by the three load tiers, which describe
+    /// where an existing plugin is READ from. The section must state one-root-per-plugin and both
+    /// roots, and name `.jack/plugin` as the one slot a new plugin must not take.
+    #[test]
+    fn plugin_loading_states_the_one_root_per_plugin_rule() {
+        let section = plugin_loading_section();
+        let rule = &section["new_plugin_root"];
+        let rendered = rule.to_string();
+        assert!(rendered.contains("<cwd>/plugins/<name>/"), "{rendered}");
+        assert!(
+            rendered.contains("~/.jack/plugin-src/<name>/"),
+            "{rendered}"
+        );
+        assert!(
+            rule["never"]
+                .as_str()
+                .expect("never is a string")
+                .contains(".jack/plugin"),
+            "the built-in slot must be named as the thing NOT to write into: {rendered}"
+        );
+        assert!(
+            rule["pin"]
+                .as_str()
+                .expect("pin is a string")
+                .contains("--scope"),
+            "the install-by-scope step must be spelled out: {rendered}"
+        );
+    }
+
     /// The project tier is emitted as paths under the real constant, so a rename of the tier carries
     /// into the map instead of leaving a stale literal behind.
     #[test]
@@ -1760,6 +1893,99 @@ mod tests {}
         assert!(
             !events.contains(&jack_hooks::NOTIFICATION),
             "an event with no emit site must not be advertised as fireable"
+        );
+    }
+
+    // --- #332 subcommands: the four facts the eval scored "no mechanism named" ----------------
+
+    /// `update-command` + `update-check-only`: the map must name `update` as a top-level command,
+    /// carry its about, and carry its `--check` flag with the registry's own help — so "how do I
+    /// update" and "check without installing" are answerable from the artifact. Every value is read
+    /// off the clap registry in `subcommands_section`, not copied into a literal here: the test
+    /// asserts the FACTS are emitted, and the help-word assertions are a drift guard on the one
+    /// flag the eval asks about.
+    #[test]
+    fn subcommands_carry_the_update_command_and_its_check_flag() {
+        let section = subcommands_section();
+        let top: Vec<&str> = section["top_level"]
+            .as_array()
+            .expect("top_level is an array")
+            .iter()
+            .map(|v| v.as_str().expect("subcommand name is a string"))
+            .collect();
+        assert!(
+            top.contains(&"update"),
+            "the top-level list must name `update`: {top:?}"
+        );
+        let update = &section["detail"]["update"];
+        assert!(
+            update.is_object(),
+            "the update entry must carry its registry facts: {update:?}"
+        );
+        let about = update["about"].as_str().unwrap_or_default();
+        assert!(
+            about.to_lowercase().contains("update"),
+            "the update entry must carry its about text: {about:?}"
+        );
+        let flags = update["flags"]
+            .as_object()
+            .expect("update carries its own flags");
+        let check_help = flags
+            .get("--check")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("update must carry the --check flag: {:?}", flags.keys()));
+        assert!(
+            check_help.to_lowercase().contains("never install"),
+            "the --check help must keep its check-only meaning: {check_help:?}"
+        );
+    }
+
+    /// `takeover-scope`: the answer turns on `read-only` (and must NOT say the source is moved or
+    /// deleted), which lives in the `Takeover` variant's doc comment in `main.rs`. Deriving it from
+    /// the registry means a reword of that comment moves this assertion with it.
+    #[test]
+    fn subcommands_say_takeover_is_read_only_on_the_source() {
+        let section = subcommands_section();
+        let about = section["detail"]["takeover"]["about"]
+            .as_str()
+            .expect("takeover must carry its about text");
+        assert!(
+            about.contains("read-only"),
+            "the takeover entry must state it is read-only on the source: {about:?}"
+        );
+        let verbs = section["detail"]["takeover"]["verbs"]
+            .as_object()
+            .expect("takeover carries its verbs");
+        assert!(
+            verbs.contains_key("detect"),
+            "the takeover verbs must be listed, so `detect` is nameable: {:?}",
+            verbs.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// `resume-session`: `--resume` is a top-level `Cli` flag, not a subcommand, so it must live
+    /// under `cli_flags`. The same test guards the voice-gate fence: the hidden flags (e.g.
+    /// `--dump-self-map`) and hidden commands (e.g. `herdr`, whose help names a vendor word) must
+    /// never be emitted into an artifact that cannot be allowlisted.
+    #[test]
+    fn cli_flags_carry_resume_and_hidden_rows_stay_out() {
+        let section = subcommands_section();
+        let flags = section["cli_flags"]
+            .as_object()
+            .expect("cli_flags is an object");
+        assert!(
+            flags.contains_key("--resume"),
+            "the top-level cli must carry the --resume flag: {:?}",
+            flags.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !flags.contains_key("--dump-self-map"),
+            "a `hide = true` flag must not be emitted into the generated map"
+        );
+        let detail = section["detail"].as_object().expect("detail is an object");
+        assert!(
+            !detail.contains_key("herdr"),
+            "a `hide = true` command's help must not be emitted (it carries a vendor word)"
         );
     }
 }
