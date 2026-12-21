@@ -8470,6 +8470,11 @@ pub async fn run_interactive(
     // after a turn that settled on its own. `None` reasoning (the window could not be armed) and
     // `None` ending (a session that never even started a turn) still write nothing; the helper's own
     // switch test covers the default-off case.
+    // #711: the session is exiting, so no held submit may sleep through the held-retry schedule
+    // while a human waits on the exit. Every write below (the lesson write, the session-end
+    // observation, the exit drain) then spools a held answer to the outbox at once for the next
+    // session instead of retrying 2+4+6 s per submit.
+    sage_surface.begin_exit();
     if let (Some(window), Some((outcome, verified, final_state, turns))) =
         (reasoning.as_ref(), last_ending)
     {
@@ -8514,6 +8519,16 @@ pub async fn run_interactive(
         if failed.is_none() {
             sage_surface.drain_outbox_on_exit();
         }
+    }
+    // #711: one line, after the exit-path writes and the exiting drain, saying how many facts are
+    // waiting in the durable outbox for the next session. `begin_exit` above made every held submit
+    // in those writes spool at once instead of sleeping through the held-retry schedule, so this is
+    // the count the next session's startup drain will pick up.
+    let queued = sage_surface.outbox_pending_on_exit();
+    if queued > 0 {
+        crate::notice_sink::emit(&format!(
+            "memory: {queued} facts queued for the next session"
+        ));
     }
     // #714: the dense tier's counters, once per session and only when the switch is on. The summary
     // is `None` with `JACK_TRANSCRIPT_DENSE` off, so the default costs no line at all rather than a
