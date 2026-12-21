@@ -23,7 +23,9 @@
 
 use jack_provider::{ContentBlock, Message, Role};
 
-use crate::agent::{monitor_window_description, report_unit_spans, REPORT_MARKER, SHELL_REPORT_MARKER};
+use crate::agent::{
+    monitor_window_description, report_unit_spans, REPORT_MARKER, SHELL_REPORT_MARKER,
+};
 use crate::read_ledger::truncate_chars;
 
 /// The most reports one record renders: the newest, since a later report from the same spawn
