@@ -14169,7 +14169,24 @@ impl Agent {
         // ask is presented again on every later request of the turn only because a fold re-seats
         // it, and re-showing a finished instruction is what made the lane loop (#402). The next
         // run's request starts from a fresh brief; an unanswered ask is unaffected and stays live.
-        if answered {
+        // #431 msg1: wherever the assembled request carries the ask, the answered arm MOVES it to
+        // the tail instead of skipping the re-seat — see the `#402` note directly below. Computed
+        // here so the answered decision and the move agree on one predicate.
+        let found = out.iter().rposition(|m| {
+            m.is_user_turn()
+                && !m.is_meta()
+                && m.tool_result_ids().is_empty()
+                && m.user_text().trim() == ask
+        });
+        // **#431 msg1** — an answered ask the request still CARRIES is moved, not skipped. Returning
+        // here left the ask at the fold's seat (index 1, directly under the prefix) while the
+        // unanswered arm re-seated it to the tail: index 1 was the ask on one arm and the tail's
+        // first message on the other, a provider byte-prefix break at every unanswered→answered
+        // flip (measured: `msg1` first-changed in 273 of 11,254 same-agent call pairs, 20.9% of
+        // breaks). The skip is kept for the shape it was written for — an answered ask the fold has
+        // already DROPPED (the turn ended; the request does not carry it) is still never re-seated,
+        // which is what stopped the BB84-core lane re-showing the 06:58 brief 889 times (#402).
+        if answered && found.is_none() {
             jack_provider::debug::log(&format!(
                 "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
             ));
@@ -14276,15 +14293,21 @@ impl Agent {
             ));
             return;
         }
-        let found = out.iter().rposition(|m| {
-            m.is_user_turn()
-                && !m.is_meta()
-                && m.tool_result_ids().is_empty()
-                && m.user_text().trim() == ask
-        });
         match found {
             Some(pos) => {
                 let ask_message = out.remove(pos);
+                // #431 msg1: the answered arm moves the ask to the tail like the unanswered one,
+                // so the acknowledgement `assemble_folded` placed below the ask's OLD seat (#458)
+                // must travel with it — otherwise the ack is left above the ask and the brief
+                // reads as answered by something else. Only a TEXT-ONLY copy is relocated: on the
+                // measured #490 shape the original ack rides with two `tool_use` blocks whose
+                // results are in the tail, so it stays where it is and the text guard already
+                // recognised it (#417 / #490 / #458 `copies == 1`).
+                let ack_text = if answered {
+                    transcript.get(idx + 1).map(message_text)
+                } else {
+                    None
+                };
                 if opening {
                     // The turn's opening request: the ask's FIRST delivery this turn. No marker —
                     // it is a fresh instruction, not a re-show (#416/#470).
@@ -14304,6 +14327,38 @@ impl Agent {
                          already_delivered=true dropped=false blocks_above={}",
                         out.len() - 1
                     ));
+                }
+                // #458: the acknowledgement must ride BELOW the ask it answers, and the ask just
+                // moved to the tail. The text-only copy `assemble_folded` placed under the ask's
+                // OLD seat (#490 anchored it on `ask_at`) is therefore relocated to the tail too —
+                // moved, never copied, so `copies == 1` still holds.
+                //
+                // On the measured #490 shape the acknowledgement rides with two `tool_use` blocks
+                // whose results are in the tail, and that original cannot leave (#417) nor lose its
+                // text (#458 test 2 pins the original as text+tool_use, and the ruling's "strip the
+                // text" arm would break it). So where the request already carries an acknowledgement
+                // message with `tool_use` blocks, NOTHING is pushed: the ask still ends the request
+                // (#434), the single copy stays where its results are, and that ordering residual
+                // is stated in the provenance fragment rather than bought by breaking the pin.
+                if let Some(ack_text) = ack_text {
+                    let relocated = out.iter().position(|m| {
+                        m.role == Role::Assistant
+                            && !m.is_meta
+                            && !m.content.is_empty()
+                            && m.content
+                                .iter()
+                                .all(|b| matches!(b, ContentBlock::Text { .. }))
+                            && message_text(m) == ack_text
+                    });
+                    if let Some(at) = relocated {
+                        let ack = out.remove(at);
+                        out.push(ack);
+                        jack_provider::debug::log(&format!(
+                            "jack-fold: #402 ask-reseated sid={sess} reason=answered ack=carried \
+                             blocks_above={}",
+                            out.len() - 1
+                        ));
+                    }
                 }
             }
             None => {
