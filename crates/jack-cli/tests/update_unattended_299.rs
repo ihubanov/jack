@@ -336,17 +336,19 @@ fn scripted_delayed_provider(delay: Duration) -> String {
 // The tests
 // ---------------------------------------------------------------------------------------------
 
-/// The background pass stages a newer signed release into `versions/<v>` WITHOUT moving `current`;
-/// the NEXT ordinary launch flips `current` to it with no command, prints the debug line, and
-/// `jack update --rollback` afterwards returns to the previous version.
+/// #709 supersedes the two-launch contract this test used to pin: a launch that can REACH a newer
+/// signed release now installs, flips and re-execs into it in that same launch, with no second
+/// launch and no wait for the once-a-day pass. The background stage is kept ONLY as the offline
+/// fallback for a launch that could not reach the mirror — its stage-then-flip half is exercised
+/// by the `pre_stage` tests below, which need no network at all.
 #[test]
-fn a_launch_stages_a_newer_release_and_the_next_launch_flips_it() {
+fn a_launch_with_a_reachable_newer_release_installs_it_in_the_same_launch() {
     let _s = serial();
     let home = Home::new();
     trust(&home);
     seed_current(&home, "0.2.0");
     let url = publish(&home, "v99.0.0", &good_tarball());
-    let base = scripted_delayed_provider(Duration::from_millis(2500));
+    let base = scripted_delayed_provider(Duration::from_millis(50));
 
     let first = jack(
         &home,
@@ -360,44 +362,41 @@ fn a_launch_stages_a_newer_release_and_the_next_launch_flips_it() {
         ],
     );
     assert_eq!(
-        home.current_version().as_deref(),
-        Some("0.2.0"),
-        "the background pass must never flip current mid-session: stdout={} stderr={}",
+        first.code,
+        Some(0),
+        "the launch must still succeed: stdout={} stderr={}",
         first.stdout,
         first.stderr
     );
-    let staged_dir = home.version_dir("99.0.0");
-    assert!(
-        staged_dir.join(".staged").is_file() && staged_dir.join("bin/jack").is_file(),
-        "the newer release must be staged under versions/99.0.0: stdout={} stderr={}",
-        first.stdout,
-        first.stderr
-    );
-    assert!(
-        first.stderr.contains("staged 99.0.0"),
-        "the debug line must name the staged version: {}",
-        first.stderr
-    );
-
-    // The NEXT launch — no update command, no mirror even needed — flips the staged tree.
-    let second = jack(&home, &["-p", "hi"], &[]);
     assert_eq!(
         home.current_version().as_deref(),
         Some("99.0.0"),
-        "the next launch must flip current to the staged version: stdout={} stderr={}",
-        second.stdout,
-        second.stderr
+        "ONE launch must install and run the newer release: stdout={} stderr={}",
+        first.stdout,
+        first.stderr
+    );
+    // #714 L1: this is a `-p` launch on pipes, so the two informational lines are TTY-gated and
+    // must not appear on stderr — the byte-quiet contract those consumers assert elsewhere. The
+    // install is proven by `current` above and by the absence of a staged tree below; the tty arm
+    // of the same gate is `on_a_tty_the_update_lines_are_printed` in `update_launch_709.rs`.
+    assert!(
+        !first.stderr.contains("jack: updating to"),
+        "a piped launch must not print the update line: {}",
+        first.stderr
     );
     assert!(
-        second.stderr.contains("flipped current -> 99.0.0"),
-        "the flip must print its debug line: {}",
-        second.stderr
+        !first.stderr.contains("jack: now on v"),
+        "a piped launch must not print the flip line: {}",
+        first.stderr
     );
     assert!(
-        !staged_dir.join(".staged").exists(),
-        "the staged marker is consumed by the flip"
+        !home.version_dir("99.0.0").join(".staged").exists(),
+        "an in-launch install leaves nothing staged: stdout={} stderr={}",
+        first.stdout,
+        first.stderr
     );
 
+    // The rollback target was still recorded by the flip, so `--rollback` goes back.
     let rb = jack(&home, &["update", "--rollback"], &[]);
     assert_eq!(
         rb.code,

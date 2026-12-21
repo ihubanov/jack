@@ -759,6 +759,9 @@ fn install_from_dir(store: &Store, dir: &Path) -> Result<String, String> {
 
     let relative = cache_relative(&source, &name, &version);
     let target = plugins_dir(&store.home).join(&relative);
+    // #736: a root already holding a DIFFERENT plugin is refused, never merged. A leftover of the
+    // SAME name is the ordinary reinstall and is replaced.
+    refuse_foreign_root(&target, &name)?;
     if target.exists() {
         std::fs::remove_dir_all(&target)
             .map_err(|err| format!("cannot clear {}: {err}", target.display()))?;
@@ -861,6 +864,8 @@ pub fn install(store: &Store, raw: &str) -> Result<String, String> {
 
     let relative = cache_relative(&prepared.source, &request.name, &prepared.version);
     let target = plugins_dir(&store.home).join(&relative);
+    // #736: a root already holding a DIFFERENT plugin is refused, never merged.
+    refuse_foreign_root(&target, &request.name)?;
     // A leftover directory is replaced, not merged: a merge would mix two payloads into one tree and
     // the recorded digest would describe neither.
     if target.exists() {
@@ -1347,30 +1352,115 @@ fn set_enabled(store: &Store, raw: &str, want: bool) -> Result<String, String> {
     })
 }
 
-/// `plugin list` (#172's leaf, now that there is a registry to list).
-pub fn list(store: &Store) -> Result<String, String> {
-    let installed = store.installed()?;
-    if installed.is_empty() {
+/// `plugin list` (#172's leaf, now that there is a registry to list; #736: BOTH scopes).
+///
+/// Takes the stores to list, each with the label its rows carry (`user` / `project`), so one
+/// listing shows every pinned plugin and says WHICH scope pinned it. A listing that showed only the
+/// user store would make two pins of one name — one per scope — look like a single row.
+pub fn list_scoped(stores: &[(&str, &Store)]) -> Result<String, String> {
+    let mut lines = Vec::new();
+    for (label, store) in stores {
+        for (key, entry) in &store.installed()? {
+            // The enabled flag is shown on every row (#741): "installed" and "loads in a session"
+            // are different states, and a list that hid the difference would let an operator believe
+            // a plugin was live when §7 has deliberately left it inert.
+            lines.push(format!(
+                "{label}  {key}  version {}  {}  from {}  {}",
+                entry.version,
+                entry.install_path,
+                if entry.source == "local" {
+                    "a local directory".to_string()
+                } else {
+                    format!("marketplace `{}`", entry.source)
+                },
+                if entry.enabled { "enabled" } else { "disabled" }
+            ));
+        }
+    }
+    if lines.is_empty() {
         return Ok("no plugins installed".to_string());
     }
-    let mut lines = Vec::with_capacity(installed.len());
-    for (key, entry) in &installed {
-        // The enabled flag is shown on every row (#741): "installed" and "loads in a session" are
-        // different states, and a list that hid the difference would let an operator believe a
-        // plugin was live when §7 has deliberately left it inert.
-        lines.push(format!(
-            "{key}  version {}  {}  from {}  {}",
-            entry.version,
-            entry.install_path,
-            if entry.source == "local" {
-                "a local directory".to_string()
-            } else {
-                format!("marketplace `{}`", entry.source)
-            },
-            if entry.enabled { "enabled" } else { "disabled" }
+    Ok(lines.join("\n"))
+}
+
+/// The root one pin of `name` in `store` points at, or `None` when the store pins no such name
+/// (#736). Used by the install warnings, which need the PATH of the other scope's copy so the
+/// operator can see where the collision is.
+pub fn pin_root_for_name(store: &Store, name: &str) -> Option<PathBuf> {
+    store
+        .installed()
+        .ok()?
+        .into_iter()
+        .find(|(_, entry)| entry.name == name)
+        .and_then(|(_, entry)| pin_root(store, &entry))
+}
+
+/// The plugin name an install argument names (#736): the manifest's `name` when the argument is a
+/// directory root, otherwise the `<name>` half of the request. `None` when neither parses — the
+/// install itself will have already reported that.
+pub fn install_name(raw: &str) -> Option<String> {
+    let as_path = Path::new(raw);
+    if as_path.is_dir() {
+        plugin_interop::read_manifest(as_path).ok().map(|m| m.name)
+    } else {
+        parse_request(raw).ok().map(|request| request.name)
+    }
+}
+
+/// The install WARNINGS about another copy of the same plugin name (#736).
+///
+/// Two places can already hold a plugin of this name and neither is the store being written: the
+/// OTHER scope (the user store when installing into the project, and the reverse), and the project's
+/// built-in `.jack/plugin` slot, which loads on every session and holds exactly ONE plugin. Installing
+/// a second copy of the same name into any of them is how two plugins end up looking like one, so
+/// the install says where the existing copy is instead of staying silent.
+///
+/// The warnings are advisory: they never fail an install whose bytes and pin are already committed.
+pub fn collision_warnings(
+    other_scope: &str,
+    other_store: &Store,
+    project_slot: &Path,
+    name: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(other_root) = pin_root_for_name(other_store, name) {
+        warnings.push(format!(
+            "warning: the same plugin exists at {} (the {other_scope} scope), another plugin there would collide",
+            other_root.display()
         ));
     }
-    Ok(lines.join("\n"))
+    if let Ok(manifest) = plugin_interop::read_manifest(project_slot) {
+        if manifest.name == name {
+            warnings.push(format!(
+                "warning: the same plugin exists at {}, another plugin there would collide",
+                project_slot.display()
+            ));
+        }
+    }
+    warnings
+}
+
+/// Refuse to write `incoming` into `target` when `target` already holds a plugin root whose
+/// manifest names a DIFFERENT plugin (#736).
+///
+/// This is the code-level half of "two plugins can never merge into one tree": the builder prompt
+/// forbids it, but a copy that lands a new payload over an old root would mix two manifests, two
+/// skills trees and two versions into one directory that neither plugin can be enabled, disabled or
+/// versioned on its own. An existing root with the SAME name is the ordinary reinstall, which the
+/// caller replaces.
+fn refuse_foreign_root(target: &Path, incoming: &str) -> Result<(), String> {
+    let Ok(manifest) = plugin_interop::read_manifest(target) else {
+        return Ok(());
+    };
+    if manifest.name == incoming {
+        return Ok(());
+    }
+    Err(format!(
+        "{} already holds a plugin named `{}`; refusing to write `{incoming}` there — two plugins \
+         must never merge into one tree, so choose a new root",
+        target.display(),
+        manifest.name
+    ))
 }
 
 #[cfg(test)]

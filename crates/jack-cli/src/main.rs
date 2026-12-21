@@ -2708,6 +2708,36 @@ async fn run(mut cli: Cli) -> ExitCode {
     // line. Advertising scheme A there would be the original defect under a new name: the client
     // completes the handshake and then waits on a session that has already exited. `cfg!` keeps
     // this `false` in that build without leaving a dead `held` behind.
+    // #299 gap 4 (the local staged flip) and #709 (the signed-manifest launch check) both run HERE,
+    // BEFORE the herdr pane install and BEFORE any session starts. The order matters both ways:
+    //
+    //   * the staged flip is local fast work (no network) and goes FIRST, so a build an earlier
+    //     background pass already staged is preferred over a fresh download;
+    //   * #714 M1: both sit ABOVE `herdr_launch::attach` because `update_on_launch` RE-EXECS into
+    //     the new binary on success. `exec` keeps the pid and closes the listener fd (std binds
+    //     with SOCK_CLOEXEC) but leaves the socket FILE behind — `Server::drop` never runs — so an
+    //     advertisement made above the seam would leave `jack-herdr-<pid>.sock` on disk, the new
+    //     image (same pid) would bind that same path, see it already exists and give up: the pane
+    //     would run with NO advertised producer socket, the metadata would point at a dead path and
+    //     a stale socket file would leak in the runtime dir. Running the seam first also drops the
+    //     wasted bind+advertise on a launch that is about to be replaced.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    {
+        let _ = crate::update::flip_staged_on_launch(&crate::update::Layout::default_prefix());
+    }
+    // #709: update ON LAUNCH. The operator ask is that a restart runs the newest signed build on
+    // every install with no polling, so the seam checks the signed manifest with a short timeout,
+    // installs a newer build, flips `current` and RE-EXECS into it — this launch then runs the new
+    // binary. Fail-open throughout: an offline machine, a stalled mirror, a bad signature or a
+    // failed smoke test leaves the installed build running, and `JACK_AUTO_UPDATE=0` makes no
+    // network call at all. Placed after the local staged flip so a build already on disk from an
+    // earlier background pass is preferred over a fresh download, and before the pane install and
+    // any session start.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    {
+        let _ = crate::update::update_on_launch(&crate::update::Layout::default_prefix());
+    }
+
     let serve_stream = cfg!(feature = "live-transport")
         && format == "stream-json"
         && (cli.input_format.as_deref() == Some("stream-json")
@@ -2723,18 +2753,7 @@ async fn run(mut cli: Cli) -> ExitCode {
         .as_ref()
         .and_then(herdr_launch::Advertisement::publisher);
 
-    // #299 gap 4: the unattended NEXT-LAUNCH half. An earlier launch's background pass staged a
-    // verified newer build into `versions/<v>` (`.staged` marker) without touching `current`; this
-    // launch flips it atomically under `FlipLock`, smoke-tests, records the rollback target and
-    // gc's — BEFORE the session starts, and doing only local fast work (no network). It runs on
-    // every real launch (interactive, held and `-p`), never for `--version`, subcommands or a
-    // refusal — all of which returned above. `JACK_AUTO_UPDATE=0` makes it skip and leave the
-    // staged tree for a later launch. Best-effort: a flip fault is logged by the updater and never
-    // refuses the launch.
-    #[cfg(any(feature = "live-transport", feature = "tui"))]
-    {
-        let _ = crate::update::flip_staged_on_launch(&crate::update::Layout::default_prefix());
-    }
+    // (Both update hooks ran ABOVE, before `herdr_launch::attach`.)
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
