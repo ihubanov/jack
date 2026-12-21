@@ -3522,7 +3522,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         Outcome::Ok { content, data } => {
             json!({ "tool": tool, "status": "ok", "content": content, "data": data })
         }
-        Outcome::Error { message } => {
+        Outcome::Error { message, .. } => {
             json!({ "tool": tool, "status": "error", "content": message, "data": Value::Null })
         }
         Outcome::Denied { reason } => {
@@ -9976,7 +9976,7 @@ mod tests {
             ("sage_turn", surface.turn(&json!({ "topic": "x" }))),
         ] {
             match outcome {
-                Outcome::Error { message } => assert!(
+                Outcome::Error { message, .. } => assert!(
                     message.contains(tool),
                     "`{tool}` error must name the tool: {message}"
                 ),
@@ -10006,7 +10006,7 @@ mod tests {
             surface.turn(&json!({ "topic": "x" })),
         ] {
             match outcome {
-                Outcome::Error { message } => assert!(
+                Outcome::Error { message, .. } => assert!(
                     message.contains("no node listening on 127.0.0.1:8097"),
                     "the broken reason must reach the model-visible result: {message}"
                 ),
@@ -10036,7 +10036,7 @@ mod tests {
             surface.task(&json!({ "content": "x" })),
         ] {
             match outcome {
-                Outcome::Error { message } => assert!(
+                Outcome::Error { message, .. } => assert!(
                     message.contains("198.51.100.9"),
                     "the refused address must reach the caller: {message}"
                 ),

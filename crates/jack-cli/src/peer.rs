@@ -276,6 +276,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
             return match &self.inner {
                 Some(inner) => inner.run(call_id, tool, input).await,
                 None => jack_core::ToolOutput {
+                    harness_authored: false,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -300,6 +301,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
             include_self,
         ) {
             Ok(content) => jack_core::ToolOutput {
+                harness_authored: false,
                 content,
                 blocks: None,
                 transcript: None,
@@ -307,6 +309,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
                 outcome: None,
             },
             Err(err) => jack_core::ToolOutput {
+                harness_authored: false,
                 content: format!("ListPeers: could not read the session registry: {err}"),
                 blocks: None,
                 transcript: None,

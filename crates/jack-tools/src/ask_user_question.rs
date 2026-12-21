@@ -528,7 +528,7 @@ mod tests {
         let out = AskUserQuestion::new()
             .call(one_question(), &ctx_with(None))
             .await;
-        let Outcome::Error { message } = out else {
+        let Outcome::Error { message, .. } = out else {
             panic!("a `-p` run must refuse, got {out:?}");
         };
         assert!(
@@ -551,7 +551,7 @@ mod tests {
         let out = AskUserQuestion::new()
             .call(one_question(), &ctx_with(Some(Arc::new(Declining))))
             .await;
-        let Outcome::Error { message } = out else {
+        let Outcome::Error { message, .. } = out else {
             panic!("a declined question must be an error result, got {out:?}");
         };
         assert!(
@@ -619,7 +619,7 @@ mod tests {
             ),
         ] {
             let out = AskUserQuestion::new().call(input.clone(), &ctx).await;
-            let Outcome::Error { message } = out else {
+            let Outcome::Error { message, .. } = out else {
                 panic!("{input} must be refused, got {out:?}");
             };
             assert!(

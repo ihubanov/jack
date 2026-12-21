@@ -501,7 +501,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected Error, got {other:?}"),
         }
         // The file is untouched.
@@ -548,7 +548,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(60));
@@ -576,7 +576,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
@@ -663,7 +663,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(20));
@@ -939,7 +939,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert_eq!(message, STALE),
             other => panic!("expected the stale refusal, got {other:?}"),
         }
     }
@@ -965,7 +965,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, OUT_OF_SCOPE),
+            Outcome::Error { message, .. } => assert_eq!(message, OUT_OF_SCOPE),
             other => panic!("expected the out-of-scope refusal, got {other:?}"),
         }
 
@@ -996,7 +996,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
             other => panic!("expected the plain not-read refusal, got {other:?}"),
         }
 
@@ -1027,7 +1027,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert_eq!(message, STALE),
             other => panic!("expected the stale refusal, got {other:?}"),
         }
         // Refused means UNWRITTEN: the append is intact and the edit did not land.
@@ -1111,7 +1111,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert_eq!(message, STALE),
             other => panic!("a folded tool must still refuse a stale file, got {other:?}"),
         }
     }
@@ -1160,7 +1160,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(
+            Outcome::Error { message, .. } => assert_eq!(
                 message,
                 "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
             ),
@@ -1182,7 +1182,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.contains("Found 2 matches"), "{message}");
                 assert!(message.contains("replace_all is false"), "{message}");
             }
@@ -1229,7 +1229,7 @@ mod tests {
             .await;
 
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(message.contains("#504"), "{message}");
                 assert!(message.contains("READING it is allowed"), "{message}");
@@ -1306,7 +1306,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(
                     message.contains(".."),

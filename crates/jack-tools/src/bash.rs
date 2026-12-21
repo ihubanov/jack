@@ -571,7 +571,7 @@ fn poll_shape(command: &str) -> String {
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Ok { content, .. } => content.clone(),
-        Outcome::Error { message } => message.clone(),
+        Outcome::Error { message, .. } => message.clone(),
         Outcome::Denied { reason } => reason.clone(),
     }
 }
@@ -584,8 +584,12 @@ fn with_poll_note(outcome: Outcome, note: String) -> Outcome {
             content: format!("{content}\n\npoll: {note}"),
             data,
         },
-        Outcome::Error { message } => Outcome::Error {
+        Outcome::Error {
+            message,
+            harness_authored,
+        } => Outcome::Error {
             message: format!("{message}\n\npoll: {note}"),
+            harness_authored,
         },
         other => other,
     }
@@ -894,7 +898,7 @@ impl Tool for Bash {
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(command) = input.get("command").and_then(Value::as_str) else {
-            return Outcome::error("Bash: missing required `command`");
+            return Outcome::harness_error("Bash: missing required `command`");
         };
         // Holds the #127 rewrite, when there is one; unused on non-Linux, which never rewrites.
         // Assigned only where #127 rewrites, which is the Linux path alone.
@@ -905,12 +909,12 @@ impl Tool for Bash {
         // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
         // log tamper-proof. A command that merely READS the sink is untouched.
         if let Some(refusal) = crate::debug_sink::bash_refusal_for(command) {
-            return Outcome::error(refusal);
+            return Outcome::harness_error(refusal);
         }
         // #880: one managed worktree root. Checked here, beside the sink guard and before the
         // spawn, so a scattered checkout never gets created in the first place.
         if let Some(refusal) = worktree_root_refusal(command, &ctx.cwd) {
-            return Outcome::error(refusal);
+            return Outcome::harness_error(refusal);
         }
         let requested_ms = input
             .get("timeout")
@@ -964,7 +968,7 @@ impl Tool for Bash {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "Bash: `dangerouslyDisableSandbox` is refused while command confinement is \
                  enabled ({SANDBOX_ENV}; the model cannot switch it off for a single call, or the \
                  setting would be vacuous).\n\
@@ -1012,7 +1016,7 @@ impl Tool for Bash {
             .unwrap_or(false)
         {
             let Some(background) = ctx.background.clone() else {
-                return Outcome::error(
+                return Outcome::harness_error(
                     "Bash: `run_in_background` is not available in this session (no background \
                      supervision is wired); run the command in the foreground",
                 );
@@ -1175,8 +1179,12 @@ impl Tool for Bash {
                     data,
                 },
                 // A failed sweep body still explains itself; the note is not a success claim.
-                Outcome::Error { message } => Outcome::Error {
+                Outcome::Error {
+                    message,
+                    harness_authored,
+                } => Outcome::Error {
                     message: format!("{note}\n{message}"),
+                    harness_authored,
                 },
                 other => other,
             };
@@ -1194,8 +1202,12 @@ impl Tool for Bash {
                     },
                     data,
                 },
-                Outcome::Error { message } => Outcome::Error {
+                Outcome::Error {
+                    message,
+                    harness_authored,
+                } => Outcome::Error {
                     message: format!("{message}\n\n{}", note.trim_end()),
+                    harness_authored,
                 },
                 other => other,
             };
@@ -1825,7 +1837,7 @@ fn spawn_background(
 
     let dir = background.output_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
-        return Outcome::error(format!(
+        return Outcome::harness_error(format!(
             "Bash: failed to create the background output directory {}: {err}",
             dir.display()
         ));
@@ -1834,7 +1846,7 @@ fn spawn_background(
     let stdout_file = match std::fs::File::create(&output_path) {
         Ok(file) => file,
         Err(err) => {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "Bash: failed to create the background output file {}: {err}",
                 output_path.display()
             ))
@@ -1843,7 +1855,7 @@ fn spawn_background(
     let stderr_file = match stdout_file.try_clone() {
         Ok(file) => file,
         Err(err) => {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "Bash: failed to open the background output file: {err}"
             ))
         }
@@ -1876,7 +1888,7 @@ fn spawn_background(
     let sandbox_note = match spec {
         Some(spec) => match apply_confinement(&mut spawn, spec) {
             Ok(note) => Some(note),
-            Err(err) => return Outcome::error(err),
+            Err(err) => return Outcome::harness_error(err),
         },
         None => None,
     };
@@ -1890,7 +1902,7 @@ fn spawn_background(
         Ok(child) => child,
         // #775: a spawn failure, not a death — the same distinction the foreground path draws.
         Err(err) => {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "Bash: could not start the command shell `{shell}` for the background job — the \
                  command never ran: {err}"
             ))
@@ -2065,7 +2077,7 @@ fn spawn_background(
     _spec: Option<&SandboxSpec>,
     _background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
-    Outcome::error("Bash: `run_in_background` is not supported on this platform")
+    Outcome::harness_error("Bash: `run_in_background` is not supported on this platform")
 }
 
 /// #431: the bounded tail of a background job's output file — a byte cap first (so one enormous
@@ -2230,7 +2242,7 @@ fn run(
     let sandbox_note = match spec {
         Some(spec) => match apply_confinement(&mut spawn, spec) {
             Ok(note) => Some(note),
-            Err(err) => return Outcome::error(err),
+            Err(err) => return Outcome::harness_error(err),
         },
         None => None,
     };
@@ -2250,7 +2262,7 @@ fn run(
         // `Exit code -1` (or a signal sentence) is the shape the model has learned to expect. Said
         // apart, naming the shell, because the usual cause is the shell itself.
         Err(err) => {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "Bash: could not start the command shell `{shell}` — the command never ran: {err}"
             ))
         }
@@ -2601,7 +2613,7 @@ fn run(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&group);
-                return Outcome::error(format!("Bash: wait failed: {err}"));
+                return Outcome::harness_error(format!("Bash: wait failed: {err}"));
             }
         }
     };
@@ -3956,7 +3968,7 @@ mod tests {
             .call(json!({ "command": "sleep 5", "timeout": 300 }), &ctx)
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("timed out"),
                     "an explicit timeout must still be a timeout: {message}"
@@ -4010,7 +4022,7 @@ mod tests {
             .await;
         flipper.join().expect("the cancel flipper");
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("cancelled by the user"),
                     "the stop did not reach the tool: {message}"
@@ -4365,7 +4377,7 @@ mod tests {
             .call(json!({ "command": "printf out-line-389; exit 3" }), &ctx())
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 // #389: the exit code still labels the failure, and the captured output rides
                 // along instead of being dropped. The marker is distinctive on purpose: a bare
                 // `contains("out")` would also match the `--- command output ---` label.
@@ -4388,7 +4400,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.contains("Exit code 7"), "message={message:?}");
                 assert!(
                     message.contains("err-marker-389"),
@@ -4515,7 +4527,7 @@ mod tests {
             // failure too, since a failed sweep body must still explain itself.
             let body = match out {
                 Outcome::Ok { content, .. } => content,
-                Outcome::Error { message } => message,
+                Outcome::Error { message, .. } => message,
                 other => panic!("the sweep over our launcher failed: {other:?}"),
             };
             let alive = Path::new(&format!("/proc/{launcher}")).exists();
@@ -4672,7 +4684,7 @@ mod tests {
             .await;
 
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(message.contains("#504"), "{message}");
                 assert!(message.contains("NOT caught"), "{message}");
@@ -4714,7 +4726,7 @@ mod tests {
             .await;
 
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.starts_with("<tool_use_error>"), "{message}");
                 assert!(message.contains("#880"), "{message}");
                 // The refusal must be actionable: the exact path under the root, ready to re-run.
@@ -4744,7 +4756,7 @@ mod tests {
                 .call(json!({ "command": command }), &ctx())
                 .await;
             assert!(
-                !matches!(&out, Outcome::Error { message } if message.contains("#880")),
+                !matches!(&out, Outcome::Error { message, .. } if message.contains("#880")),
                 "{command} was refused: {out:?}"
             );
         }
@@ -5092,7 +5104,7 @@ mod tests {
             )
             .await;
         let message = match &out {
-            Outcome::Error { message } => message.clone(),
+            Outcome::Error { message, .. } => message.clone(),
             other => panic!("expected a refusal, got {other:?}"),
         };
         assert!(
@@ -5133,7 +5145,7 @@ mod tests {
             )
             .await;
         let message = match &out {
-            Outcome::Error { message } => message.clone(),
+            Outcome::Error { message, .. } => message.clone(),
             other => panic!("expected a refusal, got {other:?}"),
         };
         assert!(
@@ -5304,7 +5316,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert!(
+            Outcome::Error { message, .. } => assert!(
                 message.contains("not available in this session"),
                 "the refusal must name the missing seam: {message}"
             ),
@@ -5990,7 +6002,7 @@ mod tests {
             .await;
         let elapsed = started.elapsed();
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("stopped after"),
                     "the failure does not say it was stopped: {message}"
@@ -6092,7 +6104,7 @@ mod tests {
             .await;
         let elapsed = started.elapsed();
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("stopped after"),
                     "the failure does not say it was stopped: {message}"
@@ -6144,7 +6156,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("the server is already listening"),
                     "the observer's note was dropped: {message}"
@@ -6707,7 +6719,7 @@ mod tests {
         let second = bash
             .call(json!({ "command": "cat absent.txt" }), &ctx_in(&dir))
             .await;
-        let Outcome::Error { message } = second else {
+        let Outcome::Error { message, .. } = second else {
             panic!("an error is never remembered, so the retry runs and fails too: {second:?}");
         };
         assert!(
