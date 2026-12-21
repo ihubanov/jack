@@ -324,6 +324,91 @@ pub const DECLARED_UNMET_CONTINUE: &str = "[no-operator] Your last reply said, i
      thing you were avoiding), then emit the tool call. Only say you are done once the thing you \
      called unmet is actually met, or once you can show it cannot be.";
 
+/// **#738**: the continuation handed to a reply that LISTS what it did not verify, when the items
+/// it names are checks the agent can run with the tools it already has.
+///
+/// The operator's 0.2.4859 report: the answer ended on a `Left unverified: …` section naming two
+/// checks the agent could have run itself. #442's standing rule is that a budget never stops the
+/// job, and here there was no budget to blame at all — the work was simply left undone and then
+/// handed to the reader as a status word. So this text names the leftover checks as the thing owed
+/// and sends the model back to run them.
+pub const UNVERIFIED_CONTINUE: &str = "You listed work as unverified that you can verify yourself \
+     with the tools you already have. Run those checks now and report what they show — do not end \
+     the turn with a check you could have run. If something genuinely cannot be checked from here, \
+     say plainly what it is and the one thing the user can do about it.";
+
+/// **#738**: the continuation handed to a reply that reports being blocked but never says what the
+/// user can do about it.
+///
+/// The issue's second row: when the turn truly cannot continue, the reply itself must say so in
+/// plain words — what is blocked, why, and the one thing the user can do. The reported reply named
+/// the blocker and stopped, so the reader was left with the footer's internal status wording and no
+/// next move. This re-prompt asks for that plain ask and nothing else.
+pub const PLAIN_ASK_CONTINUE: &str = "Your last reply reports that something is blocked, but it \
+     does not tell the user what to do about it. Answer in your own words, as the thing they will \
+     read: what is blocked, why it is blocked, and the one thing you need from them to carry on \
+     (for example \"paste the token here\" or \"say go and I'll run the two checks\").";
+
+/// **#738**: does the reply hand the reader a list of what it did NOT verify?
+///
+/// Deterministic and judge-free, the house style of [`decide`] and [`declares_unmet`]. The markers
+/// are the reported shapes only ("Left unverified: …", "unverified:"), so a reply that merely says
+/// it could not confirm something is not read as a leftover-work section, and a stated completion
+/// vetoes the reading as it does everywhere else here.
+#[must_use]
+pub fn lists_unverified(text: &str) -> bool {
+    if states_completion(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &["left unverified", "unverified:"];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// **#738**: does the leftover list name work the agent could just run itself?
+///
+/// [`lists_unverified`] plus a RUNNABLE word: a test, a check, a lint, a build. The operator's
+/// reported reply named "the unit test suite, and the lint pass. Both are commands this agent can
+/// run here." A reply that reports a blocked publish names none of these, so it takes the other arm
+/// ([`PLAIN_ASK_CONTINUE`]) rather than being sent to run something it cannot.
+#[must_use]
+pub fn lists_runnable_unverified(text: &str) -> bool {
+    if !lists_unverified(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    const RUNNABLE: &[&str] = &[
+        "test", "check", "lint", "clippy", "fmt", "format", "build", "suite", "command", "cargo",
+        "npm", "pytest", "grep",
+    ];
+    RUNNABLE.iter().any(|word| lower.contains(word))
+}
+
+/// **#738**: does the reply already tell the reader, in their own words, what they can do next?
+///
+/// The issue's bar for a blocked turn: "the one thing the user can do (e.g. \"say 'go' and I'll run
+/// the two checks\", or \"I need X from you\")". [`asks_the_user`] covers the interrogative and
+/// go-ahead shapes; these are the plain-ask shapes a blocked reply uses with no `?` at all, so the
+/// harness does not re-ask for an ask that is already there.
+#[must_use]
+pub fn asks_plainly(text: &str) -> bool {
+    if asks_the_user(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    const PLAIN_ASKS: &[&str] = &[
+        "say go",
+        "say \"go\"",
+        "tell me",
+        "let me know",
+        "reply with",
+        "paste ",
+        "send me",
+        "i need ",
+    ];
+    PLAIN_ASKS.iter().any(|needle| lower.contains(needle))
+}
+
 /// **#606**: does the reply, in its own words, say a requirement of
 /// the task is STILL unmet?
 ///
