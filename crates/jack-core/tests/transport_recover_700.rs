@@ -256,6 +256,7 @@ async fn a_burst_longer_than_the_ladder_auto_continues_and_recovers() {
 
 /// The same gate's other half: a HEADLESS run gets the recovery too, for the same reason.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_headless_burst_longer_than_the_ladder_auto_continues() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut bodies: Vec<String> = (0..LADDER_CALLS)
@@ -351,6 +352,7 @@ async fn the_auto_continue_is_spent_only_once_and_the_ending_names_it() {
 /// The attended control: a reader IS present, so the shipped ending is byte-for-byte unchanged —
 /// no auto-continue, no extra call.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn an_attended_transport_burst_still_ends_without_an_auto_continue() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut bodies: Vec<String> = (0..LADDER_CALLS)

@@ -32760,9 +32760,12 @@ mod tests {
     fn the_single_transport_recovery_wait_outlasts_the_measured_blip() {
         // The measured gap from `action=end-transport` to the next successful model call was
         // 5-35 s in 6 of 9 bursts on the spec lane — so the wait has to be comfortably longer.
-        assert!(
+        //
+        // A `const` assertion, not a runtime `assert!`: both sides are compile-time constants, so
+        // clippy's `assertions_on_constants` reds the runtime form.
+        const _: () = assert!(
             EMPTY_TRANSPORT_RECOVER_MS >= 60_000,
-            "the recovery wait must outlast a 35 s blip with margin: {EMPTY_TRANSPORT_RECOVER_MS} ms"
+            "the recovery wait must outlast a 35 s blip with margin"
         );
         assert_eq!(
             EMPTY_TRANSPORT_RECOVERIES_MAX, 1,
