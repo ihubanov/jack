@@ -15565,7 +15565,7 @@ impl Agent {
                 // #575 shape 4: and every EARLIER operator brief too (plus the live pins, whose
                 // turn may have been folded away or belong to a previous process).
                 let operator_words = self.operator_remembered_words(messages);
-                self.note_untrusted_recall(&merged, operator_words.as_str());
+                self.note_turn_opening_recall(&merged, operator_words.as_str());
                 // #482: remember the RAW named paths this prefix is built from, so a later turn's
                 // CONTINUED fold re-latches them (with its own #575 subtraction) instead of
                 // re-sending them unlatched.
@@ -18765,6 +18765,32 @@ impl Agent {
         }
     }
 
+    /// #719 Q1 (security ruling 2026-12-21): record the named paths a channel contributed
+    /// WITHOUT letting that channel label the turn.
+    ///
+    /// "A recall taints only the tokens it carries, never the turn's origin." The turn's origin is
+    /// the provenance of the instruction the model is executing and is fixed when the turn opens:
+    /// if the operator typed the first message of the turn, the turn stays `Operator` for its whole
+    /// life, and a recall block arriving LATER in that turn contributes a named-path entry, not an
+    /// origin. The origin is only created as `Operator` here when the latch is still empty; an
+    /// existing latch (a peer, a turn-opening recall) keeps its own origin and only gains the paths.
+    ///
+    /// Refusal strength is a function of the CHANNEL that supplied the matched path
+    /// (`NamedPath.channel`), never of the turn's origin, so the #466/#469 protection is unchanged
+    /// — the recalled path is still refused, by the named-path rule alone.
+    fn note_named_paths_only(&self, text: jack_perm::peer_origin::UntrustedText) {
+        if text.is_empty() {
+            return;
+        }
+        let mut current = self.untrusted_origin.lock_ok();
+        match current.as_mut() {
+            Some((_origin, existing_text)) => existing_text.merge(text),
+            None => {
+                *current = Some((jack_perm::peer_origin::TurnOrigin::Operator, text));
+            }
+        }
+    }
+
     /// #575 shape 4: the operator's own remembered words — every non-meta operator turn in the
     /// transcript PLUS the live pins, whose turn may be folded away or belong to a previous
     /// process. See [`operator_remembered_words`] for why the subtraction must cover more than the
@@ -18812,9 +18838,26 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
-        // `UntrustedRecall` denies only the paths the recall block itself named — and, since
-        // #505, never a path inside the session's own workspace.
+        // Unconditional: the text merges into any origin already recorded, and the recalled paths
+        // deny by the named-path rule alone — and, since #505, never a path inside the session's
+        // own workspace.
+        //
+        // #719 Q1 (security ruling 2026-12-21): a recall that arrives after the turn opened taints
+        // ONLY the paths it carries and never re-labels the turn, so this goes through
+        // [`Self::note_named_paths_only`], not `note_untrusted`.
+        self.note_named_paths_only(text);
+    }
+
+    /// [`Self::note_untrusted_recall`] for the turn-OPENING fold prefix, which does label the
+    /// turn: the recalled block is part of the stable prefix built when the turn opens, so the
+    /// `UntrustedRecall` origin is what `the_fold_prefix_*` and the #502 resumed-session rows pin.
+    /// A recall arriving later in an already-open operator turn stays `Operator` — see
+    /// [`Self::note_named_paths_only`] (#719 Q1).
+    fn note_turn_opening_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
+        let text = Self::recall_untrusted_text(items, operator_brief, self.own_session_id());
+        if text.is_empty() {
+            return;
+        }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 
