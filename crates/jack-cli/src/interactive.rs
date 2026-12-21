@@ -5433,6 +5433,11 @@ pub async fn run_interactive(
     // the obligation alive. Positional rather than a counter, so it cannot drift from the queue:
     // the forward PEEKS, so every entry is still there for the owed turn to fold.
     let mut relayed_by_turn = 0usize;
+    // #727: the last term tuple the `relay-91 guard` probe reported, so the line is emitted only
+    // when the relay state CHANGES. It used to log at the turn-loop head on EVERY pass, which the
+    // 30 fps chip tick and the 500 ms inbox poll re-entered while the session sat idle — 993k
+    // identical lines (110 MB) in 5 h. `None` until the first pass, so the baseline still lands.
+    let mut last_guard: Option<(usize, usize, usize, bool)> = None;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -5500,13 +5505,22 @@ pub async fn run_interactive(
         // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
         // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
         // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
-        jack_provider::debug::log(&format!(
-            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+        // #727: and it is emitted only when the tuple CHANGES — the loop head runs on every idle
+        // wake (the 30 fps chip tick, the 500 ms inbox poll), so an unconditional log here wrote
+        // ~30 identical lines a second (993k lines / 110 MB in 5 h) while nothing was happening.
+        let guard = (
             reports_inbox.count(),
             relayed_by_turn,
             relayed_upto,
             ui.composer_text().trim().is_empty(),
-        ));
+        );
+        if last_guard != Some(guard) {
+            last_guard = Some(guard);
+            jack_provider::debug::log(&format!(
+                "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                guard.0, guard.1, guard.2, guard.3,
+            ));
+        }
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             // #400: a turn taken off the queue is the operator's own only when the prompt came from
