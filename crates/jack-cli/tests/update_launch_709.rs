@@ -527,7 +527,11 @@ fn a_rollback_is_not_undone_by_the_next_launch() {
     );
 
     // The operator rejects it.
-    let rolled = jack(&home, &["update", "--rollback"], &[("JACK_UPDATE_URL", url.as_str())]);
+    let rolled = jack(
+        &home,
+        &["update", "--rollback"],
+        &[("JACK_UPDATE_URL", url.as_str())],
+    );
     assert_eq!(
         home.current_version().as_deref(),
         Some("0.2.0"),
@@ -556,7 +560,6 @@ fn a_rollback_is_not_undone_by_the_next_launch() {
         second.stderr
     );
 }
-
 
 /// sees zero connections and nothing is installed.
 ///
