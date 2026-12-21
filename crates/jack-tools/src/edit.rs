@@ -349,10 +349,10 @@ impl Tool for Edit {
             // lanes round a re-read loop that could never break.
             if read_would_refuse_scope(ctx, &self.created, &path) {
                 refuse_not_read(&self.ledger, &path);
-                return Outcome::error(OUT_OF_SCOPE);
+                return Outcome::harness_error(OUT_OF_SCOPE);
             }
             refuse_not_read(&self.ledger, &path);
-            return Outcome::error(NOT_READ);
+            return Outcome::harness_error(NOT_READ);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
         // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
@@ -371,7 +371,7 @@ impl Tool for Edit {
         // generated artifact must still be told to run its script rather than to re-read.
         if !ledger::unchanged(&self.ledger, &path) {
             refuse_stale(&path);
-            return Outcome::error(STALE);
+            return Outcome::harness_error(STALE);
         }
         let original = match std::fs::read_to_string(&path) {
             Ok(original) => original,
@@ -383,17 +383,17 @@ impl Tool for Edit {
         // lines away, in text the model had never seen.
         if !ledger::licenses(&self.ledger, &path, &original, old_string) {
             refuse_unlicensed_match(&self.ledger, &path, &original, old_string);
-            return Outcome::error(NOT_READ);
+            return Outcome::harness_error(NOT_READ);
         }
 
         let count = original.matches(old_string).count();
         if count == 0 {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "<tool_use_error>String to replace not found in file.\nString: {old_string}</tool_use_error>"
             ));
         }
         if count > 1 && !replace_all {
-            return Outcome::error(format!(
+            return Outcome::harness_error(format!(
                 "<tool_use_error>Found {count} matches of the string to replace, but replace_all is false. \
                  To replace all occurrences, set replace_all to true. To replace only one occurrence, please \
                  provide more context to uniquely identify the intended match.</tool_use_error>"
