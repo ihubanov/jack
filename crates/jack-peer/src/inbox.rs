@@ -365,6 +365,11 @@ impl PeerInbox {
     /// that journals the frame and queues it for the model — which can block for as long as a turn
     /// holds its locks. A sender must not have to wait that out, or it reports a timeout for a
     /// message that landed, and re-sends.
+    ///
+    /// **A sender that has already half-closed is released at once** (#717): the write side is shut
+    /// down before `on_message`, so the sender's own read sees an EOF rather than waiting out the
+    /// callback. That is conditional on the read side being at EOF — a live connection keeping
+    /// the socket open for another frame is left alone.
     #[cfg(unix)]
     pub fn handle_stream<F>(stream: UnixStream, on_message: &F) -> io::Result<()>
     where
@@ -404,9 +409,12 @@ impl PeerInbox {
     {
         authorize_peer(&stream, expected_uid)?;
         let mut writer = stream.try_clone()?;
-        let reader = BufReader::new(stream);
-        for line in reader.lines() {
-            let line = line?;
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
             if line.trim().is_empty() {
                 continue;
             }
@@ -469,11 +477,81 @@ impl PeerInbox {
                 writer.write_all(&reply)?;
                 writer.flush()?;
             }
+            // #717: the sender may have HALF-CLOSED right after writing its line — the official
+            // runtime does (`Shutdown::Write` at 0.128 s in the supervisor trace). If so there is
+            // nothing more to read on this connection, and the EOF that would normally end the
+            // loop is only seen by the NEXT `read_line`, which sits behind `on_message` — a call
+            // that blocks on a turn's lock for seconds. A sender waiting for the connection to
+            // close would wait all that out and report "Timed out sending" against a receipt that
+            // had already arrived.
+            //
+            // So when the read side is already at EOF, shut our write side down BEFORE the
+            // callback: the sender gets its EOF at once and stops waiting. Delivery still happens
+            // — `on_message` runs below — and the loop then ends, because there is nothing more to
+            // read. The EOF check is what makes this safe for a live multi-frame connection
+            // (`ping_gets_pong_and_unknown_gets_error` sends a second line on the same socket): a
+            // sender that has NOT half-closed leaves a read that would BLOCK, not an EOF, so this
+            // arm is not taken.
+            let half_closed = Self::sender_closed(&mut reader)?;
+            if half_closed {
+                // Best-effort: the peer may already have gone, and a failed shutdown must not
+                // turn an acknowledgement that did land into an error.
+                let _ = writer.shutdown(std::net::Shutdown::Write);
+            }
             if let Some(frame) = deliver {
                 on_message(frame);
             }
+            if half_closed {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Whether the peer has closed its write side (sending an EOF), probed without blocking (#717).
+    ///
+    /// A `recv(2)` with `MSG_PEEK | MSG_DONTWAIT`: `0` is an orderly EOF, `> 0` pending bytes that
+    /// stay in the queue, and `EAGAIN` "still open, nothing yet". Anything other than EOF means the
+    /// connection is LIVE and must not be shut down.
+    ///
+    /// `MSG_PEEK` leaves any byte where it is and `MSG_DONTWAIT` makes the call return instead of
+    /// waiting on the peer, so this cannot consume input or block: the surrounding `BufReader` is
+    /// untouched and the socket's own mode is never changed (it is shared across the dup'd fds and
+    /// across threads).
+    ///
+    /// The buffered short-circuit matters: `BufReader` may already hold a pending line from a
+    /// multi-frame sender, and that is data to read next, never an EOF.
+    #[cfg(unix)]
+    fn sender_closed(reader: &mut BufReader<UnixStream>) -> io::Result<bool> {
+        if !reader.buffer().is_empty() {
+            return Ok(false);
+        }
+        let fd = reader.get_ref().as_raw_fd();
+        let mut probe = [0u8; 1];
+        // SAFETY: `fd` is a live connected socket owned by the stream, `probe` is a valid
+        // one-byte out-buffer whose length is passed, and the flags only read (`MSG_PEEK`) and
+        // never block (`MSG_DONTWAIT`).
+        let n = unsafe {
+            libc::recv(
+                fd,
+                probe.as_mut_ptr().cast(),
+                probe.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return Ok(true);
+        }
+        if n > 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
+            // The peer is gone either way; there is nothing left to write to it.
+            io::ErrorKind::ConnectionReset => Ok(true),
+            _ => Err(err),
+        }
     }
 }
 
