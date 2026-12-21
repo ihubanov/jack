@@ -1100,16 +1100,29 @@ fn plugin_loading_section() -> Value {
             {"tier": "project", "via": "<cwd>/.jack/plugin", "precedence": 2},
             {"tier": "installed", "via": "the installed plugin cache", "precedence": 3},
         ],
-        // The distinction a reader gets wrong: the project tier is normally discovered by the
-        // LAUNCH WRAPPER, which passes it as `--plugin-dir`; the binary then splits that spelling
-        // back out to its own tier (main.rs:1797-1801). A `jack` invoked without the wrapper
-        // therefore loads nothing from `.jack/plugin`.
-        "project_tier_discovery": "launch wrapper passes it as --plugin-dir; the binary re-sorts that spelling to the project tier, it does not scan the directory",
+        // CORRECTED (#332 phase 3 follow-up): two copies of this key had accumulated and the
+        // surviving sentence — "the binary itself does not scan it" — is FALSE. `main.rs:1863`
+        // pushes `<cwd>/.jack/plugin` whenever it exists and was not already passed, so a plain
+        // `jack` inside a project tree DOES load the project tier; a launch wrapper's
+        // `--plugin-dir` spelling of the same path is re-sorted into that slot (`main.rs:1858`),
+        // not loaded a second time.
+        "project_tier_discovery": "the project tier loads whenever <cwd>/.jack/plugin exists: the assembly pushes it directly (main.rs:1863) and re-sorts a launch wrapper's --plugin-dir spelling of the same path into that slot",
         "dedupe": "by manifest name, first sighting wins, so loading one plugin from two roots fires its hooks once",
-        // The binary does NOT scan `.jack/plugin` itself: a launch wrapper passes it in through the
-        // flag and the assembly sorts that spelling back to the project tier (main.rs:1797-1801).
-        // A `root_order` list reads as discovery unless this says otherwise.
-        "project_tier_discovery": "the launch wrapper passes <cwd>/.jack/plugin as --plugin-dir; the binary itself does not scan it",
+        // #332 phase 3 follow-up: how a plugin is SCOPED to one project — the question the eval
+        // scored "no mechanism named", because the artifact carried the project PATHS but never
+        // the word `--scope`. The flag and its values are the clap derive (`plugin_cmd.rs:31`,
+        // repeated on enable/disable/install/uninstall/update) and the store it writes is
+        // `scoped_store_at` (`plugin_cmd.rs:253`); both are cited rather than retyped as a second
+        // source of truth.
+        "scope_switch": {
+            "flag": "--scope",
+            "values": ["user", "project"],
+            "default": "user",
+            "commands": ["plugin install", "plugin enable", "plugin disable", "plugin uninstall", "plugin update"],
+            "usage": "jack plugin install --scope project <name> — and the same `--scope project` on enable, disable, uninstall and update",
+            "project_store": "<cwd>/.jack/plugins (the project tier's own store, so a pin written here is invisible to every other project)",
+            "site": "crates/jack-cli/src/plugin_cmd.rs:31",
+        },
         "consumed_entries": plugin_entries(),
         "manifest_dir_token": format!(
             "{MANIFEST_DIR_TOKEN} stands for the plugin root's manifest directory; it is spelled out only in source (`plugin_ident::MANIFEST_DIR`), never in this artifact, because the word in it is one the public voice gate scans for and a generated file cannot be allowlisted"
@@ -1610,6 +1623,76 @@ mod tests {}
             .map(|v| v.as_str().expect("verb is a string"))
             .collect();
         assert_eq!(acting, ["add", "list", "remove", "update"]);
+    }
+
+    /// #332 phase 3 eval row `plugin-scope-one-project`: the artifact carried the project PATHS
+    /// but never the word `--scope`, so "how do I scope a plugin to one project" had no mechanism
+    /// to name. RED before the fix: `scope_switch` is absent from the section and the first assert
+    /// panics on `null`.
+    #[test]
+    fn plugin_loading_carries_the_scope_switch() {
+        let section = plugin_loading_section();
+        let scope = &section["scope_switch"];
+        assert_eq!(
+            scope["flag"].as_str(),
+            Some("--scope"),
+            "the flag the eval's expect token names must be in the map: {section}"
+        );
+        let values: Vec<&str> = scope["values"]
+            .as_array()
+            .expect("values is an array")
+            .iter()
+            .map(|v| v.as_str().expect("value is a string"))
+            .collect();
+        assert!(
+            values.contains(&"project"),
+            "`--scope project` is the answer to the question: {values:?}"
+        );
+        assert!(
+            scope["usage"]
+                .as_str()
+                .expect("usage is a string")
+                .contains("--scope project"),
+            "the usage sentence must spell the flag and its value together"
+        );
+        // The project store is the thing the scope writes into, so the section must not imply the
+        // pin is user-wide.
+        assert!(
+            scope["project_store"]
+                .as_str()
+                .expect("project_store is a string")
+                .contains(".jack/plugins"),
+            "the project store must be named"
+        );
+    }
+
+    /// The `project_tier_discovery` row had TWO copies and the surviving one said the binary
+    /// "does not scan" `.jack/plugin` — false: `main.rs:1863` pushes it whenever it exists. RED
+    /// before the fix: the surviving sentence matches the old wording.
+    #[test]
+    fn project_tier_discovery_says_the_binary_loads_it() {
+        let section = plugin_loading_section();
+        let discovery = section["project_tier_discovery"]
+            .as_str()
+            .expect("project_tier_discovery is a string");
+        assert!(
+            !discovery.contains("does not scan it"),
+            "the binary DOES load the project tier when it exists: {discovery}"
+        );
+        assert!(
+            discovery.contains("main.rs:1863"),
+            "the corrected row must cite the site that loads it: {discovery}"
+        );
+    }
+
+    /// The still-pointed-at rule: `plugin_loading` now carries a `--scope` row, but the section
+    /// must keep the paths a reader needs for the same question.
+    #[test]
+    fn plugin_loading_still_names_the_project_plugin_root() {
+        let section = plugin_loading_section();
+        let rendered = section.to_string();
+        assert!(rendered.contains(".jack/plugin"), "{rendered}");
+        assert!(rendered.contains(".jack/plugins"), "{rendered}");
     }
 
     /// The project tier is emitted as paths under the real constant, so a rename of the tier carries

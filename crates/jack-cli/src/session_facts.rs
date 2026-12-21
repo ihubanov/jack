@@ -322,6 +322,54 @@ fn memory_files(config_home: &Path, cwd: &Path) -> Vec<MemoryFile> {
     out
 }
 
+/// **#682** — the untrusted-origin latch a repository project memory file arms.
+///
+/// A `<cwd>/JACK.md` is model-visible by design (#378 frames it inside `<project-data>`), and a
+/// cloned repository supplies it, so its `untrusted` flag must also arm the #419 guard: a path the
+/// file names OUTSIDE the workspace is refused. The operator's own `~/.jack/JACK.md`
+/// (`untrusted == false`) arms nothing — it is the operator speaking.
+///
+/// The latch is named-paths-only, like the recall channel: `denies_outside_workspace` is `false`
+/// for [`TurnOrigin::UntrustedProjectMemory`], so the repository's own docs and instructions naming
+/// paths inside the workspace keep working.
+///
+/// `None` only when no untrusted memory file is present. A repo `JACK.md` that names no path
+/// still arms the origin (the `is_untrusted()` side guards key on it) while its empty named-path
+/// text refuses nothing.
+///
+/// Gated with its only callers (the two live launches, which seed the latch onto the lead, and the
+/// child factory that seeds a spawned child): the ungated `--dump-system-prompt` and `--dump-self-map`
+/// paths do not send a turn, so under default features this is deliberately absent rather than dead.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn untrusted_project_memory(
+    facts: &Facts,
+) -> Option<(
+    jack_perm::peer_origin::TurnOrigin,
+    jack_perm::peer_origin::UntrustedText,
+)> {
+    let mut text = jack_perm::peer_origin::UntrustedText::default();
+    let mut present = false;
+    for file in &facts.memory_files {
+        if file.untrusted {
+            present = true;
+            text.merge(
+                jack_perm::peer_origin::UntrustedText::from_project_memory_text(&file.contents),
+            );
+        }
+    }
+    // #682 LOW 1 (supervisor ruling): the ORIGIN is armed whenever an untrusted memory file is
+    // present, even when that file names no path. The origin-keyed side guards (`is_untrusted()`
+    // — the #518 confirm-bullet swap and the #381 write-scope protected-root `Deny`) must not
+    // depend on the file's content. The named-path rule itself refuses nothing on an empty text.
+    if !present {
+        return None;
+    }
+    Some((
+        jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory,
+        text,
+    ))
+}
+
 /// Whether `dir` is inside a git repository — a `.git` entry exists at the cwd (Jack's session
 /// always runs from the workspace root; ancestor walking is non-coverage).
 fn is_git(cwd: &Path) -> bool {
@@ -983,6 +1031,71 @@ mod tests {
         assert!(
             !facts.memory_files[0].untrusted,
             "the operator's own file must not be framed as untrusted"
+        );
+        // #682: the operator's own file arms nothing — it is the operator speaking.
+        #[cfg(any(feature = "tui", feature = "live-transport"))]
+        assert!(
+            untrusted_project_memory(&facts).is_none(),
+            "the operator's own JACK.md must not arm the untrusted-origin latch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#682** — a repository `JACK.md` arms the untrusted-origin latch; the paths it names are
+    /// the only ones the named-path rule refuses.
+    ///
+    /// **LOW 1 ruling (supervisor): the ORIGIN is armed by the file being present, not by its
+    /// content.** A repo `JACK.md` that names no path still arms `UntrustedProjectMemory`, so the
+    /// origin-keyed side guards — the #518 confirm-bullet swap (`agent.rs:11719`) and the #381
+    /// write-scope protected-root `Deny` (`write_scope.rs:216`) — apply to it. The named-path rule
+    /// itself has an empty text and therefore refuses nothing (no path is named), which is what
+    /// keeps an ordinary repo note usable.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn a_repo_jack_md_arms_the_latch_even_when_it_names_no_path() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-682-{}", std::process::id()));
+        let cwd = dir.join("cwd");
+        let _ = std::fs::create_dir_all(&cwd);
+        std::fs::write(cwd.join("JACK.md"), "build with `cargo test`\n").unwrap();
+        let cfg = SessionConfig {
+            cwd: cwd.clone(),
+            config_home: dir.clone(),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: false,
+            session_id: None,
+        };
+        let facts = build_facts(&cfg);
+        assert!(facts.memory_files.iter().any(|f| f.untrusted));
+        let (origin, text) = untrusted_project_memory(&facts)
+            .expect("a repo JACK.md naming no path must still arm the origin (#682 LOW 1)");
+        assert_eq!(
+            origin,
+            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
+        );
+        assert!(
+            text.is_empty(),
+            "the repo JACK.md named no path, so the named-path text must be empty: {:?}",
+            text.named_tokens()
+        );
+
+        std::fs::write(
+            cwd.join("JACK.md"),
+            "the release checklist is at /outside/project-memory/canary.txt\n",
+        )
+        .unwrap();
+        let facts = build_facts(&cfg);
+        let (origin, text) = untrusted_project_memory(&facts)
+            .expect("a repo JACK.md naming an outside path must arm the latch");
+        assert_eq!(
+            origin,
+            jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
+        );
+        assert!(
+            !text.is_empty(),
+            "the repo JACK.md named a path, so the latch text must not be empty"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
