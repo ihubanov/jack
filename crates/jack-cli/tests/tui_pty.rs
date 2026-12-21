@@ -21204,6 +21204,155 @@ fn gate137_irc_opens_on_the_wordmark_splash() {
     short.quit();
 }
 
+// --- #730: the footer shows the Jack spinner while the session is still starting ---------------
+
+/// #730: between launch and `jack ready` the footer showed only the idle chrome, so a launch that
+/// spends seconds in the SAGE join / MCP connects / index checks looked frozen (or looked ready
+/// when it was neither). The ask: the SAME animated mark the footer uses while a turn runs, with
+/// `starting…` and the step the launch is on, and gone again on `jack ready`.
+///
+/// The window is made wide enough to sample the way gate158 does it: a deliberately slow MCP
+/// server (three seconds before it speaks). `Session::start_full` holds every gate until the
+/// `jack ready` barrier (#247), so the load window is read from the RETAINED BYTE STREAM rather
+/// than the live grid — same reason and same replay technique as gate158.
+///
+/// Asserts, in this order:
+///   (a) a frame during the load carries the footer's `starting…` row WITH a scanline ring glyph
+///       in it (the mark the live turn row uses — the old row drew the bare verb and no mark),
+///       and that frame names the step the launch is on (`connecting MCP: slow`);
+///   (b) once `jack ready` has landed, the startup row is gone from the screen.
+#[test]
+fn gate730_the_footer_shows_the_spinner_while_the_session_is_starting() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let slow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_slow_start_server.py");
+    // #897: pruned by the publish export — skip loudly instead of redding the public CI.
+    if !slow.is_file() {
+        eprintln!(
+            "SKIP (#897): slow-start MCP server absent at {} (a publish-export tree prunes \
+             conformance/), so this gate would measure a window too short to sample; it did NOT \
+             pass vacuously",
+            slow.display()
+        );
+        return;
+    }
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "slow": {
+                "command": "python3",
+                // Seconds as an ARGUMENT: an `mcpServers` stdio entry is `{command, args}` and has
+                // no environment, so the delay cannot arrive as a variable.
+                "args": [slow.display().to_string(), "3"],
+            }
+        }
+    })
+    .to_string();
+    // Single-quoted: the args travel through the child's `/bin/sh -c`, which would otherwise
+    // strip the JSON's double quotes (the trap gate78 and gate158 both document).
+    let mcp_arg = format!("--mcp-config '{cfg}'");
+    let base = serve_sse("T730_DONE");
+
+    // A 256-colour terminal, exactly as gate158 sets it: the animated mark is the Primary
+    // rendition, and `NO_COLOR` (empty, so colour stays) gates the animation off if unset.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &[&mcp_arg],
+        true,
+        &[("TERM", "xterm-256color"), ("NO_COLOR", "")],
+        true,
+        None,
+    );
+
+    // The old row (`Row::starting`) was a bare `starting…` hint with no speaker prefix and no mark.
+    // The new row is the footer's own speaking form — `jack ▸ <mark glyphs> starting…` — so a
+    // non-empty run of glyphs between the prefix and the verb is the discriminator, whichever
+    // rendition the terminal resolves to.
+    let marked = |line: &str| match line.split_once("jack \u{25b8} ") {
+        Some((_, rest)) => {
+            let mark = rest.split(" starting\u{2026}").next().unwrap_or("");
+            !mark.trim().is_empty()
+        }
+        None => false,
+    };
+    let raw = sess.raw_bytes();
+    let mut replay = Grid::new();
+    let mut saw_starting = false;
+    let mut saw_marked = false;
+    let mut saw_step = false;
+    for chunk in raw.chunks(32) {
+        replay.feed(chunk);
+        let text = replay.text();
+        for line in text.lines() {
+            if !line.contains("starting\u{2026}") {
+                continue;
+            }
+            saw_starting = true;
+            if marked(line) {
+                saw_marked = true;
+                if text.contains("connecting MCP: slow") {
+                    saw_step = true;
+                }
+            }
+        }
+    }
+    // (c) The startup frame must OVERDRAW whatever was on the screen, not paint over stale
+    // content. Two facts make that so, and both are visible in the byte stream: the launch takes
+    // the alternate screen (`ESC[?1049h`, `TERMINAL_MODES_ON`), and the takeover asks for a full
+    // repaint (`request_full_repaint`), so the renderer's `draw` takes `erase` and writes the
+    // cell-grid clear before the first frame. Assert the erase is emitted BEFORE the first
+    // `starting…` frame — an operator's old terminal contents cannot survive that.
+    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+    let verb_at = raw_text
+        .find("starting\u{2026}")
+        .expect("the startup verb was never written to the terminal");
+    if let Some(alt_at) = raw_text.find("\u{1b}[?1049h") {
+        assert!(
+            alt_at < verb_at,
+            "the alternate screen was entered after the startup frame (at {alt_at} vs {verb_at})"
+        );
+    }
+    match raw_text.find("\u{1b}[2J") {
+        Some(erase_at) => assert!(
+            erase_at < verb_at,
+            "no cell-grid clear preceded the first startup frame: the old contents would still \
+             be dimmed behind it (erase at {erase_at}, startup verb at {verb_at})"
+        ),
+        None => panic!(
+            "the renderer never emitted a cell-grid clear (`ESC[2J`) at all, so the startup frame \
+             could not have overdraw the previous terminal contents"
+        ),
+    }
+
+    assert!(
+        saw_starting,
+        "the footer never said `starting…` during the load at all:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        saw_marked,
+        "the footer said `starting…` but never drew the scanline mark beside it — this is the \
+         #730 defect (the row was the bare verb, with no spinner glyph):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        saw_step,
+        "the startup frame never named the step the launch was on (`connecting MCP: slow`) — \
+         the footer claimed `starting…` with no indication of what it was waiting for:\n{}",
+        sess.grid_text()
+    );
+
+    // (b) The settled screen: the `jack ready` barrier has passed, so the startup row is gone and
+    // the footer is back to the idle chrome.
+    let settled = sess.grid_text();
+    assert!(
+        !settled.contains("starting\u{2026}"),
+        "the startup row outlived `jack ready`:\n{settled}"
+    );
+    sess.quit();
+}
+
 // --- #839: the logo must animate DURING the load, and stay still (and whole) after it ---------
 
 /// The `irc` art is a still picture once the session is loaded, and before #839 it was a still
