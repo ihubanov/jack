@@ -173,13 +173,21 @@ fn reported_records(message: &Message) -> Vec<(Option<usize>, &str)> {
 /// `CompletionNotification::folded` writes `{marker} {id} ("{description}") {status}]` as the
 /// unit's first line. `None` when the first line has another shape — text the harness never
 /// wrote as a fold header.
-fn report_header(unit: &str) -> Option<(&str, &str)> {
+///
+/// `pub(crate)` so [`crate::agent::is_harness_report_block`] can apply the same identity rule the
+/// ledger does (#697): a record names a report only when a header in the same block names the same
+/// spawn id (#723 F3).
+pub(crate) fn report_header(unit: &str) -> Option<(&str, &str)> {
     let line = unit.split('\n').next()?;
     let rest = line
         .strip_prefix(REPORT_MARKER)
         .or_else(|| line.strip_prefix(SHELL_REPORT_MARKER))?;
-    let body = rest.strip_suffix(']')?;
-    let (id, _) = body.trim_start().split_once(' ')?;
+    let body = rest.strip_suffix(']')?.trim_start();
+    // The id runs to the ` ("` that opens the description — `folded` writes `{id} ("{description}")
+    // {status}`, so this is the separator that ends the id however it was spelled. A first-space
+    // split is kept as a fallback for a header that omits the description, which `folded` never
+    // writes: the id then cannot contain a space, so the two agree.
+    let (id, _) = body.split_once(" (\"").or_else(|| body.split_once(' '))?;
     let (_, status) = body.rsplit_once("\") ")?;
     Some((id, status))
 }
