@@ -2050,17 +2050,6 @@ pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
         .collect()
 }
 
-/// **#702 row 4**: does the producer's [`CriterionShape`] say this text is droppable?
-///
-/// [`Unverified`] carries only the criterion's text, so the shape is looked up in the criteria the
-/// pass was handed. A text with no matching criterion is not droppable — the same direction the
-/// rest of this fix errs in: an unknown criterion is never silently discarded.
-fn item_is_droppably_shaped(text: &str, criteria: &[DerivedCriterion]) -> bool {
-    criteria
-        .iter()
-        .any(|criterion| criterion.text == text && criterion.shape.is_droppable())
-}
-
 // --- #906: a claim the reply never MADE is not a claim the turn owes -------------------------
 //
 // The second half of the issue, and the one #803/#898 both stop short of. Those issues drop claims
@@ -3356,6 +3345,13 @@ fn check_citations_inner(
         .map(|pos| calls[pos].id);
     let mut unverified = Vec::new();
     for criterion in criteria {
+        // **#702 row 4**: a criterion the PRODUCER typed droppable (`self_report` /
+        // `retrospective`) is forgiven on every arm here — keyed on THIS criterion's own typed
+        // shape, never on a lookup of its text in the slice, so a second criterion with identical
+        // text cannot lend its shape to this one (or vice versa).
+        if criterion.shape.is_droppable() {
+            continue;
+        }
         // #661 (B): a criterion whose subject is the reply's own FORM is judged against the reply
         // text, never demanded as tool evidence. Only reachable when the caller passed the reply
         // in, which only the `stop_gate_relay` path does.
@@ -3377,10 +3373,7 @@ fn check_citations_inner(
             // caller that hands criteria straight to `prove_goal_in` (a test seam, or a future
             // path that skipped the filter) still cannot be refused on one. Inert on the shipped
             // path, where the filter has already dropped these.
-            if criterion.shape.is_droppable()
-                || is_self_evident(&criterion.text)
-                || depends_on_outside_actor(&criterion.text)
-            {
+            if is_self_evident(&criterion.text) || depends_on_outside_actor(&criterion.text) {
                 continue;
             }
             // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
@@ -4213,6 +4206,14 @@ fn prove_goal_inner(
     // to identify an item, and the pair `check_citations` copies straight off the criterion. If two
     // criteria are identical in both, they are the same claim and refusing both is correct anyway.
     for criterion in criteria {
+        // **#702 row 4**: a criterion the PRODUCER typed droppable (`self_report` /
+        // `retrospective`) is dropped from the finish gate on that typed shape, keyed on the
+        // criterion in hand rather than on its text: an identical-text ordinary criterion must
+        // still be judged. Uncited it is already gone at `keep_provable`; this skips the arms that
+        // would otherwise re-refuse it.
+        if criterion.shape.is_droppable() {
+            continue;
+        }
         let kind = kinds.then(|| goal_kind(&criterion.text));
         // #814: a COMMUNICATIVE goal is settled by the REPLY and by nothing else, so it does not
         // go through (1) at all — whatever that pass said about its citation is superseded here.
@@ -4317,12 +4318,11 @@ fn prove_goal_inner(
     // "no subtasks were spawned (the cited call was stale)" is not a fact the model can fix by
     // running anything, so it must not block.
     //
-    // **#702 row 4**: the #898 shapes ride the same final filter but key on the PRODUCER-set
-    // [`CriterionShape`] looked up by text in the in-scope `criteria` (an `Unverified` item carries
-    // only its text), never on a marker in the criterion's own prose.
-    unverified.retain(|item| {
-        !item_is_droppably_shaped(item.text(), criteria) && !is_self_evident(item.text())
-    });
+    // **#702 row 4**: the #898 shapes are dropped per criterion inside the loop above, keyed on
+    // the criterion's own typed [`CriterionShape`] rather than on its text — the text lookup could
+    // not tell two criteria apart when the deriver emitted the same wording twice and typed only
+    // one droppable. This final filter retains only the #803 prose rule.
+    unverified.retain(|item| !is_self_evident(item.text()));
     // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
     // never what ends the turn, on any arm that produced it.
     unverified.retain(|item| !depends_on_outside_actor(item.text()));
@@ -4462,6 +4462,12 @@ fn prove_goal_in_inner(
         (None, false, false) => prove_goal(criteria, calls),
     };
     for criterion in criteria {
+        // **#702 row 4**: a producer-typed droppable criterion is dropped on its own shape, not
+        // re-added by the surface pass — and never keyed on text, so an ordinary criterion with
+        // the same wording is still graded.
+        if criterion.shape.is_droppable() {
+            continue;
+        }
         // Already refused on its citation: one reason per defect, as in `prove_goal`.
         //
         // #833: a WAITING item counts as "already refused" here too, or the surface pass below would
@@ -4492,9 +4498,7 @@ fn prove_goal_in_inner(
     // below, so the surface arm would happily put an absence criterion straight back. Kept before
     // the coherence push — that gap is a property of the repository, named by the code rather than
     // derived from the model, so it is always provable and must never be filtered here.
-    unverified.retain(|item| {
-        !item_is_droppably_shaped(item.text(), criteria) && !is_self_evident(item.text())
-    });
+    unverified.retain(|item| !is_self_evident(item.text()));
     // #894 cause 2: and the belt to that filter's braces — a criterion waiting on the operator is
     // never what ends the turn, on any arm that produced it.
     unverified.retain(|item| !depends_on_outside_actor(item.text()));
@@ -5485,7 +5489,7 @@ the list of tool calls a run has made, each with an `id`.\n\
 \n\
 Reply with ONE JSON object and nothing else:\n\
 {\"criteria\":[{\"text\":\"...\",\"evidence\":12,\"evidence_kind\":\"observation\",\"confidence\":\
-\"observed\",\"source\":\"test_runner\",\"shape\":\"self_report\"}]}\n\
+\"observed\",\"source\":\"test_runner\"}]}\n\
 \n\
 Rules:\n\
 - Each criterion is a check the request implies, in one short line. State the end-state the request \
@@ -5516,6 +5520,15 @@ rides in the request and no call can print it, so \"check it now\" has nothing t
 out a criterion about a state that is ALREADY GONE by the time you answer because the request asked \
 for it to be removed (\"the note exists … before cleanup\" after the request said delete the note): \
 cite the call that observed it, which is enough.\n\
+- `shape` is OPTIONAL and classifies the criterion itself — you are the only one who sets it. Omit \
+`shape` for an ORDINARY criterion (the end-state the request asks for, which a call can show): \
+that is the default and almost every criterion. The only other values are \"self_report\" (a \
+claim about your own context, memory or intentions), \"retrospective\" (a claim naming a moment \
+the run deliberately left, e.g. a file the request asked to remove) and \"past\" (a claim \
+explicitly about a PAST state). Use them ONLY on a criterion that is one of those — never on an \
+ordinary end-state criterion — so the gate can drop or forgive an uncited or aged one instead of \
+refusing the turn; anything unrecognised is treated as ordinary. Where the #898 rule above already \
+tells you to leave such a criterion out, leave it out; this field is for one you emit anyway.\n\
 - Give at most 8 criteria, most important first. If the request implies none beyond what the log \
 already shows, reply {\"criteria\":[]}.";
 
