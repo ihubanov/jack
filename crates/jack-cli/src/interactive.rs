@@ -5433,6 +5433,11 @@ pub async fn run_interactive(
     // the obligation alive. Positional rather than a counter, so it cannot drift from the queue:
     // the forward PEEKS, so every entry is still there for the owed turn to fold.
     let mut relayed_by_turn = 0usize;
+    // #727: the last term tuple the `relay-91 guard` probe reported, so the line is emitted only
+    // when the relay state CHANGES. It used to log at the turn-loop head on EVERY pass, which the
+    // 30 fps chip tick and the 500 ms inbox poll re-entered while the session sat idle — 993k
+    // identical lines (110 MB) in 5 h. `None` until the first pass, so the baseline still lands.
+    let mut last_guard: Option<(usize, usize, usize, bool)> = None;
     // #468: the lead's own file inbox, drained by the idle poll below. It is `team-lead`'s inbox
     // under the default team — exactly the name a worker's `SendMessage {to: "team-lead"}`
     // addresses.
@@ -5500,13 +5505,22 @@ pub async fn run_interactive(
         // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
         // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
         // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
-        jack_provider::debug::log(&format!(
-            "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+        // #727: and it is emitted only when the tuple CHANGES — the loop head runs on every idle
+        // wake (the 30 fps chip tick, the 500 ms inbox poll), so an unconditional log here wrote
+        // ~30 identical lines a second (993k lines / 110 MB in 5 h) while nothing was happening.
+        let guard = (
             reports_inbox.count(),
             relayed_by_turn,
             relayed_upto,
             ui.composer_text().trim().is_empty(),
-        ));
+        );
+        if last_guard != Some(guard) {
+            last_guard = Some(guard);
+            jack_provider::debug::log(&format!(
+                "relay-91 guard: inbox={} by_turn={} forwarded={} composer_empty={}",
+                guard.0, guard.1, guard.2, guard.3,
+            ));
+        }
         let (event, autonomous) = if let Some((text, taken)) = take_queued_turn(&queued_prompts) {
             promote_seqs = taken.iter().map(jack_core::QueuedPrompt::seq).collect();
             // #400: a turn taken off the queue is the operator's own only when the prompt came from
@@ -8470,6 +8484,11 @@ pub async fn run_interactive(
     // after a turn that settled on its own. `None` reasoning (the window could not be armed) and
     // `None` ending (a session that never even started a turn) still write nothing; the helper's own
     // switch test covers the default-off case.
+    // #711: the session is exiting, so no held submit may sleep through the held-retry schedule
+    // while a human waits on the exit. Every write below (the lesson write, the session-end
+    // observation, the exit drain) then spools a held answer to the outbox at once for the next
+    // session instead of retrying 2+4+6 s per submit.
+    sage_surface.begin_exit();
     if let (Some(window), Some((outcome, verified, final_state, turns))) =
         (reasoning.as_ref(), last_ending)
     {
@@ -8514,6 +8533,16 @@ pub async fn run_interactive(
         if failed.is_none() {
             sage_surface.drain_outbox_on_exit();
         }
+    }
+    // #711: one line, after the exit-path writes and the exiting drain, saying how many facts are
+    // waiting in the durable outbox for the next session. `begin_exit` above made every held submit
+    // in those writes spool at once instead of sleeping through the held-retry schedule, so this is
+    // the count the next session's startup drain will pick up.
+    let queued = sage_surface.outbox_pending_on_exit();
+    if queued > 0 {
+        crate::notice_sink::emit(&format!(
+            "memory: {queued} facts queued for the next session"
+        ));
     }
     // #714: the dense tier's counters, once per session and only when the switch is on. The summary
     // is `None` with `JACK_TRANSCRIPT_DENSE` off, so the default costs no line at all rather than a
