@@ -5021,10 +5021,10 @@ impl EvidenceRefusal {
     pub fn reason(&self) -> String {
         match self {
             Self::TerminalError { tool } => format!(
-                "(A) verification (#600): the last tool result in this run was an ERROR (from \
-                 `{tool}`), so the run's own output does not show the task working. Runtime errors \
-                 that are still visible in the output mean the task is not done. Resolve it and \
-                 show a successful result before concluding."
+                "(A) verification (#600): a tool result in this run was an ERROR (from `{tool}`) \
+                 and nothing later repaired it, so the run's own output does not show the task \
+                 working. Runtime errors that are still visible in the output mean the task is not \
+                 done. Resolve it and show a successful result before concluding."
             ),
             Self::ParseErrorNoCommand { fault } => format!(
                 "(A) verification (#600): the previous turn had a {fault} and no command ran, so \
