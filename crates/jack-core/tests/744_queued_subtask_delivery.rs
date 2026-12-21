@@ -655,7 +655,7 @@ async fn a_run_that_ends_mid_round_joins_the_thread_and_claims_no_further_row() 
          claimed and executed after the run returned (total executions={execs}, rows=3, width=2)"
     );
     assert!(
-        execs >= 1 && execs <= 2,
+        (1..=2).contains(&execs),
         "only the rows claimed before the run ended may have run, got {execs} executions"
     );
 
