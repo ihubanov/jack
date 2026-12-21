@@ -1792,8 +1792,8 @@ fn claim_launch_check(layout: &Layout, now: Duration) -> bool {
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
-    let throttled = last
-        .is_some_and(|recorded| now >= recorded && now - recorded < LAUNCH_CHECK_INTERVAL);
+    let throttled =
+        last.is_some_and(|recorded| now >= recorded && now - recorded < LAUNCH_CHECK_INTERVAL);
     if throttled {
         return false;
     }
@@ -3653,7 +3653,7 @@ mod tests {
         // wedging the feature off until the clock catches up.
         fs::write(
             launch_check_stamp(&layout),
-            (t0 + 100_000).as_secs().to_string(),
+            (t0 + Duration::from_secs(100_000)).as_secs().to_string(),
         )
         .unwrap();
         assert!(
