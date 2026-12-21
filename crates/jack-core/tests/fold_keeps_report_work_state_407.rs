@@ -52,15 +52,21 @@ fn assistant(text: &str) -> Message {
 }
 
 /// A background report as the lead receives it (`Agent::fold_background_reports`): a harness meta
-/// user turn carrying the rendered report, never the user's own words.
+/// user turn carrying the rendered report **and** the typed `Reported` record the fold attaches
+/// beside it (#328, #697), never the user's own words.
 fn report(state: &str) -> Message {
     Message {
         role: Role::User,
-        content: vec![ContentBlock::Text {
-            text: format!(
-                "[background subagent spawn-6 (\"#380 step 6 corpus\") completed]\n{state}"
-            ),
-        }],
+        content: vec![
+            ContentBlock::Text {
+                text: format!(
+                    "[background subagent spawn-6 (\"#380 step 6 corpus\") completed]\n{state}"
+                ),
+            },
+            ContentBlock::Event(jack_provider::TranscriptEvent::Reported {
+                id: "spawn-6".into(),
+            }),
+        ],
         // Harness feedback, not the user's words: never a cue and never a pin (#228).
         is_meta: true,
     }
