@@ -2732,6 +2732,18 @@ async fn run(mut cli: Cli) -> ExitCode {
         let _ = crate::update::flip_staged_on_launch(&crate::update::Layout::default_prefix());
     }
 
+    // #709: update ON LAUNCH. The operator ask is that a restart runs the newest signed build on
+    // every install with no polling, so the seam checks the signed manifest with a short timeout,
+    // installs a newer build, flips `current` and RE-EXECS into it — this launch then runs the new
+    // binary. Fail-open throughout: an offline machine, a stalled mirror, a bad signature or a
+    // failed smoke test leaves the installed build running, and `JACK_AUTO_UPDATE=0` makes no
+    // network call at all. Placed after the local staged flip so a build already on disk from an
+    // earlier background pass is preferred over a fresh download, and before any session starts.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    {
+        let _ = crate::update::update_on_launch(&crate::update::Layout::default_prefix());
+    }
+
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
     // prompt is needed; a supplied one is ignored in this mode.

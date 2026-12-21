@@ -1694,6 +1694,171 @@ fn next_staged(layout: &Layout) -> Option<(String, String)> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// #709: update ON LAUNCH — the newest signed build runs in THIS launch, with no polling
+// ---------------------------------------------------------------------------------------------
+//
+// The operator ask (2026-12-21): "I just want to have updated jack on restart", on every install.
+// The launch seam therefore checks the signed manifest BEFORE the session starts, and when it
+// names a newer build it installs, flips and RE-EXECS into it, so this launch already runs the
+// newest release. Everything is fail-open: an offline machine, a stalled mirror, a bad signature
+// or a failed smoke test leaves the installed build running. `JACK_AUTO_UPDATE=0` makes NO network
+// call at all. The once-a-day background pass is kept only as the offline fallback: a launch that
+// could not reach the mirror asks nothing of it, and a build it stages later still flips on the
+// next launch through [`flip_staged_on_launch`].
+
+/// How a launch-time manifest fetch went, split so the caller can be QUIET about an outage and LOUD
+/// about a verification failure.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+enum LaunchManifest {
+    /// A signature-verified manifest, with the exact bytes and signature it came from.
+    Signed { bytes: Vec<u8>, signature: String },
+    /// The mirror could not be read: offline, stalled, or a failed transfer. Fail-open and quiet.
+    Unreachable(String),
+    /// The mirror answered with something that failed verification. Logged loudly.
+    Refused(String),
+}
+
+/// Fetch and signature-verify the manifest under [`CHECK_BUDGET`].
+///
+/// The signature is checked HERE rather than left to [`install_and_flip`] because the two outcomes
+/// deserve different voices: an unreachable mirror is a routine outage and says nothing, a
+/// signature that does not verify is loud. [`check_manifest`] folds both into `Unavailable`, which
+/// is right for a one-line reminder and wrong for a launch that is about to install code.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+fn fetch_launch_manifest(url: &str) -> LaunchManifest {
+    let dir = match ManifestDir::new() {
+        Ok(dir) => dir,
+        Err(e) => return LaunchManifest::Unreachable(format!("no private manifest dir: {e}")),
+    };
+    let (tmp, sig_tmp) = match (dir.manifest(), dir.signature()) {
+        (Ok(tmp), Ok(sig_tmp)) => (tmp, sig_tmp),
+        (Err(e), _) | (_, Err(e)) => {
+            return LaunchManifest::Unreachable(format!("could not claim a manifest path: {e}"))
+        }
+    };
+    if let Err(e) = fetch_within(url, &tmp, Some(CHECK_BUDGET)) {
+        return LaunchManifest::Unreachable(e.to_string());
+    }
+    if let Err(e) = fetch_within(&format!("{url}.minisig"), &sig_tmp, Some(CHECK_BUDGET)) {
+        return LaunchManifest::Unreachable(format!("could not fetch the signature: {e}"));
+    }
+    let bytes = match fs::read(&tmp) {
+        Ok(bytes) => bytes,
+        Err(e) => return LaunchManifest::Unreachable(format!("could not read the manifest: {e}")),
+    };
+    let signature = fs::read_to_string(&sig_tmp).unwrap_or_default();
+    if let Err(e) = verify_manifest(&bytes, &signature) {
+        return LaunchManifest::Refused(e.to_string());
+    }
+    LaunchManifest::Signed { bytes, signature }
+}
+
+/// #709: check the signed manifest and run a newer build in THIS launch.
+///
+/// Runs on every real launch (interactive, held and `-p`), before the session starts. The manifest
+/// fetch is bounded by [`CHECK_BUDGET`]; a newer build is installed through [`install_and_flip`]
+/// (signature, sha256, length, unpack, atomic flip, smoke test, rollback on smoke failure) and the
+/// process is then replaced by the new binary with the SAME argv and environment, so the rest of
+/// this launch runs it.
+///
+/// The floor for "newer" is what `current` NAMES rather than the stamp of the running binary: after
+/// the re-exec the new build reads its own `current`, finds the version it already runs, and stops.
+/// Comparing against the running stamp instead would re-install forever on a build that cannot name
+/// its own version.
+///
+/// Returns whether this launch installed and re-exec'd into a newer build. Fail-open throughout: a
+/// verification failure is logged loudly, a broken pipe or failed smoke is logged and skipped, and
+/// nothing here ever refuses the launch.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub fn update_on_launch(layout: &Layout) -> bool {
+    // The operator's off switch: `JACK_AUTO_UPDATE=0` makes no network call at all.
+    if !unattended_enabled() {
+        return false;
+    }
+    // A dev build with no release repo and no `JACK_UPDATE_URL` has nothing to check; staying
+    // silent keeps every ordinary launch free of a configuration complaint.
+    let Ok(url) = manifest_url() else {
+        return false;
+    };
+    let (bytes, signature) = match fetch_launch_manifest(&url) {
+        LaunchManifest::Signed { bytes, signature } => (bytes, signature),
+        LaunchManifest::Unreachable(reason) => {
+            jack_provider::debug::log(&format!("jack-update: launch check failed open: {reason}"));
+            return false;
+        }
+        LaunchManifest::Refused(reason) => {
+            eprintln!("jack: update failed: {reason}");
+            return false;
+        }
+    };
+    let manifest: Manifest = match serde_json::from_slice(&bytes) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            eprintln!("jack: update failed: the manifest is not valid JSON: {e}");
+            return false;
+        }
+    };
+    let offered = match checked_version(&manifest.version) {
+        Ok(version) => version,
+        Err(e) => {
+            eprintln!("jack: update failed: {e}");
+            return false;
+        }
+    };
+    let installed = layout
+        .current_version()
+        .unwrap_or_else(|| running_version().to_owned());
+    if !is_newer(&offered, &installed) {
+        return false;
+    }
+    // Refuse to flip `current` out from under another live Jack process — the #299 safety property
+    // a staged flip already keeps. Our own pid is excluded (this launch runs from that directory),
+    // and a launch that cannot flip simply keeps the installed build: fail-open, and the next
+    // launch retries.
+    if let Some(current) = layout.current_version() {
+        if live_versions_except(layout, Some(std::process::id())).contains(&current) {
+            jack_provider::debug::log(&format!(
+                "jack-update: launch update skipped: another jack process still runs {current}"
+            ));
+            return false;
+        }
+    }
+    eprintln!("jack: updating to v{offered}");
+    match install_and_flip(layout, &bytes, &signature) {
+        Ok(applied) => {
+            eprintln!("jack: now on v{}", applied.version);
+            let bin = layout
+                .version_dir(&applied.version)
+                .join("bin")
+                .join("jack");
+            reexec(&bin);
+            true
+        }
+        // `install_and_flip` has already rolled back and marked the build bad on a smoke failure,
+        // so the installed build is intact: say why and launch it.
+        Err(e) => {
+            eprintln!("jack: update failed: {e}");
+            false
+        }
+    }
+}
+
+/// Replace this process with `bin`, keeping argv and the environment, so the rest of THIS launch
+/// runs the build just installed. A failed exec is logged and the launch continues on the installed
+/// build.
+#[cfg(all(any(feature = "tui", feature = "live-transport"), unix))]
+fn reexec(bin: &Path) {
+    use std::os::unix::process::CommandExt as _;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let err = Command::new(bin).args(&args).exec();
+    eprintln!("jack: could not run {}: {err}", bin.display());
+}
+
+/// The default build starts no session, so nothing reaches the launch seam there.
+#[cfg(all(any(feature = "tui", feature = "live-transport"), not(unix)))]
+fn reexec(_bin: &Path) {}
+
 /// Flip the version a previous launch staged: the unattended update's NEXT-LAUNCH half.
 ///
 /// Runs on every real launch (interactive and `-p`), BEFORE the session starts, and does only the
