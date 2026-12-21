@@ -3103,8 +3103,16 @@ fn original_user_task(messages: &[Message]) -> Option<String> {
 /// then read back as the operator's own words, which is exactly the laundering #575's subtraction
 /// must not allow: a path only a subagent report named would become operator authority.
 ///
-/// So the cut is taken at the boundary the merge actually created, using the same
-/// [`is_harness_block`] predicate the replay asks for the same question (#846).
+/// So the cut is taken at the boundary the merge actually created. A block the harness OWNS from
+/// its opening bytes (a folded report block, a peer message, a merged nudge) ends the operator's
+/// turn here.
+///
+/// #702 row 5 made [`is_harness_block`] a WHOLE-block test — any line-start marker makes the block
+/// harness text — and that is right for authorship (`operator_origin`). It is wrong for THIS cut:
+/// a block that carries the operator's ask and then a folded unit on a later line is harness text
+/// for authorship, yet the ask before that marker is still the operator's own words. So the break
+/// is taken on the block's OPENING bytes ([`block_opens_with_harness_marker`]) and [`user_words`]
+/// cuts a mid-block marker.
 ///
 /// **#702 row 1: the typed boundary supersedes the text cut.** A monitor digest that
 /// [`bound_monitor_windows`] wrote carries a [`TranscriptEvent::MonitorDigest`] record directly
@@ -3128,13 +3136,15 @@ fn operator_words_of(message: &Message, digest_bound: bool) -> String {
         {
             break;
         }
-        if is_harness_block(message, index) {
+        // The block boundary is the OPENING bytes, never the whole-block `is_harness_block` test:
+        // that test is authorship (row 5) and would cut an operator's ask at a mid-block marker.
+        if message.is_meta || block_opens_with_harness_marker(block) {
             break;
         }
         if let ContentBlock::Text { text } = block {
             let words = if digest_bound {
-                // The typed boundary is the whole rule here: the block's own opener is the only
-                // harness claim the text still makes, and `is_harness_block` above answers it.
+                // The typed boundary is the whole rule here: no block's interior is scanned for a
+                // marker opener, so a marker the operator typed or pasted mid-block stays prose.
                 text.trim_end()
             } else {
                 // Legacy fallback (#702 row 1): a transcript with no typed digest record predates
@@ -3300,6 +3310,22 @@ fn text_carries_harness_marker(text: &str) -> bool {
             .iter()
             .any(|marker| line.starts_with(marker))
     })
+}
+
+/// Whether a block OPENS with a [`HARNESS_MARKERS`] opener — the pre-#702-row-5 test.
+///
+/// This is what [`operator_words_of`] needs to know where the operator's ask ENDS: a block whose
+/// leading bytes are prose is still the operator's up to the first line-start marker [`user_words`]
+/// cuts at. Authorship is [`is_harness_block`]'s question and is judged whole (row 5); this one is
+/// only about the block boundary.
+fn block_opens_with_harness_marker(block: &ContentBlock) -> bool {
+    let ContentBlock::Text { text } = block else {
+        return false;
+    };
+    let text = text.trim_start();
+    HARNESS_MARKERS
+        .iter()
+        .any(|marker| text.starts_with(marker))
 }
 
 /// #649 (A.2 rung 4): the code chain's answer, for the arms where the judge could not give one.
