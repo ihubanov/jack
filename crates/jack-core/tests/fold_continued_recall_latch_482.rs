@@ -219,6 +219,7 @@ impl ToolRunner for GuardedRunner {
             .push(refusal.clone());
         match refusal {
             Some(reason) => ToolOutput {
+                harness_authored: false,
                 content: format!("DENIED: {reason}"),
                 blocks: None,
                 transcript: None,
@@ -226,6 +227,7 @@ impl ToolRunner for GuardedRunner {
                 outcome: None,
             },
             None => ToolOutput {
+                harness_authored: false,
                 content: "127.0.0.1 localhost".into(),
                 blocks: None,
                 transcript: None,

@@ -76,6 +76,7 @@ struct AnythingRunner;
 impl ToolRunner for AnythingRunner {
     async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
+            harness_authored: false,
             content: format!("{tool} ok"),
             blocks: None,
             transcript: None,

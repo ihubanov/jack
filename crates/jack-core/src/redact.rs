@@ -1518,6 +1518,7 @@ mod tests {
     #[test]
     fn tool_output_blocks_are_redacted() {
         let out = crate::agent::ToolOutput {
+            harness_authored: false,
             content: "ok".into(),
             blocks: Some(serde_json::json!([
                 {"type": "text", "text": "token glpat-AAAAAAAAAAAAAAAAAAAAAAAAAAAA"}

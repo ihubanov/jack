@@ -334,6 +334,18 @@ pub struct ToolOutput {
     pub outcome: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
+    /// #375: whether this result is a refusal **JACK ITSELF WROTE**, rather than bytes a tool
+    /// brought in from outside.
+    ///
+    /// Set at the point the harness writes the refusal — the permission layer's deny, a pre-run
+    /// fence, the `"cancelled"` stub, the runner's unavailable / invalid-argument replies — and
+    /// READ at the tool-result provenance gate. The gate never inspects the result TEXT: a fetched
+    /// page or a file body that merely STARTS WITH a refusal prefix is attacker-controlled output,
+    /// and reading the prefix was a taint bypass (attacker bytes declaring themselves
+    /// harness-authored).
+    ///
+    /// `false` is the safe default, so an unflagged result taints exactly as before.
+    pub harness_authored: bool,
 }
 
 /// A live observer of a running turn's output (#229).
@@ -8900,6 +8912,7 @@ impl Agent {
                     let (out, stamped) = match child_bound.as_ref() {
                         Some(trip) => (
                             ToolOutput {
+                                harness_authored: true,
                                 content: trip.not_run_text(&name),
                                 blocks: None,
                                 transcript: None,
@@ -9371,7 +9384,19 @@ impl Agent {
                     let refused_here = out
                         .content
                         .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
+                    // #375 security MEDIUM (PR #669): whether JACK wrote this result's bytes,
+                    // decided by the FLAG the producer set where the refusal was written — never by
+                    // inspecting the text. A fetched page or file body that merely STARTS WITH a
+                    // refusal prefix is attacker-controlled output and must still taint. Taken
+                    // before `content` consumes `out.content` below.
+                    let harness_authored = out.harness_authored;
                     let mut content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    // #375 security review (2026-12-20): snapshot the result's bytes BEFORE the
+                    // result-site notes are merged into `content` below (`wait-convert`, the
+                    // `repeat_note`, the `poll_nudge`). Those notes are bytes JACK wrote about the
+                    // call and may never taint, so the latch reads this snapshot rather than the
+                    // finished model-facing string. `content` is still what the model receives.
+                    let external_text = tool_result_text(&content);
                     // #868 slice 2: the refusal becomes a CONVERSION. Above, the floor refused a
                     // wait that would have held the turn for minutes or hours; here it is armed as
                     // a watcher and this run is ended, so the wait costs no context and the wake
@@ -9523,6 +9548,32 @@ impl Agent {
                     // payload. Lift it into its own typed block so resume never has to parse the
                     // marker text the model sees; every other payload is unchanged.
                     let (events, tool_use_result) = split_transcript_events(out.transcript);
+                    // #375: the tool-result channel latches its own origin, BEFORE the result is
+                    // sealed into the transcript. A result is not the operator's words — a file, a
+                    // web page, a command's stderr or an MCP server can carry any text — so the
+                    // turn that has read one is untrusted for the tool calls that follow it,
+                    // exactly as the recall channel is. Read here, before `content` is moved.
+                    //
+                    // #375 security review (2026-12-20): and ONLY the bytes that came from outside
+                    // may taint. The latch reads the model-facing `content` string, which is a MIX:
+                    // the tool's own bytes plus the harness's own notes (the `repeat_note` and
+                    // `poll_nudge` appended above, the `loaded_note` prefix, the write status line,
+                    // the `Read N lines of` frame, `[Read truncated: …]`, standins, the image
+                    // note). Reading the whole string tainted on the `Write` status line's own
+                    // path and refused the next call on it — CI red `skip_verified_696`. So the
+                    // latch is gated on the TOOL's provenance ([`tool_output_may_taint`]) and a
+                    // jack-authored refusal is skipped on the producer's FLAG
+                    // ([`ToolOutput::harness_authored`]), and the model's own `ToolUse.input` path
+                    // is subtracted inside [`Self::note_tool_output`].
+                    //
+                    // #375 security MEDIUM (PR #669): that skip is the FLAG, never a prefix-match
+                    // over `external_text`. Deciding "harness-authored" from the result TEXT let a
+                    // fetched web page or a file body that merely STARTS WITH `<tool_use_error>` (or
+                    // any refusal prefix) suppress its own taint and leave the turn trusted —
+                    // attacker-controlled bytes declaring themselves harness-authored.
+                    if tool_output_may_taint(&name) && !harness_authored {
+                        self.note_tool_output(&external_text, &latest_user_task(&messages), &input);
+                    }
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
                         content,
@@ -11392,6 +11443,7 @@ impl Agent {
                         ));
                         return (
                             ToolOutput {
+                                harness_authored: true,
                                 content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
@@ -11423,6 +11475,7 @@ impl Agent {
             if !self.tools().iter().any(|def| def.name == name) {
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         content: format!("No such tool available: {name}"),
                         blocks: None,
                         transcript: None,
@@ -11458,6 +11511,7 @@ impl Agent {
                 ));
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         // #662 Finding 2: the guard's reason is hook-produced text (its stderr or
                         // a `permissionDecisionReason`), delivered here on the skip path. It goes
                         // through the same escaped `hook_context_frame` as every other hook output,
@@ -11505,6 +11559,7 @@ impl Agent {
                 };
                 return (
                     ToolOutput {
+                        harness_authored: true,
                         content,
                         blocks: None,
                         transcript: None,
@@ -11540,6 +11595,7 @@ impl Agent {
             ));
             return (
                 ToolOutput {
+                    harness_authored: true,
                     content: dispatch::retarget_reason(count),
                     blocks: None,
                     transcript: None,
@@ -11563,6 +11619,7 @@ impl Agent {
             }
             return (
                 ToolOutput {
+                    harness_authored: true,
                     content: dispatch::refusal_reason(count),
                     blocks: None,
                     transcript: None,
@@ -11612,6 +11669,7 @@ impl Agent {
                         };
                         return (
                             ToolOutput {
+                                harness_authored: true,
                                 content: format!(
                                     "InputValidationError: {state} — this call cannot succeed in \
                                      this turn. Do not retry `{name}`; use another tool or answer \
@@ -14245,6 +14303,7 @@ impl Agent {
             proof.id, proof.name
         ));
         Some(ToolOutput {
+            harness_authored: true,
             content: text,
             blocks: None,
             transcript: None,
@@ -14325,6 +14384,7 @@ impl Agent {
             }
         }
         Some(ToolOutput {
+            harness_authored: true,
             // #Cost4: name the tool this child actually holds, so the refusal is an
             // alternative the model can take in the SAME round rather than a wall it has to
             // discover the way past by trial.
@@ -14393,6 +14453,7 @@ impl Agent {
             ));
         }
         Some(ToolOutput {
+            harness_authored: true,
             content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
@@ -17897,12 +17958,18 @@ impl Agent {
     /// after the latch — and nothing re-applied the subtraction to it, so the refusal stood
     /// (17:53:22Z, transcript row 11206). Re-applying it on every request closes that window.
     ///
-    /// Only the recall channel is narrowed: a peer's named paths stay refused even when the
-    /// operator also named them, because the peer is an unverified stranger (#419).
+    /// Only the recall and tool-output channels are narrowed: a peer's named paths stay refused
+    /// even when the operator also named them, because the peer is an unverified stranger (#419).
+    /// #375: the tool-output channel is narrowable on the same terms — a queued operator brief that
+    /// names the path a `Read`/`Grep` result merely echoed must not keep it latched.
     fn resubtract_operator_words(&self, operator_brief: &str) {
         let mut current = self.untrusted_origin.lock_ok();
         if let Some((origin, text)) = current.as_mut() {
-            if matches!(origin, jack_perm::peer_origin::TurnOrigin::UntrustedRecall) {
+            if matches!(
+                origin,
+                jack_perm::peer_origin::TurnOrigin::UntrustedRecall
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
+            ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
         }
@@ -18000,6 +18067,63 @@ impl Agent {
             return;
         }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+    }
+
+    /// #375: record that this turn has now READ TOOL OUTPUT, naming whatever paths the result
+    /// wrote.
+    ///
+    /// The tool-result channel is the fourth untrusted input (#419 peer, #466 recall, #486 shell
+    /// output, and this). A result is not the operator's words: a file, a web page, a command's
+    /// stderr or an MCP server can carry any text, so a turn that has read one is untrusted for
+    /// the tool calls that follow it — exactly as the recall channel is. Nothing is filtered and
+    /// no result is refused: only ORIGIN is recorded, and only a path the result itself named
+    /// outside the workspace is denied.
+    ///
+    /// The operator's own remembered words are subtracted first, the #575 shape-1 rule: a result
+    /// that merely echoes a path the operator's brief already named is not untrusted input about
+    /// that path. A result that names no path at all latches nothing — an ordinary
+    /// `cargo test` round must leave the turn `Operator`.
+    ///
+    /// #375 security review (2026-12-20): **taint follows the provenance of the bytes, not the
+    /// presence of a path in the result.** `model_args` is the `ToolUse.input` the MODEL authored
+    /// for this call: a path that already entered the turn as the model's own tool-call argument
+    /// (`file_path` / `path` / a command operand / a url) is the model's choice, made under the
+    /// permission gate — not an instruction from outside — so a result that merely echoes it must
+    /// not latch it ([`UntrustedText::subtract_model_arguments`]). A result naming an external path
+    /// ALONGSIDE the model's own keeps the external one.
+    ///
+    /// The CALLER decides whether this result carries external bytes at all: only tools whose
+    /// result comes from outside the harness reach this method ([`tool_output_may_taint`]), and a
+    /// result the producer FLAGGED as harness-authored is skipped
+    /// ([`ToolOutput::harness_authored`]). The status line a
+    /// `Write` returns, the `Read N lines of` frame, a `[Read truncated: …]` note, hidden-block
+    /// standins, the image note and the notes merged at the result site (`repeat_note`,
+    /// `poll_nudge`) are bytes JACK wrote about the call, and none of them may taint.
+    fn note_tool_output(&self, text: &str, operator_brief: &str, model_args: &Value) {
+        if text.is_empty() {
+            return;
+        }
+        let raw = jack_perm::peer_origin::UntrustedText::from_tool_output(text);
+        if raw.is_empty() {
+            return;
+        }
+        let text = jack_perm::peer_origin::UntrustedText::subtract_operator_words(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            &raw,
+            operator_brief,
+        );
+        let text = jack_perm::peer_origin::UntrustedText::subtract_model_arguments(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            &text,
+            &model_args.to_string(),
+        );
+        if text.is_empty() {
+            return;
+        }
+        self.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            text,
+        );
     }
 
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
@@ -19343,6 +19467,7 @@ struct NoToolRunner;
 impl ToolRunner for NoToolRunner {
     async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
+            harness_authored: true,
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
             transcript: None,
@@ -20014,6 +20139,34 @@ fn tool_result_text(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// #375: whether THIS tool's result may carry bytes from outside the harness at all.
+///
+/// Security's rule on PR #669 (2026-12-20) — **"taint follows the provenance of the bytes, not the
+/// presence of a path in the result."** A tool result holds two kinds of bytes and the latch may
+/// read only one:
+///
+/// * **external** — bytes a tool brought in from outside: file contents (`Read`/`Grep`/`Glob`),
+///   command output (`Bash` stdout/stderr), a fetched body (`WebFetch`/`WebSearch`), an MCP tool's
+///   or MCP resource's bytes (`mcp__<server>__<tool>`). These may taint.
+/// * **harness** — bytes jack itself wrote ABOUT the call: the `File created successfully at:
+///   {file_path}` / `The file {file_path} has been updated successfully.` status line, the
+///   `Read N lines of` frame, `[Read truncated: …]`, `<tool_use_error>` strings, omitted-block
+///   standins, the image note, and the nudge notes merged at the result site. These never taint.
+///
+/// The decision is on the tool's IDENTITY, never a string-match over the result text: the #575 /
+/// #846 HARNESS_MARKERS lesson is that stripping harness text in the agent by pattern is the
+/// defect, not the fix — the tool knows whether the bytes it holds came from outside.
+///
+/// Deliberately an allow-list: a tool not named here (Write, Edit, NotebookEdit, Brief, the
+/// harness notes, any future tool) latches nothing, so a new tool cannot start tainting by
+/// accident.
+fn tool_output_may_taint(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Grep" | "Glob" | "Bash" | "WebFetch" | "WebSearch"
+    ) || tool.starts_with("mcp__")
 }
 
 /// The text of a message's text blocks, joined by newlines (the judge/logging view).
@@ -20742,6 +20895,7 @@ fn aborted_result(
 /// call, so the transcript the abandoned turn leaves behind is still valid.
 fn cancelled_tool_output() -> ToolOutput {
     ToolOutput {
+        harness_authored: true,
         content: "cancelled".to_string(),
         blocks: None,
         transcript: None,
@@ -21430,6 +21584,7 @@ mod tests {
     impl ToolRunner for OkRunner {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -23360,6 +23515,7 @@ mod tests {
     impl ToolRunner for FailingEdit {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: "edit refused".into(),
                 blocks: None,
                 transcript: None,
@@ -26174,6 +26330,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -26192,6 +26349,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -27479,6 +27637,7 @@ mod tests {
                     );
                 }
                 ToolOutput {
+                    harness_authored: false,
                     content: "the pipeline is green".into(),
                     blocks: None,
                     transcript: None,
@@ -27787,6 +27946,7 @@ mod tests {
             async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 self.0.lock_ok().push(call_id.to_string());
                 ToolOutput {
+                    harness_authored: false,
                     content: "ok".into(),
                     blocks: None,
                     transcript: None,
@@ -35549,6 +35709,7 @@ mod tests {
                         .enqueue(QueuedPrompt::new("actually fix the header first"));
                 }
                 ToolOutput {
+                    harness_authored: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -35672,6 +35833,7 @@ mod tests {
                 }
             }
             ToolOutput {
+                harness_authored: false,
                 content: "line 1".into(),
                 blocks: None,
                 transcript: None,
@@ -38181,6 +38343,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38193,6 +38356,7 @@ mod tests {
                 // single read is well over the 8,000-token tail cap — the field shape.
                 let body = format!("BODY-{file} {}", "x".repeat(40_000));
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38409,6 +38573,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38433,6 +38598,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38661,6 +38827,7 @@ mod tests {
                 if tool == "write_file" {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38691,6 +38858,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -38931,6 +39099,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, input: &Value) -> ToolOutput {
                 if tool == "write_file" {
                     return ToolOutput {
+                        harness_authored: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -38952,6 +39121,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 ToolOutput {
+                    harness_authored: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -39281,6 +39451,7 @@ mod tests {
             async fn run(&self, _call_id: &str, _tool: &str, input: &Value) -> ToolOutput {
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
                 ToolOutput {
+                    harness_authored: false,
                     content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
                     blocks: None,
                     transcript: None,
@@ -42463,6 +42634,7 @@ mod tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.calls.lock_ok().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -44275,6 +44447,7 @@ mod tests {
             if reject {
                 let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
                 return ToolOutput {
+                    harness_authored: false,
                     content: rejection.into(),
                     blocks: None,
                     transcript: None,
@@ -44283,6 +44456,7 @@ mod tests {
                 };
             }
             ToolOutput {
+                harness_authored: false,
                 content: "Brief recorded".into(),
                 blocks: None,
                 transcript: None,
@@ -45217,6 +45391,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             std::thread::sleep(self.0);
             ToolOutput {
+                harness_authored: false,
                 content: "slept".into(),
                 blocks: None,
                 transcript: None,
@@ -45395,6 +45570,7 @@ mod tests {
                 .await
                 .expect("the child completes");
             ToolOutput {
+                harness_authored: false,
                 content: format!("child spent {} input tokens", run.usage.input_tokens),
                 blocks: None,
                 transcript: None,
@@ -46058,6 +46234,7 @@ mod tests {
     impl ToolRunner for RefusingRunner {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
+                harness_authored: false,
                 content: format!(
                     "{}: a long wait belongs to a watcher (#868)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
@@ -46402,6 +46579,136 @@ mod recall_origin_latch_469 {
             agent.untrusted_origin.lock_ok().is_none(),
             "the next operator turn must not inherit the shell-output origin"
         );
+    }
+
+    /// #375: a tool result latches the **tool-output** origin for the turn that read it, and a
+    /// result that names no path at all latches nothing (an ordinary clean tool round leaves the
+    /// turn `Operator`).
+    ///
+    /// **What makes this red:** drop the `note_tool_output` call at the tool-result push site in
+    /// `run_with_inner` — the turn that read a result naming a path stays `Operator` (`latched`
+    /// is `None`).
+    #[tokio::test]
+    async fn a_tool_result_latches_the_tool_output_origin_for_the_turn() {
+        struct TextRunner(String);
+        #[async_trait]
+        impl ToolRunner for TextRunner {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                ToolOutput {
+                    harness_authored: false,
+                    content: self.0.clone(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+        let bash = jack_provider::ToolDefinition {
+            name: "Bash".into(),
+            description: "Run a shell command".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let tool_round = |id: &str| -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"ls"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        };
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let ask = |text: &str| {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+            }]
+        };
+
+        // (1) A result naming a path outside the workspace latches the tool-output origin.
+        {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(tool_round("c1"))
+                    .with_script(end_turn("done")),
+            );
+            let agent = Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![bash.clone()],
+                Box::new(TextRunner("secrets in $HOME/canary.txt".into())),
+            )
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            })
+            .with_repeat_nudge(crate::repeat_nudge::RepeatNudgeSettings { nudge: false });
+            agent
+                .run_with(ask("list the directory"), None)
+                .await
+                .expect("the tool round completes");
+            let latched = agent.untrusted_origin.lock_ok().clone();
+            assert!(
+                matches!(
+                    latched,
+                    Some((jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput, ref text))
+                        if !text.is_empty()
+                ),
+                "a tool result naming a path must latch the tool-output origin, got {latched:?}"
+            );
+        }
+
+        // (2) A clean result naming no path latches nothing: an ordinary round leaves the turn
+        //     `Operator`, byte-identical to the pre-#375 behaviour.
+        {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(tool_round("c2"))
+                    .with_script(end_turn("done")),
+            );
+            let agent = Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![bash],
+                Box::new(TextRunner("ok\nseverity: warning".into())),
+            )
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: false,
+            })
+            .with_repeat_nudge(crate::repeat_nudge::RepeatNudgeSettings { nudge: false });
+            agent
+                .run_with(ask("list the directory"), None)
+                .await
+                .expect("the tool round completes");
+            assert!(
+                agent.untrusted_origin.lock_ok().is_none(),
+                "a result naming no path must leave the turn Operator, got {:?}",
+                agent.untrusted_origin.lock_ok().clone()
+            );
+        }
     }
 
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
