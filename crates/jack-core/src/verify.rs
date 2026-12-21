@@ -8362,6 +8362,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_is_not_excused_by_a_trailing_read() {
+        // #722 (3b): the run tried to write and the filesystem refused it ("Read-only file
+        // system"), then made a harmless read and the reply still claimed done. Check (1) reads
+        // the LAST call, so the trailing read hid the failure and the claim went out unrefused.
+        //
+        // `earlier: 5` keeps check (4) out of the way: without it the single `wrote` call would
+        // trip `too_few_commands` and this row would pass for the wrong reason.
+        let calls = vec![
+            ToolCall::new(
+                "Write",
+                true,
+                "Error writing file: Read-only file system (os error 30)",
+            )
+            .with_effect(0, true),
+            ToolCall::new("Read", false, "the file's contents").with_effect(1, false),
+        ];
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 5, &[])
+            .expect("a failed state-changing call is not excused by a trailing read");
+        assert_eq!(refusal.axis, AXIS_VERIFICATION);
+        assert!(
+            refusal.reason.contains("ERROR"),
+            "the reason names the failed call: {}",
+            refusal.reason
+        );
+    }
+
+    #[test]
     fn a_parse_fault_with_no_command_refuses_and_a_command_clears_it() {
         // Check (2). The model believes it called a tool and nothing executed.
         let faulted = PreviousTurn {

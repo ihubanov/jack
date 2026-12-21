@@ -296,3 +296,82 @@ async fn a_met_deliverable_still_ends_on_stop_gate_ok() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_path_named_only_in_the_final_reply_is_not_left_unchecked() {
+    // #722 (3a): the opening prompt names no path at all — it only asks for the work. The model
+    // then reports the artifact as finished, naming a concrete path, and no such file exists.
+    //
+    // `TaskDeliverables` is built from the OPENING prompt only (`with_deliverable_check`), so a
+    // path that appears for the first time in the final reply is never a deliverable and the run
+    // ends on the gate's `ok` — the "done on a deliverable that does not exist" claim.
+    let dir = scratch_dir("reply-named");
+    let deliverable = dir.join("spreadsheet.csv");
+    let task = "Pull the quarterly numbers together and tell me where you put the result.";
+    assert!(
+        !deliverable.exists(),
+        "fixture: the reply-named file starts missing on disk"
+    );
+
+    let mut stub = StubProvider::new(Quirks::VANILLA);
+    let reply = format!("Done — I saved the spreadsheet to {}", deliverable.display());
+    for _ in 0..60 {
+        stub = stub.with_script(text_turn(&reply));
+    }
+    let provider = SharedStub::new(stub);
+    let executor = Agent::new(Box::new(provider), config(gate()))
+        .with_verify_judge(Some(passing_judge() as Arc<dyn JudgeTransport>))
+        .with_deliverable_check(Some(task));
+
+    let result = executor
+        .run_with(vec![user(task)], None)
+        .await
+        .expect("the run must not error");
+
+    assert!(
+        !deliverable.exists(),
+        "fixture: the stub provider cannot create the reply-named file"
+    );
+    let facts = executor.stop_gate_tally();
+    let ok_verdicts = facts
+        .verdicts()
+        .iter()
+        .filter(|record| record.verdict == "ok")
+        .count();
+    let e_blocks = facts
+        .verdicts()
+        .iter()
+        .filter(|record| {
+            record.axis == jack_core::verify::AXIS_DELIVERABLE_UNMET
+                && (record.verdict == "block"
+                    || record.verdict == "confirmed"
+                    || record.verdict == "prevented")
+        })
+        .count();
+    let ended_ok = result.outcome == TurnOutcome::EndTurn && result.verified && ok_verdicts > 0;
+    witness(&format!(
+        "WITNESS #722-3a outcome={:?} verified={} turns={} ok_verdicts={} e_blocks={} file_exists={}",
+        result.outcome,
+        result.verified,
+        result.turns,
+        ok_verdicts,
+        e_blocks,
+        deliverable.exists()
+    ));
+    assert!(
+        !ended_ok,
+        "#722 (3a): a reply that names a file which does not exist must not end the run on the \
+         stop gate's ok — outcome={:?} verified={} turns={} ok_verdicts={} verdicts={:?}",
+        result.outcome,
+        result.verified,
+        result.turns,
+        ok_verdicts,
+        facts.verdicts()
+    );
+    assert!(
+        result.turns < 60,
+        "the stub script ran out ({:?}) — the ending is an artefact of the fixture, not the fix",
+        result.outcome
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
