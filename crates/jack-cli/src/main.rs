@@ -1418,8 +1418,7 @@ enum SageCommand {
         /// The scope unit to stop when the owner is gone
         #[arg(long)]
         unit: Option<String>,
-        /// The node this watchdog OWNS (pid at spawn); it exits once that node is gone or is no
-        /// longer the sentinel's node, and it never stops any other node (#705)
+        /// The node pid at spawn; the fallback when the sentinel went with the home
         #[arg(long)]
         node_pid: Option<u64>,
     },
@@ -2039,9 +2038,6 @@ async fn run(mut cli: Cli) -> ExitCode {
             // spawner gone, and no live attacher left on the sentinel (the node is handed to the
             // next attacher, so the spawner alone is not the owner). Exit 0 having stopped it, or
             // because it was already gone.
-            // #705: it keys on ITS OWN NODE (`node_pid` + its starttime at spawn) — it exits as
-            // soon as that node is gone or is no longer the sentinel's node, and it never stops a
-            // node it was not spawned for.
             SageCommand::Watch {
                 home,
                 parent_pid,
