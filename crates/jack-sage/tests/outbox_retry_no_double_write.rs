@@ -15,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use jack_sage::{HttpSageConfig, HttpSageTransport, SageTransport};
+use jack_sage::{HttpSageConfig, HttpSageTransport};
 
 /// The fact the node committed before its answer was lost to the read timeout.
 const FACT: &str = "the fact the node committed before its answer was lost";
@@ -278,75 +278,6 @@ fn spool_the_lost_write(dir: &Path) {
     assert!(
         jack_sage::outbox::spool_unconfirmed(dir, "sage_remember", &bytes).is_some(),
         "the record must spool"
-    );
-}
-
-/// #711 — THE RED. On exit a held submit must spool to the outbox AT ONCE instead of sleeping
-/// through the held-retry schedule first (`HELD_RETRY_BACKOFF_SECS` = 2+4+6 s + jitter per
-/// submit), which is what made a `ctrl+d` exit hang for minutes.
-#[test]
-fn an_exiting_transport_spools_a_held_submit_without_the_retry_sleeps() {
-    let node = spawn_node(NodeSpec {
-        stored_created_at: None,
-        submit_answer: (
-            "503 Service Unavailable",
-            r#"{"title":"Signing key temporarily held","detail":"the fence is up"}"#,
-        ),
-    });
-    let dir = scratch("held-exit");
-    let transport = HttpSageTransport::new(config(&node.endpoint, &dir)).unwrap();
-    transport.begin_exit();
-
-    let request = jack_sage::RememberRequest::new(FACT);
-    let started = std::time::Instant::now();
-    let answer = transport.commit_remember(&request);
-    let elapsed = started.elapsed();
-
-    assert!(
-        answer.is_err(),
-        "#711: a held write at exit is a refusal, not a success"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(3),
-        "#711: an exiting transport must spool at once, not sleep through the held-retry schedule \
-         (2+4+6 s + jitter); the submit took {elapsed:?}"
-    );
-    assert_eq!(
-        jack_sage::outbox::count(&dir),
-        1,
-        "#711: the held write must be in the outbox for the next session"
-    );
-}
-
-/// #711, the control: while the process is NOT exiting, the same held node still costs the
-/// retry schedule — the bound comes from the exit flag, not from a shortened schedule.
-#[test]
-fn a_running_transport_still_waits_the_held_retry_schedule() {
-    let node = spawn_node(NodeSpec {
-        stored_created_at: None,
-        submit_answer: (
-            "503 Service Unavailable",
-            r#"{"title":"Signing key temporarily held","detail":"the fence is up"}"#,
-        ),
-    });
-    let dir = scratch("held-running");
-    let transport = HttpSageTransport::new(config(&node.endpoint, &dir)).unwrap();
-
-    let request = jack_sage::RememberRequest::new(FACT);
-    let started = std::time::Instant::now();
-    let answer = transport.commit_remember(&request);
-    let elapsed = started.elapsed();
-
-    assert!(answer.is_err(), "a held write is a refusal");
-    assert!(
-        elapsed >= std::time::Duration::from_secs(2),
-        "#711: a running transport must keep its held-retry schedule (first backoff 2 s); took \
-         {elapsed:?}"
-    );
-    assert_eq!(
-        jack_sage::outbox::count(&dir),
-        1,
-        "the held write still spools after the schedule is exhausted"
     );
 }
 

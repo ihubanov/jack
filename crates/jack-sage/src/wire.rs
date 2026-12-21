@@ -1501,11 +1501,6 @@ pub struct HttpSageTransport {
     /// #556: one outbox walk at a time. The retrier thread and the per-write drain both walk the
     /// same directory; without this both could submit one spooled record and delete it twice.
     drain_lock: Arc<Mutex<()>>,
-    /// #711: set once the process is exiting, shared by every clone so the flag reaches the
-    /// transport the driver holds. While set the held-retry schedule is empty, so a held submit
-    /// spools to the outbox at once instead of sleeping through `HELD_RETRY_BACKOFF_SECS` while a
-    /// human waits on the exit.
-    exiting: Arc<AtomicBool>,
 }
 
 /// The caller's decision function, named to keep `ReplacementDecider`'s field type readable
@@ -2056,7 +2051,6 @@ impl HttpSageTransport {
             jitter: RetryJitter::system(),
             retrying: Arc::new(AtomicBool::new(false)),
             drain_lock: Arc::new(Mutex::new(())),
-            exiting: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -2127,21 +2121,6 @@ impl HttpSageTransport {
             Some(config) => Self::new(config).map(Some),
             None => Ok(None),
         }
-    }
-
-    /// #711: mark this process as exiting.
-    ///
-    /// While set, [`Self::held_schedule`] is empty, so a submit the node holds goes straight to
-    /// the outbox for the next session instead of sleeping through the held-retry schedule while
-    /// a human waits on the exit.
-    pub fn begin_exit(&self) {
-        self.exiting.store(true, Ordering::Relaxed);
-    }
-
-    /// #711: how many facts are waiting in the durable outbox for the next session.
-    #[must_use]
-    pub fn outbox_count(&self) -> usize {
-        self.outbox_pending()
     }
 
     /// The derived agent id.
@@ -3854,14 +3833,7 @@ impl HttpSageTransport {
     }
 
     /// The bounded fence-retry schedule `submit` uses (`HELD_RETRY_BACKOFF_SECS`).
-    ///
-    /// #711: empty once the process is exiting. An empty schedule sends a `Held` answer straight
-    /// to the outbox at the `retries < schedule.len()` check, so the write is queued for the next
-    /// session and the exit does not sleep through 2+4+6 s per submit.
     fn held_schedule(&self) -> Vec<Duration> {
-        if self.exiting.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
         HELD_RETRY_BACKOFF_SECS
             .iter()
             .map(|&secs| Duration::from_secs(secs))

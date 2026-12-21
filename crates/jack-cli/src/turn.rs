@@ -1996,11 +1996,6 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // that NAMES it at the seam where the turn actually ends, so the promise cannot pass as
             // an ordinary answer. Reported, never rewritten: the answer is still the answer.
             note_promised_resume(&last_text, "the turn is ending", true);
-            // #711: the process is exiting, so a held submit must not sleep through the held-retry
-            // schedule (`HELD_RETRY_BACKOFF_SECS` = 2+4+6 s + jitter per write) while the caller
-            // waits on the exit. Every exit-path write below then spools a held answer to the
-            // outbox at once for the next session.
-            prep.sage.begin_exit();
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             jack_core::exit_stage::log_start("session-end-hook-start");
@@ -2055,16 +2050,6 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // no content and no stop reason leaves a number behind instead of only a trace line.
             // Silent when the rung never fired, and written at most once per process.
             jack_core::empty_stream::emit_session_exit(prep.agent.empty_stream_stats());
-            // #711: one line, after the exit-path writes, saying how many facts are waiting in the
-            // durable outbox for the next session. `begin_exit` above made every held submit in
-            // those writes spool at once instead of sleeping through the held-retry schedule, so
-            // this is the count the next session's startup drain will pick up.
-            let queued = prep.sage.outbox_pending_on_exit();
-            if queued > 0 {
-                crate::notice_sink::emit(&format!(
-                    "memory: {queued} facts queued for the next session"
-                ));
-            }
             // #299 part C: the update reminder, when the check has an answer to give. A short
             // bounded wait rather than a bare `try_recv`: a fast turn can outrun the request, and a
             // deadline this small is unnoticeable at an exit where the process is ending anyway.
@@ -3008,10 +2993,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 
     // Normal exit (stdin EOF): unlink the socket + registry entry.
     peer.cleanup();
-    // #711: the held session is exiting (EOF or an abandoned report), so a held submit must not
-    // sleep through the held-retry schedule while the caller waits on the exit. Every exit-path
-    // write below then spools a held answer to the outbox at once for the next session.
-    prep.sage.begin_exit();
     // §13 (#303 S2): the held session's end is still a session end. A run that stopped because a
     // report was abandoned did not reach EOF on its own, so it is `other`, not `eof`.
     if let Some(capture) = &prep.memory {
@@ -3043,16 +3024,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // #725: the same exit counts on the path the benchmark takes, or the arm's own runs would be
     // the one place an empty-stream stall is never counted.
     jack_core::empty_stream::emit_session_exit(prep.agent.empty_stream_stats());
-    // #711: one line, after the exit-path writes, saying how many facts are waiting in the durable
-    // outbox for the next session. `begin_exit` above made every held submit in those writes
-    // spool at once instead of sleeping through the held-retry schedule, so this is the count the
-    // next session's startup drain will pick up.
-    let queued = prep.sage.outbox_pending_on_exit();
-    if queued > 0 {
-        crate::notice_sink::emit(&format!(
-            "memory: {queued} facts queued for the next session"
-        ));
-    }
     if relay_abandoned {
         ExitCode::from(1)
     } else {

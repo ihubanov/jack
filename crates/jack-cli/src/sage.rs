@@ -1918,33 +1918,6 @@ impl SageSurface {
             .live(|live| live.drain_outbox_now());
     }
 
-    /// #711: the process is exiting — no more held-retry sleeps.
-    ///
-    /// While set, a submit the node holds spools straight to the outbox for the next session
-    /// instead of sleeping through the held-retry schedule (`HELD_RETRY_BACKOFF_SECS` = 2+4+6 s
-    /// plus jitter per write) while the human waits on the exit.
-    #[cfg(feature = "live-transport")]
-    pub(crate) fn begin_exit(&self) {
-        let _ = self
-            .sage
-            .client()
-            .transport()
-            .live(|live| live.begin_exit());
-    }
-
-    /// #711: how many facts are waiting in the durable outbox for the next session.
-    ///
-    /// The one number an exiting session says out loud (`memory: N facts queued for the next
-    /// session`); `0` without a live wire, since a non-live exit has no outbox to speak for.
-    #[cfg(feature = "live-transport")]
-    pub(crate) fn outbox_pending_on_exit(&self) -> usize {
-        self.sage
-            .client()
-            .transport()
-            .live(|live| live.outbox_count())
-            .unwrap_or(0)
-    }
-
     fn wrap(transport: CliTransport) -> Self {
         Self {
             sage: HookedSage::new(transport),
