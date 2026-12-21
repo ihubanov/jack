@@ -159,50 +159,73 @@ pub const TAG_FILE_OUT_OF_SCOPE: &str = "file-out-of-scope";
 /// The tag [`FailureClass::EditNoMatch`] renders (#351).
 pub const TAG_EDIT_NO_MATCH: &str = "edit-no-match";
 
-/// Classify one failed tool call from its result text **and the producer's authorship flag** (#702).
+/// Classify one failed tool call from its model-facing result text (#680).
 ///
-/// [#375]'s `harness_authored` is the producer's own statement that jack wrote this result, and it
-/// is the ONLY thing that decides whether the refusal sentences below may be read at all. Every
-/// tool result can hold a whole file or a fetched page, so a `Bash` stdout, a `WebFetch` body or an
-/// MCP reply that merely OPENS with a refusal sentence is attacker-controlled text and must not
-/// mint a refusal class — `permission_refused`, `is_refusal_tag` and the recovery steer all key on
-/// the class, so a forged one would stop the continuation arm and tell the model the call was
-/// refused rather than judged.
-///
-/// A tool's OWN failure shapes (a nonzero exit, a timeout, a file tool's sentence) are still read
-/// from the text: they are the only evidence there is, and none of them is a refusal class.
+/// Pure and bounded: the message is only ever inspected by prefix, and the one value carried out of
+/// it — a nonzero exit's code — is parsed from the leading `Exit code <N>` token. No span of the
+/// message is returned, so a result body or a refusal naming its command cannot reach the log.
 #[must_use]
-pub fn classify_result(message: &str, harness_authored: bool) -> FailureClass {
-    if harness_authored {
-        return classify(message);
-    }
-    file_tool_class(message)
-        .or_else(|| tool_runtime_class(message))
-        .unwrap_or(FailureClass::Other)
-}
-
-/// The refusal sentences that only the harness itself writes, and only when it stamped the result
-/// `harness_authored` (#702). `None` when the text is a tool's own.
-fn harness_refusal_class(message: &str) -> Option<FailureClass> {
+pub fn classify(message: &str) -> FailureClass {
     // The loop's own refusals first: these prefixes are produced by this crate, so they are a
     // contract rather than a guess, and none of them can collide with a tool's own wording.
     if message.starts_with("<child-bound>") {
-        return Some(FailureClass::ChildBound);
+        return FailureClass::ChildBound;
     }
     if message.starts_with("<read-budget>") {
-        return Some(FailureClass::ReadBudget);
+        return FailureClass::ReadBudget;
     }
     if message.starts_with("<verification-budget>") {
-        return Some(FailureClass::VerificationBudget);
+        return FailureClass::VerificationBudget;
     }
     if message.starts_with("No such tool available: ") {
-        return Some(FailureClass::Unavailable);
+        return FailureClass::Unavailable;
     }
     if message.starts_with("InputValidationError: ") {
-        return Some(FailureClass::InvalidArguments);
+        return FailureClass::InvalidArguments;
     }
     if message.starts_with("auto-dispatch is armed") {
-        return Some(FailureClass::DispatchRefused);
+        return FailureClass::DispatchRefused;
+    }
+
+    // #351: the file tools' own refusal sentences. These are byte-pinned in
+    // `jack-tools/src/edit.rs` (NOT_READ / OUT_OF_SCOPE / STALE, and the two no-match replies) and
+    // `write.rs`/`notebook_edit.rs` share NOT_READ. They do NOT carry the `Edit: ` prefix that
+    // [`is_file_tool_message`] keys on — they open with `<tool_use_error>` — so they are matched on
+    // that opening instead. They were `Other` before #351, which is why `other` was the commonest
+    // live failure tag and why `recovery_situation_for` answered `""` on the largest live source.
+    // OUT_OF_SCOPE is checked FIRST because its sentence opens with the NOT_READ wording
+    // ("File has not been read yet, and it is outside the session's readable scope").
+    if message.starts_with("<tool_use_error>") {
+        if message.starts_with(
+            "<tool_use_error>File has not been read yet, and it is outside the session's readable \
+             scope",
+        ) {
+            return FailureClass::FileOutOfScope;
+        }
+        if message.starts_with("<tool_use_error>File has not been read yet") {
+            return FailureClass::FileNotRead;
+        }
+        if message.starts_with("<tool_use_error>File has changed on disk since it was read") {
+            return FailureClass::FileStale;
+        }
+        if message.starts_with("<tool_use_error>String to replace not found in file.")
+            || (message.starts_with("<tool_use_error>Found ")
+                && message.contains("matches of the string to replace"))
+        {
+            return FailureClass::EditNoMatch;
+        }
+    }
+
+    // The runner's own wording. `bash.rs` pins every one of these shapes in its tests, so the
+    // matches below follow the constructor rather than an observation of one sample.
+    if let Some(code) = exit_code(message) {
+        return FailureClass::NonzeroExit(code);
+    }
+    if message.starts_with("Bash: command timed out after ") {
+        return FailureClass::Timeout;
+    }
+    if message.starts_with("Bash: command cancelled by the user") || message == "cancelled" {
+        return FailureClass::Cancelled;
     }
 
     // A permission refusal that names a restricted ROLE is a confinement decision — the call was
@@ -215,89 +238,21 @@ fn harness_refusal_class(message: &str) -> Option<FailureClass> {
             || message.contains("verification sub-agents")
             || message.contains("a worker may not");
         if role_fence {
-            return Some(FailureClass::Confinement);
+            return FailureClass::Confinement;
         }
-        return Some(FailureClass::Permission);
+        return FailureClass::Permission;
     }
-    None
-}
 
-/// The file tools' own refusal sentences, or `None` (#351).
-///
-/// Byte-pinned in `jack-tools/src/edit.rs` (NOT_READ / OUT_OF_SCOPE / STALE, and the two no-match
-/// replies) and shared by `write.rs`/`notebook_edit.rs`. They do NOT carry the `Edit: ` prefix that
-/// [`is_file_tool_message`] keys on — they open with `<tool_use_error>` — so they are matched on
-/// that opening instead. They were `Other` before #351, which is why `other` was the commonest
-/// live failure tag and why `recovery_situation_for` answered `""` on the largest live source.
-/// OUT_OF_SCOPE is checked FIRST because its sentence opens with the NOT_READ wording
-/// ("File has not been read yet, and it is outside the session's readable scope").
-fn file_tool_class(message: &str) -> Option<FailureClass> {
-    if message.starts_with("<tool_use_error>") {
-        if message.starts_with(
-            "<tool_use_error>File has not been read yet, and it is outside the session's readable \
-             scope",
-        ) {
-            return Some(FailureClass::FileOutOfScope);
-        }
-        if message.starts_with("<tool_use_error>File has not been read yet") {
-            return Some(FailureClass::FileNotRead);
-        }
-        if message.starts_with("<tool_use_error>File has changed on disk since it was read") {
-            return Some(FailureClass::FileStale);
-        }
-        if message.starts_with("<tool_use_error>String to replace not found in file.")
-            || (message.starts_with("<tool_use_error>Found ")
-                && message.contains("matches of the string to replace"))
-        {
-            return Some(FailureClass::EditNoMatch);
-        }
-    }
     if is_file_tool_message(message) {
         if message.contains("missing required") {
-            return Some(FailureClass::InvalidArguments);
+            return FailureClass::InvalidArguments;
         }
         if message.contains("No such file or directory") || message.contains("os error 2") {
-            return Some(FailureClass::FileNotFound);
+            return FailureClass::FileNotFound;
         }
     }
-    None
-}
 
-/// The runner's own failure wording that describes an outcome rather than a refusal: a nonzero
-/// exit, a wall-clock timeout, a cancellation. `bash.rs` pins every one of these shapes in its
-/// tests, so the matches follow the constructor rather than an observation of one sample.
-fn tool_runtime_class(message: &str) -> Option<FailureClass> {
-    if let Some(code) = exit_code(message) {
-        return Some(FailureClass::NonzeroExit(code));
-    }
-    if message.starts_with("Bash: command timed out after ") {
-        return Some(FailureClass::Timeout);
-    }
-    if message.starts_with("Bash: command cancelled by the user") || message == "cancelled" {
-        return Some(FailureClass::Cancelled);
-    }
-    None
-}
-
-/// Classify one failed tool call from its model-facing result text (#680).
-///
-/// This is the **harness-authored** entry point: use it on text jack itself wrote (the loop's own
-/// refusals, a guard's sentence, a unit test of those strings). Anything a tool produced must go
-/// through [`classify_result`], which takes the authorship flag with it (#702) — the refusal ladder
-/// below must never fire on a result the harness did not author.
-///
-/// Pure and bounded: the message is only ever inspected by prefix, and the one value carried out of
-/// it — a nonzero exit's code — is parsed from the leading `Exit code <N>` token. No span of the
-/// message is returned, so a result body or a refusal naming its command cannot reach the log.
-#[must_use]
-pub fn classify(message: &str) -> FailureClass {
-    if let Some(class) = harness_refusal_class(message) {
-        return class;
-    }
-    if let Some(class) = file_tool_class(message) {
-        return class;
-    }
-    tool_runtime_class(message).unwrap_or(FailureClass::Other)
+    FailureClass::Other
 }
 
 /// The `N` of a leading `Exit code <N>` token, parsed so nothing after it is ever carried.

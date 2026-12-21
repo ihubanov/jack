@@ -13,16 +13,8 @@
 //! **Only rows that are cheap and stable are inlined.** `project_layout`, `plugin_loading`,
 //! `settings_layers` and `hooks` are the four whose wrongness was reported; phase 4 (#332) adds
 //! `sage`, `hunch` and `dynmem`, each the same size class as `plugin_loading`/`hooks`, so a memory
-//! question answers from the generated rows rather than a guess. `config` alone carries 269
+//! question answers from the generated rows rather than a guess. `config` alone carries 600+
 //! environment rows, so it is named with a pointer to its section rather than copied.
-//!
-//! #332 phase 3 follow-up: two eval questions scored "no mechanism named" for SELECTION reasons,
-//! not because the fact was missing. `stop_conditions` was in the artifact (both condition names)
-//! but was not inlined, so the answering turn never saw them; it joins the list below. The planner
-//! switch is different: its one row IS in the artifact, as a `config` environment-name row
-//! (`JACK_GRAPH`), and `config` is 269 rows and is pointed at rather than copied — so a pointer the
-//! model cannot follow inside one turn was the whole answer. [`matching_config_rows`] copies the
-//! few `config` rows the prompt actually names.
 
 use jack_provider::{ContentBlock, Message, Role};
 use serde_json::Value;
@@ -43,9 +35,6 @@ const INLINE_SECTIONS: &[&str] = &[
     "sage",
     "hunch",
     "dynmem",
-    // #332 phase 3: the section that carries both stop-condition names. It was in the artifact and
-    // never inlined, so "what stop conditions does Jack have" was answered from habit.
-    "stop_conditions",
 ];
 
 /// Subject words that make a prompt a question about Jack itself.
@@ -133,7 +122,7 @@ pub fn inject(history: &mut Vec<Message>, prompt: &str, map: &Value) {
     if history.iter().any(is_self_knowledge) {
         return;
     }
-    let Some(text) = render(map, prompt) else {
+    let Some(text) = render(map) else {
         return;
     };
     history.push(Message {
@@ -143,91 +132,9 @@ pub fn inject(history: &mut Vec<Message>, prompt: &str, map: &Value) {
     });
 }
 
-/// How many `config` rows the prompt-named slice may copy. The table is 269 rows and the whole
-/// point of not inlining it is that it dwarfs the ask; a slice is the rows the prompt named and
-/// nothing else.
-const CONFIG_ROWS_CAP: usize = 8;
-
-/// The `config` rows this prompt actually names, so "how do I turn the planner on?" arrives with
-/// the `JACK_GRAPH` row instead of a pointer the answering turn never follows.
-///
-/// A word counts only when it is **specific**, and both halves of that are needed:
-///
-/// * it must be a [`SUBJECTS`] word — the curated narrow vocabulary of Jack subjects, so an
-///   ordinary English word in the ask cannot drag rows in;
-/// * it must match at least one row and at most [`CONFIG_ROWS_CAP`] of them. `config` sits in 65
-///   rows and `jack` in all 269, so those fall outside the cap and only the pointer stands — the
-///   table stays pointed at rather than copied.
-///
-/// Matching is against the row's NAME and its PATH, because the path is what ties a question's
-/// subject to the switch that governs it: `planner` is in the name only of the deprecated alias,
-/// while it is in the PATH of the real `JACK_GRAPH` switch.
-fn matching_config_rows(map: &Value, prompt: &str) -> Vec<Value> {
-    let words: Vec<String> = prompt
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .map(|word| word.trim_matches('-').to_owned())
-        .filter(|word| SUBJECTS.contains(&word.as_str()))
-        .collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let rows = map
-        .get("static")
-        .and_then(|s| s.get("config"))
-        .and_then(|c| c.get("env_names"))
-        .and_then(Value::as_array);
-    let Some(rows) = rows else {
-        return Vec::new();
-    };
-    let haystack: Vec<(String, String)> = rows
-        .iter()
-        .map(|row| {
-            (
-                row.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase(),
-                row.get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase(),
-            )
-        })
-        .collect();
-    // Most specific word first: `planner` selects 4 rows while `plugin` selects 3 elsewhere, and
-    // the cap must be spent on the subject word rather than on a broader one beside it.
-    let mut sized: Vec<(usize, Vec<usize>)> = Vec::new();
-    for word in &words {
-        let hits: Vec<usize> = haystack
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, path))| {
-                name.contains(word.as_str()) || path.contains(word.as_str())
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if hits.is_empty() || hits.len() > CONFIG_ROWS_CAP {
-            continue;
-        }
-        sized.push((hits.len(), hits));
-    }
-    sized.sort_by_key(|(len, _)| *len);
-    let mut picked: Vec<usize> = Vec::new();
-    for (_, hits) in sized {
-        for hit in hits {
-            if !picked.contains(&hit) && picked.len() < CONFIG_ROWS_CAP {
-                picked.push(hit);
-            }
-        }
-    }
-    picked.sort_unstable();
-    picked.into_iter().map(|i| rows[i].clone()).collect()
-}
-
 /// The injected body, or `None` if a row cannot be re-serialised (the artifact is parsed JSON, so
 /// this is theoretical — but a half-rendered turn is worse than none).
-fn render(map: &Value, prompt: &str) -> Option<String> {
+fn render(map: &Value) -> Option<String> {
     let mut out = String::new();
     out.push_str(&format!(
         "{HEADER} — the prompt is about Jack itself. These rows are copied from the generated \
@@ -239,16 +146,6 @@ fn render(map: &Value, prompt: &str) -> Option<String> {
         };
         let rendered = serde_json::to_string_pretty(data).ok()?;
         out.push_str(&format!("\n## {name}\n```json\n{rendered}\n```\n"));
-    }
-    // #332 phase 3 follow-up: the ONE slice of the big table the prompt names. The pointer below
-    // is not an answer inside a single turn, so a question whose mechanism lives in `config`
-    // arrives with those rows as well.
-    let picked = matching_config_rows(map, prompt);
-    if !picked.is_empty() {
-        let rendered = serde_json::to_string_pretty(&picked).ok()?;
-        out.push_str(&format!(
-            "\n## matching config rows\n```json\n{rendered}\n```\n"
-        ));
     }
     // Named, not copied: the environment table is large enough to swamp the ask.
     out.push_str(
@@ -265,30 +162,7 @@ mod tests {
 
     /// The real shape: a `directories` list with the project plugin root, as the artifact carries
     /// it. The `.jack/plugin` path is what the scoping test asserts on, so it must be present here.
-    /// The `config` table is padded with unrelated rows so the slice's cap means what it means
-    /// against the 269-row artifact: `jack` appears in every row's path there, so a word that
-    /// ubiquitous must not select anything here either.
     fn map() -> Value {
-        let mut env_rows: Vec<Value> = (0..40)
-            .map(|i| {
-                serde_json::json!({
-                    "name": format!("UNRELATED_ROW_{i}"),
-                    "path": format!("crates/jack-cli/src/unrelated_{i}.rs"),
-                })
-            })
-            .collect();
-        env_rows.push(serde_json::json!({
-            "name": "JACK_GRAPH",
-            "path": "crates/jack-core/src/planner.rs",
-        }));
-        env_rows.push(serde_json::json!({
-            "name": "JACK_GRAPH_PLANNER",
-            "path": "crates/jack-core/src/planner.rs",
-        }));
-        env_rows.push(serde_json::json!({
-            "name": "JACK_PLUGIN_ROOT",
-            "path": "crates/jack-core/src/hooks.rs",
-        }));
         serde_json::json!({
             "schema": 1,
             "static": {
@@ -300,26 +174,13 @@ mod tests {
                         {"kind": "project plugin store", "path": "<cwd>/.jack/plugins"},
                     ],
                 },
-                "plugin_loading": {
-                    "dedupe": "by manifest name",
-                    "scope_switch": {
-                        "flag": "--scope",
-                        "values": ["user", "project"],
-                        "usage": "jack plugin install --scope project <name>",
-                    },
-                },
+                "plugin_loading": {"dedupe": "by manifest name"},
                 "settings_layers": {"paths": []},
                 "hooks": {"events": []},
-                "stop_conditions": {
-                    "conditions": [
-                        {"name": "streamed_tool_call_lost", "plain_english": "the model asked to use a tool but its tool call did not arrive"},
-                        {"name": "narrated_tool_call", "plain_english": "the model described a tool call but did not make one"},
-                    ],
-                },
                 "sage": {"tools": ["sage_recall", "sage_remember"]},
                 "hunch": {"probe": {"schema": "hunch.probe/1"}},
                 "dynmem": {"stores": {"chunks": "chunks.jsonl"}},
-                "config": {"env_names": env_rows},
+                "config": {"env_names": ["A", "B", "C"]},
             }
         })
     }
@@ -447,99 +308,5 @@ mod tests {
         let text = injected_text(&history).expect("injected");
         assert!(!text.contains("## hooks"), "{text}");
         assert!(text.contains("## project_layout"), "{text}");
-    }
-
-    // --- #332 phase 3: the eval's three "no mechanism named" rows -------------------------------
-
-    /// RED before the fix: this prompt DOES classify (its `Jack` is a subject word), so the cause
-    /// is not classification — `stop_conditions` was simply not in [`INLINE_SECTIONS`], so the
-    /// answering turn was never shown the two condition names the artifact already carries.
-    #[test]
-    fn the_stop_conditions_question_injects_the_condition_names() {
-        let prompt = "What stop conditions does Jack have for a tool call?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("narrated_tool_call"), "{text}");
-        assert!(text.contains("streamed_tool_call_lost"), "{text}");
-    }
-
-    /// RED before the fix: the planner switch is a `config` ROW (`JACK_GRAPH`), and `config` is a
-    /// pointer, not a copy — so the answering turn saw only "call `self_map`", never the row. The
-    /// slice of `config` the prompt names must include it.
-    #[test]
-    fn the_planner_question_injects_the_graph_switch_row() {
-        let prompt = "How do I turn the planner on?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("JACK_GRAPH"), "{text}");
-        assert!(text.contains("matching config rows"), "{text}");
-    }
-
-    /// The slice is bounded: a word that matches the whole table (`jack`) must not select rows, or
-    /// the slice would be the 269-row copy the pointer deliberately avoids.
-    #[test]
-    fn a_ubiquitous_word_does_not_select_config_rows() {
-        let picked = matching_config_rows(&map(), "where does jack keep jack jack");
-        assert!(picked.is_empty(), "{picked:?}");
-    }
-
-    /// The config table is still pointed at — the slice is an addition, not a replacement.
-    #[test]
-    fn the_config_pointer_survives_the_slice() {
-        let mut history = user("How do I turn the planner on?");
-        inject(&mut history, "How do I turn the planner on?", &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("call `self_map` with that section"), "{text}");
-        assert!(!text.contains("## config\n"), "{text}");
-    }
-
-    /// RED before the fix: the plugin section carried the project PATHS but never the `--scope`
-    /// flag, so "how do I scope a plugin to one project" had no mechanism to name. The fixture
-    /// mirrors the regenerated artifact's `plugin_loading.scope_switch`.
-    #[test]
-    fn scoping_a_plugin_to_a_project_injects_the_scope_switch() {
-        let prompt = "How do I scope a plugin to one project only?";
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("--scope project"), "{text}");
-        assert!(text.contains(".jack/plugin"), "{text}");
-    }
-
-    /// The same three rows against the SHIPPED artifact, not the fixture: a fixture-only test
-    /// stays green while `generated/self-map.json` is stale, which is exactly how the `--scope`
-    /// gap shipped. This is the assertion that reds until `ops/self-map-regen.sh` is re-run on
-    /// this tree, so it is the one that has to hold before the eval can pass.
-    #[test]
-    fn the_embedded_artifact_answers_the_three_eval_rows() {
-        let map = crate::self_map_tool::embedded_map().expect("the embedded map parses");
-        let blob = map.to_string();
-        assert!(
-            blob.contains("--scope"),
-            "the shipped artifact must carry the plugin scope flag"
-        );
-        assert!(
-            blob.contains("--scope project"),
-            "the flag and its value must be spelled together, or the answer cannot name the \
-             mechanism"
-        );
-
-        let conditions = "What stop conditions does Jack have for a tool call?";
-        let mut history = user(conditions);
-        inject(&mut history, conditions, map);
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("narrated_tool_call"), "{text}");
-        assert!(text.contains("streamed_tool_call_lost"), "{text}");
-
-        let planner = "How do I turn the planner on?";
-        let picked = matching_config_rows(map, planner);
-        assert!(
-            picked.iter().any(|row| row["name"] == "JACK_GRAPH"),
-            "the planner prompt must select the JACK_GRAPH row: {picked:?}"
-        );
     }
 }
