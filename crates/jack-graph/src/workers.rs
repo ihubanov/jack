@@ -436,6 +436,10 @@ pub struct Pool<'a> {
     lease_ms: u64,
     heartbeat_ms: u64,
     pace: &'a dyn Pace,
+    /// #744: set by the owner of a background round to stop the workers from claiming any further
+    /// row. Checked before every claim; `None` means "never cancelled", which is what every caller
+    /// that runs a round synchronously wants.
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> Pool<'a> {
@@ -455,7 +459,20 @@ impl<'a> Pool<'a> {
             lease_ms: DEFAULT_LEASE_MS,
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
             pace: &REAL_TIME,
+            cancel: None,
         }
+    }
+
+    /// #744: stop claiming rows once `cancel` is set.
+    ///
+    /// The flag is read before every claim, so a pool whose owner gave up on the round runs at most
+    /// the rows it had already claimed — an in-flight execution is opaque and cannot be force-killed,
+    /// so teardown waits for it to return and then claims nothing further. This is the only
+    /// cancellation the pool offers, deliberately: nothing here can abort a closure.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Run this many workers. Zero is not a pool, so it is treated as one, and the width is
@@ -559,6 +576,7 @@ impl<'a> Pool<'a> {
                 // a pool with width to lose, and the closure must not borrow `self` to decide it.
                 let pool_width = self.workers;
                 let (lease_ms, heartbeat_ms) = (self.lease_ms, self.heartbeat_ms);
+                let cancel = self.cancel;
                 let execute = &execute;
                 handles.push(scope.spawn(move || -> Result<WorkerOutcome, PoolError> {
                     let mut tally = RunReport::default();
@@ -589,6 +607,13 @@ impl<'a> Pool<'a> {
                         // behind a retried one are still work to do, and a single executor is
                         // exactly the case that must keep going.
                         if pool_width > 1 && backoff.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        // #744: the owner of a background round gave up on it. Stop claiming, but
+                        // let a row already claimed finish: an execution is opaque and cannot be
+                        // aborted, and the rows this worker DID claim are still settled and
+                        // released below rather than stranded.
+                        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                             break;
                         }
                         match claims.claim(id, pace.now_ms(), lease_ms) {
