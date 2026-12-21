@@ -7109,6 +7109,8 @@ pub async fn run_interactive(
                         // #520: start each turn with no model; the provider names this turn's.
                         let mut journaled = session.lock_ok();
                         journaled.set_effective_model(None);
+                        // #722: likewise no stop word until this turn's own provider word arrives.
+                        journaled.set_turn_stop_reason(None);
                         TurnJournal {
                             session: Arc::clone(session),
                             written: Arc::clone(&written),
@@ -7855,6 +7857,9 @@ pub async fn run_interactive(
                             // #520: the provider's model for this turn, so the rows the observer
                             // has not already journaled carry it too.
                             session.set_effective_model(result.last_turn.model.as_deref());
+                            // #722: stamp this turn's stop word on the assistant rows written
+                            // here, so a blank/truncated reply is diagnosable from the transcript.
+                            session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
                             // The observer already journaled every completed tool round; resume at
                             // its high-water mark so nothing is written twice. A user turn's
                             // opening message was written by `record_prompt` (at `start`), so its

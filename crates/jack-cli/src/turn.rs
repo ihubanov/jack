@@ -1499,6 +1499,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // #520: stamp the assistant rows with the model the provider reported for this turn.
             if let Some(session) = prep.session.as_mut() {
                 session.set_effective_model(result.last_turn.model.as_deref());
+                // #722: and with the turn's own stop word, so a blank or truncated reply is
+                // diagnosable from the transcript alone.
+                session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
             }
             if let Err(err) = finish_turn(
                 prep.session.as_mut(),
@@ -1904,6 +1907,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for the relay turn, not the configured one.
                     session.set_effective_model(relay.last_turn.model.as_deref());
+                    // #722: the relay turn's own stop word, for the same reason.
+                    session.set_turn_stop_reason(Some(relay.last_turn.stop_word()));
                     for message in &relay.messages[start..] {
                         if let Err(err) = session.record_message(message) {
                             eprintln!("error: session: {err}");
@@ -2912,6 +2917,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for this turn, not the configured one.
                     session.set_effective_model(result.last_turn.model.as_deref());
+                    // #722: and this turn's own stop word.
+                    session.set_turn_stop_reason(Some(result.last_turn.stop_word()));
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
                             // #661 item 5 (note 34806): close the marker as FAILED, not absent.
