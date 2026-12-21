@@ -8053,10 +8053,6 @@ fn spawn_watchdog(home: &Path, unit: Option<&str>, node_pid: Option<u64>) {
     // only pid it may ever signal. It is also the fallback for the removed-home case — the
     // sentinel that would be re-read lives INSIDE that home, so it is gone exactly when it is
     // most needed.
-    // The node this watchdog OWNS (#705): its pid is what the watchdog keys its exit on and the
-    // only pid it may ever signal. It is also the fallback for the removed-home case — the
-    // sentinel that would be re-read lives INSIDE that home, so it is gone exactly when it is
-    // most needed.
     if let Some(pid) = node_pid {
         cmd.arg("--node-pid").arg(pid.to_string());
     }
