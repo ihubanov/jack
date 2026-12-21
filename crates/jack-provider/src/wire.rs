@@ -804,6 +804,109 @@ impl<R: BufRead> SseDecoder<R> {
         }
     }
 
+    /// #700: decode a **whole-JSON reply** body into the same [`Event`] frames an SSE stream
+    /// would have produced. Called at EOF, after the #701 error check.
+    ///
+    /// The gateway sometimes answers `/v1/messages` with `Content-Type: application/json` and the
+    /// complete Messages reply object (`{"id":…,"type":"message","content":[…],"stop_reason":…}`)
+    /// instead of an SSE stream. Every line landed in `raw_prefix` with no `event:`/`data:`
+    /// field, so `dispatch` was never called and the turn decoded to ZERO events — the run read
+    /// as "zero content blocks" and the reply, tool calls included, was lost. A whole-JSON error
+    /// body is handled by [`Self::report_in_body_error`] above and leaves `pending` non-empty, so
+    /// this returns without touching it.
+    fn report_whole_json_reply(&mut self) {
+        if self.raw_looks_html || !self.pending.is_empty() {
+            return;
+        }
+        let text = self.raw_prefix.trim();
+        if !text.starts_with('{') {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        if in_body_error(&parsed).is_some() {
+            return;
+        }
+        self.dispatch_whole_json_reply(&parsed);
+    }
+
+    /// #700: map a whole Messages reply object onto the neutral [`Event`] frames the streaming
+    /// decoder emits, so every consumer downstream of the decoder is unchanged.
+    ///
+    /// Only a reply-shaped object (`type: "message"`, or a `content` array beside a
+    /// `stop_reason`) is decoded; anything else is left alone so a body the decoder does not
+    /// recognise still cannot masquerade as a turn.
+    fn dispatch_whole_json_reply(&mut self, parsed: &Value) {
+        let is_reply = parsed["type"].as_str() == Some("message")
+            || (parsed.get("content").is_some_and(Value::is_array)
+                && parsed.get("stop_reason").is_some_and(|r| !r.is_null()));
+        if !is_reply {
+            return;
+        }
+        let id = parsed["id"].as_str().unwrap_or_default().to_string();
+        let model = parsed["model"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|m| !m.trim().is_empty());
+        self.pending.push_back(Ok(Event::MessageStart {
+            id,
+            role: Role::Assistant,
+            model,
+        }));
+        if let Some(blocks) = parsed["content"].as_array() {
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        let text = block["text"].as_str().unwrap_or_default().to_string();
+                        self.pending.push_back(Ok(Event::TextDelta { text }));
+                    }
+                    Some("thinking") => {
+                        let text = block["thinking"].as_str().unwrap_or_default().to_string();
+                        self.pending.push_back(Ok(Event::ThinkingDelta { text }));
+                    }
+                    Some("tool_use") => {
+                        let id = block["id"].as_str().unwrap_or_default().to_string();
+                        let name = block["name"].as_str().unwrap_or_default().to_string();
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        self.pending.push_back(Ok(Event::ToolCallDelta {
+                            id,
+                            name: Some(name),
+                            arguments_json: input.to_string(),
+                        }));
+                    }
+                    _ => {} // unknown block type: ignore, exactly as the SSE path does
+                }
+            }
+        }
+        if let Some(usage) = parsed.get("usage") {
+            // #680: on this wire the `input_tokens` beside the cache counts is the UNCACHED
+            // REMAINDER of the prompt; the cache counts are the rest, so the total is their sum —
+            // the same identity the streaming `message_delta` arm applies.
+            let remainder = usage["input_tokens"].as_u64();
+            let cache_read = usage["cache_read_input_tokens"].as_u64();
+            let cache_creation = usage["cache_creation_input_tokens"].as_u64();
+            let total = remainder
+                .unwrap_or(0)
+                .saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(cache_creation.unwrap_or(0));
+            let u32_of = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+            self.pending.push_back(Ok(Event::Usage {
+                input_tokens: u32_of(total),
+                output_tokens: u32_of(usage["output_tokens"].as_u64().unwrap_or(0)),
+                // #599: no reasoning breakdown on this wire.
+                reasoning_tokens: 0,
+                cache_read_input_tokens: cache_read.map(u32_of),
+                cache_creation_input_tokens: cache_creation.map(u32_of),
+            }));
+        }
+        if let Some(reason) = parsed["stop_reason"].as_str() {
+            self.pending.push_back(Ok(Event::MessageStop {
+                stop_reason: stop_reason(reason),
+            }));
+        }
+    }
+
     /// Read lines until one complete frame is consumed, dispatching it into `pending`.
     fn read_frame(&mut self) {
         let mut event_name = String::new();
@@ -820,6 +923,11 @@ impl<R: BufRead> SseDecoder<R> {
                     // exclusive shapes, and each detector ignores the other's, so the order only
                     // decides which one wins if a body somehow looked like both.
                     self.report_in_body_error();
+                    // #700: a whole-JSON REPLY body (not an error) carries content the error
+                    // detector rightly lets through — decode it into the same Event frames an SSE
+                    // stream would have produced. A body priced as an error already filled
+                    // `pending`, so this is a no-op for it.
+                    self.report_whole_json_reply();
                     self.report_status_less_page();
                     return;
                 }
@@ -1748,6 +1856,68 @@ mod tests {
             frames.iter().all(Result::is_ok),
             "a healthy turn must decode cleanly: {frames:?}"
         );
+    }
+
+    // ---- #700: a whole-JSON REPLY body, not an SSE stream --------------------------------
+    //
+    // The gateway sometimes answers `/v1/messages` with `Content-Type: application/json` and the
+    // complete Messages reply object instead of an SSE stream. #701 taught the decoder to surface
+    // a whole-JSON ERROR body; a whole-JSON REPLY body carried content, so `in_body_error` let it
+    // through — and then it decoded to ZERO events: no `event:`/`data:` frame was ever seen, so
+    // `dispatch` never ran and the turn read as "zero content blocks". The reply must decode to
+    // its blocks and its stop reason through the SAME `SseDecoder`, so every consumer already
+    // reading the stream needs no change.
+
+    /// A whole-JSON Messages reply: one thinking block, one tool_use block, `stop_reason:
+    /// tool_use`. Reconstructed from the captured body shape (a `message` object, `content`
+    /// array, `usage` carrying the uncached remainder beside its cache counts), not a copied
+    /// vendor capture.
+    const WHOLE_JSON_REPLY: &str = r#"{
+      "id": "msg_json_1",
+      "type": "message",
+      "role": "assistant",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "content": [
+        {"type": "thinking", "thinking": "weighing the two options", "signature": "sig-abc"},
+        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "src/lib.rs"}}
+      ],
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 46,
+        "output_tokens": 1530,
+        "cache_read_input_tokens": 60160,
+        "cache_creation_input_tokens": 3584
+      }
+    }"#;
+
+    #[test]
+    fn a_whole_json_message_body_decodes_to_its_blocks_and_stop_reason() {
+        let frames = decode(WHOLE_JSON_REPLY);
+        assert!(
+            frames.iter().all(Result::is_ok),
+            "a whole-JSON reply must decode without an error frame: {frames:?}"
+        );
+        let turn = assemble(WHOLE_JSON_REPLY);
+        assert_eq!(
+            turn.blocks,
+            vec![ContentBlock::ToolUse {
+                id: "toolu_1".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"path": "src/lib.rs"}),
+            }],
+            "the tool_use block must survive whole-JSON decode: {:?}",
+            turn.blocks
+        );
+        assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(
+            turn.thinking_chars,
+            "weighing the two options".chars().count(),
+            "the thinking block must be counted, not silently dropped"
+        );
+        assert_eq!(turn.message_id.as_deref(), Some("msg_json_1"));
+        let usage = turn.usage.expect("usage must decode");
+        assert_eq!(usage.input_tokens, 46 + 60_160 + 3_584);
+        assert_eq!(usage.output_tokens, 1530);
     }
 
     #[test]
