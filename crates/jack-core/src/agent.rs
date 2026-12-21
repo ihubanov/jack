@@ -12165,7 +12165,7 @@ impl Agent {
         }
         // #306 S2 (note 15459): while any teammate is live the lead sees this compact rendered
         // block on every model call, so "status?" is answered from state — no child interrupted.
-        if let Some(teammates) = self.tasks.teammates_block(Instant::now()) {
+        if let Some(teammates) = self.tasks.teammates_block() {
             parts.push(("teammates", teammates));
         }
         let directive = self.dispatch_state.directive();
@@ -21087,7 +21087,7 @@ fn join_system_sections(sections: &[(&'static str, String)]) -> Option<String> {
 /// | `sec_prompt` | `crate::prompt::for_brief(base, &brief)` | a system prompt is configured |
 /// | `sec_memory` | [`MEMORY_NUDGE`] | a memory capture is armed |
 /// | `sec_stubs` | the deferred-tools stub block | the selector defers tools |
-/// | `sec_teammates` | `teammates_block(now)` | any teammate is live |
+/// | `sec_teammates` | `teammates_block()` | any teammate is live |
 /// | `sec_directive` | the auto-dispatch directive | dispatch is armed |
 /// | `sec_route` | `crate::route::payload(&route)` | a route was taken |
 /// | `sec_language` | the response-language anchor | a language anchor is configured |

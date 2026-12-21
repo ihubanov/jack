@@ -1,0 +1,15 @@
+# Provenance — core — the repetition-loop detector counts a periodic run, not a global repeat (#751)
+
+**Provenance class: `own design` (no reference source).** Every claim here is about Jack's own
+degenerate-reply classifier and its own `--debug` record, so there is no reference-CLI behaviour to
+pin and no reference source was read. The observation is the incident #751 carries: a 5,294-token
+`agent:verification` report from subagent session `2f4ce701` was discarded as a `RepetitionLoop`
+and its retry too, so the lead was handed a 58-character progress line instead of the verdict it had
+spent 600 s producing. The live reply stated the same caveat under three separate findings; the old
+detector counted a sentence's occurrences anywhere in the reply, so a legitimate report's repeated
+field read as a decoding loop.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-12-21 | **A loop is a PERIODIC RUN of sentences, not a recurring sentence anywhere in the reply.** `max_sentence_repeats` counted a ≥16-char sentence's occurrences globally and fired at `REPETITION_MIN_REPEATS` (3) inside any reply of `REPETITION_MIN_TOTAL_CHARS` (200) or more. It is replaced by `is_repetition_loop` (`crates/jack-core/src/degenerate.rs:321`), which scans every start position for a cycle of period 1..=`REPETITION_MAX_CYCLE` (3, `:310`), requires one sentence in the cycle at least `REPETITION_MIN_SENTENCE_CHARS` (16) long, and matches the period at every consecutive sentence; a span of `period * REPETITION_MIN_REPEATS` matches is a loop. A caveat repeated between distinct findings never continues the period, while a stuck model emitting the same sentence again and again still does | the incident on #751: the 5,294-token `agent:verification` reply discarded at `#285925`/`#285928` (report 58 chars in the catch-up), and the detector re-read at `crates/jack-core/src/degenerate.rs:321` (classify call site `:427`) | `docs/spec/core/post-stream-recovery-degenerate.md` §3.6 (degenerate classes) | unit cases `crates/jack-core/src/degenerate.rs:695` (a report repeating a caveat under distinct findings is not a loop), `:724` (a periodic loop — one sentence repeated, and a two-sentence alternation — is still detected), `:772` (a structured verification report whose per-entry fields repeat is not a loop) |
+| 2026-12-21 | **The earlier false-positive fixes still hold.** The numbered-list shape (`SCROLL_00`..`SCROLL_59`, #318) and the path-qualified findings-report shape (`crates/jack-core/src/x.rs:N`) keep passing: their repeated fragments are short or separated by new sentences, so neither is a periodic run | the existing tests `a_numbered_list_is_not_a_repetition_loop` and `a_path_qualified_findings_report_is_not_a_repetition_loop`, re-run with the new detector on jetson-agx-orin (`degenerate::tests` 19 passed, 0 failed) | `docs/spec/core/post-stream-recovery-degenerate.md` §3.6 | `crates/jack-core/src/degenerate.rs:559`, `:596` |
