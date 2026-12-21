@@ -206,12 +206,23 @@ fn reading_width_lifted(value: Option<&str>) -> bool {
 /// no pane to fit, so both arms keep the constant fallback.
 #[must_use]
 fn fold_budget_for_pane(pane_width: usize, lifted: bool) -> usize {
+    fold_budget_for_pane_with_prefix(pane_width, lifted, JACK_GUTTER_WIDTH)
+}
+
+/// #718: the same budget, for a row whose own PREFIX is `prefix_width` display columns wide rather
+/// than the default theme's constant accent gutter.
+///
+/// An `irc` reply row hangs under `prompt_cont`'s indent and its first row under the wider
+/// `[hh:mm] <jack> ` header; subtracting only the gutter let those rows fold to the whole pane and
+/// overflow by the indent width, so the terminal soft-wrapped the tail back to column 0.
+#[must_use]
+fn fold_budget_for_pane_with_prefix(pane_width: usize, lifted: bool, prefix_width: usize) -> usize {
     if pane_width == 0 {
         return tool_render::ROW_WRAP;
     }
-    // A degenerate pane (width <= the gutter) would otherwise underflow; one cell is the smallest
-    // budget that still makes progress.
-    let content = pane_width.saturating_sub(JACK_GUTTER_WIDTH).max(1);
+    // A degenerate pane (no wider than the prefix) would otherwise underflow; one cell is the
+    // smallest budget that still makes progress.
+    let content = pane_width.saturating_sub(prefix_width).max(1);
     if lifted {
         content
     } else {
@@ -5753,6 +5764,22 @@ impl<B: Backend> TuiUi<B> {
         // Scope the theme/cache guards so no transcript or draw lock is taken while they are
         // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
         let theme = self.theme.lock().unwrap().clone();
+        // #738: the `irc` theme opens a reply with `[hh:mm] <jack>` and hangs the body under a
+        // blank indent of the same width. Every other theme keeps the `[jack] <clock>` header and
+        // its accent gutter, byte-for-byte.
+        let irc = theme.is_irc();
+        // #319: Jack's answer is a machine output block — a `[jack]` header naming the speaker and
+        // the time the message opened, then every body row behind the accent gutter. The clock is
+        // read once here (the header is rebuilt on each delta, so reading it per delta would tick
+        // the header while the reply streams).
+        //
+        // #718: read before `available` too — the `irc` grid is laid out at the pane minus its
+        // WIDEST row prefix, and that is the `[hh:mm] <jack> ` header, whose width depends on the
+        // stamp this session actually uses.
+        let clock = header_clock(
+            std::env::var(CLOCK_ENV).ok().as_deref(),
+            *self.clock_zone.lock().unwrap(),
+        );
         // #717: tables fit the pane, so the renderer needs the same content width the rows fold
         // at. Read before the cache guard — `answer_fold_budget` takes its own lock, and the
         // file's order puts it outside the cache.
@@ -5760,7 +5787,22 @@ impl<B: Backend> TuiUi<B> {
         // #549: the width is the PANE's content width, not the reading cap. `render_table` fits a
         // grid to whatever it is handed, and handing it the 96-cell prose measure squeezed a wide
         // pane's tables into two thirds of the row while the rest sat empty.
-        let available = self.answer_layout_width();
+        //
+        // #718: for the `irc` theme the grid is laid out at the pane minus its WIDEST row prefix
+        // (the `[hh:mm] <jack> ` header, wider than the `cont` indent), because a table row is
+        // exempt from the prose fold below (#549) and so must already fit behind whichever prefix
+        // it lands on. The default theme's figure is unchanged, so its frames stay byte-identical.
+        let available = if irc {
+            let pane = *self.answer_width.lock().unwrap() as usize;
+            if pane == 0 {
+                tool_render::ROW_WRAP
+            } else {
+                let widest = crate::irc::reply_prefix_width(&clock, &self.nick.lock().unwrap());
+                pane.saturating_sub(widest).max(1)
+            }
+        } else {
+            self.answer_layout_width()
+        };
         let lines = {
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, available, &mut cache)
@@ -5768,19 +5810,7 @@ impl<B: Backend> TuiUi<B> {
         if lines.is_empty() {
             return;
         }
-        // #319: Jack's answer is a machine output block — a `[jack]` header naming the speaker and
-        // the time the message opened, then every body row behind the accent gutter. The clock is
-        // read once here (the header is rebuilt on each delta, so reading it per delta would tick
-        // the header while the reply streams).
-        let clock = header_clock(
-            std::env::var(CLOCK_ENV).ok().as_deref(),
-            *self.clock_zone.lock().unwrap(),
-        );
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-        // #738: the `irc` theme opens a reply with `[hh:mm] <jack>` and hangs the body under a
-        // blank indent of the same width. Every other theme keeps the `[jack] <clock>` header and
-        // its accent gutter, byte-for-byte.
-        let irc = theme.is_irc();
         // #790: an `irc` header is not a row of its OWN — it is the PREFIX of the reply's first
         // row, exactly as the operator's own turn puts the text beside the nick (`<nick> text`),
         // so the nick can never sit alone with the reply starting on the row below it. `header` is
@@ -5831,7 +5861,26 @@ impl<B: Backend> TuiUi<B> {
         // #584: the fold budget is the CONTENT width of the pane this frame will draw into, not
         // the bare constant. At an 80-column window the gutter leaves ~78 cells, so a 96-cell fold
         // row soft-wrapped inside the paragraph and was cut mid-word at column 80 anyway.
+        //
+        // #718: the budget must subtract the row's OWN prefix, not the default theme's constant
+        // gutter. An `irc` reply hangs every row under `cont` and opens the first under the wider
+        // `[hh:mm] <jack> ` header; folding to the full pane width let each row overflow by the
+        // indent width and the terminal soft-wrapped its tail back to column 0. Measured in display
+        // columns, so a CJK/emoji prefix is counted at its true cell count.
         let budget = self.answer_fold_budget();
+        let (header_budget, cont_budget) = if irc {
+            let pane = *self.answer_width.lock().unwrap() as usize;
+            let lifted = reading_width_uncapped();
+            let header_w = header.as_ref().map_or(0, |h| spans_width(h));
+            (
+                fold_budget_for_pane_with_prefix(pane, lifted, header_w),
+                fold_budget_for_pane_with_prefix(pane, lifted, text_width(&cont)),
+            )
+        } else {
+            // The default theme's accent gutter is on every row, and `answer_fold_budget` already
+            // subtracts it (#584) — byte-identical frames for every non-irc capture.
+            (budget, budget)
+        };
         for line in lines {
             // A blank separator keeps the bar: the gutter runs the full height of the reply, so
             // a paragraph break is a bar with no text after it, not a hole in the mark. A row too
@@ -5842,10 +5891,18 @@ impl<B: Backend> TuiUi<B> {
             // #549: a TABLE row is exempt. It was already laid out to the PANE's content width by
             // `render_table` (not to the reading cap), so folding it here would re-squeeze the grid
             // and split its `\u{2502}` bars from their neighbours' — the rows must stay whole.
+            // #718: only the piece that still owes the `[hh:mm] <jack> ` header folds to the
+            // narrower header budget; a later paragraph line's first row hangs under `cont` and
+            // keeps the wider continuation budget.
+            let first = if header.is_some() {
+                header_budget
+            } else {
+                cont_budget
+            };
             let rows = if is_table_row(&line) {
                 vec![(line.spans.clone(), FoldKind::Line)]
             } else {
-                fold_answer_spans(&line.spans, budget)
+                fold_answer_spans_with_first(&line.spans, first, cont_budget)
             };
             for (row, kind) in rows {
                 // #738/#790: the `irc` reply's FIRST row carries `[hh:mm] <jack> ` itself and every
@@ -11937,6 +11994,19 @@ fn char_width(ch: char) -> usize {
     }
 }
 
+/// #718: the display width of a plain string in terminal cells — what a row PREFIX costs.
+///
+/// [`spans_width`] measures a span run the same way; a prefix arrives as a `String`, and counting
+/// its chars charged a non-ASCII indent half its real width (a CJK glyph is one char, two cells),
+/// which is one of the ways a wrapped `irc` reply row overran its pane.
+pub(crate) fn text_width(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        Span::raw(text.to_string()).width()
+    }
+}
+
 /// Fold one cell's spans to `width` **display columns**, so a cell too long for its column wraps
 /// inside it while the bars stay flat.
 ///
@@ -12263,6 +12333,20 @@ fn fold_answer_spans(
     spans: &[Span<'static>],
     budget: usize,
 ) -> Vec<(Vec<Span<'static>>, FoldKind)> {
+    fold_answer_spans_with_first(spans, budget, budget)
+}
+
+/// #718: [`fold_answer_spans`] where the FIRST row of the piece may hold fewer content cells than
+/// its continuations.
+///
+/// The `irc` theme opens a reply with `[hh:mm] <jack> `, which is wider than the `cont` indent every
+/// later row hangs under, so the first row has to fold sooner than the rest and still fit the pane.
+/// The default theme passes the same budget twice: its accent gutter is on every row.
+fn fold_answer_spans_with_first(
+    spans: &[Span<'static>],
+    first_budget: usize,
+    budget: usize,
+) -> Vec<(Vec<Span<'static>>, FoldKind)> {
     // Flatten to one stream of (char, style) so the break search cannot depend on span boundaries.
     // Whitespace is `char::is_whitespace`, so a tab or a non-breaking space is a break candidate
     // exactly as a space is; the copy restores one plain space either way, which is what the
@@ -12271,27 +12355,55 @@ fn fold_answer_spans(
     for span in spans {
         chars.extend(span.content.chars().map(|ch| (ch, span.style)));
     }
-    let budget = budget.max(1);
+    // #718: the budget is in DISPLAY COLUMNS, not chars. A wide (CJK/emoji) glyph paints two cells
+    // but is one char, so a char count let a row run past the budget by one column per wide glyph
+    // and the pane soft-wrapped its tail to column 0 — the same overflow the hanging indent caused
+    // (#718). `cols[i]` is the display column that char `i` starts at; the last entry is the
+    // piece's own width, so "how much is left" is a subtraction rather than a char count.
+    let mut cols: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    let mut total = 0usize;
+    for &(ch, _) in &chars {
+        cols.push(total);
+        total += char_width(ch);
+    }
+    cols.push(total);
     let mut rows: Vec<(Vec<Span<'static>>, FoldKind)> = Vec::new();
     let mut start = 0usize;
     // `kind` is the break that OPENED the row at `start`: `Line` for the row the renderer was
     // handed, then whatever the previous row's break was.
     let mut kind = FoldKind::Line;
     loop {
+        // The budget THIS row may consume: the first row carries the reply's lead-in (which may be
+        // wider than the continuation indent), every later one the indent.
+        let budget = if rows.is_empty() {
+            first_budget
+        } else {
+            budget
+        }
+        .max(1);
         // `start` is the first char of this row's content. A row whose remaining content fits is
         // the row's own last piece: emit it and stop. An EMPTY tail is only emitted when it is the
         // whole row — a reply row that broke exactly at its last word has nothing to put after the
         // gutter, and drawing a bare bar there would add a row for a break that draws nothing. That
         // is the pre-#584 `!row.is_empty() || rows.is_empty()` rule, kept because a blank paragraph
         // still depends on its first half.
-        let remaining = chars.len() - start;
+        let remaining = cols[chars.len()] - cols[start];
         if remaining <= budget {
-            if remaining > 0 || rows.is_empty() {
+            if chars.len() - start > 0 || rows.is_empty() {
                 rows.push((styled_run(&chars[start..]), kind));
             }
             break;
         }
-        let limit = start + budget;
+        // The furthest char this row may reach: everything before `limit` fits in the budget. A
+        // single glyph wider than the whole budget has no room at all, so `limit` takes one char
+        // rather than looping on an empty row.
+        let mut used = 0usize;
+        let mut fit = start;
+        while fit < chars.len() && used + char_width(chars[fit].0) <= budget {
+            used += char_width(chars[fit].0);
+            fit += 1;
+        }
+        let limit = fit.max(start + 1);
         // The last whitespace at or before the budget. `>` not `>=`, so the whitespace stays on
         // THIS row: the break consumes it and the punctuation of the word it followed stays with
         // the word on the row the operator reads it on.
@@ -18919,6 +19031,102 @@ mod tests {
                     .collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// #718: a wrapped `irc` reply must fit INSIDE the pane, its hanging indent included.
+    ///
+    /// The operator's report: in a ~170-column pane a reply's continuation lines hang under a
+    /// ~13-column indent (under `[time] <jack>`), but the line is cut as if it had the FULL pane
+    /// width, so each over-long line overflows by the indent width and the terminal soft-wraps the
+    /// tail back to column 0 — one to three orphan words at the far left.
+    ///
+    /// Measured in DISPLAY columns, not chars: a CJK glyph or emoji paints two cells, so a
+    /// char-count budget lets a wide row overrun the pane by exactly those cells. Both a Latin
+    /// paragraph and a wide-character one are rendered, and the first row (which carries the
+    /// wider `[hh:mm] <jack> ` header) is held to the same invariant as its continuations.
+    #[tokio::test]
+    async fn a_wrapped_irc_reply_fits_inside_the_pane_with_its_hanging_indent() {
+        /// Display columns of a span run, the width the row actually paints.
+        fn width_of(spans: &[Span<'static>]) -> usize {
+            spans
+                .iter()
+                .map(|s| Span::raw(s.content.as_ref()).width())
+                .sum()
+        }
+        const PANE: u16 = 80;
+        let ui = TuiUi::new(TestBackend::new(PANE, 30));
+        ui.set_theme(Theme::irc());
+        ui.set_nick("sniffski");
+        // The pane width is recorded by the draw path (`note_answer_width`), so paint one frame
+        // first: a real session has drawn before the first reply arrives.
+        let _ = frame(&ui);
+        assert_eq!(
+            ui.pane_width(),
+            PANE,
+            "the transcript pane's inner width must be the frame width"
+        );
+        let latin = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima \
+                     mike november oscar papa quebec romeo sierra tango uniform victor whiskey \
+                     xray yankee zulu";
+        // Wide characters: 2 display columns each, 1 char, so a char-count fold overruns.
+        let wide = "漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字\
+                    漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字";
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: format!("{latin}\n\n{wide}\n"),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let _ = frame(&ui);
+        let indent = crate::irc::prompt_cont("sniffski");
+        assert!(
+            Span::raw(indent.as_str()).width() > JACK_GUTTER_WIDTH,
+            "the irc continuation indent ({indent:?}) must be wider than the accent gutter"
+        );
+        let transcript = ui.transcript.lock().unwrap();
+        let rows: Vec<(String, usize)> = transcript
+            .iter()
+            .map(|l| {
+                (
+                    l.spans.iter().map(|s| s.content.to_string()).collect(),
+                    width_of(&l.spans),
+                )
+            })
+            .collect();
+        let first = rows
+            .iter()
+            .position(|(t, _)| t.contains("alpha"))
+            .unwrap_or_else(|| panic!("the reply's first row is missing: {rows:#?}"));
+        assert!(
+            rows[first].0.starts_with('['),
+            "the reply's first row must open with the `[hh:mm] <jack> ` header, got {:?}",
+            rows[first].0
+        );
+        let block = &rows[first..];
+        let conts = block
+            .iter()
+            .filter(|(t, _)| t.contains("bravo") || t.contains("漢字"))
+            .count();
+        assert!(
+            conts >= 2,
+            "a paragraph longer than the pane must wrap onto continuation rows: {block:#?}"
+        );
+        for (i, (text, width)) in block.iter().enumerate() {
+            assert!(
+                *width <= PANE as usize,
+                "reply row {i} paints {width} display columns, wider than the {PANE}-column \
+                 pane — the terminal will soft-wrap its tail to column 0: {text:?}"
+            );
+            if i > 0 && !text.trim().is_empty() {
+                assert!(
+                    text.starts_with(&indent),
+                    "continuation row {i} must hang under the {}-column indent, not start at \
+                     column 0: {text:?}",
+                    indent.len()
+                );
+            }
+        }
     }
 
     /// A reply row past the fold budget is folded under its own gutter, and keeps its ink

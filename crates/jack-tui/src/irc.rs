@@ -43,9 +43,24 @@ pub fn prompt_label(nick: &str) -> String {
 /// The continuation indent for a **multiline** composer buffer — the exact display width of
 /// [`prompt_label`], so a wrapped prompt aligns under its own text. `2` matches [`prompt_label`]'s
 /// two trailing cells plus the empty nickname case; callers pass the real label's width.
+///
+/// #718: the width is measured in DISPLAY columns, not chars. A CJK or emoji nick is one char per
+/// glyph and two cells each, so `chars().count()` made the continuation indent shorter than the
+/// label it hangs under — and the reply rows built on that indent overflowed the pane by the
+/// difference. ASCII (the overwhelmingly common case) skips the width table entirely.
 #[must_use]
 pub fn prompt_cont(nick: &str) -> String {
-    " ".repeat(prompt_label(nick).chars().count())
+    " ".repeat(label_width(&prompt_label(nick)))
+}
+
+/// #718: the display width of a label in terminal cells — the measure every `*_cont` indent is
+/// built from, and the same measure the renderer folds rows at.
+fn label_width(label: &str) -> usize {
+    if label.is_ascii() {
+        label.len()
+    } else {
+        unicode_width::UnicodeWidthStr::width(label)
+    }
 }
 
 /// `hh:mm` out of the session clock.
@@ -87,7 +102,17 @@ pub fn assistant_line(clock: &str, text: &str) -> String {
 /// restarting at column 0.
 #[must_use]
 pub fn assistant_cont(clock: &str) -> String {
-    " ".repeat(assistant_line(clock, "").chars().count())
+    " ".repeat(label_width(&assistant_line(clock, "")))
+}
+
+/// #718: the widest prefix an `irc` reply row can carry, in display columns — the `[hh:mm] <jack> `
+/// header on the first row, which is wider than the `cont` indent every later row hangs under.
+///
+/// The renderer lays a markdown table out at the pane minus this, because a table row is exempt
+/// from the prose fold and so must already fit behind whichever prefix it lands on.
+#[must_use]
+pub fn reply_prefix_width(clock: &str, nick: &str) -> usize {
+    label_width(&assistant_line(clock, "")).max(label_width(&prompt_cont(nick)))
 }
 
 /// The tool-call verb a call is introduced with: `runs` for a shell command, and the plain-English
@@ -535,6 +560,36 @@ mod tests {
         assert_eq!(
             prompt_cont("bob").chars().count(),
             prompt_label("bob").chars().count()
+        );
+    }
+
+    /// #718: the indent is the label's width in DISPLAY columns, not its char count.
+    ///
+    /// A nick with a CJK glyph is one char per glyph and two cells each, so `chars().count()`
+    /// produced an indent SHORTER than the label it hangs under; the reply rows built on that
+    /// indent then overflowed the pane by the difference. ASCII is unchanged from the test above.
+    #[test]
+    fn the_continuation_indent_measures_the_label_in_display_columns() {
+        let wide = prompt_label("漢字");
+        assert_ne!(
+            wide.chars().count(),
+            unicode_width::UnicodeWidthStr::width(wide.as_str()),
+            "this assertion needs a label whose char count differs from its display width"
+        );
+        assert_eq!(
+            prompt_cont("漢字").chars().count(),
+            unicode_width::UnicodeWidthStr::width(wide.as_str()),
+            "the indent must be as many CELLS as the label, not as many chars"
+        );
+        // An ASCII nick is one cell a char, so its indent is unchanged by the fix.
+        assert_eq!(
+            prompt_cont("bob").chars().count(),
+            prompt_label("bob").chars().count()
+        );
+        // The widest reply prefix takes the wider of the header and the indent.
+        assert_eq!(
+            reply_prefix_width("07:52:00Z", "漢字"),
+            unicode_width::UnicodeWidthStr::width(assistant_line("07:52:00Z", "").as_str())
         );
     }
 
