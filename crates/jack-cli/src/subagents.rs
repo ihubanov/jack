@@ -526,8 +526,32 @@ impl Completion {
         let (report, bound_note, is_error, cancelled) = match outcome {
             Ok(result) => {
                 let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
+                // #751: an ending with NO answer must not promote the last line the child
+                // happened to write before it. `final_text` takes the newest non-empty assistant
+                // text, so when the final reply was discarded as degenerate (or its tool
+                // arguments never parsed) that is the previous PROGRESS line — the 58-char
+                // "let me clean up the temp files, then finalize" of the incident arrived as
+                // "the report" with `is_error: false`, and the lead re-ran 600 s of verification
+                // looking for a verdict that was never delivered. The foreground path has always
+                // named this ending (`agents::final_report`); the background path did not.
+                let no_answer = matches!(
+                    result.outcome,
+                    jack_core::TurnOutcome::Degenerate(_)
+                        | jack_core::TurnOutcome::MalformedToolCalls { .. }
+                );
                 let text = crate::turn::final_text(&result.messages);
-                let report = if cancelled && text.trim().is_empty() {
+                let report = if no_answer {
+                    // The ending carries the sentence, in the same vocabulary the foreground
+                    // report and the stream `failure_detail` use, so the lead reads why there is
+                    // no report instead of mistaking an earlier line for one.
+                    let detail = result
+                        .outcome
+                        .failure_detail(result.turns)
+                        .unwrap_or_else(|| {
+                            "the child's last turn produced no usable answer".to_string()
+                        });
+                    format!("background subagent ended without a report: {detail}")
+                } else if cancelled && text.trim().is_empty() {
                     "background subagent cancelled before it finished".to_string()
                 } else {
                     text
@@ -560,7 +584,7 @@ impl Completion {
                     }
                     _ => None,
                 };
-                (report, bound_note, false, cancelled)
+                (report, bound_note, no_answer, cancelled)
             }
             Err(err) => (
                 format!("background subagent failed: {err}"),
@@ -3616,6 +3640,87 @@ mod tests {
         assert!(
             shown.contains("PARTIAL"),
             "the surviving note still marks the report partial: {shown}"
+        );
+    }
+
+    /// #751: a background child whose last reply was DISCARDED must not deliver an earlier line as
+    /// "the report".
+    ///
+    /// The live shape: a verification child ended `Degenerate(RepetitionLoop)` on the turn after
+    /// the report request, the discarded reply held the real report, and `final_text` then promoted
+    /// the previous assistant message — a 58-character progress line — which arrived as
+    /// `is_error: false`. The lead re-grepped its own transcript five times and re-ran the 600 s of
+    /// verification looking for a verdict that had been dropped a layer below. The foreground path
+    /// has always named this ending (`agents::final_report`); the background path did not.
+    #[tokio::test]
+    async fn a_background_child_that_ended_without_an_answer_does_not_promote_its_last_line() {
+        let channel = NotificationChannel::new();
+        let child = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        let progress = "Let me clean up the temp files I created, then finalize.";
+        let result = jack_core::RunResult {
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: progress.into(),
+                }],
+                is_meta: false,
+            }],
+            outcome: jack_core::TurnOutcome::Degenerate(
+                jack_core::degenerate::DegenerateClass::RepetitionLoop,
+            ),
+            turns: 67,
+            verified: false,
+            verified_reason: None,
+            last_turn: Default::default(),
+            nudge_error: None,
+            usage: Default::default(),
+        };
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new("degen-id", "verify the fix"),
+                run: Box::pin(async move { (child, Ok(result)) }),
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "verification".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("adopting a suspended run cannot be refused");
+
+        for _ in 0..10_000 {
+            if !channel.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!channel.is_empty(), "the adopted child never reported");
+
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        let notification = &notifications[0];
+        assert!(notification.terminal, "a report closes its spawn");
+        assert!(
+            notification.is_error,
+            "a child that produced no answer is a failed run, not a finished one: {:?}",
+            notification.report
+        );
+        assert!(
+            notification.report.contains("without a report"),
+            "the report must name the ending: {:?}",
+            notification.report
+        );
+        assert!(
+            notification.report.contains("unusable") && notification.report.contains("no answer"),
+            "the sentence is the outcome's own plain-English cause: {:?}",
+            notification.report
+        );
+        assert!(
+            !notification.report.contains(progress),
+            "the previous progress line must never be promoted to the report: {:?}",
+            notification.report
         );
     }
 
