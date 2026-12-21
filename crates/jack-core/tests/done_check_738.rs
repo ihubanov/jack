@@ -461,14 +461,10 @@ async fn a_blocked_turn_ends_with_a_plain_ask_in_the_assistant_text() {
         "the release was published",
         None,
     )])]);
-    let result = agent(
-        shared,
-        deriver,
-        Box::new(StubToolRunner::returning("ok")),
-    )
-    .run_with(vec![user(BLOCKED_REQUEST)], None)
-    .await
-    .expect("the run terminates");
+    let result = agent(shared, deriver, Box::new(StubToolRunner::returning("ok")))
+        .run_with(vec![user(BLOCKED_REQUEST)], None)
+        .await
+        .expect("the run terminates");
 
     let said = final_assistant_text(&result.messages);
     assert!(
