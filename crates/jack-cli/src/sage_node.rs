@@ -8018,6 +8018,10 @@ fn watchdog_bin() -> Option<std::path::PathBuf> {
 
 /// Spawn the orphan watchdog for the node just started (#903), detached.
 ///
+/// `node_pid` is the node this watchdog OWNS (#705): its identity, captured at spawn, is what the
+/// watchdog later keys its exit on and what bounds the only node it may ever stop. It is not merely
+/// a fallback any more.
+///
 /// Best-effort by design: a watchdog that could not start must not fail a start that succeeded, so
 /// every failure is silent. The consequence of a missing watchdog is the pre-#903 behaviour (the
 /// node is reaped by the ordinary teardown instead of by the backstop), which is a degradation, not
@@ -8045,8 +8049,10 @@ fn spawn_watchdog(home: &Path, unit: Option<&str>, node_pid: Option<u64>) {
     if let Some(unit) = unit {
         cmd.arg("--unit").arg(unit);
     }
-    // The spawn-time pid is the fallback for the removed-home case: the sentinel that would be
-    // re-read lives INSIDE that home, so it is gone exactly when it is most needed.
+    // The node this watchdog OWNS (#705): its pid is what the watchdog keys its exit on and the
+    // only pid it may ever signal. It is also the fallback for the removed-home case — the
+    // sentinel that would be re-read lives INSIDE that home, so it is gone exactly when it is
+    // most needed.
     if let Some(pid) = node_pid {
         cmd.arg("--node-pid").arg(pid.to_string());
     }
@@ -8090,6 +8096,43 @@ const WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 /// leaked fixture well inside one test run's tail.
 const WATCH_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Is the node this watchdog was spawned for still the live node — i.e. still the node the sentinel
+/// at `home` names (#705)?
+///
+/// `own_pid` is the node's pid at spawn and `own_start` its `starttime` then; together they are the
+/// node's identity, not merely a liveness probe. The sentinel's `pid` + `starttime` must match BOTH,
+/// and the process must still be alive, for the node to count as ours and still current. So this is
+/// false once the node we were spawned for is gone (dead, or its pid recycled), or once a sentinel
+/// names a DIFFERENT node — a restart, an operator stop, a wipe.
+///
+/// Returning true means the watchdog has nothing left to guard: the watchdog must exit. On main
+/// before #705 there was no such question, and the shared home being permanent (a live attacher
+/// always present) meant a watchdog outlived its node forever, leaking one per restart.
+///
+/// A missing sentinel is `true`: the ownership record is gone, so there is nothing left this
+/// watchdog could legitimately stop (never a stranger by guess), and the removed-home fast path is
+/// the caller's own check.
+fn own_node_gone(home: &Path, own_pid: u64, own_start: Option<u64>) -> bool {
+    let Some(v) = read_sentinel_json(home) else {
+        return true; // no sentinel: nothing this watchdog could own
+    };
+    let pid = v.get("pid").and_then(serde_json::Value::as_u64);
+    let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+    // A sentinel naming a DIFFERENT pid is a different node — a restart replaced ours, so ours is
+    // gone whatever happened to it.
+    if pid != Some(own_pid) {
+        return true;
+    }
+    // Same pid: still OURS only while the sentinel's starttime matches ours AND that exact process
+    // is alive (a recycled pid with a different starttime is a stranger, not our node). With no
+    // starttime of our own — it could not be read at spawn — an identity claim is impossible, so
+    // fall back to plain liveness on our pid rather than exit the watchdog on a guess.
+    match own_start {
+        Some(s) => starttime != Some(s) || !process_matches(own_pid, Some(s)),
+        None => !process_matches(own_pid, None),
+    }
+}
+
 /// Is the node at `home` still owned? Any one of these being LIVE means owned (#903):
 ///
 /// * the **home exists** — `remove_dir_all` of a test scratch dir, or an operator clearing a data
@@ -8103,6 +8146,11 @@ const WATCH_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(1
 ///   user's turns. Judged on the spawner alone, the watchdog would stop a node another live Jack is
 ///   about to use. `live_attachers` already ages the list out with the same pid+starttime rule, so
 ///   a SIGKILLed attacher's stale claim cannot hold a leak open forever.
+///
+/// A missing sentinel (or a missing home, which takes the sentinel with it) is `true`: nothing left
+/// to serve. This answers "is there anyone left who wants the node", NOT "is this watchdog still
+/// relevant" — [`own_node_gone`] answers the latter, and `watch` asks it FIRST (#705), so a watchdog
+/// whose own node has been replaced exits regardless of what the shared home still holds.
 fn owner_is_gone(home: &Path, parent_pid: u32, parent_start: Option<&str>) -> bool {
     let Some(v) = read_sentinel_json(home) else {
         // No home, or no sentinel, is nothing to serve; a missing home is the commoner of the two.
@@ -8114,6 +8162,20 @@ fn owner_is_gone(home: &Path, parent_pid: u32, parent_start: Option<&str>) -> bo
 
 /// `jack sage watch` — the ORPHAN WATCHDOG (#903). Runs detached for one node's lifetime and stops
 /// it once nothing owns it any more: see [`owner_is_gone`] for what "nothing" means.
+///
+/// **It keys on its OWN node, not on the shared home (#705).** The watchdog is spawned for one
+/// node, so the FIRST thing each tick asks is [`own_node_gone`]: is the node the sentinel names
+/// still OUR node (pid AND starttime)? The moment it is not — the node died, its pid was recycled,
+/// or a restart put a different process in the sentinel — the watchdog EXITS, with no grace. The
+/// shared home (`~/.jack/sage`) is permanent and always carries live attachers, so a watchdog that
+/// keyed on the home + attachers never exited after its node was replaced and leaked one per
+/// restart. [`own_node_gone`] is what makes the watchdog's lifetime the NODE's lifetime.
+///
+/// Only while our node is still the live node does [`owner_is_gone`] apply, and only for a
+/// momentarily-unowned window: a healthy node between turns is excused for [`WATCH_ORPHAN_GRACE`]
+/// and then stopped. And the stop never touches a node that is not ours — [`stop_orphan`] refuses
+/// any pid that does not match this watchdog's node identity, so a stale watchdog cannot signal the
+/// current node. The removed-home fast path is unchanged: a gone home is reaped in the same second.
 ///
 /// **Why this process exists at all.** The node is started in its own `systemd-run --scope`
 /// (#603), which is exactly why it is useful — the attacher's memory cap cannot OOM the brain — and
@@ -8137,21 +8199,42 @@ pub(crate) fn watch(
     node_pid: Option<u64>,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
-    let fallback = node_pid.map(|p| (p, proc_starttime(p)));
+    // The node THIS watchdog owns (#705): pid and starttime at spawn. `own_start` is read from the
+    // live node once by `proc_starttime`, so a recycled pid later can never match it. Without
+    // `--node-pid` (an old watchdog spawned before #705) we cannot identify our node, so we fall
+    // back to the pre-#705 gate — the shared home + attachers — rather than exit on a guess.
+    let own = node_pid.map(|p| (p, proc_starttime(p)));
     let mut gone_for: Option<std::time::Instant> = None;
     loop {
+        // #705: FIRST ask whether our OWN node is still the live node. If it is GONE (dead, pid
+        // recycled) or is NO LONGER the sentinel's node (a restart replaced it), exit at once —
+        // with no grace, and without stopping anything we do not own. The shared home and its
+        // attachers are not ours to guard; keying on them was the leak this fixes. The ONE stop a
+        // doomed watchdog still makes is the removed-home fast path: the home (taking the sentinel
+        // with it) is gone, so stop the node we spawned for by its identity alone — which
+        // `stop_orphan` identity-checks, so a recycled pid is never signalled.
+        if let Some((own_pid, own_start)) = own {
+            if own_node_gone(home, own_pid, own_start) {
+                if !home.is_dir() {
+                    stop_orphan(home, unit, own);
+                }
+                return ExitCode::SUCCESS;
+            }
+        }
         if owner_is_gone(home, parent_pid, parent_start) {
             // A REMOVED HOME stops at once, with no grace: the grace exists to excuse an owner that
             // is briefly between turns, and a directory that is gone is not coming back. It is the
             // test-suite shape (`remove_dir_all` on the scratch dir) and it should be reaped in the
             // same second, not two minutes into the next test.
             if !home.is_dir() {
-                stop_orphan(home, unit, fallback);
+                stop_orphan(home, unit, own);
                 return ExitCode::SUCCESS;
             }
             let since = *gone_for.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() >= WATCH_ORPHAN_GRACE {
-                stop_orphan(home, unit, fallback);
+                // Our node is still the sentinel's live node here (the `own_node_gone` check above
+                // would have exited otherwise), so this stop targets the node we DO own.
+                stop_orphan(home, unit, own);
                 return ExitCode::SUCCESS;
             }
         } else {
@@ -8168,12 +8251,17 @@ pub(crate) fn watch(
 /// The unit is stopped first and the pid is the fallback: `systemctl --user stop` takes the whole
 /// cgroup in one call, which is the only way to reach a node whose own handle is long gone.
 ///
-/// The pid is re-read from the sentinel in preference to the `fallback` captured at spawn, because a
-/// restarted node has a new pid and the old one would signal a stranger. But the sentinel is ALSO
-/// the thing that disappears first in the removed-home case — it lives IN the home — so a
-/// sentinel-only lookup fired and stopped nothing in the live test. The spawn-time pid (already
-/// identity-checked against its start time by the caller) is what carries that case.
-fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u64>)>) {
+/// **Only the node this watchdog OWNS may be signalled (#705).** A stale watchdog that fires must
+/// never kill the CURRENT node — one it was not spawned for, which has its own watchdog. `own` is
+/// this watchdog's node identity (pid + starttime at spawn). When `own` is `Some`, the sentinel's
+/// pid is trusted ONLY if it matches `own`; if the sentinel names a different process, this refuses
+/// to signal anything. When `own` is `None` (an old watchdog spawned without `--node-pid`), the
+/// pre-#705 behaviour is kept: the sentinel's pid + starttime + comm are identity-checked as before.
+///
+/// The sentinel is re-read rather than relying on `own` alone because a restarted/removed home is
+/// where the sentinel disappears first — it lives IN the home — so the spawn-time identity carries
+/// the removed-home case.
+fn stop_orphan(home: &Path, unit: Option<&str>, own: Option<(u64, Option<u64>)>) {
     if let Some(unit) = unit {
         stop_scope_unit(unit);
     }
@@ -8186,12 +8274,28 @@ fn stop_orphan(home: &Path, unit: Option<&str>, fallback: Option<(u64, Option<u6
             .map(str::to_string);
         Some((pid, starttime, comm))
     });
-    // The spawn-time fallback carries no name: the caller only had the pid and its start time.
-    let Some((pid, starttime, comm)) =
-        from_sentinel.or_else(|| fallback.map(|(p, st)| (p, st, None)))
-    else {
-        return;
+    // #705: when we know our OWN node identity, a sentinel naming a DIFFERENT node is not ours to
+    // stop — refuse rather than signal the current node. Use our own identity as the stop target
+    // (comm unknown; identity is pid + starttime). With no readable starttime for our own pid we
+    // have no identity to check, so refuse rather than fall back to a bare liveness test that a
+    // recycled pid would pass.
+    let chosen = match own {
+        Some((own_pid, own_start)) => match from_sentinel {
+            Some((pid, starttime, comm)) if pid == own_pid && starttime == own_start => {
+                (pid, starttime, comm)
+            }
+            _ if own_start.is_some() => (own_pid, own_start, None),
+            _ => return,
+        },
+        // No own identity (pre-#705 watchdog): keep the old sentinel-first, then fallback shape.
+        None => {
+            let Some((pid, starttime, comm)) = from_sentinel else {
+                return;
+            };
+            (pid, starttime, comm)
+        }
     };
+    let (pid, starttime, comm) = chosen;
     if !recorded_process_matches(pid, starttime, comm.as_deref()) {
         return;
     }
@@ -9758,7 +9862,10 @@ fn spawn_and_wait(
         Ok(()) => {
             // #903: arm the orphan watchdog only once the node is actually UP. Before readiness
             // there is nothing worth guarding — a failed attempt is torn down by the arm below.
-            spawn_watchdog(home, scope_unit.as_deref(), node_pid.map(u64::from));
+            // #705: pass the node's OWN pid (`pid` = the sentinel's node: `node_pid` when a
+            // wrapper was resolved, else the child itself), not just the wrapped payload pid, so a
+            // plain unscoped start's watchdog keys on its node too — not only the shared home.
+            spawn_watchdog(home, scope_unit.as_deref(), Some(pid));
             // #28: rank the scope's members before anything more joins it, so a cap that later
             // runs out spends the judge and not the node the recall depends on. `pid` and not
             // `child`: the handle was moved into `NODE_CHILD` above.
@@ -13348,6 +13455,212 @@ mod tests {
             into_object(serde_json::json!({ "pid": 7 })).get("pid"),
             Some(&serde_json::json!(7))
         );
+    }
+
+    // --- #705: a watchdog keys on ITS OWN NODE, never on the shared home. ---
+
+    /// A real, live process standing in for a node that a watchdog was (or was not) spawned for.
+    /// `sleep` needs no node binary and can be signalled. The records below carry no `comm`, so
+    /// `recorded_process_matches` judges by pid + starttime alone, exactly as it would for this.
+    #[cfg(unix)]
+    fn stand_in_process() -> Child {
+        Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in process")
+    }
+
+    /// Is `child` still running across `window`? A signalled stand-in dies promptly, so a short
+    /// poll separates "survived" from "was stopped by the code under test" without depending on an
+    /// exact signal timing.
+    #[cfg(unix)]
+    fn survived(child: &mut Child, window: Duration) -> bool {
+        let deadline = Instant::now() + window;
+        while Instant::now() < deadline {
+            if child.try_wait().expect("probe the stand-in").is_some() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        true
+    }
+
+    /// #705 (a): a watchdog exits promptly once the node it was spawned for is GONE — even though
+    /// the shared home still holds a sentinel and a live attacher, which is the state that made
+    /// every node restart leak one watchdog forever.
+    ///
+    /// The node this watchdog was spawned for is dead (`REPLACED_NODE`); the sentinel names a
+    /// stand-in node that is alive. The watchdog must return, and the stand-in must survive.
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_705_exit_on_own_node_gone_leaves_the_new_node_alone() {
+        const REPLACED_NODE: u64 = 999_999_999;
+        let home = temp_home("705-watch-replaced");
+        let mut new_node = stand_in_process();
+        let new_pid = u64::from(new_node.id());
+        write_sentinel_json(
+            &home,
+            &serde_json::json!({
+                "pid": new_pid,
+                "starttime": proc_starttime(new_pid),
+                "attachers": [ self_attacher() ],
+            }),
+        )
+        .expect("write the sentinel for the NEW node");
+        // Witness the premise: the shared home really does have a live attacher, so the pre-#705
+        // gate is OPEN and this is the state that leaks rather than one that dies on its own.
+        assert!(
+            !live_attachers(&read_sentinel_json(&home).expect("sentinel")).is_empty(),
+            "the shared home must carry a LIVE attacher, or this test is not measuring the leak"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = home.clone();
+        let me = std::process::id();
+        std::thread::spawn(move || {
+            // A live spawner AND a live attacher: `owner_is_gone` is false for as long as they
+            // live, so on main this call never returns at all.
+            let _ = tx.send(watch(&h, me, None, None, Some(REPLACED_NODE)));
+        });
+        let exited = rx.recv_timeout(Duration::from_secs(20)).is_ok();
+        let alive = survived(&mut new_node, Duration::from_millis(1500));
+        let _ = new_node.kill();
+        let _ = new_node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert!(
+            exited,
+            "the watchdog for node {REPLACED_NODE} must exit once that node is gone, but it is \
+             still running 20 s later while the shared home holds a sentinel and a live attacher \
+             (#705: every node restart leaks one watchdog forever)"
+        );
+        assert!(
+            alive,
+            "the watchdog must NOT stop the node it was not spawned for (pid {new_pid})"
+        );
+    }
+
+    /// #705 (b): the stop a stale watchdog performs is refused when the sentinel names a node the
+    /// watchdog was not spawned for. On main the sentinel's pid is exactly what gets signalled —
+    /// the CURRENT node, which this watchdog has nothing to do with and which already has a
+    /// watchdog of its own.
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_705_stop_orphan_never_signals_another_node() {
+        let home = temp_home("705-stop-orphan");
+
+        // Arm 1 — a different node entirely: this watchdog's own pid is a dead one, the sentinel
+        // names a live stand-in. It must not be signalled.
+        let mut wrong_pid = stand_in_process();
+        let new_pid = u64::from(wrong_pid.id());
+        write_sentinel_json(
+            &home,
+            &serde_json::json!({
+                "pid": new_pid,
+                "starttime": proc_starttime(new_pid),
+                "attachers": [],
+            }),
+        )
+        .expect("write the sentinel for the NEW node");
+        stop_orphan(&home, None, Some((999_999_999, None)));
+        let alive_1 = survived(&mut wrong_pid, Duration::from_millis(1500));
+        let _ = wrong_pid.kill();
+        let _ = wrong_pid.wait();
+        assert!(
+            alive_1,
+            "a watchdog spawned for node 999999999 must never signal the sentinel's current node \
+             (pid {new_pid}): that node is not its own (#705)"
+        );
+
+        // Arm 2 — the RIGHT pid but a MISMATCHED starttime (the recycled-pid case): the sentinel
+        // names (new_pid, real_start) but our own identity claims (new_pid, real_start + 1), so it
+        // is a different process and must not be signalled either.
+        let mut recycled = stand_in_process();
+        let p = u64::from(recycled.id());
+        let real = proc_starttime(p).expect("read the stand-in's starttime");
+        write_sentinel_json(
+            &home,
+            &serde_json::json!({
+                "pid": p,
+                "starttime": real,
+                "attachers": [],
+            }),
+        )
+        .expect("write the sentinel for the recycled-pid arm");
+        stop_orphan(&home, None, Some((p, Some(real.wrapping_add(1)))));
+        let alive_2 = survived(&mut recycled, Duration::from_millis(1500));
+        let _ = recycled.kill();
+        let _ = recycled.wait();
+        assert!(
+            alive_2,
+            "a watchdog whose own starttime does not match the sentinel's pid must not signal it \
+             (a recycled pid is a stranger, #705)"
+        );
+
+        // Positive control: the watchdog that OWNS the node (exact pid + starttime) DOES stop it,
+        // so the refusals above are not simply an inert stop_orphan.
+        let mut mine = stand_in_process();
+        let mine_pid = u64::from(mine.id());
+        let mine_start = proc_starttime(mine_pid).expect("read my stand-in's starttime");
+        write_sentinel_json(
+            &home,
+            &serde_json::json!({
+                "pid": mine_pid,
+                "starttime": mine_start,
+                "attachers": [],
+            }),
+        )
+        .expect("write the sentinel for the positive control");
+        stop_orphan(&home, None, Some((mine_pid, Some(mine_start))));
+        let stopped = !survived(&mut mine, Duration::from_millis(1500));
+        let _ = mine.kill();
+        let _ = mine.wait();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            stopped,
+            "the watchdog that OWNS this node (pid {mine_pid}) must still be able to stop it — \
+             the refusal must not disable the stop outright (#705)"
+        );
+    }
+
+    /// #705: the exit predicate itself. `own_node_gone` is true when the sentinel no longer names
+    /// our node, or our node is gone; false only while the sentinel names it (pid AND starttime)
+    /// and it is still alive as that exact process.
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_705_own_node_gone_is_identity_not_liveness() {
+        let home = temp_home("705-predicate");
+        let mut node = stand_in_process();
+        let pid = u64::from(node.id());
+        let start = proc_starttime(pid).expect("read the stand-in's starttime");
+        write_sentinel_json(
+            &home,
+            &serde_json::json!({ "pid": pid, "starttime": start, "attachers": [] }),
+        )
+        .expect("write the sentinel");
+        assert!(
+            !own_node_gone(&home, pid, Some(start)),
+            "while the sentinel names our live node, it is not gone"
+        );
+        assert!(
+            own_node_gone(&home, pid, Some(start.wrapping_add(1))),
+            "a watchdog for a node whose starttime differs is no longer the sentinel's node"
+        );
+        assert!(
+            own_node_gone(&home, pid.wrapping_add(1), Some(start)),
+            "a watchdog for a different pid is no longer the sentinel's node"
+        );
+        let _ = std::fs::remove_file(sentinel(&home));
+        assert!(
+            own_node_gone(&home, pid, Some(start)),
+            "a removed sentinel means nothing left to own"
+        );
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// #505: the reranker is placed by the same fit, but engine availability is the caller's
