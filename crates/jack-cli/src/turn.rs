@@ -6776,6 +6776,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             let tool_outcome = data.clone();
             let (blocks, transcript) = route_read_payload(data);
             ToolOutput {
+                harness_authored: false,
                 content,
                 blocks,
                 transcript,
@@ -6783,19 +6784,26 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 is_error: false,
             }
         }
-        jack_tools::Outcome::Error { message } => ToolOutput {
+        jack_tools::Outcome::Error {
+            message,
+            harness_authored,
+        } => ToolOutput {
             content: message,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
+            harness_authored,
         },
+        // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
+        // harness-authored. The reason may NAME a path, and may never re-latch it.
         jack_tools::Outcome::Denied { reason } => ToolOutput {
             content: reason,
             blocks: None,
             transcript: None,
             is_error: true,
             outcome: None,
+            harness_authored: true,
         },
     }
 }
@@ -6906,6 +6914,9 @@ impl ToolRunner for DenyRunner {
             .is_some_and(|bypass| bypass.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(reason) = self.denied.refusal(tool, ignore_env) {
             return ToolOutput {
+                // #375 security review: a refusal JACK wrote about the call is harness-authored
+                // bytes — it names no external content, so it must not taint the turn.
+                harness_authored: true,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -6995,6 +7006,10 @@ impl ToolRunner for EgressInterceptRunner {
                 };
                 if let Some(reason) = refusal {
                     return ToolOutput {
+                        // #375: the egress-gate refusal is JACK's own sentence about the call —
+                        // harness-authored bytes naming no external content, so it must not taint
+                        // the turn that reads it (the same rule as `DenyRunner`'s refusal).
+                        harness_authored: true,
                         content: reason,
                         blocks: None,
                         transcript: None,
@@ -7057,6 +7072,7 @@ impl ToolRunner for McpRunner {
                     // A failed start is a normal tool error: the model sees the cause and the
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
+                        harness_authored: false,
                         content: message,
                         blocks: None,
                         transcript: None,
@@ -8539,7 +8555,7 @@ mod engine_tests {
             .invoke(EXIT_PLAN_TOOL, json!({ "plan": "x" }), &tool_ctx())
             .await;
         assert!(
-            matches!(&out, jack_tools::Outcome::Error { message } if message.contains("No such tool available")),
+            matches!(&out, jack_tools::Outcome::Error { message, .. } if message.contains("No such tool available")),
             "an unregistered name must be refused by the registry: {out:?}"
         );
         assert!(
@@ -9626,6 +9642,7 @@ mod deny_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -9731,6 +9748,26 @@ mod deny_tests {
             "a launch removal survives the live bypass"
         );
     }
+
+    /// #375 security review: a refusal a `DenyRunner` writes about the call is harness-authored
+    /// bytes — JACK's own sentence, naming no external content — so it must be stamped as such and
+    /// must not taint the turn that reads it. Both arms are checked: a launch removal and an env
+    /// denial, since both answer from the same `refusal` branch.
+    #[tokio::test]
+    async fn a_deny_refusal_is_harness_authored_so_it_cannot_taint() {
+        let gate = DenyRunner::new(
+            denied(&["Agent"], &["SendMessage"]),
+            Box::new(Recording(Arc::new(std::sync::Mutex::new(Vec::new())))),
+        );
+        for tool in ["Agent", "SendMessage"] {
+            let out = gate.run("call-4", tool, &json!({})).await;
+            assert!(out.is_error, "{tool} must be refused");
+            assert!(
+                out.harness_authored,
+                "{tool}: a refusal JACK wrote about the call must be harness-authored"
+            );
+        }
+    }
 }
 
 /// #672 F2: the seam that gates the names the gated runtime never sees.
@@ -9757,6 +9794,7 @@ mod egress_intercept_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                harness_authored: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -9892,6 +9930,59 @@ mod egress_intercept_tests {
             out.content
         );
         assert_eq!(seen.lock().unwrap().clone(), vec!["WebFetch".to_string()]);
+    }
+
+    /// #375: the egress seam's refusal is JACK's own sentence about the call — it names no
+    /// external content — so it must be stamped `harness_authored: true` and must not taint the
+    /// turn that reads it (the same rule `DenyRunner`'s refusal follows). An engine that returns
+    /// `Decision::Deny` drives the seam's refusal branch; both an `mcp__*` name and `SendMessage`
+    /// are unseen by the runtime, so `egress_gate_question` fires for them and the seam refuses.
+    #[tokio::test]
+    async fn an_egress_refusal_is_harness_authored_so_it_cannot_taint() {
+        /// An inner engine that refuses every request, so the seam's refusal branch is reached.
+        struct DenyAll;
+
+        #[async_trait]
+        impl PermissionEngine for DenyAll {
+            async fn evaluate(
+                &self,
+                _request: &PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                Decision::Deny {
+                    reason: "inner floor".into(),
+                }
+            }
+
+            fn dangerous_patterns(&self) -> &[DangerousPattern] {
+                &[]
+            }
+        }
+
+        let _scope = untrusted();
+        for tool in ["SendMessage", "mcp__squire__tap"] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let runner = EgressInterceptRunner::new(
+                Box::new(Recording(Arc::clone(&seen))),
+                Arc::new(DenyAll),
+                PathBuf::from("/work/project"),
+                WorkspaceTrust::Trusted,
+            );
+            let out = runner.run("call-7", tool, &json!({})).await;
+            assert!(out.is_error, "{tool} must be refused");
+            assert_eq!(
+                out.content, "inner floor",
+                "the engine's own reason is passed through"
+            );
+            assert!(
+                out.harness_authored,
+                "{tool}: an egress refusal JACK wrote about the call must be harness-authored"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{tool}: a refused call must never reach the inner runner"
+            );
+        }
     }
 }
 

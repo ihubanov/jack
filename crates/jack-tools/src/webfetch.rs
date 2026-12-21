@@ -716,7 +716,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert_eq!(
+            Outcome::Error { message, .. } => assert_eq!(
                 message,
                 // NOTE the trailing slash: `normalize` appends `/` to a bare `scheme://host`
                 // (the observed message does too — see `long_form_matches_the_webfetch_shape`).
@@ -741,7 +741,7 @@ mod tests {
                 &ctx(),
             )
             .await;
-        if let Outcome::Error { message } = &out {
+        if let Outcome::Error { message, .. } = &out {
             assert!(
                 !message.contains("Blocked outbound call"),
                 "must not be the egress refusal: {message:?}"
@@ -828,7 +828,7 @@ mod tests {
             "the guard must refuse BEFORE connecting — a connection to the loopback server arrived"
         );
         match out {
-            Outcome::Error { message } => assert!(
+            Outcome::Error { message, .. } => assert!(
                 message.contains("127.0.0.1") && message.contains("loopback"),
                 "refusal must name the private destination: {message:?}"
             ),
@@ -847,7 +847,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message } => assert!(
+            Outcome::Error { message, .. } => assert!(
                 message.contains("SSRF guard, #391") && message.contains("cloud-metadata"),
                 "refusal must be the guard's own, naming the metadata destination (a bare \
                  connect error echoes the URL and must not count): {message:?}"
@@ -968,7 +968,7 @@ mod tests {
             "`{form}` reached the local listener — the guard must refuse before connecting"
         );
         match out {
-            Outcome::Error { message } => assert!(
+            Outcome::Error { message, .. } => assert!(
                 message.contains("SSRF guard, #391"),
                 "`{form}` must be refused BY THE GUARD (a bare connect error echoes the URL and \
                  must not count): {message:?}"
@@ -1054,7 +1054,7 @@ mod tests {
         let out = fetch_with(&format!("http://127.0.0.1:{port}/"), true, MAX_BODY_BYTES).await;
         let _ = handle.join();
         match out {
-            Outcome::Error { message } => assert!(
+            Outcome::Error { message, .. } => assert!(
                 message.contains("SSRF guard, #391") && message.contains("cloud-metadata"),
                 "a redirect hop to metadata must be refused BY THE GUARD, not by a failed \
                  connect (reqwest echoes the URL in its error): {message:?}"
@@ -1081,7 +1081,7 @@ mod tests {
         let out = fetch_with(&format!("http://127.0.0.1:{port}/"), true, MAX_BODY_BYTES).await;
         let _ = handle.join();
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(
                     message.contains("Blocked outbound call")
                         && message.contains("denylisted hosts"),

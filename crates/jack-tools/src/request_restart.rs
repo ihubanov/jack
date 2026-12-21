@@ -260,7 +260,7 @@ mod tests {
             .call(json!({ "reason": "0.2.3928 installed" }), &ctx(None))
             .await;
         match out {
-            Outcome::Error { message } => {
+            Outcome::Error { message, .. } => {
                 assert!(message.contains("keypress"));
                 assert!(message.contains("Nothing was restarted"));
             }
