@@ -157,6 +157,15 @@ pub const AXIS_STATED: &str = "C";
 /// the gate called it a pass, which is exactly the TB4 run this exists for. (D) asks the different
 /// question: did the agent, in its own words, say the task is still not met?
 pub const AXIS_DECLARED_UNMET: &str = "D";
+/// **#509 (2)**: the verdict's axis spelling for (E) — the prompt NAMED a deliverable and the disk
+/// does not have it.
+///
+/// Its own axis rather than a tightening of (A), and deliberately NOT (D): (D) is a judge's opinion
+/// about the reply, and its continuation arm in `Agent::run_with` is keyed on the axis alone and
+/// ignores the refusal budget, so reusing (D) would reopen the unbounded loop this axis closes.
+/// (E) is a FACT read off the disk — no judge is asked — and it draws on the run's one refusal
+/// budget like every other block.
+pub const AXIS_DELIVERABLE_UNMET: &str = "E";
 
 /// The plain-data half of the gate. It lives in [`crate::AgentConfig`] so it is cloned into
 /// children unchanged; the judge transport is armed separately on the agent
