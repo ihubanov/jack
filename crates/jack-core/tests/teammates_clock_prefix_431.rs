@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TaskEntry, TaskStatus, ToolOutput, ToolRunner, TurnOutcome};
-use jack_provider::{
-    ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition,
-};
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
 
 const ASK: &str = "the archive gate rejects our bundle; work out why";
 const SYSTEM_PROMPT: &str = "You are a careful engineer. Read before you claim.";
@@ -122,7 +120,10 @@ async fn a_live_teammate_clock_does_not_rewrite_the_system_prompt_between_calls(
         output_tokens: 0,
     });
 
-    let result = agent.run(vec![user(ASK)]).await.expect("the turn completes");
+    let result = agent
+        .run(vec![user(ASK)])
+        .await
+        .expect("the turn completes");
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
     let requests = provider.requests();
