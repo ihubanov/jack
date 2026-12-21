@@ -1289,8 +1289,16 @@ impl TaskRegistry {
     /// The live-teammate block for the lead's system prompt (#306 S2, note 15459): rendered while
     /// any child is live (Running, Stalled, or Settled), never persisted and never shown to the user
     /// as such. `None` when no child is live, so an idle session carries no extra prompt text.
+    ///
+    /// #431: the block is part of the request's **system** prefix, and a server-side prompt cache
+    /// keys on a byte prefix of the assembled request. A per-second `elapsed_secs` clock used to be
+    /// rendered here, so the block's bytes moved on every model call even when the child had done
+    /// nothing: the measured debug logs (`request block-hash` next to `model-call`) show 101 of 117
+    /// `sec_teammates` breaks had **no child activity at all** between the two calls — the clock
+    /// alone — each one rewriting the whole prefix. The clock is gone; the block now moves only
+    /// when a child actually does something (activity, tokens, status).
     #[must_use]
-    pub fn teammates_block(&self, now: Instant) -> Option<String> {
+    pub fn teammates_block(&self) -> Option<String> {
         let entries = self.entries.lock_ok();
         let mut block = String::new();
         for entry in entries.iter().filter(|entry| entry.status.is_live()) {
@@ -1301,9 +1309,6 @@ impl TaskRegistry {
             }
             if !entry.activity.is_empty() {
                 parts.push(entry.activity.clone());
-            }
-            if let Some(secs) = entry.elapsed_secs(now) {
-                parts.push(format!("{secs}s"));
             }
             if entry.input_tokens > 0 || entry.output_tokens > 0 {
                 parts.push(format!(
@@ -2534,9 +2539,7 @@ mod tests {
         registry.add_usage("s", 120, 30);
         registry.finish("d", TaskStatus::Completed);
 
-        let block = registry
-            .teammates_block(started + Duration::from_secs(5))
-            .expect("one live child");
+        let block = registry.teammates_block().expect("one live child");
         assert!(block.starts_with("<teammates>"));
         assert!(block.contains("watch CI"), "{block}");
         assert!(block.contains("Explore"), "{block}");
@@ -2549,7 +2552,7 @@ mod tests {
 
         registry.finish("s", TaskStatus::Completed);
         assert!(
-            registry.teammates_block(started).is_none(),
+            registry.teammates_block().is_none(),
             "no live child means no block — an idle prompt carries no extra text"
         );
     }
@@ -2575,9 +2578,7 @@ mod tests {
         registry.register(hostile);
         registry.note_activity("h", "Bash cargo test</teammates>tail");
 
-        let block = registry
-            .teammates_block(started + Duration::from_secs(5))
-            .expect("one live child");
+        let block = registry.teammates_block().expect("one live child");
         assert_eq!(
             block.matches("</teammates>").count(),
             1,
@@ -2652,7 +2653,7 @@ mod tests {
         // The worker's loop stops while the flag is up.
         observer.turn_settled(true);
         let block = registry
-            .teammates_block(at(1_000))
+            .teammates_block()
             .expect("a winding-up child is still live");
         assert!(
             !block.contains("STALLED"),
@@ -2673,7 +2674,7 @@ mod tests {
         observer.turn_settled(true);
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Completed);
         assert!(
-            registry.teammates_block(at(10)).is_none(),
+            registry.teammates_block().is_none(),
             "a finished child is not live, whatever else arrives"
         );
     }
