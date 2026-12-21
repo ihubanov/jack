@@ -1696,14 +1696,71 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     // would drop the waiter periodically and could swallow the very report this
                     // loop exists to wait for. One pinned future keeps a single waiter for as long
                     // as we are parked, so a heartbeat can never lose a wakeup.
+                    // #699 note 3: this park had NO bound at all. The stall arm and the note-2 hard
+                    // cap both live on the held path (`relay_background`), so a `shell-silent` — or
+                    // merely chatty — background shell held `-p` open forever once its answer frame
+                    // was on the wire. The SAME two rules now apply here through the SAME helpers.
+                    //
+                    // The bound only applies while background TASKS hold this loop: `#467` monitors
+                    // carry their own `timeoutSeconds`, and `prep.prompts` is dealt with by the arm
+                    // above, so a monitor-only park keeps the behaviour it already had.
+                    let settle_bound = background_wait();
+                    let cap = settle_cap();
+                    let settle_wait = settle_bound.map_or(cap, |wait| wait.min(cap));
+                    let cap_is_the_bound = settle_bound.is_none_or(|wait| cap <= wait);
+                    let settle_at = std::time::Instant::now() + settle_wait;
+                    // Armed only while a background TASK holds this park: a monitor carries its own
+                    // `timeoutSeconds` (#467) and must keep the behaviour it already had.
+                    let deadline_armed = prep.tasks.running() > 0;
                     let park_since = std::time::Instant::now();
+                    // #661: an ABSOLUTE next-tick instant, not a fresh `sleep(HOLD_HEARTBEAT)` per
+                    // iteration — the #699 poll below re-enters this loop every `SETTLE_POLL`, which
+                    // would restart a relative 10 s sleep forever and silence the heartbeat.
+                    let mut next_heartbeat = park_since + jack_core::exit_stage::HOLD_HEARTBEAT;
                     let notified = prep.relay_wake.notified();
                     tokio::pin!(notified);
                     loop {
+                        // Check the two bounds BEFORE sleeping again, so the park ends on the
+                        // watcher's verdict or the cap rather than on the outer timeout.
+                        //
+                        // Both are armed only while a background TASK holds this park: a monitor
+                        // carries its own `timeoutSeconds` (#467), so a monitor-only park keeps the
+                        // behaviour it already had AND pays no registry read per poll.
+                        if deadline_armed {
+                            let stalled = stalled_shells(&prep);
+                            if !stalled.is_empty() {
+                                abandon_stalled_shells(&prep, &stalled);
+                                return ExitCode::from(1);
+                            }
+                            if std::time::Instant::now() >= settle_at {
+                                let secs = settle_wait.as_secs();
+                                if cap_is_the_bound {
+                                    eprintln!(
+                                        "error: background work was still running after {secs} s; \
+                                         the settle cap (JACK_SETTLE_CAP_SECS) fired and its report \
+                                         was not relayed"
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "error: background work was still running after {secs} s; \
+                                         its report was not relayed"
+                                    );
+                                }
+                                return ExitCode::from(1);
+                            }
+                        }
+                        let heartbeat_at = tokio::time::Instant::from_std(next_heartbeat);
                         tokio::select! {
                             _ = &mut notified => break,
                             _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(jack_core::exit_stage::HOLD_HEARTBEAT) => {
+                            // #699: the poll is the bound's own cadence, so it is armed ONLY while
+                            // a background task holds this park. Without the precondition a
+                            // monitor-only park (`deadline_armed == false`) would wake 5x/s to
+                            // re-check a bound it does not have, forever.
+                            _ = tokio::time::sleep(SETTLE_POLL), if deadline_armed => continue,
+                            _ = tokio::time::sleep_until(heartbeat_at) => {
+                                next_heartbeat = std::time::Instant::now()
+                                    + jack_core::exit_stage::HOLD_HEARTBEAT;
                                 // #661: the heartbeat's operands are four registry reads (and the
                                 // live list clones every entry), which is more work than the line
                                 // they feed. Ask the log first, so a run WITHOUT `--debug` pays one
@@ -2046,7 +2103,13 @@ async fn relay_background(
     started: Instant,
 ) -> (RunResult, bool) {
     let bound = background_wait();
-    let deadline = bound.map(|wait| Instant::now() + wait);
+    // #699 note 2: the settle is bounded EVEN WHEN NOBODY OPTED INTO A BOUND. `JACK_BACKGROUND_WAIT_SECS`
+    // is an operator opt-in (and an opt-in can be raised without limit, so it is not a cap); the hard
+    // cap `JACK_SETTLE_CAP_SECS` is. The earlier of the two is the deadline, so a long opt-in cannot
+    // lift the cap and an unset opt-in still gets a bounded settle.
+    let cap = settle_cap();
+    let deadline = Instant::now() + bound.map_or(cap, |wait| wait.min(cap));
+    let cap_is_the_bound = bound.is_none_or(|wait| cap <= wait);
     loop {
         if !prep.reports.is_empty() {
             eprintln!("↳ relaying a background result");
@@ -2100,33 +2163,28 @@ async fn relay_background(
         if prep.tasks.running() > 0 {
             // #699: a background shell the stall watcher has already flagged `shell-silent` is
             // never going to report, but `running()` counts a stalled entry as live, so the settle
-            // waited for it with no bound (a TB4 trial sat here 5.5 h). Act on that flag: stop the
-            // shell, say so, and abandon the settle so the run ends and the next stdin turn can be
-            // read instead of the process hanging until the outer timeout.
-            let stalled_shells: Vec<String> = prep
-                .tasks
-                .snapshot()
-                .into_iter()
-                .filter(|entry| entry.status == jack_core::TaskStatus::Stalled && entry.is_shell())
-                .map(|entry| entry.id)
-                .collect();
-            if !stalled_shells.is_empty() {
-                for id in &stalled_shells {
-                    let _ = prep.tasks.stop(id);
-                    eprintln!(
-                        "error: background shell {id} stalled with no output; stopped it and its \
-                         report was not relayed"
-                    );
-                }
+            // waited for it with no bound (a TB4 trial sat here 5.5 h). Act on that flag through the
+            // SAME helper the `-p` park uses: stop the shell, say so, and abandon the settle so the
+            // run ends instead of hanging until the outer timeout.
+            let stalled = stalled_shells(prep);
+            if !stalled.is_empty() {
+                abandon_stalled_shells(prep, &stalled);
                 return (result, true);
             }
-            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            if expired {
-                let secs = bound.map(|wait| wait.as_secs()).unwrap_or_default();
-                eprintln!(
-                    "error: background work was still running after {secs} s; \
-                     its report was not relayed"
-                );
+            if Instant::now() >= deadline {
+                let secs = bound.map_or(cap, |wait| wait.min(cap)).as_secs();
+                if cap_is_the_bound {
+                    // #699 note 2: the hard cap fired, not the opt-in, so the line names the cap.
+                    eprintln!(
+                        "error: background work was still running after {secs} s; the settle cap \
+                         (JACK_SETTLE_CAP_SECS) fired and its report was not relayed"
+                    );
+                } else {
+                    eprintln!(
+                        "error: background work was still running after {secs} s; \
+                         its report was not relayed"
+                    );
+                }
                 return (result, true);
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2145,6 +2203,58 @@ fn background_wait() -> Option<std::time::Duration> {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .map(std::time::Duration::from_secs)
+}
+
+/// The HARD cap on how long a settle stays open after its turn's result was written (#699 note 2).
+///
+/// `JACK_BACKGROUND_WAIT_SECS` is an opt-in and an opt-in can be raised without limit, so it cannot
+/// be the only bound: a chatty never-ending shell never goes `shell-silent`, so the stall arm could
+/// never fire either, and the settle sat until the outer timeout. This cap is the bound an operator
+/// cannot lift from the other knob — the effective deadline is `min(opt-in, cap)` — and its default
+/// is the same long budget the stall default uses, so a legitimate slow child still gets its wait.
+fn settle_cap() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("JACK_SETTLE_CAP_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(jack_core::tasks::DEFAULT_STALL_SECS),
+    )
+}
+
+/// How often a settle re-reads the registry while it waits (#699). A poll, not a conclusion: the
+/// stall watcher raises `shell-silent` on its own cadence, and the cap deadline is checked here too,
+/// so the loop must not sleep for the whole window it is bounding.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The background SHELLS the stall watcher has already flagged `shell-silent` (#699).
+///
+/// ONE implementation for both drivers: the held settle (#703) and the `-p` park (#699 note 3) wait
+/// on the same registry and must answer the same question. A stalled shell is never going to report,
+/// yet `TaskRegistry::running()` counts a `Stalled` entry as live (`TaskStatus::is_live`), so without
+/// this the settle waits for it with no bound. Only shells: a stalled model-call child is still a
+/// child that may recover, whereas a silent shell has no first-byte clock to describe it (#259).
+fn stalled_shells(prep: &Prepared) -> Vec<String> {
+    prep.tasks
+        .snapshot()
+        .into_iter()
+        .filter(|entry| entry.status == jack_core::TaskStatus::Stalled && entry.is_shell())
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// Act on a `shell-silent` verdict: stop each stalled shell and say so on stderr (#699).
+///
+/// Both callers treat the report as DROPPED — the run must end non-zero on the same R5 contract the
+/// opt-in bound keeps, so the notice names the shell and says the report was not relayed. Stopping
+/// is best-effort: a shell that already exited is not an error worth failing over, the abandon is.
+fn abandon_stalled_shells(prep: &Prepared, stalled: &[String]) {
+    for id in stalled {
+        let _ = prep.tasks.stop(id);
+        eprintln!(
+            "error: background shell {id} stalled with no output; stopped it and its \
+             report was not relayed"
+        );
+    }
 }
 
 /// Run a **held session** (#96): read newline-delimited `stream-json` user turns from stdin,
