@@ -595,4 +595,14 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
     // Row 8 — NAMES AND HASHES ONLY, the same rule as Row 4: the recalled item's TEXT must never
     // reach a line, only the hash of the block that carries it.
     assert_absent(&fold_all, RECALL_TEXT, "the recalled item's body");
+
+    // Row 9 — #431 cause probe: this folded request is the FIRST this agent sends, so there is no
+    // baseline to compare against and the line says so (`recall_break=first`) rather than implying
+    // a comparison that never happened. It also tells a moved `recall_block` apart from a re-fold
+    // or a re-query on the lines that follow.
+    assert_eq!(
+        field(&folded_fields, "recall_break"),
+        "first",
+        "the first request of an agent must carry recall_break=first: {folded}"
+    );
 }
