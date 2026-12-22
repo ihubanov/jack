@@ -14,4 +14,10 @@ How it differs from Bash:
 - Monitor notifies you while the script is still running, in ~5s windows of new output, then again on exit — useful when you don't know how long the wait will be, or when the interesting signal is mid-stream.
 - For a one-shot "wait until X is true" pattern, write an `until` loop that prints once the condition is met: `until <check>; do sleep 2; done; echo done` — Monitor delivers a notification when the loop exits (or earlier, if your check loop prints status).
 
+Print on CHANGE, not on every poll. A window that repeats an unchanged status line is folded — no deposit, no wake — and a window that differs only by a clock, a PID, a hex id or a `tx`/`rx` counter is treated as unchanged too, so `while :; do date +%T; sleep 5; done` is one wake rather than one per tick.
+
+- Print the transition, not the poll: `until <check>; do sleep 2; done; echo done`, or `tail -f log | while read -r l; do [ "$l" != "$prev" ] && printf '%s\n' "$l"; prev="$l"; done`.
+- If a line needs a clock or a counter, keep the state first and vary the tail, or interpolate only on change. The first window of a watch is always delivered in full, so make it the state that matters.
+- No evidence is lost to the fold: every line still lands, unchanged, in the log file the tool result names, and `tail -f` on it shows every poll even where no poll woke you. What the fold saves is the interruption.
+
 The script outlives the tool call. Kill it via the background tasks dialog or by waiting for it to exit naturally.
