@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 29] = [
+const CHECK_IDS: [&str; 30] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -91,6 +91,9 @@ const CHECK_IDS: [&str; 29] = [
     // #369: beside the stop-evidence row — reads the outcome-feedback tally written by the last
     // reporting run.
     "outcome-feedback",
+    // #764: beside the outcome-feedback row, as `run_all` places it — both read a small persisted
+    // record the real path wrote; this one the last N real recalls' `query_failed` flags.
+    "recall-not-refused",
     "dense-tier-engaged",
     "language-drift",
     "hook-commands-resolve",
@@ -972,7 +975,9 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // that never left the process. That is 21.
     // `situation-withheld` (#351) is the 22nd skip: a fresh process has voted on no situation-scoped
     // lesson, so there are no live counters to read.
-    assert_eq!(report["skipped"], json!(22));
+    // `recall-not-refused` (#764) is the 23rd skip: a fresh home has no real-recall ring yet, so
+    // there is no history to judge and a PASS would claim recalls were seen that never happened.
+    assert_eq!(report["skipped"], json!(23));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.
