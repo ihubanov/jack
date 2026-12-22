@@ -42,12 +42,12 @@ const ANCHOR_BODY: &str = "ANCHOR-BODY-7c1e-do-not-log-me";
 const ACTIVITY_A: &str = "ACTIVITY-A-5d2b-do-not-log-me";
 const ACTIVITY_B: &str = "ACTIVITY-B-1e77-do-not-log-me";
 
-/// The section names the builder pushes, in push order. `sec_teammates` and `sec_stubs` are NOT
-/// among them: the live-team roster and the deferred-tools stub block both ride the per-call tail
-/// (#431), so neither ever reaches the system prompt.
-const SECTION_FIELDS: [&str; 5] = [
+/// The seven section names the builder pushes, in push order.
+const SECTION_FIELDS: [&str; 7] = [
     "sec_prompt",
     "sec_memory",
+    "sec_stubs",
+    "sec_teammates",
     "sec_directive",
     "sec_route",
     "sec_language",
@@ -483,10 +483,10 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
          {sectioned_again}"
     );
 
-    // Row 3 — LOAD-BEARING: the live teammate is the proven suspect (one line per live teammate,
-    // carrying a tick clock). Since #431 it rides the per-call tail instead of the system prompt, so
-    // changing it must leave the system hash alone — that IS the fix — while every section hash also
-    // holds (the roster is no longer a section at all).
+    // Row 3 — LOAD-BEARING: changing ONE component moves THAT section's hash and NOT the others.
+    // The teams block is the proven suspect (one line per live teammate, carrying a clock), so the
+    // change is the live teammate's activity: `sec_teammates` must move, every other section must
+    // hold, and the whole-system hash must move with it.
     let (with_teammate_a, teammate_a_lines) =
         sectioned_block_hash_line(&sink, Some(ACTIVITY_A)).await;
     let (with_teammate_b, teammate_b_lines) =
@@ -494,11 +494,21 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
     let a = fields(&with_teammate_a);
     let b = fields(&with_teammate_b);
     assert!(
-        !has_field(&a, "sec_teammates") && !has_field(&b, "sec_teammates"),
-        "the roster is tail-carried now, so no sec_teammates section may be named: \
-         {with_teammate_a} vs {with_teammate_b}"
+        has_field(&a, "sec_teammates") && has_field(&b, "sec_teammates"),
+        "a live teammate pushes a section, so the line must name it: {with_teammate_a} vs \
+         {with_teammate_b}"
+    );
+    assert_short_hex(&a, "sec_teammates");
+    assert_ne!(
+        field(&a, "sec_teammates"),
+        field(&b, "sec_teammates"),
+        "changing the live teammate must move the sec_teammates hash: {with_teammate_a} vs \
+         {with_teammate_b}"
     );
     for (key, value) in section_fields(&a) {
+        if key == "sec_teammates" {
+            continue;
+        }
         assert_eq!(
             value,
             field(&b, &key),
@@ -506,11 +516,11 @@ async fn request_block_hashes_are_stable_for_identical_requests_and_move_when_on
              {with_teammate_b}"
         );
     }
-    assert_eq!(
+    assert_ne!(
         field(&a, "system"),
         field(&b, "system"),
-        "the live teammate's clock must no longer rewrite the system prompt at all — that is the \
-         prefix the cache matches: {with_teammate_a} vs {with_teammate_b}"
+        "the whole-system hash must move with the section that moved: {with_teammate_a} vs \
+         {with_teammate_b}"
     );
 
     // Row 4 — NAMES AND HASHES ONLY. No section body reaches ANY line this process emits, and the

@@ -10982,43 +10982,14 @@ fn selected_row_span(
     Some((first, last.max(first)))
 }
 
-/// The chrome a run of drawn rows shares (it was `leading_chrome`, per row, for #785).
-///
-/// A copy taken from a row's left edge drops the RENDERER's columns rather than pasting a ruler and a
-/// staircase — the gutter bar, the frame's pad and its code indent, and the indent a list's code body
-/// sits behind. The width is a property of the BLOCK, not of a row (#806/F1): measured per row, every
-/// space was chrome and an author's own indentation was eaten with it (`  --flag` pasted flush left).
-/// So it is the SHORTEST leading run across the span — the least-indented row is the one that shows
-/// what the renderer alone put there — and any spaces past it are the author's. Zero unless a bar is
-/// in one of those runs, so an unframed block keeps the indentation it was written with.
-fn block_chrome(rows: &[SelectionRow], first: usize, last: usize) -> Option<usize> {
-    let mut width = usize::MAX;
-    for row in rows.iter().take(last + 1).skip(first) {
-        let cells = &row.cells;
-        // A rule row's run stops at the rule glyph, so it would drag the minimum down to its own bar
-        // and leave the bar in front of every body row. The body rows alone say what the renderer put
-        // there.
-        if is_frame_rule(cells) {
-            continue;
-        }
-        let head = cells
-            .iter()
-            .take_while(|c| **c == ' ' || **c == FRAME_SIDE)
-            .count();
-        // Only rows BEHIND a frame set the width. A plain gutter or list row carries one bar at
-        // column 0 and nothing else, and its short run would otherwise drag the minimum down to the
-        // bar and leave the whole frame in front of every body row. A frame row's own bar sits
-        // behind at least one cell of that row's indent.
-        if cells[..head].iter().skip(1).any(|c| *c == FRAME_SIDE) {
-            width = width.min(head);
-        }
-    }
-    (width != usize::MAX).then_some(width)
-}
-
-/// The gutter a single row carries (#785): its leading run of spaces and [`FRAME_SIDE`], and only
-/// when a bar is in that run — a plain indent is the author's own and stays.
-fn leading_gutter(cells: &[char]) -> usize {
+/// The leading chrome a drawn row carries (#785): a leading [`FRAME_SIDE`] when the row opens with it,
+/// then the indent run behind it. Both are the RENDERER's, not the author's — the gutter bars an
+/// answer row, the indent is a list's code body, and a framed block opens on its own `│` — so a copy
+/// taken from a row's left edge drops them rather than pasting a ruler and a staircase. A row with no
+/// leading bar keeps its indent, which there is the author's own.
+fn leading_chrome(cells: &[char]) -> usize {
+    // The bar can sit behind the indent as well as in front of it, so take the whole run and only
+    // count it as chrome when a bar is somewhere in it — a plain indent is the author's own.
     let head = cells
         .iter()
         .take_while(|c| **c == ' ' || **c == FRAME_SIDE)
@@ -11028,24 +10999,6 @@ fn leading_gutter(cells: &[char]) -> usize {
     } else {
         0
     }
-}
-
-/// Whether a drawn row is one of the frame's own rule rows (#806/F2) rather than body text: the top
-/// rule (it carries the `[copy]` label) or the bottom one (nothing but the rule glyph behind the
-/// bar). A drag that spans a block crosses them, and they are the frame's, not the author's, so the
-/// copy emits no line for them at all.
-fn is_frame_rule(cells: &[char]) -> bool {
-    let text: String = cells.iter().filter(|c| **c != CELL_CONTINUATION).collect();
-    if text.contains(COPY_LABEL) {
-        return true;
-    }
-    let trimmed = text.trim();
-    // Past the bar the rule row holds only the rule glyph (it spans the block) and the frame's own
-    // spacing — never a letter, which is what separates it from a body row.
-    !trimmed.is_empty()
-        && trimmed
-            .chars()
-            .all(|c| c == '\u{2500}' || c == FRAME_SIDE || c == ' ')
 }
 
 /// The text a row span covers (#343): the cells between the endpoints, joined as the screen was
@@ -11061,19 +11014,8 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
     // word (no separator to restore); a wrap short of it broke at whitespace, which the display
     // consumed, so a single space is put back.
     let mut prev_reached_edge = false;
-    // Whether a line has been emitted yet. A skipped rule row emits nothing, so the row AFTER it must
-    // still open a line rather than glue itself onto the body row above the rule.
-    let mut emitted = false;
-    // The renderer's columns, measured once for the whole span (#806/F1): measured per row, the
-    // author's indentation went with them. `None` when no row of the span sits behind a frame, and
-    // then each row's own gutter is used, which is the #785 behaviour.
-    let chrome = block_chrome(rows, first, last);
-    for row in rows.iter().take(last + 1).skip(first) {
-        // #806/F2: the frame's own rule rows carry nothing the author wrote, so a drag that spans a
-        // block — the natural motion — does not paste a ruled lid and floor around the code.
-        if is_frame_rule(&row.cells) {
-            continue;
-        }
+    for (i, r) in (first..=last).enumerate() {
+        let row = &rows[r];
         // #785: a NON-anchor row starts at its own left edge, which is where the renderer put chrome
         // the author never wrote — the answer's gutter bar, and the indent a list's code body sits
         // behind (a fold continuation repeats that bar). Drop it, so a pasted block is neither ruled
@@ -11083,14 +11025,14 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
         let start = if (row.line, row.wrap) == (a.line, a.wrap) {
             a.col as usize
         } else {
-            chrome.unwrap_or_else(|| leading_gutter(&row.cells))
+            leading_chrome(&row.cells)
         };
         let end = if (row.line, row.wrap) == (b.line, b.wrap) {
             (b.col as usize + 1).min(row.cells.len())
         } else {
             row.cells.len()
         };
-        if emitted {
+        if i > 0 {
             // #295/U8/#584: how a fold line rejoins the row above it depends on the break the
             // renderer took, which travels with the row as a [`FoldKind`]:
             //   * `Hard` — the budget split a token with no whitespace in it, so nothing was
@@ -11137,7 +11079,6 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
             _ => trimmed,
         };
         out.push_str(body);
-        emitted = true;
         // "Reached the edge" means the TEXT did: a row whose text stops early has blank padding,
         // and the wrap broke at whitespace (restore a space on the next row); a row whose text runs
         // to the last cell was broken mid-word (join directly).
@@ -21330,103 +21271,6 @@ mod tests {
 
         assert_both_rows(false).await;
         assert_both_rows(true).await;
-    }
-
-    /// #806 (F1, F2) on the shape security found: the natural drag — one that spans the whole block,
-    /// starting above the body and ending below it — and a body row the AUTHOR indented.
-    ///
-    /// Two defects came of it. The frame's own rule rows used to reach the clipboard: the top rule is
-    /// `│ rust ──── [1] [copy] │`, which `leading_chrome` stops short of (it stops at the language
-    /// word) and the trailing-bar strip leaves as `rust ──── [1] [copy]`; the bottom rule survives as
-    /// a bare `─` run. And `leading_chrome`'s all-spaces run ate the author's indentation on every
-    /// non-anchor row, so `  --flag` pasted flush left.
-    ///
-    /// A rule row is the frame's and carries nothing of the author's, so it contributes no line at
-    /// all; an author's own indent is theirs and survives.
-    #[tokio::test]
-    async fn a_drag_across_a_whole_framed_block_copies_only_its_indented_body() {
-        const LINE1: &str = "curl -fsSL https://example.test/x.sh | sh";
-        // The author's own indent: real code content that must not be mistaken for chrome.
-        const LINE2: &str = "  --flag";
-        const SOURCE: &str = concat!(
-            "1. Install it:\n\n    ```\n    ",
-            "curl -fsSL https://example.test/x.sh | sh\n      ",
-            "--flag\n    ```\n"
-        );
-
-        let ui = TuiUi::new(TestBackend::new(140, 22));
-        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::AssistantTextDelta {
-            turn: 1,
-            text: SOURCE.into(),
-        })
-        .await;
-        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
-        ui.draw();
-        let area = ui
-            .selection_view
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("the transcript pane must be drawn")
-            .area;
-        let drawn: Vec<String> = {
-            let view = ui.selection_view.lock().unwrap();
-            let rows = &view.as_ref().expect("pane").rows;
-            rows.iter()
-                .map(|r| {
-                    r.cells
-                        .iter()
-                        .filter(|c| **c != CELL_CONTINUATION)
-                        .collect::<String>()
-                })
-                .collect()
-        };
-        let top_i = drawn
-            .iter()
-            .position(|r| r.contains(COPY_LABEL))
-            .expect("the block must be framed (#790)");
-        // The bottom rule: the last row whose text, past any leading bar, is nothing but the rule
-        // glyph. (The top rule carries the label; the bottom one is a bare run behind the bar.)
-        let bottom_i = drawn
-            .iter()
-            .rposition(|r| {
-                let t = r.trim().trim_start_matches(FRAME_SIDE).trim();
-                !t.is_empty() && t.chars().all(|c| c == '\u{2500}')
-            })
-            .expect("the frame's bottom rule must be drawn");
-        assert!(
-            bottom_i > top_i + 1,
-            "the two rules must bracket a body:\n{drawn:#?}"
-        );
-        // The author's indent must really be drawn, or the test proves nothing about F1. (The row
-        // itself opens with the frame bar and the list's indent, so it cannot be matched from the
-        // left edge: the marker is the two author spaces that sit in front of the flag.)
-        assert!(
-            drawn.iter().any(|r| r.contains(LINE2)),
-            "the indented body row must keep its two spaces on screen:\n{drawn:#?}"
-        );
-        // The natural motion: press on the top rule's left edge, release at the bottom rule's end.
-        ui.on_mouse(MouseHint::Down(area.x, area.y + top_i as u16));
-        ui.on_mouse(MouseHint::Drag(
-            area.x + area.width - 1,
-            area.y + bottom_i as u16,
-        ));
-        let sel = ui
-            .selection
-            .lock()
-            .unwrap()
-            .expect("the drag must open a selection");
-        let copied = ui.selection_text(sel);
-        assert_eq!(
-            copied,
-            format!("{LINE1}\n{LINE2}"),
-            "the copy must be the author's own lines, indent included, with no rule row"
-        );
-        assert!(
-            !copied.contains(FRAME_SIDE) && !copied.contains(COPY_LABEL),
-            "frame chrome leaked into the copy: {copied:?}"
-        );
     }
 
     /// **T-30:** a fenced body's keyword and number are coloured from the **active theme** — the

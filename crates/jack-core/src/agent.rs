@@ -12504,8 +12504,8 @@ impl Agent {
     }
 
     /// The `system` block for the next model call as its **named sections**, in push order
-    /// (#431): the base prompt, the memory nudge, the dispatch directive, the route payload and the
-    /// response-language anchor.
+    /// (#431): the base prompt, the memory nudge, the deferred-tools stubs, the teammates block,
+    /// the dispatch directive, the route payload and the response-language anchor.
     ///
     /// The sections are the block: [`join_system_sections`] is the one place they become the string
     /// that goes on the wire, so the assembled prompt and the per-section probe
@@ -12516,12 +12516,11 @@ impl Agent {
     ///
     /// Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge from what was armed at
     /// turn start.
-    /// #431: the STABLE sections only. `stubs` and `teammates` ride the per-call tail. `teammates` and `stubs` are appended to the per-call tail by
-    /// [`Self::append_volatile_sections`] instead. `teammates` carries a live clock, so its bytes
-    /// change between two calls of one turn with a live child. `stubs` is conditionally present and
-    /// its text tracks the pooled tool set: it appeared, vanished and reworded the system bytes as
-    /// the pool emptied and refilled, while the same text sat in a tail that is re-read anyway.
-    fn system_sections_for_request(&self, transcript: &[Message]) -> Vec<(&'static str, String)> {
+    fn system_sections_for_request(
+        &self,
+        selection: Option<&ToolSelection>,
+        transcript: &[Message],
+    ) -> Vec<(&'static str, String)> {
         // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
         // one constant line, never the §13.4 brain map (a follow-on).
         let mut parts: Vec<(&'static str, String)> = Vec::new();
@@ -12562,17 +12561,18 @@ impl Agent {
         if self.memory.is_some() {
             parts.push(("memory", MEMORY_NUDGE.to_string()));
         }
-        // §7 (#305): the deferred-tools stub block USED to be a system block. Since #431 part 2 it
-        // rides the per-call tail ([`Self::append_volatile_sections`]) for the same reason the
-        // roster does: it is conditionally present and its text tracks the pooled set, so in the
-        // system prompt an appear/disappear or a changed pool invalidated every message behind it.
-        // The model still sees what exists by name, and only the loaded names carry a full schema.
-        // #431: `teammates` is NO LONGER a system section — [`Self::append_volatile_sections`]
-        // appends it to the per-call tail. It is conditionally present and carries a live clock, so
-        // here it made both an appear/disappear and every tick rewrite the system bytes — and with
-        // them every message behind them. Measured on 614 calls: a system break costs 59,877 missed
-        // tokens per call against 5,030 for a tail break (~12x), and `sec_teammates` alone caused 14
-        // of the 21 system breaks.
+        // §7 (#305): the deferred-tools stub block is a system block, not an inline message —
+        // the model sees what exists by name, and only the loaded names carry a full schema.
+        if let Some(sel) = selection {
+            if !sel.stubs.is_empty() {
+                parts.push(("stubs", sel.stubs.clone()));
+            }
+        }
+        // #306 S2 (note 15459): while any teammate is live the lead sees this compact rendered
+        // block on every model call, so "status?" is answered from state — no child interrupted.
+        if let Some(teammates) = self.tasks.teammates_block() {
+            parts.push(("teammates", teammates));
+        }
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
             parts.push(("directive", directive.to_string()));
@@ -12660,9 +12660,9 @@ impl Agent {
         //
         // #431: the named sections are built ONCE and the joined string is derived from them, so
         // the per-section hashes the probe prints describe exactly the bytes on the wire.
-        let system_sections = self.system_sections_for_request(messages);
+        let system_sections = self.system_sections_for_request(selection, messages);
         let system_for_request = join_system_sections(&system_sections);
-        let request_messages = self.request_messages_with_selection(messages, selection);
+        let request_messages = self.request_messages(messages);
         let (request_messages, narrowed_memories) = match crate::preflight::preflight(
             system_for_request.as_deref(),
             advertised,
@@ -14512,83 +14512,12 @@ impl Agent {
     /// pin/done tier, the mid-turn memo and its prefix-id baseline are **session**-scoped state, and
     /// a child writing them would clobber the lead's. Isolation is by key (the fold caches are
     /// keyed by [`jack_dynmem::ThreadKey`]), never by disabling the fold.
-    /// #431: the roster rides the per-call TAIL, not the system prompt.
-    ///
-    /// #306 S2 still holds — while any teammate is live the lead sees this compact rendered block
-    /// on every model call, so "status?" is answered from state and no child is interrupted. What
-    /// moved is the SEAT. In the system prompt the block was re-created on every call of a turn with
-    /// a live child (its `elapsed_secs` clock ticks), and a system byte change invalidates every
-    /// message behind it: measured over 614 calls, a system break costs 59,877 missed tokens per
-    /// call against 5,030 for a tail break, and this one section caused 14 of the 21 system breaks.
-    /// Appended as a synthesized `is_meta` row it lands exactly where the fold's ledgers and the
-    /// recall attachments already do, so [`Self::lift_synthetic_blocks`] and
-    /// [`Self::reseat_live_ask`] place it with them and the live ask still ends the request.
-    ///
-    /// #431 part 2: the deferred-tools stub block rides here for the SAME reason and by a stronger
-    /// case. It is conditionally PRESENT, so it appears and vanishes as the pooled set empties and
-    /// refills, and its text changes with every different pool — each of those rewrote the system
-    /// bytes. Reported before the roster so a reader of a `--debug` tail meets the catalogue before
-    /// the team, and so the roster keeps the seat closest to the live ask.
-    fn append_volatile_sections(&self, out: &mut Vec<Message>, selection: Option<&ToolSelection>) {
-        let mut rows: Vec<Message> = Vec::new();
-        if let Some(stubs) = selection.map(|sel| sel.stubs.as_str()) {
-            if !stubs.is_empty() {
-                rows.push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: stubs.to_string(),
-                    }],
-                    is_meta: true,
-                });
-            }
-        }
-        if let Some(teammates) = self.tasks.teammates_block() {
-            rows.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text { text: teammates }],
-                // Harness state like the recall block, never the user's ask.
-                is_meta: true,
-            });
-        }
-        if rows.is_empty() {
-            return;
-        }
-        // The roster must never BE the request's final user text: [`Self::reseat_live_ask`]'s
-        // ask-kept arm decides on the last row, and `log_final_user_block` names it, so a roster
-        // left last makes the debug preview the teammate list instead of the live ask. Inserted
-        // above a trailing ask when one is there — and appended when the request ends on anything
-        // else (a folded request ends on a tool result, which the reseat re-seats past these rows).
-        match out.last() {
-            Some(last) if last.is_user_turn() && !last.is_meta() => {
-                let at = out.len() - 1;
-                out.splice(at..at, rows);
-            }
-            _ => out.extend(rows),
-        }
-    }
-
-    /// [`Self::request_messages_with_selection`] without a tool selection — the shape the callers
-    /// that assemble no advertised set need (tests, and any request built before the selector
-    /// answers). The deferred-tools stub block is the only part of the tail this loses.
-    #[cfg(test)]
-    #[cfg(test)]
     fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
-        self.request_messages_with_selection(messages, None)
-    }
-
-    fn request_messages_with_selection(
-        &self,
-        messages: &[Message],
-        selection: Option<&ToolSelection>,
-    ) -> Vec<Message> {
         let Some(thread) = self.thread_key() else {
             // #615: the tail directive is not a thread-scoped seam — a request with no thread still
             // has a language to state, and leaving it out here would make "every request" false for
             // exactly the callers that never armed a session id.
             let mut out = self.append_read_budget(messages, messages.to_vec());
-            // #431: the roster and the stub block are not thread-scoped — a no-thread request still
-            // carries them, exactly as it carries the language tail below.
-            self.append_volatile_sections(&mut out, selection);
             if let Some(language) = self.append_response_language(messages, &mut out) {
                 self.append_correction_restate(&language, &mut out);
             }
@@ -14650,12 +14579,6 @@ impl Agent {
             append_turn_ledgers(messages, thread.session_id(), &mut out);
         }
         let mut out = self.append_read_budget(messages, out);
-        // #431: the live-team roster and the stub block, carried on the per-call tail instead of
-        // the system prompt.
-        // Appended BEFORE the lift so the synthesized run carries it and the lift seats it there.
-        // Appended after the lift instead it became the request's last user block and the live ask
-        // stopped ending the request (the `request final_user` preview turned into the roster).
-        self.append_volatile_sections(&mut out, selection);
         // #434 (note 23337): a synthesized block must never be the newest user text while the live
         // ask is still in the request. The 23:11Z J3 request ended on `<mid-turn-recall>` after a
         // tool result and the lane answered the PREVIOUS task's question.
@@ -21994,6 +21917,8 @@ fn join_system_sections(sections: &[(&'static str, String)]) -> Option<String> {
 /// |---|---|---|
 /// | `sec_prompt` | `crate::prompt::for_brief(base, &brief)` | a system prompt is configured |
 /// | `sec_memory` | [`MEMORY_NUDGE`] | a memory capture is armed |
+/// | `sec_stubs` | the deferred-tools stub block | the selector defers tools |
+/// | `sec_teammates` | `teammates_block()` | any teammate is live |
 /// | `sec_directive` | the auto-dispatch directive | dispatch is armed |
 /// | `sec_route` | `crate::route::payload(&route)` | a route was taken |
 /// | `sec_language` | the response-language anchor | a language anchor is configured |
@@ -45396,9 +45321,8 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_selector_narrows_the_advertised_request() {
-        // §7: the request carries ONLY the turn's loaded set — the eager catalogue is what the
-        // preload replaced. #431: the rendered stub block rides the per-call tail, not the system
-        // prompt.
+        // §7: the request carries ONLY the turn's loaded set, and the stub block rides the
+        // system prompt — the eager catalogue is what the preload replaced.
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
@@ -45438,79 +45362,9 @@ mod tests {
         let names: Vec<&str> = request.tools.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["read_file"]);
         let system = request.system.as_deref().unwrap_or_default();
-        assert!(!system.contains("<available-deferred-tools>"), "{system}");
-        assert!(!system.contains("- web_search"), "{system}");
-        let tail = request_text(&request.messages);
-        assert!(tail.contains("<available-deferred-tools>"), "{tail}");
-        assert!(tail.contains("- web_search"), "{tail}");
+        assert!(system.contains("<available-deferred-tools>"), "{system}");
+        assert!(system.contains("- web_search"), "{system}");
         assert_eq!(*selector.ends.lock_ok(), 1);
-    }
-
-    #[tokio::test]
-    async fn deferred_stubs_ride_the_tail_and_leave_the_system_bytes_alone() {
-        // #431: `stubs` is CONDITIONALLY present — it vanishes the moment every pooled tool loads,
-        // and changes whenever the pooled set does — so in the system prompt it rewrote the bytes
-        // every message behind it was matched against. On the tail it costs only the tail.
-        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
-            Event::MessageStop {
-                stop_reason: StopReason::EndTurn,
-            },
-        ]));
-        let stubbed = ScriptedSelector::new(
-            &["read_file"],
-            "<available-deferred-tools>\n- web_search (args: q) — Search the web.\n</available-deferred-tools>",
-        );
-        // The same turn with nothing deferred: whatever the two requests differ by is the stub
-        // block, so an unchanged `system` between them IS the fix.
-        let bare = ScriptedSelector::new(&["read_file"], "");
-        let run_with = |selector: Arc<ScriptedSelector>| {
-            let provider = provider.clone();
-            async move {
-                let agent = Agent::new(
-                    Box::new(provider.clone()),
-                    AgentConfig {
-                        model: "stub-model".into(),
-                        system: Some("BASE-PROMPT".into()),
-                        ..Default::default()
-                    },
-                )
-                .with_tools(
-                    vec![read_file_tool(), web_search_tool()],
-                    Box::new(RecordingRunner {
-                        calls: Arc::new(Mutex::new(Vec::new())),
-                    }),
-                )
-                .with_tool_selector(selector);
-                let _ = agent
-                    .run(vec![Message {
-                        role: Role::User,
-                        content: vec![ContentBlock::Text {
-                            text: "hello".into(),
-                        }],
-                        is_meta: false,
-                    }])
-                    .await;
-            }
-        };
-        run_with(stubbed).await;
-        let with_stubs = provider.requests().remove(0);
-        run_with(bare).await;
-        let without_stubs = provider.requests().remove(0);
-
-        assert_eq!(
-            with_stubs.system, without_stubs.system,
-            "the deferred-tools stub block must not be a system byte any more: {:?}",
-            with_stubs.system
-        );
-        assert!(
-            !with_stubs.messages.is_empty(),
-            "the stub block has to land SOMEWHERE — the tail"
-        );
-        assert!(
-            request_text(&with_stubs.messages).contains("<available-deferred-tools>"),
-            "the stub block rides the per-call tail: {:?}",
-            with_stubs.messages
-        );
     }
 
     /// #442 shape 2: the rendered prompt for a turn whose brief grants explicit approval must NOT
@@ -45734,8 +45588,9 @@ mod tests {
                 origin,
                 jack_perm::peer_origin::UntrustedText::from_message_text("x"),
             );
-            let system = join_system_sections(&agent.system_sections_for_request(&transcript))
-                .expect("a system prompt is configured");
+            let system =
+                join_system_sections(&agent.system_sections_for_request(None, &transcript))
+                    .expect("a system prompt is configured");
             assert!(
                 system.contains("yield the turn for approval"),
                 "{origin:?} must not get the approval swap:\n{system}"
@@ -45800,7 +45655,7 @@ mod tests {
             ),
             "the fixture must carry an OPERATOR latch holding named paths, got {latched:?}"
         );
-        let system = join_system_sections(&agent.system_sections_for_request(&transcript))
+        let system = join_system_sections(&agent.system_sections_for_request(None, &transcript))
             .expect("a system prompt is configured");
         assert!(
             system.contains("yield the turn for approval"),
@@ -45826,7 +45681,7 @@ mod tests {
             clean.untrusted_origin.lock_ok().is_none(),
             "the control arm must start with no latch"
         );
-        let system = join_system_sections(&clean.system_sections_for_request(&transcript))
+        let system = join_system_sections(&clean.system_sections_for_request(None, &transcript))
             .expect("a system prompt is configured");
         assert!(
             system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),

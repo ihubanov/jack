@@ -33,21 +33,6 @@ fn user(text: &str) -> Message {
     }
 }
 
-/// Every text block of a request's messages, joined — where the tail-carried roster must appear
-/// now that it is no longer a system section (#431).
-fn request_text(request: &jack_provider::Request) -> String {
-    request
-        .messages
-        .iter()
-        .flat_map(|message| message.content.iter())
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn read_file_tool() -> ToolDefinition {
     ToolDefinition {
         name: "read_file".into(),
@@ -150,15 +135,9 @@ async fn a_live_teammate_clock_does_not_rewrite_the_system_prompt_between_calls(
     );
     let first = requests[0].system.clone().unwrap_or_default();
     let second = requests[1].system.clone().unwrap_or_default();
-    // #431: the roster is no longer a system section — it rides the per-call tail — so the system
-    // prompt must not carry it at all, and the block must be present in the request as a tail row.
     assert!(
-        !first.contains("<teammates>"),
-        "the roster must NOT be rendered into the system prompt any more: {first}"
-    );
-    assert!(
-        request_text(&requests[0]).contains("<teammates>"),
-        "the roster must still reach the model, on the request tail"
+        first.contains("<teammates>"),
+        "the live child must be rendered into the system prompt for this to test anything: {first}"
     );
     assert_eq!(
         first, second,

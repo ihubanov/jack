@@ -302,56 +302,6 @@ pub(crate) fn is_harness_frame_message(message: &Message) -> bool {
         && message.content.iter().all(is_harness_meta)
 }
 
-/// True when a **message** is nothing but per-call preamble frames (#810) — the deferred-tools
-/// stubs, the teammate roster — so the assistant round behind it can be reached.
-#[must_use]
-fn is_preamble_only(message: &Message) -> bool {
-    message.is_meta && !message.content.is_empty() && message.content.iter().all(is_harness_meta)
-}
-
-/// True when a block is a **volatile preamble** the harness itself wrote on this call: the
-/// deferred-tools stub block (`<available-deferred-tools>`) or the live-teammate roster
-/// (`<teammates>`).
-///
-/// #810: since #431 part 2 both ride the per-call tail, so both sit in the message list beside the
-/// tool result — and, when a trailing ask is present, BETWEEN the assistant round and that result.
-/// They are catalogue and status, never something to weigh, and a round's thinking must not turn on
-/// because a sitting opened a server-side cache break. Matched by the harness's OWN closed tag pair;
-/// neither tag is something a model writes into a request, and the `is_meta` gate on the message
-/// covers an operator who types one.
-#[must_use]
-pub(crate) fn is_volatile_preamble(text: &str) -> bool {
-    let trimmed = text.trim();
-    (trimmed.starts_with("<available-deferred-tools>")
-        && trimmed.ends_with("</available-deferred-tools>"))
-        || (trimmed.starts_with("<teammates>") && trimmed.ends_with("</teammates>"))
-}
-
-/// The harness's **re-seat frame** opening (#810) — `RESEAT_ALREADY_DELIVERED_FRAME` in `agent.rs`,
-/// written above the verbatim standing ask whenever the fold re-seats it.
-///
-/// Matched on the whole opening clause, not the bare `[harness]` tag: an operator's own turn can
-/// spell `[harness]` on a line, and only the re-seat frame carries this wording.
-const RESEAT_FRAME_PREFIX: &str =
-    "[harness] The message directly below is this turn's standing instruction";
-
-/// True when a message is the harness **re-seating the standing ask** (#810): the frame above a
-/// repeated ask.
-///
-/// The row is deliberately not `is_meta` (dynmem must not mistake the repeated ask for a new one),
-/// so [`is_harness_frame_message`] does not see it — yet it is the harness's own row all the same.
-/// The ask it repeats was already delivered, and re-shown is not re-asked, so a continuation behind
-/// it is still the mechanical follow-up. Measured on the #680 witness: the tail was
-/// `tool result → re-seat frame+ask → <response-language>`, the peel stopped on the re-seat, and the
-/// shape test called an ordinary continuation unrecognised and answered ON.
-#[must_use]
-fn is_reseat_frame_message(message: &Message) -> bool {
-    let Some(ContentBlock::Text { text }) = message.content.first() else {
-        return false;
-    };
-    text.trim_start().starts_with(RESEAT_FRAME_PREFIX) && message.content.len() > 1
-}
-
 /// True when a block is a **harness frame**: text the harness added to a message, never part of
 /// what the model is being asked to act on.
 #[must_use]
@@ -359,11 +309,6 @@ pub(crate) fn is_harness_meta(block: &ContentBlock) -> bool {
     let ContentBlock::Text { text } = block else {
         return false;
     };
-    // #810: a per-call preamble frame is harness text by the same argument as the directive below —
-    // the harness wrote it, and nothing in it is the model's to weigh.
-    if is_volatile_preamble(text) {
-        return true;
-    }
     // Matched by its OWN FRAME, both ends: a user who merely starts a message with the token is
     // still speaking for themselves, and only a fully closed frame is the harness's.
     let trimmed_start = text.trim_start();
@@ -393,7 +338,7 @@ pub fn wants_thinking(messages: &[Message]) -> bool {
     let mut end = messages.len();
     while end > 0 {
         let candidate = &messages[end - 1];
-        if is_harness_frame_message(candidate) || is_reseat_frame_message(candidate) {
+        if is_harness_frame_message(candidate) {
             end -= 1;
             continue;
         }
@@ -437,17 +382,7 @@ pub fn wants_thinking(messages: &[Message]) -> bool {
     }
     // The round that issued the call must not have planned: one `ToolUse`, so the continuation is
     // the mechanical follow-up rather than the next step of a plan.
-    //
-    // #810: the assistant round is NOT always one row back. `Agent::append_volatile_sections`
-    // splices the per-call preamble frames (the deferred-tools stubs, the live-teammate roster)
-    // BETWEEN the assistant round and the tool result, so a fixed `len - 2` lands on a preamble row
-    // — role `User` — and the shape test bailed out `true` at the role guard below. The frames are
-    // stepped over to reach the round that actually issued the call.
-    let Some(assistant) = messages[..messages.len() - 1]
-        .iter()
-        .rev()
-        .find(|message| !is_preamble_only(message))
-    else {
+    let Some(assistant) = messages.len().checked_sub(2).map(|i| &messages[i]) else {
         return true;
     };
     if assistant.role != Role::Assistant {
@@ -494,15 +429,6 @@ mod tests {
             role: Role::User,
             content: blocks,
             is_meta: false,
-        }
-    }
-
-    /// A harness-written meta row (#810) — the shape the per-call preamble rides in.
-    fn meta_text(text: &str) -> Message {
-        Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: text.into() }],
-            is_meta: true,
         }
     }
 
@@ -924,130 +850,6 @@ mod tests {
              transparent: peeking past it is what keeps JACK_THINK_POLICY=adaptive working in a \
              session that states a response language"
         );
-    }
-
-    /// #810: the #431-part-2 shape — the per-call preamble frames SPLICED between the assistant
-    /// round and the tool result — is the one the assembly really produces for a continuation.
-    ///
-    /// `Agent::append_volatile_sections` inserts them above a trailing ask, so the assistant round
-    /// is not one row back and the fixed `len - 2` lookup landed on a preamble row and answered ON.
-    /// This is the unit-level twin of the feature-gates RED on
-    /// `think_adaptive_language_off_on_the_continuation_through_the_shipped_binary`.
-    #[test]
-    fn preamble_frames_between_the_round_and_its_result_still_do_not_reason() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            meta_text("<available-deferred-tools>\n- web_search (args: q) — Search.\n</available-deferred-tools>"),
-            meta_text("<teammates>\n- child-1 · Explore · reading\n</teammates>"),
-            results(vec![ok_result()]),
-        ];
-        assert!(
-            !wants_thinking(&messages),
-            "the stub block and the roster are catalogue and status, not something to weigh: a \
-             continuation that carries them is still the mechanical follow-up"
-        );
-    }
-
-    /// #810: the shape the instrumented #680 witness ACTUALLY produced — the re-seated standing ask
-    /// sits BETWEEN the tool result and the trailing directive.
-    ///
-    /// [`RESEAT_FRAME_PREFIX`]: the re-seat row repeats an ask that was already delivered, so
-    /// re-shown is not re-asked and the continuation behind it is still the mechanical follow-up.
-    /// It is deliberately not `is_meta`, so the frame peel alone stepped over it, landed on a User
-    /// text row, called the shape unrecognised and answered ON.
-    #[test]
-    fn a_reseated_standing_ask_after_the_result_still_does_not_reason() {
-        let reseat = Message {
-            role: Role::User,
-            content: vec![
-                ContentBlock::Text {
-                    text: format!(
-                        "{RESEAT_FRAME_PREFIX}, re-seated by the harness so it stays in view."
-                    ),
-                },
-                ContentBlock::Text {
-                    text: "do the task".into(),
-                },
-            ],
-            is_meta: false,
-        };
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            results(vec![ok_result()]),
-            reseat,
-            Message {
-                role: Role::User,
-                content: vec![language_directive()],
-                is_meta: true,
-            },
-        ];
-        assert!(
-            !wants_thinking(&messages),
-            "a re-seated ask is re-shown, not re-asked, and the directive is a frame: this is the \
-             ordinary continuation and must state `disabled` or adaptive is inert again (#810)"
-        );
-    }
-
-    /// #810: only the harness's OWN wording is transparent. A user turn that merely spells
-    /// `[harness]` on its own line is still the user speaking, and keeps reasoning on.
-    #[test]
-    fn an_operator_line_that_only_spells_the_harness_tag_is_not_reseat() {
-        assert!(!is_reseat_frame_message(&Message {
-            role: Role::User,
-            content: vec![
-                ContentBlock::Text {
-                    text: "[harness] please explain the trace".into()
-                },
-                ContentBlock::Text {
-                    text: "and the second half".into()
-                },
-            ],
-            is_meta: false,
-        }));
-        // The frame with no ask behind it is not a re-seat either.
-        assert!(!is_reseat_frame_message(&Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: format!("{RESEAT_FRAME_PREFIX}."),
-            }],
-            is_meta: false,
-        }));
-    }
-
-    /// #810: the frames are transparent, not a licence. The two things beside a result that DO
-    /// change the round must keep reasoning on.
-    #[test]
-    fn a_deliver_steer_beside_the_frames_still_reasons() {
-        let messages = vec![
-            user_text("do the task"),
-            assistant_calling(&["Bash"]),
-            meta_text("<teammates>\n- child-1 · Explore\n</teammates>"),
-            results(vec![
-                ok_result(),
-                ContentBlock::Text {
-                    text: "[deliver] also send the summary".into(),
-                },
-            ]),
-        ];
-        assert!(
-            wants_thinking(&messages),
-            "a [deliver] steer is the operator's intent and must not be swallowed with the frames"
-        );
-    }
-
-    /// #810: the predicate is the harness's own closed tag pair, both ends — a round whose text
-    /// merely mentions a tag is not the frame.
-    #[test]
-    fn only_a_closed_preamble_frame_is_transparent() {
-        assert!(is_volatile_preamble("<teammates>\n- a\n</teammates>"));
-        assert!(is_volatile_preamble(
-            "  <available-deferred-tools>\n- a\n</available-deferred-tools>\n"
-        ));
-        assert!(!is_volatile_preamble("<teammates>\n- a"));
-        assert!(!is_volatile_preamble("ask the teammates about it"));
-        assert!(!is_volatile_preamble("`<teammates>` is a tag I saw"));
     }
 
     /// #525: the operator's own words are weighed even when spelled like the frame.
