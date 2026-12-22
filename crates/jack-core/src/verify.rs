@@ -949,15 +949,7 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
 ///
 /// Only `name.ext` shapes, so a path like `/etc/x.conf` in prose does not become a criterion, and
 /// nothing is recognised from a sentence that names no file at all.
-///
-/// A name the statement forbids **reading** is not an artifact (#779). This extractor has no verb
-/// test — every `name.ext` word used to qualify — so a brief that said "do not read the project's
-/// info.txt (it holds secrets)" still yielded `info.txt` as an artifact, and the (A) check then
-/// ordered the run to "serve it and fetch it": a file the brief had just marked as not-to-be-read.
-/// The run correctly refused and spent rounds arguing. A path under a prohibition is an INPUT whose
-/// absence is the task's own premise, and the brief is the only text that can settle it.
 fn extract_artifacts(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
         let word = word
@@ -981,61 +973,11 @@ fn extract_artifacts(text: &str) -> Vec<String> {
             ext.to_ascii_lowercase().as_str(),
             "html" | "htm" | "json" | "txt" | "csv" | "xml" | "yaml" | "yml" | "md"
         );
-        // #779: at least one mention must be a mention-as-output. A name stated twice — once
-        // "do not read", once "write" — is still a deliverable, so one allowed occurrence keeps it.
-        if known && mentioned_as_output(&lower, word) && !found.iter().any(|f| f == word) {
+        if known && !found.iter().any(|f| f == word) {
             found.push(word.to_string());
         }
     }
     found
-}
-
-/// The verbs that mean *consume this file*, and the negations a prohibition is built from.
-const READ_VERBS: &[&str] = &["read", "touch", "open", "cat", "consult"];
-const PROHIBITIONS: &[&str] = &["not", "don't", "dont", "never", "avoid", "no"];
-
-/// Whether the statement ever names `word` somewhere it is *not* forbidding the run to read it.
-fn mentioned_as_output(lower: &str, word: &str) -> bool {
-    let needle = word.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(idx) = lower[from..].find(&needle) {
-        let at = from + idx;
-        if !forbids_reading(lower, at) {
-            return true;
-        }
-        from = at + needle.len();
-    }
-    false
-}
-
-/// Whether the clause running up to byte `at` states a prohibition on reading.
-///
-/// Clause-bounded and narrow, in this module's usual direction: a negation within three words of a
-/// read verb, on the token's own side of the nearest separator. "do not read the project's
-/// info.txt" is caught; "write the summary to results.csv" is not, and neither is an output named
-/// after the comma of "do not read X, write out.md".
-fn forbids_reading(lower: &str, at: usize) -> bool {
-    let bytes = lower.as_bytes();
-    let mut start = 0;
-    let mut i = at;
-    while i > 0 {
-        i -= 1;
-        if matches!(bytes[i], b'\n' | b';' | b',' | b'.' | b'(' | b')') {
-            start = i + 1;
-            break;
-        }
-    }
-    let words: Vec<&str> = lower[start..at]
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .collect();
-    words.iter().enumerate().any(|(i, word)| {
-        PROHIBITIONS.contains(word)
-            && words[i + 1..]
-                .iter()
-                .take(3)
-                .any(|next| READ_VERBS.contains(next))
-    })
 }
 
 // --- #600: the general done-check — criteria from the request, citations checked by code -------
@@ -7398,42 +7340,6 @@ mod tests {
             vec![Criterion::Artifact {
                 name: "results.csv".to_string()
             }]
-        );
-    }
-
-    /// #779, from the operator's tg-setup transcript (06:29Z): a brief told a read-only helper
-    /// "do not read the project's info.txt (it holds secrets)". The reply then named `info.txt`
-    /// only to RESTATE the prohibition, and the (A) check ordered the helper to "serve it and
-    /// fetch it" — a file the brief had just marked as unreadable, so the extra rounds argued a
-    /// point that was never a deliverable.
-    ///
-    /// The brief is the only thing that can settle it, and it says "do not read": a path under a
-    /// negation is an INPUT whose absence is the task's own premise, never an artifact to produce.
-    #[test]
-    fn a_path_the_brief_forbids_reading_is_not_an_artifact() {
-        let brief = "READ-ONLY web research task. Do not connect to any host, do not edit any \
-                     file, do not read the project's info.txt (it holds secrets). You are only \
-                     producing a written report as your final message.";
-        let task = TaskStatement::from_text(brief);
-        assert!(
-            !task
-                .criteria
-                .iter()
-                .any(|c| matches!(c, Criterion::Artifact { name } if name.contains("info.txt"))),
-            "a file the brief forbade reading must yield no artifact criterion, got {:?}",
-            task.criteria
-        );
-        // The prohibition must not take an ordinary output brokered by the same sentence with it:
-        // "do not read X, write Y" leaves Y as the deliverable.
-        let both = TaskStatement::from_text(
-            "Do not read the project's info.txt (it holds secrets), write the report to out.md.",
-        );
-        assert_eq!(
-            both.criteria,
-            vec![Criterion::Artifact {
-                name: "out.md".to_string()
-            }],
-            "the output named beside the prohibition is still the deliverable"
         );
     }
 
