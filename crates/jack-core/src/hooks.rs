@@ -981,10 +981,12 @@ impl SubagentHookSeam {
         self.collect_context(&outcomes);
         for outcome in outcomes {
             match outcome {
-                HookOutcome::Blocked { reason } => {
+                HookOutcome::Blocked { reason, hook } => {
                     // The first deny wins; later hooks cannot un-deny a call.
                     if gate.deny.is_none() {
                         gate.deny = Some(reason);
+                        // #722: the name rides WITH the deny it belongs to, never a later hook's.
+                        gate.deny_hook = hook;
                     }
                 }
                 HookOutcome::Unrunnable { reason } => {
@@ -1189,6 +1191,12 @@ pub fn hook_context_frame(text: &str) -> String {
 pub struct PreToolGate {
     /// `Some(reason)` refuses the call; the reason is the model-visible `tool_result` content.
     pub deny: Option<String>,
+    /// #722: the bounded, log-safe **name** of the hook that denied
+    /// ([`jack_hooks::hook_name`]), carried beside the reason it belongs to so the `--debug`
+    /// tool-call line can read `failure=hook-deny:<hook name>` and a watcher can count denies —
+    /// and tell two guards apart — from the log alone. `None` when no hook denied, or when the
+    /// outcome was built by hand and named none.
+    pub deny_hook: Option<String>,
     /// Hooks that failed or could not run. Neither refuses the call (both are fail-open, #124), but
     /// the operator sees why a guard that was supposed to protect them did nothing. An
     /// `Unrunnable` hook appears **once per session**: it is reported the first time it is seen and
@@ -1242,6 +1250,10 @@ pub fn refusal_escalation(tool: &str, refusals: usize, reason: &str, skipped: bo
 struct Refusal {
     count: usize,
     reason: String,
+    /// #722: the bounded, log-safe name of the hook that refused the call, kept beside the reason
+    /// so the short-circuit below can still stamp `failure=hook-deny:<name>` without re-consulting
+    /// the guard (which is the whole point of the short-circuit).
+    hook: Option<String>,
 }
 
 /// Per-turn ledger of guard refusals, keyed by the tool and its **canonicalised** input (#910).
@@ -1277,17 +1289,20 @@ impl RefusalLedger {
             .map_or(0, |r| r.count)
     }
 
-    /// Count one more refusal and keep `reason`. Returns the new total.
-    pub fn note(&self, tool: &str, input: &Value, reason: &str) -> usize {
+    /// Count one more refusal and keep `reason` and the refusing hook's `name` (#722). Returns the
+    /// new total.
+    pub fn note(&self, tool: &str, input: &Value, reason: &str, hook: Option<&str>) -> usize {
         let mut seen = self.seen.lock_ok();
         let entry = seen
             .entry(Self::key(tool, input))
             .or_insert_with(|| Refusal {
                 count: 0,
                 reason: String::new(),
+                hook: None,
             });
         entry.count += 1;
         entry.reason = reason.to_string();
+        entry.hook = hook.map(str::to_owned);
         entry.count
     }
 
@@ -1298,6 +1313,15 @@ impl RefusalLedger {
             .lock_ok()
             .get(&Self::key(tool, input))
             .map(|r| r.reason.clone())
+    }
+
+    /// #722: the name of the hook that last refused this call, if the outcome named one.
+    #[must_use]
+    pub fn last_hook(&self, tool: &str, input: &Value) -> Option<String> {
+        self.seen
+            .lock_ok()
+            .get(&Self::key(tool, input))
+            .and_then(|r| r.hook.clone())
     }
 
     /// Drop every count — the turn is over.

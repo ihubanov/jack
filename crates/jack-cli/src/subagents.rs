@@ -1893,7 +1893,19 @@ pub fn agent_tool_runner(
                         failure,
                         wall_ms,
                     ),
-                    None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
+                    None => {
+                        // #120 F1: carry the child's own `Edit`/`Write` call count so the pool can
+                        // tell a change-asking brief that wrote nothing from a reader's finding.
+                        // The count rides the structured `outcome`, never the report prose.
+                        let mut run =
+                            jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms);
+                        if let Some(writes) =
+                            jack_core::graph_workers::writes_from_outcome(output.outcome.as_ref())
+                        {
+                            run = run.with_writes(writes);
+                        }
+                        run
+                    }
                 }
             },
         )

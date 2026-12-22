@@ -199,6 +199,18 @@ pub struct Hook {
 /// `format!` sites, this names it at the outcome, and both now read the one function. Only the
 /// wrapper differs, so the two cannot drift apart on punctuation or on which kinds are qualified.
 fn qualify(hook: &Hook, outcome: HookOutcome) -> HookOutcome {
+    // #722: a `Blocked` outcome names the hook that refused the call, so the `--debug` tool-call
+    // line can carry `failure=hook-deny:<name>` and a watcher can count denies — and tell two
+    // guards apart — from the log alone. Attached HERE, the one place that still holds the `Hook`,
+    // and BEFORE the plugin-prefix early return below: a settings-layer hook has no plugin and its
+    // deny needs the name just as much.
+    let outcome = match outcome {
+        HookOutcome::Blocked { reason, hook: None } => HookOutcome::Blocked {
+            reason,
+            hook: Some(hook_name(hook)),
+        },
+        other => other,
+    };
     let prefix = label(hook);
     if prefix.is_empty() {
         return outcome;
@@ -821,6 +833,10 @@ pub enum HookOutcome {
         /// The denial text (the hook's `reason`/`permissionDecisionReason`, its stderr on exit 2,
         /// or a default), surfaced to the model.
         reason: String,
+        /// #722: the bounded, log-safe name of the hook that refused the call ([`hook_name`]),
+        /// filled in by [`qualify`] at the one dispatch site that still holds the [`Hook`]. `None`
+        /// for an outcome a caller built by hand (a test, `interpret_control`).
+        hook: Option<String>,
     },
     /// A **PreToolUse** hook **approved** the tool call: its stdout was `{"decision":"approve"}`
     /// (§8.1) or the nested `{"hookSpecificOutput":{"permissionDecision":"allow",…}}` form — the
@@ -954,6 +970,7 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
                 .and_then(Value::as_str)
                 .unwrap_or("blocked by hook")
                 .to_string(),
+            hook: None,
         }),
         Some("approve") => Some(HookOutcome::Approved),
         _ => {
@@ -978,7 +995,7 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
                                     .map(str::to_owned)
                             })
                             .unwrap_or_else(|| "denied by hook".to_string());
-                        return Some(HookOutcome::Blocked { reason });
+                        return Some(HookOutcome::Blocked { reason, hook: None });
                     }
                     "allow" => return Some(HookOutcome::Approved),
                     _ => {}
@@ -1009,6 +1026,80 @@ fn label(hook: &Hook) -> String {
         Some(plugin) => format!("plugin '{plugin}': "),
         None => String::new(),
     }
+}
+
+/// Longest hook name [`hook_name`] keeps (#722).
+///
+/// The name lands in a `--debug` field (`failure=hook-deny:<name>`), where a bounded width is what
+/// keeps one pathological config from pushing the rest of the line out of view.
+pub const HOOK_NAME_CHARS: usize = 48;
+
+/// The name [`hook_name`] reports when a hook cannot be named at all (#722). Never empty: an
+/// unnameable guard is still a deny, and a watcher counting `hook-deny:` rows must not lose it.
+pub const HOOK_NAME_FALLBACK: &str = "hook";
+
+/// The bounded, log-safe name of the hook that refused a call (#722).
+///
+/// `failure=hook-deny:<name>` is what a watcher counts, so this has to be **bounded** (at most
+/// [`HOOK_NAME_CHARS`] chars of `[A-Za-z0-9._-]`) and **log-safe** — no spaces, no newlines, and
+/// never a credential or an absolute path. Three candidate shapes, best first:
+///
+/// 1. `plugin` — the plugin whose `hooks/hooks.json` declared the entry. The actionable provenance
+///    and already a display name (`plugin_ident`), so a plugin hook is told apart from another.
+/// 2. the **basename of the script** a `command` hook runs — a path token (it carries a `/`) whose
+///    leaf has an extension (`/…/guard.sh` → `guard.sh`). The directory is dropped so no home path
+///    is published, and a token carrying `=` is skipped outright: `KEY=value` is a credential
+///    assignment, never a name.
+/// 3. the hook's `kind` (`command`, `http`, `prompt`, `agent`) — the honest answer when neither of
+///    the above exists, and still a countable class.
+///
+/// Every character outside `[A-Za-z0-9._-]` becomes `-` and leading/trailing `-` is trimmed, so the
+/// value can neither break the field syntax nor inject a second line.
+#[must_use]
+pub fn hook_name(hook: &Hook) -> String {
+    let candidate = hook
+        .plugin
+        .as_deref()
+        .or_else(|| hook.command.as_deref().and_then(script_basename))
+        .unwrap_or(hook.kind.as_str());
+    let name = sanitise_name(candidate);
+    if name.is_empty() {
+        HOOK_NAME_FALLBACK.to_string()
+    } else {
+        name
+    }
+}
+
+/// The basename of the script a `command` hook runs, when the command names one.
+///
+/// A word qualifies only when it carries a `/` (a path) and its leaf a `.` (an extension) — which
+/// is what a hook script looks like, and which excludes a bare word that could be a credential
+/// value. `=` disqualifies the word, because `KEY=value` is an assignment, not a script.
+fn script_basename(command: &str) -> Option<&str> {
+    command
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .filter(|word| !word.contains('='))
+        .rev()
+        .find_map(|word| {
+            let leaf = word.rsplit('/').next()?;
+            (word.contains('/') && leaf.contains('.') && !leaf.starts_with('.')).then_some(leaf)
+        })
+}
+
+/// Reduce a candidate to the log-safe `[A-Za-z0-9._-]` alphabet, capped at [`HOOK_NAME_CHARS`].
+fn sanitise_name(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .take(HOOK_NAME_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    kept.trim_matches('-').to_string()
 }
 
 /// A hook command shortened for a one-line log entry.
@@ -1152,7 +1243,7 @@ fn run_one_with_timeout(
                         "" => "blocked by hook (exit 2)".to_string(),
                         text => text.to_string(),
                     };
-                    HookOutcome::Blocked { reason }
+                    HookOutcome::Blocked { reason, hook: None }
                 } else if let Some(code) = status.code().filter(|code| *code == 126 || *code == 127)
                 {
                     // #715: the shell itself never reached the script. Exit 127 is "not found",
@@ -1461,7 +1552,8 @@ mod tests {
         assert_eq!(
             outcomes[0],
             HookOutcome::Blocked {
-                reason: "denied by guard".into()
+                reason: "denied by guard".into(),
+                hook: Some("command".into()),
             }
         );
         // Empty stderr → the default reason.
@@ -1482,7 +1574,8 @@ mod tests {
         assert_eq!(
             outcomes[0],
             HookOutcome::Blocked {
-                reason: "blocked by hook (exit 2)".into()
+                reason: "blocked by hook (exit 2)".into(),
+                hook: Some("command".into()),
             }
         );
     }
@@ -1495,7 +1588,8 @@ mod tests {
                 r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"nope"}}"#
             ),
             Some(HookOutcome::Blocked {
-                reason: "nope".into()
+                reason: "nope".into(),
+                hook: None,
             })
         );
         // A `deny` with no permissionDecisionReason falls back to a top-level `reason`.
@@ -1504,14 +1598,16 @@ mod tests {
                 r#"{"hookSpecificOutput":{"permissionDecision":"deny"},"reason":"fallback"}"#
             ),
             Some(HookOutcome::Blocked {
-                reason: "fallback".into()
+                reason: "fallback".into(),
+                hook: None,
             })
         );
         // ... and to the default when neither is present.
         assert_eq!(
             interpret_control(r#"{"hookSpecificOutput":{"permissionDecision":"deny"}}"#),
             Some(HookOutcome::Blocked {
-                reason: "denied by hook".into()
+                reason: "denied by hook".into(),
+                hook: None,
             })
         );
         assert_eq!(
@@ -1912,7 +2008,8 @@ mod tests {
         assert_eq!(
             outcomes[0],
             HookOutcome::Blocked {
-                reason: "nope".into()
+                reason: "nope".into(),
+                hook: Some("command".into()),
             }
         );
     }

@@ -12191,6 +12191,12 @@ impl Agent {
                     .refusal_ledger
                     .last_reason(name, input)
                     .unwrap_or_default();
+                // #722: the ledger kept the refusing hook's name beside the reason, so this
+                // short-circuit still stamps the deny class a watcher counts.
+                let hook_name = self
+                    .refusal_ledger
+                    .last_hook(name, input)
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
                 jack_provider::debug::log(&format!(
                     "hooks: {name} not re-run, already refused {already} times this turn"
                 ));
@@ -12217,7 +12223,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
             // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
@@ -12232,7 +12238,14 @@ impl Agent {
                 // The guard really ran and refused again. On the attempt that reaches the cap the
                 // steer is added to the guard's own words, so the model is told to stop before it
                 // spends another round discovering the short-circuit above.
-                let refusals = self.refusal_ledger.note(name, input, &reason);
+                // #722: the outcome names the hook that refused this call; an unnamed deny still
+                // gets the fallback so a watcher counting `hook-deny:` rows never loses one.
+                let hook_name = gate
+                    .deny_hook
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
+                let refusals = self
+                    .refusal_ledger
+                    .note(name, input, &reason, Some(&hook_name));
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
                 // #662 Finding 2: the reason is hook stderr or a `permissionDecisionReason` —
@@ -12256,7 +12269,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
         }
@@ -16050,6 +16063,74 @@ impl Agent {
                             |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
                         )
                 });
+                // #431 msg1 (direction 2): seat the ANSWERED ask where the TRANSCRIPT has it,
+                // instead of at the fold's pinned head.
+                //
+                // `pin_live_ask` hoists the live ask to the head of the folded tail (index 1,
+                // directly under the recalled prefix) so the cap trim can never fold it away
+                // (#337). That is the ask's own place only while the ask is the oldest row the
+                // tail still carries: the unanswered opening shape, where `reseat_live_ask` then
+                // moves it to the tail's end anyway (#416/#434). Once the model has ANSWERED the
+                // ask, the transcript keeps rows BELOW it that the tail also carries, and the
+                // hoist puts the ask above them: index 1 was the ask on the answered arm and the
+                // tail head on the unanswered one, so consecutive requests of one turn carried
+                // different bytes at index 1 and the provider's byte-prefix cache broke on every
+                // unanswered→answered flip (`msg1` first-changed in 273 of 11,254 same-agent
+                // call pairs, 20.9% of breaks).
+                //
+                // `reseat_live_ask` is the other arm of that disagreement: it moves the ask on
+                // the unanswered arm and returns early on the answered one (#402
+                // `ask-reseat-skipped reason=answered`), so nothing ever put the answered ask
+                // back. Seating it here — at the source — makes both arms agree: the request's
+                // head is the fold's tail head on EVERY request of the run, the ask rides in its
+                // own transcript order, and nothing is appended after a growing region (which is
+                // what keeps the shaped bytes a prefix of the next request).
+                //
+                // #337's floor is untouched: the ask is still carried verbatim, exactly once —
+                // it is only no longer hoisted above rows the transcript places below it, and a
+                // fold that evicted the ask still gets it re-inserted at the head by
+                // `pin_live_ask` (there is no later row to seat it before, so the seat below is
+                // the end, which is where the newest surviving row ends).
+                // #402's predicate, exactly — an assistant text row anywhere after the ask. The
+                // answered arm is the one `reseat_live_ask` returns early on (`reason=answered`).
+                let answered = messages[idx + 1..].iter().any(|m| {
+                    m.role == Role::Assistant
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
+                        )
+                });
+                let ask_at = if answered && ask_at == 1 {
+                    // The last row the transcript places ABOVE the ask that this request still
+                    // carries: the ask's own seat is directly below it. A fold that evicted every
+                    // row above the ask leaves the ask at the head of the tail — there is no row
+                    // to move it below.
+                    let preceding = messages[..idx].iter().rev().find_map(|row| {
+                        out.iter()
+                            .enumerate()
+                            .skip(1)
+                            .find(|(at, m)| *at != ask_at && *m == row)
+                            .map(|(at, _)| at)
+                    });
+                    match preceding {
+                        Some(at) if at > ask_at => {
+                            let ask_message = out.remove(ask_at);
+                            // Removing the ask at `ask_at` shifts every later seat down by one, so
+                            // the row that was at `at` is now at `at - 1` and the ask belongs at
+                            // `at`.
+                            out.insert(at, ask_message);
+                            jack_provider::debug::log(&format!(
+                                "jack-fold: #431 msg1 answered-seat moved={ask_at}->{at} \
+                                 blocks_above={}",
+                                out.len() - 1
+                            ));
+                            at
+                        }
+                        _ => ask_at,
+                    }
+                } else {
+                    ask_at
+                };
                 if let Some(reply) = reply {
                     let answer = Message {
                         role: Role::Assistant,
@@ -19088,7 +19169,7 @@ fn resume_index(len: usize, mark: usize) -> usize {
 /// is the contiguous run of `Reported` records directly after the block, which is exactly the
 /// fold's shape `[Text, Reported × N]`: a multi-report fold is one text block with a record per
 /// report, so every one of those reports stays eligible, and a unit naming anything else does not.
-fn is_harness_report_block(message: &Message, block_ix: usize) -> bool {
+pub(crate) fn is_harness_report_block(message: &Message, block_ix: usize) -> bool {
     matches!(
         message.content.get(block_ix + 1),
         Some(ContentBlock::Event(TranscriptEvent::Reported { .. }))
@@ -21796,12 +21877,128 @@ fn source_mix(items: &[jack_dynmem::RecalledItem]) -> String {
 /// appended AFTER the ask, so the first block is exactly the user's own words.
 fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     let last = messages.iter().rev().find(|m| m.role == Role::User)?;
-    let text = last.content.iter().find_map(|block| match block {
-        ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.trim().to_string()),
-        _ => None,
-    })?;
-    let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
+    let (ask_block, text) =
+        last.content
+            .iter()
+            .enumerate()
+            .find_map(|(ix, block)| match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    Some((ix, text.trim().to_string()))
+                }
+                _ => None,
+            })?;
+    // #702 row 6: machine delivery is typed state the producer set (`is_meta`, or the folded
+    // report's own `Reported` record claiming the ask block), never a prefix on the ask's bytes.
+    let machine_delivered = dispatch::is_machine_delivered(last, ask_block);
     Some((text, machine_delivered))
+}
+
+/// #702 row 6: whether a turn is a machine-delivered report, decided from typed state the
+/// PRODUCER set rather than from the ask's opening text.
+#[cfg(test)]
+mod machine_delivered_tests {
+    use super::*;
+
+    /// #702 row 6, the misfire an operator can reach: the operator's own turn, opening by QUOTING
+    /// a peer envelope. The text prefix read that as a machine turn.
+    #[test]
+    fn an_operator_turn_that_quotes_a_peer_envelope_is_the_operators() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "<peer-message from=\"peerA\" identity=\"unverified\">\nfix the build\n\
+                       </peer-message>\n\nwhat does this frame mean?"
+                    .to_string(),
+            }],
+            is_meta: false,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
+        assert!(
+            !machine_delivered,
+            "the operator's own turn quoted a peer envelope; it is still the operator's ask"
+        );
+    }
+
+    /// #702 row 6, the other direction. `fold_background_reports` MERGES its report into a
+    /// trailing user turn, so a report folded onto a tool-result round opens with
+    /// `[background subagent …]` — none of the markers the text test knew — and was read as the
+    /// operator's ask. The producer's typed `Reported` record claims that block.
+    #[test]
+    fn a_folded_report_on_a_tool_result_turn_is_machine_delivered() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call-1".to_string(),
+                    content: serde_json::Value::String("ok".to_string()),
+                    tool_use_result: None,
+                    is_error: false,
+                },
+                ContentBlock::Text {
+                    text:
+                        "[background subagent spawn-7 (\"find the bug\") completed]\nthe bug is in \
+                           dispatch.rs"
+                            .to_string(),
+                },
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(1),
+                }),
+            ],
+            is_meta: false,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
+        assert!(
+            machine_delivered,
+            "a folded background report the producer typed with its Reported record is a machine \
+             turn, never the operator's ask"
+        );
+    }
+
+    /// Positive control for the block rule: the operator's own ask in a message that ALSO carries
+    /// a folded report keeps its attribution — the fold merges into the trailing user turn, so the
+    /// ask is block 0 and the report is block 1.
+    #[test]
+    fn an_operator_ask_with_a_folded_report_beside_it_is_still_the_operators() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "run the eight workers".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "[background subagent spawn-7 (\"find the bug\") completed]\ndone"
+                        .to_string(),
+                },
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(1),
+                }),
+            ],
+            is_meta: false,
+        }];
+        let (text, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
+        assert_eq!(text, "run the eight workers");
+        assert!(!machine_delivered, "the ask is the operator's own words");
+    }
+
+    /// A harness-injected turn (`is_meta`, the role flag every live producer sets) is a machine
+    /// turn whatever its text says.
+    #[test]
+    fn a_meta_turn_is_machine_delivered_whatever_its_opening_text() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "any text at all".to_string(),
+            }],
+            is_meta: true,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
+        assert!(
+            machine_delivered,
+            "an is_meta user turn was injected by the harness, not typed by the operator"
+        );
+    }
 }
 
 /// Whether a cancellation was requested for this run (#306 S2 / #371 / #435). The token is a

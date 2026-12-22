@@ -1566,11 +1566,13 @@ impl Decomposition {
             }
             // #641: the work kind, code-derived from the planned node's own summary and declared
             // surface. Total and pure, so a decomposition can never emit an unkinded row.
-            fields["kind"] = serde_json::json!(store::SubtaskKind::assign(
-                &node.summary,
-                node.files.as_deref().unwrap_or(&[])
-            )
-            .as_str());
+            let kind =
+                store::SubtaskKind::assign(&node.summary, node.files.as_deref().unwrap_or(&[]));
+            fields["kind"] = serde_json::json!(kind.as_str());
+            // #120 F1: the typed "asks for a change" flag the end-of-subtask verdict reads. Set
+            // here, by code, from the same typed `kind` — so the decision site never re-derives it
+            // by scanning the brief's prose (#702).
+            fields["asks_for_change"] = serde_json::json!(kind.asks_for_change());
             events.push(store::Event::Node {
                 id: id.clone(),
                 kind: store::NodeKind::Subtask,
