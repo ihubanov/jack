@@ -304,7 +304,6 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
          (named unimplemented); it is never sent to the model. The memory review queue is \
          /review-queue (formerly /review); /review now runs the bundled review skill. \
          Editing keys: ctrl+u deletes from the cursor back to the start of the line, \
-         ctrl+w (or alt+bsp) deletes the word before the cursor, \
          ctrl+left/ctrl+right move by word, Home/End jump to the start or end of the input.",
         all.join(", ")
     )
@@ -511,11 +510,6 @@ mod tests {
             "the kill-to-line-start key is unnamed: {help}"
         );
         assert!(help.contains("ctrl+left/ctrl+right"), "the word motions");
-        // #771: the word kill, both chords — it is wired, so the help must name it.
-        assert!(
-            help.contains("ctrl+w") && help.contains("alt+bsp"),
-            "the word kill and its alternate chord are unnamed: {help}"
-        );
         assert!(help.contains("Home/End"));
         assert!(
             !help.contains("ctrl+k"),

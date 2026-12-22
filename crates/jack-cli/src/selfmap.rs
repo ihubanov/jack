@@ -67,43 +67,6 @@ pub fn dump_self_map() -> ExitCode {
     }
 }
 
-// --- keybindings ------------------------------------------------------------------------------
-
-/// The live composer key table, one row per ACTION, read from `Keymap::defaults()` — the same
-/// table the key reader dispatches through and the footer derives its hints from.
-///
-/// Read-only and static: these are the DEFAULT chords. A session may override them from
-/// `keybindings.composer`, which is why every `chords` entry is spelled exactly as
-/// [`Key::parse`](jack_tui::keymap::Key::parse) reads it — a row can be pasted straight into
-/// settings. An action with no default binding still appears, with an empty `chords`, so the map
-/// never implies an action is unbindable. `dialog` and `pointer` rows are not listed: the former
-/// are not editable from settings, the latter are not keys.
-fn keybindings_section() -> Value {
-    let map = jack_tui::Keymap::defaults();
-    let actions: Vec<Value> = jack_tui::ComposerKey::ALL
-        .iter()
-        .map(|action| {
-            json!({
-                "action": action.name(),
-                "chords": map
-                    .composer_bindings(*action)
-                    .iter()
-                    .map(|key| key.settings_text())
-                    .collect::<Vec<_>>(),
-                "hints": map
-                    .composer_bindings(*action)
-                    .iter()
-                    .map(|key| key.label())
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({
-        "context": "keybindings.composer",
-        "actions": actions,
-    })
-}
-
 fn build(root: &Path) -> Result<String, String> {
     let document = json!({
         "schema": 1,
@@ -126,7 +89,6 @@ fn build(root: &Path) -> Result<String, String> {
             "sage": sage_section(),
             "hunch": hunch_section(root),
             "dynmem": dynmem_section(),
-            "keybindings": keybindings_section(),
         },
     });
     let mut text = serde_json::to_string_pretty(&document)
