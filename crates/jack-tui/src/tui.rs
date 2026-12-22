@@ -327,6 +327,63 @@ const THINKING_CONT: &str = "    ";
 /// gutter.
 const CODE_INDENT: &str = "  ";
 
+/// The left/right edge of a framed code block (#788). The body sits between the two, so the frame
+/// is unmistakably chrome and a drag that grabs it is visibly grabbing a border, not code.
+const FRAME_SIDE: char = '\u{2502}';
+
+/// The `[copy]` control drawn at the top-right of a framed block (#788), and its filler.
+const COPY_LABEL: &str = "[copy]";
+
+/// The clickable `[copy]` control of one code block (#788): the screen cells the last frame painted
+/// it in, plus the block it copies.
+///
+/// Held per frame rather than per block because the label is only clickable where it was drawn, and
+/// a scroll or a row splice moves it. A block rendered off-screen simply has no rect this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyLabel {
+    /// The absolute terminal cell the label's `[` sits on.
+    x: u16,
+    y: u16,
+    /// Width of the label, so a click anywhere inside it counts.
+    width: u16,
+    /// The 1-based number shown in the label and used by the keyboard chord.
+    number: usize,
+}
+
+/// One code block of the answer being rendered (#788), as the markdown pass reports it.
+///
+/// Collected during the render and then registered against the transcript, because the render
+/// knows the block's exact source and frame but not the row it will land on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderedBlock {
+    /// Index of the block's TOP RULE within the lines the render returned.
+    top: usize,
+    /// Framed lines the block occupies in those lines, top rule through bottom rule. Folding can
+    /// split a body row further, so this is the render's own count and not a width guess.
+    rows: usize,
+    /// The fenced body, line for line, with no indentation, pad or frame — exactly what `[copy]`
+    /// puts on the clipboard.
+    source: String,
+    /// The fence's info word, or empty for a bare fence.
+    lang: String,
+}
+
+/// A registered code block (#788): where its rows are in the transcript and what it copies.
+///
+/// `start`/`len` address the TRANSCRIPT, so a click or the keyboard chord resolves a block from any
+/// scrollback position, not only from the answer still streaming.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeBlock {
+    /// First transcript row of the block — its top rule.
+    start: usize,
+    /// Rows the block occupies, its top rule through its bottom rule.
+    len: usize,
+    /// The exact fenced source, ready for the clipboard.
+    source: String,
+    /// 1-based number shown to the operator and typed after the copy chord.
+    number: usize,
+}
+
 /// A mouse interaction routed from the terminal to the renderer (#200, #343). The renderer never
 /// sees crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1947,6 +2004,22 @@ pub struct TuiUi<B: Backend> {
     queued_rows: Mutex<std::collections::BTreeMap<u64, QueuedRow>>,
     /// #685: each notice row's full unredacted text, for the full-detail view.
     notice_blocks: Mutex<Vec<NoticeBlock>>,
+    /// #788: every framed code block currently in the transcript, keyed by its rows, with the exact
+    /// source its `[copy]` control puts on the clipboard. Rebuilt with the rows themselves, so a
+    /// block in scrollback stays copyable long after the answer stopped streaming.
+    code_blocks: Mutex<Vec<CodeBlock>>,
+    /// #788: the clickable control cells the LAST frame drew, cleared at the top of every draw.
+    /// Screen painting records them; a click hit-tests them.
+    copy_labels: Mutex<Vec<CopyLabel>>,
+    /// #788: the 1-based number a pending `ctrl+shift+c` is waiting for, once a block has claimed
+    /// the chord. `None` means no picker is open, so the SAME chord is either the whole-answer copy
+    /// (#550) or the first half of a block copy, never both.
+    pending_block_copy: Mutex<Option<usize>>,
+    /// #788: digits typed so far in the picker. Separate from `pending_block_copy` so the count it
+    /// carries stays the bound the typed number is checked against.
+    block_typed: Mutex<usize>,
+    /// #788: blocks framed by the last render, on their way to [`TuiUi::code_blocks`] once the
+    /// rows they belong to are written.
     /// Where the transcript view sits as an **absolute** wrapped-row offset from the top of the
     /// content (#343): `None` follows the live tail. Absolute, not a distance from the tail, so
     /// output arriving while the user reads or selects cannot shift the frame underneath them.
@@ -2267,6 +2340,10 @@ impl<B: Backend> TuiUi<B> {
             notice_group: Mutex::new(None),
             queued_rows: Mutex::new(std::collections::BTreeMap::new()),
             notice_blocks: Mutex::new(Vec::new()),
+            code_blocks: Mutex::new(Vec::new()),
+            copy_labels: Mutex::new(Vec::new()),
+            pending_block_copy: Mutex::new(None),
+            block_typed: Mutex::new(0),
             scroll_offset: Mutex::new(None),
             unseen: Mutex::new(false),
             has_older: AtomicBool::new(false),
@@ -3168,6 +3245,21 @@ impl<B: Backend> TuiUi<B> {
                         return;
                     }
                 }
+                // #788: a press on a block's `[copy]` label copies that block — a control, so it
+                // never starts a text selection. Hit-tested against the cells the LAST frame drew,
+                // so a label scrolled away has no target. Taken before the row/selection logic
+                // because the label sits ON a transcript row, and the press is a click not a drag.
+                let label = {
+                    let labels = self.copy_labels.lock().unwrap();
+                    labels
+                        .iter()
+                        .find(|l| row == l.y && col >= l.x && col < l.x + l.width)
+                        .map(|l| l.number)
+                };
+                if let Some(number) = label {
+                    self.copy_code_block(number);
+                    return;
+                }
                 // #913: the `run:` chip IS the way into the background-task panel — clicking it is
                 // the same control the chord drives. Checked against the rect the last frame
                 // painted, so it can only fire on a cell the operator can actually see, and a
@@ -3614,6 +3706,119 @@ impl<B: Backend> TuiUi<B> {
         *self.copy_hint.lock().unwrap() = Some((format!("copied {chars} chars"), Instant::now()));
         self.draw();
         true
+    }
+
+    /// #788: copy block `number` of the transcript — the fence's own lines, byte for byte — through
+    /// the same OSC 52 path as the whole-answer copy. Returns whether the number named a block.
+    ///
+    /// Resolved from the registry by NUMBER rather than by screen position, so the chord copies the
+    /// same block whatever is scrolled into view. A number no block carries says so instead of
+    /// copying nothing.
+    pub fn copy_code_block(&self, number: usize) -> bool {
+        let source = {
+            let reg = self.code_blocks.lock().unwrap();
+            reg.iter()
+                .find(|b| b.number == number)
+                .map(|b| b.source.clone())
+        };
+        let Some(source) = source else {
+            *self.copy_hint.lock().unwrap() =
+                Some((format!("no code block {number}"), Instant::now()));
+            self.draw();
+            return false;
+        };
+        self.copy_to_clipboard(&source);
+        let lines = source.lines().count();
+        *self.copy_hint.lock().unwrap() = Some((
+            format!("copied block {number} ({lines} lines)"),
+            Instant::now(),
+        ));
+        self.draw();
+        true
+    }
+
+    /// #788: the blocks a `[copy]` control is currently drawn for, numbered in reading order —
+    /// what the keyboard picker lists. Empty when no framed block is on screen.
+    #[must_use]
+    pub fn copyable_blocks(&self) -> Vec<(usize, String)> {
+        let reg = self.code_blocks.lock().unwrap();
+        reg.iter()
+            .map(|b| {
+                let first = b.source.lines().next().unwrap_or("").trim().to_string();
+                let lines = b.source.lines().count();
+                (b.number, format!("{lines} lines: {first}"))
+            })
+            .collect()
+    }
+
+    /// #788: the digits typed so far in the picker, as a number. `None` before the first one, so
+    /// `0` is not mistaken for a typed digit.
+    #[must_use]
+    pub fn block_typed_number(&self) -> Option<usize> {
+        let n = *self.block_typed.lock().unwrap();
+        (n > 0).then_some(n)
+    }
+
+    /// #788: record the digits typed so far.
+    fn set_block_typed_number(&self, n: usize) {
+        *self.block_typed.lock().unwrap() = n;
+    }
+
+    /// #788: whether a `ctrl+shift+c` is waiting for its block number. While it is, the prompt row
+    /// reads the digits instead of the composer.
+    #[must_use]
+    pub fn pending_block_copy(&self) -> bool {
+        self.pending_block_copy.lock().unwrap().is_some()
+    }
+
+    /// #788: open or close the block-number picker on the copy chord. `true` when it opened, which
+    /// is what tells the caller to keep the digit for the picker and not treat the chord as the
+    /// whole-answer copy (#550). Nothing to pick — no block on screen — leaves it closed.
+    pub fn begin_block_copy(&self) -> bool {
+        let count = self.code_blocks.lock().unwrap().len();
+        if count == 0 {
+            return false;
+        }
+        *self.pending_block_copy.lock().unwrap() = Some(count);
+        *self.block_typed.lock().unwrap() = 0;
+        // The prompt is the only feedback the keyboard path has — the label is one cell away, but a
+        // terminal without a mouse may never have shown it. It names the range so the operator does
+        // not have to guess how many blocks there are.
+        *self.copy_hint.lock().unwrap() = Some((
+            format!("copy which code block? 1-{count} (esc cancels)"),
+            Instant::now(),
+        ));
+        self.draw();
+        true
+    }
+
+    /// #788: the picker was cancelled, or a copy consumed it. Closes without copying.
+    pub fn cancel_block_copy(&self) {
+        *self.block_typed.lock().unwrap() = 0;
+        if self.pending_block_copy.lock().unwrap().take().is_some() {
+            self.draw();
+        }
+    }
+
+    /// #788: a digit arrived while the picker was open. Copies that block and closes the picker.
+    /// With more than nine blocks a second digit extends the number, so `1` then `2` is block 12
+    /// rather than block 1 followed by a stray `2`.
+    pub fn take_block_digit(&self, digit: usize) {
+        let mut pending = self.pending_block_copy.lock().unwrap();
+        let Some(max) = *pending else {
+            return;
+        };
+        let number = self.block_typed_number().unwrap_or(0) * 10 + digit;
+        // A prefix of some block's number stays open for the next digit; anything else copies now.
+        let could_extend = number * 10 <= max;
+        if could_extend {
+            *pending = Some(max);
+            self.set_block_typed_number(number);
+            return;
+        }
+        *pending = None;
+        drop(pending);
+        self.copy_code_block(number);
     }
 
     /// Cancel a mouse drag in progress (#363): drop the selection without copying anything, so the
@@ -5894,9 +6099,9 @@ impl<B: Backend> TuiUi<B> {
         } else {
             self.answer_layout_width()
         };
-        let lines = {
+        let (lines, blocks) = {
             let mut cache = self.markdown_cache.lock().unwrap();
-            render_markdown_cached(message, &theme, available, &mut cache)
+            render_markdown_blocks(message, &theme, available, &mut cache)
         };
         if lines.is_empty() {
             return;
@@ -6047,6 +6252,23 @@ impl<B: Backend> TuiUi<B> {
         t.extend(out);
         fr.extend(folds);
         drop(fr);
+        // #788: a framed block's rows landed at `from + top` — `out` was appended at `from` whatever
+        // the truncate did. Register each block against the transcript while the rows are still
+        // under the lock, so the registry and the text cannot disagree. Blocks before the rewrite
+        // keep theirs (a re-render of the same message replaces them); anything at or past `from`
+        // is stale, because those rows are the ones just rewritten.
+        {
+            let mut reg = self.code_blocks.lock().unwrap();
+            reg.retain(|b| b.start < from);
+            for (n, block) in blocks.iter().enumerate() {
+                reg.push(CodeBlock {
+                    start: from + block.top,
+                    len: block.rows,
+                    source: block.source.clone(),
+                    number: n + 1,
+                });
+            }
+        }
         drop(t);
         self.bump_transcript_from(from);
     }
@@ -9207,6 +9429,45 @@ impl<B: Backend> TuiUi<B> {
                     rows,
                 });
             }
+            // #788: republish the `[copy]` controls this frame actually DREW, read back out of the
+            // buffer rather than recomputed, so a label the fit clipped away has no target and a
+            // scrolled one tracks its row. Cleared first: a label that scrolled off screen must not
+            // keep a dead cell that swallows the next press.
+            {
+                let mut labels = self.copy_labels.lock().unwrap();
+                labels.clear();
+                for dy in 0..pane_area.height {
+                    let y = pane_area.y + dy;
+                    let mut row = String::new();
+                    for x in pane_area.x..pane_area.x + pane_area.width {
+                        row.push_str(f.buffer_mut()[(x, y)].symbol());
+                    }
+                    let Some(at) = row.find(COPY_LABEL) else {
+                        continue;
+                    };
+                    // The label reads `[N] [copy]`; the number sits immediately before it.
+                    let number = row[..at]
+                        .trim_end()
+                        .strip_suffix(']')
+                        .and_then(|rest| rest.rsplit_once('['))
+                        .and_then(|(_, digits)| digits.parse::<usize>().ok());
+                    let Some(number) = number else {
+                        continue;
+                    };
+                    // `find` is a BYTE offset; the row may hold a multi-byte code symbol before the
+                    // label, so the column must be counted in cells.
+                    let col = text_width(&row[..at]);
+                    if col + COPY_LABEL.len() > pane_area.width as usize {
+                        continue;
+                    }
+                    labels.push(CopyLabel {
+                        x: pane_area.x + col as u16,
+                        y,
+                        width: COPY_LABEL.len() as u16,
+                        number,
+                    });
+                }
+            }
             // #343: the jump-to-live pill, centred on the pane's last row — directly above the
             // composer rule. Present only while the view is pinned AND output has arrived since.
             if let Some(pill) = self.pill_rect() {
@@ -10663,20 +10924,23 @@ fn selected_row_span(
     Some((first, last.max(first)))
 }
 
-/// The leading chrome a drawn row carries (#785): `JACK_GUTTER` when the row opens with it, then the
-/// indent run behind that gutter. Both are the RENDERER's, not the author's — the gutter bars an
-/// answer row, and a list's code body is drawn behind an indent ([`CODE_INDENT`]) — so a copy taken
-/// from a row's left edge drops them rather than pasting a ruler and a staircase. A row with no
-/// gutter keeps its indent, which there is the author's own.
+/// The leading chrome a drawn row carries (#785): a leading [`FRAME_SIDE`] when the row opens with it,
+/// then the indent run behind it. Both are the RENDERER's, not the author's — the gutter bars an
+/// answer row, the indent is a list's code body, and a framed block opens on its own `│` — so a copy
+/// taken from a row's left edge drops them rather than pasting a ruler and a staircase. A row with no
+/// leading bar keeps its indent, which there is the author's own.
 fn leading_chrome(cells: &[char]) -> usize {
-    if !cells.starts_with(&JACK_GUTTER.chars().collect::<Vec<_>>()) {
-        return 0;
-    }
-    let indent = cells[JACK_GUTTER_WIDTH..]
+    // The bar can sit behind the indent as well as in front of it, so take the whole run and only
+    // count it as chrome when a bar is somewhere in it — a plain indent is the author's own.
+    let head = cells
         .iter()
-        .take_while(|c| **c == ' ')
+        .take_while(|c| **c == ' ' || **c == FRAME_SIDE)
         .count();
-    JACK_GUTTER_WIDTH + indent
+    if cells[..head].contains(&FRAME_SIDE) {
+        head
+    } else {
+        0
+    }
 }
 
 /// The text a row span covers (#343): the cells between the endpoints, joined as the screen was
@@ -10746,8 +11010,17 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
                 piece.push(*cell);
             }
         }
+        // #788: a framed row closes on the frame's own `│`. Strip it the same way the leading one is
+        // stripped, but only where the row's text really ends — a barrier mid-row is the author's.
         let trimmed = piece.trim_end_matches(' ');
-        out.push_str(trimmed);
+        let ends_row = row.cells[end.min(row.cells.len())..]
+            .iter()
+            .all(|c| *c == ' ' || *c == CELL_CONTINUATION);
+        let body = match (ends_row, trimmed.strip_suffix(FRAME_SIDE)) {
+            (true, Some(rest)) => rest.trim_end_matches(' '),
+            _ => trimmed,
+        };
+        out.push_str(body);
         // "Reached the edge" means the TEXT did: a row whose text stops early has blank padding,
         // and the wrap broke at whitespace (restore a space on the next row); a row whose text runs
         // to the last cell was broken mid-word (join directly).
@@ -11589,6 +11862,25 @@ fn render_markdown_cached(
     available: usize,
     cache: &mut MarkdownCache,
 ) -> Vec<Line<'static>> {
+    render_markdown_blocks(text, theme, available, cache).0
+}
+
+/// [`render_markdown_cached`], plus the code blocks it framed (#788).
+///
+/// Each block comes back with the index of its TOP RULE within the returned lines and its exact
+/// source, so the caller can register the block against the transcript row it lands on and resolve a
+/// click or a typed number back to the bytes to copy. Only the render knows which rows are a block's
+/// frame and what its source was — a scan of the drawn cells could not tell fenced code from a table
+/// of the same shape.
+fn render_markdown_blocks(
+    text: &str,
+    theme: &Theme,
+    available: usize,
+    cache: &mut MarkdownCache,
+) -> (Vec<Line<'static>>, Vec<RenderedBlock>) {
+    // #788: the blocks framed below, reported to the caller by the index of their TOP RULE so it
+    // can register them against transcript rows.
+    let mut blocks: Vec<RenderedBlock> = Vec::new();
     // #790: a text block's own trailing newlines are not layout. `str::lines()` yields the empty
     // line before a final terminator, so `"…\n\n"` rendered a gutter-only row at the foot of every
     // reply, and the block-end spacer (below) added a second one — two empty rows per message.
@@ -11603,16 +11895,19 @@ fn render_markdown_cached(
     // streaming re-render and changes nothing that renders. Plain text carries no colour, so the
     // path is theme-independent (T-30 only styles fenced code, which is a markdown marker).
     if !has_markdown_syntax(text) {
-        return text
-            .lines()
-            .map(|line| {
-                if line.trim().is_empty() {
-                    Line::from("")
-                } else {
-                    Line::from(line.to_string())
-                }
-            })
-            .collect();
+        // A plain block carries no marker, so it cannot hold a fence and frames nothing (#788).
+        return (
+            text.lines()
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        Line::from("")
+                    } else {
+                        Line::from(line.to_string())
+                    }
+                })
+                .collect(),
+            Vec::new(),
+        );
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -11629,17 +11924,32 @@ fn render_markdown_cached(
             while i < lines.len() && !is_fence(lines[i]) {
                 i += 1;
             }
-            // T-29: the cache key is the whole block — kind, language, body — so an unchanged
-            // fence is cloned out of the cache on the next streaming re-render.
+            // #788: a fence is FRAMED now, and the frame's row count depends on nothing but the
+            // body, so the block — with its language, its number and the pane width — is still the
+            // cache unit (T-29). The width is in the key because the top rule fits to it, so a
+            // resize re-frames instead of replaying a rule built for the old pane.
             let body = lines[body_start..i].join("\n");
-            let key = format!("fence\u{1f}{lang}\u{1f}{body}");
-            let block = cache.get_or_render(key, || {
-                lines[body_start..i]
-                    .iter()
-                    .map(|line| code_line(&lang, line, theme))
-                    .collect()
+            let number = blocks.len() + 1;
+            let key = format!("frame\u{1f}{available}\u{1f}{number}\u{1f}{lang}\u{1f}{body}");
+            let top = out.len();
+            let framed = cache.get_or_render(key, || {
+                frame_code_block(&lang, &lines[body_start..i], number, available, theme)
             });
-            out.extend(block);
+            out.extend(framed);
+            // #788: the source `[copy]` puts on the clipboard is the fence's own lines — no pad, no
+            // side bars, no frame — captured here because the drawn cells cannot tell chrome from
+            // code. A block with any line at all ends in a newline, so a paste re-creates the file
+            // rather than gluing the next text onto its last line.
+            blocks.push(RenderedBlock {
+                top,
+                rows: out.len() - top,
+                source: if body.is_empty() {
+                    String::new()
+                } else {
+                    format!("{body}\n")
+                },
+                lang: lang.clone(),
+            });
             i += 1; // the closing fence, or one past EOF when unterminated
             continue;
         }
@@ -11676,6 +11986,62 @@ fn render_markdown_cached(
         out.extend(block);
         i += 1;
     }
+    (out, blocks)
+}
+
+/// Frame one fenced code block (#788): a top rule carrying the language and a numbered `[copy]`
+/// control, the highlighted body behind side bars, and a bottom rule.
+///
+/// The rules are chrome, so the body alone is what a copy captures. Nothing here fits or folds the
+/// code: the transcript's line wrapper already leaves a `│`-led row alone, so a long line keeps its
+/// own columns instead of being re-indented, and every body row carries the same side bars so the
+/// frame reads as one box.
+fn frame_code_block(
+    lang: &str,
+    body: &[&str],
+    number: usize,
+    available: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let side = Style::default().fg(theme.resolve(Token::Rule));
+    let dim = Style::default().fg(theme.resolve(Token::DimDetail));
+    // The control is labelled with the number the chord takes, so the keyboard path is discoverable
+    // from the block itself rather than only from the docs.
+    let label = format!("[{number}] {COPY_LABEL}");
+    let rule_style = Style::default().fg(theme.resolve(Token::Rule));
+    let mut top: Vec<Span<'static>> = Vec::new();
+    if lang.is_empty() {
+        top.push(Span::styled(format!("{FRAME_SIDE} "), side));
+    } else {
+        top.push(Span::styled(format!("{FRAME_SIDE} {lang} "), dim));
+    }
+    // The rule runs to the pane and carries the control at its right end, so `[copy]` sits in the
+    // same column for every block. A pane too narrow for both keeps the control (it is the useful
+    // half) and drops the run.
+    let used: usize = top.iter().map(|s| s.width()).sum::<usize>() + 1 + text_width(&label) + 2;
+    let fill = available.saturating_sub(used).max(2);
+    top.push(Span::styled("\u{2500}".repeat(fill), rule_style));
+    top.push(Span::styled(" ", side));
+    top.push(Span::styled(label, dim));
+    top.push(Span::styled(format!(" {FRAME_SIDE}"), side));
+
+    let mut out = vec![Line::from(top)];
+    for line in body {
+        // The highlighted row already opens with `CODE_INDENT`; adding the bar inside that indent
+        // keeps the highlight spans' own columns intact.
+        let mut inner = code_line(lang, line, theme);
+        let mut spans = vec![Span::styled(format!("{FRAME_SIDE} "), side)];
+        spans.append(&mut inner.spans);
+        spans.push(Span::styled(format!(" {FRAME_SIDE}"), side));
+        out.push(Line::from(spans));
+    }
+    out.push(Line::from(Span::styled(
+        format!(
+            "{FRAME_SIDE}{}",
+            "\u{2500}".repeat(available.saturating_sub(2))
+        ),
+        rule_style,
+    )));
     out
 }
 
@@ -20497,7 +20863,8 @@ mod tests {
     fn a_fenced_code_body_is_highlighted_against_the_active_theme() {
         let text = "```rust\nlet x = 1; // c\n```";
         let dark = render_markdown(text, &Theme::dark());
-        let body = dark.first().expect("a code body line");
+        // #788: row 0 is the frame's own top rule, so the body is the row after it.
+        let body = dark.get(1).expect("a code body line");
         let kw = body
             .spans
             .iter()
@@ -20515,7 +20882,7 @@ mod tests {
             &[(Token::CodeKeyword, crate::theme::Rgb::new(1, 2, 3))],
         );
         let alt = render_markdown(text, &custom);
-        let kw2 = alt[0]
+        let kw2 = alt[1]
             .spans
             .iter()
             .find(|s| s.content.as_ref() == "let")
