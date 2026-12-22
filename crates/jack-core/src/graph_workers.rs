@@ -478,8 +478,7 @@ fn brief_asks_for_change(fields: &serde_json::Value) -> bool {
     {
         return flag;
     }
-    jack_graph::SubtaskKind::of_fields(fields)
-        .is_some_and(jack_graph::SubtaskKind::asks_for_change)
+    jack_graph::SubtaskKind::of_fields(fields).is_some_and(jack_graph::SubtaskKind::asks_for_change)
 }
 
 /// The `ToolOutput.outcome` key carrying a child's `Edit`/`Write` call count (#120 F1).
@@ -2661,7 +2660,10 @@ mod tests {
 
         assert_eq!(report.done, 1, "a reader that wrote nothing still finished");
         assert_eq!(report.exhausted, 0);
-        assert_eq!(journal.replay().expect("replay").state("a"), Some(NodeState::Done));
+        assert_eq!(
+            journal.replay().expect("replay").state("a"),
+            Some(NodeState::Done)
+        );
     }
 
     /// The tree's shape for a subtask that fails, so the two tests below do not rebuild it.
