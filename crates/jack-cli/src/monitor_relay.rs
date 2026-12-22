@@ -813,9 +813,18 @@ impl MonitorSink for MonitorRelay {
         // script kept printing, which is the reported shape of the defect, not a fix for it.
         if let (Some(tasks), Some(group)) = (&self.tasks, job.process_group) {
             let id = job.id.clone();
+            // The stopper does what `stop_one` does, because it IS the same stop arriving by the
+            // other door: `TaskStop` reaches a watch through here, and a kill that left the row
+            // live would let the model stop the same watch twice and be told it is running.
+            let stopper_tasks = Arc::clone(tasks);
+            let stopper_id = id.clone();
             tasks.set_stopper(
                 id.clone(),
-                Arc::new(move || jack_tools::stop_shell_group(group)),
+                Arc::new(move || {
+                    jack_tools::active_waits::settled(&stopper_id);
+                    stopper_tasks.finish(&stopper_id, jack_core::TaskStatus::Cancelled);
+                    jack_tools::stop_shell_group(group);
+                }),
             );
         }
         if let Some(tasks) = &self.tasks {
@@ -1064,6 +1073,10 @@ impl MonitorRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `TaskStopRunner` reaches `run` only through the trait, and `process_group` only through
+    // `CommandExt`; both are feature-gated out of the paths that would otherwise import them.
+    use jack_core::ToolRunner;
+    use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn event(
