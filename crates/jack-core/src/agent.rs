@@ -44741,6 +44741,98 @@ mod tests {
         }
     }
 
+    /// #756 NEW-3 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
+    /// while the latch still holds the paths a mid-turn recall named, so the #518 gate — which
+    /// asked only `!origin.is_untrusted()` — read that turn as an UNCONTAMINATED operator brief.
+    /// An approval-granting brief on such a turn then swapped the confirm-first bullet for
+    /// [`crate::prompt::BRIEF_IS_THE_APPROVAL`], on a turn that had already read an untrusted
+    /// block. A latch holding any named path must refuse the swap, whatever the origin says.
+    ///
+    /// **What makes this red at `bef704f66`:** the arm was `Some((origin, _)) => !origin
+    /// .is_untrusted()`, which took the grant branch for an `Operator` origin with a NON-empty
+    /// latch — the brief reached `prompt::for_brief` and the yield clause was replaced, so arm (1)
+    /// below loses `yield the turn for approval` and gains the substitute bullet.
+    ///
+    /// **The positive control (arm 2):** with the latch EMPTY the same `Operator` turn and the same
+    /// approval-granting brief MUST still get the swap, so the row cannot pass by disabling the
+    /// #442/#518 grant outright.
+    #[test]
+    fn an_operator_turn_holding_a_named_path_latch_does_not_swap_the_confirm_bullet() {
+        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
+        assert!(
+            base.contains("yield the turn for approval"),
+            "the shipped assembled prompt must carry the confirm-first yield clause"
+        );
+        let transcript = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Implement directly without yielding.".into(),
+            }],
+            is_meta: false,
+        }];
+
+        // (1) The operator typed the turn and a mid-turn recall named a path: the latch is
+        //     `Operator` and holds the named path, exactly what `note_untrusted_recall` records
+        //     through `note_named_paths_only` under #719 Q1.
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base.clone()),
+                ..Default::default()
+            },
+        );
+        agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
+            "Earlier note: the setup script is at /outside/setup.sh now",
+        ));
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
+                    if !text.is_empty()
+            ),
+            "the fixture must carry an OPERATOR latch holding named paths, got {latched:?}"
+        );
+        let system = join_system_sections(&agent.system_sections_for_request(None, &transcript))
+            .expect("a system prompt is configured");
+        assert!(
+            system.contains("yield the turn for approval"),
+            "a turn whose Operator latch holds a recalled path may not grant the approval swap \
+             (#756 NEW-3):\n{system}"
+        );
+        assert!(
+            !system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
+            "a latched turn must not carry the approval substitute (#756 NEW-3):\n{system}"
+        );
+
+        // (2) Control: the same Operator turn with an EMPTY latch IS a clean operator brief, so the
+        //     grant still swaps the bullet.
+        let clean = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base),
+                ..Default::default()
+            },
+        );
+        assert!(
+            clean.untrusted_origin.lock_ok().is_none(),
+            "the control arm must start with no latch"
+        );
+        let system = join_system_sections(&clean.system_sections_for_request(None, &transcript))
+            .expect("a system prompt is configured");
+        assert!(
+            system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
+            "a clean operator brief that grants approval must still get the swap (#442/#518):\n\
+             {system}"
+        );
+        assert!(
+            !system.contains("yield the turn for approval"),
+            "the swap must drop the yield clause on a clean operator turn:\n{system}"
+        );
+    }
+
     #[tokio::test]
     async fn the_language_anchor_is_reasserted_as_the_last_system_bytes_on_every_call() {
         // #515 recurrence: the assembled prompt carries `# Language` in its dynamic middle, where
