@@ -583,9 +583,8 @@ impl PeerInbox {
         };
         // SAFETY: `pfd` is one initialised `pollfd` and the count matches it; `poll` only writes
         // `revents` back into that struct and does not retain the pointer.
-        let rc = unsafe {
-            libc::poll(&mut pfd, 1, within.as_millis().min(i32::MAX as u128) as i32)
-        };
+        let rc =
+            unsafe { libc::poll(&mut pfd, 1, within.as_millis().min(i32::MAX as u128) as i32) };
         match rc {
             0 => Ok(false),
             // Any readiness, including `POLLHUP`/`POLLERR` (the peer is gone): let `recv` say which.
