@@ -305,6 +305,12 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
     for id in ready {
         let Some(node) = graph.node(id) else { continue };
         match write_set_of(&node.fields) {
+            // #120 part 2: a node that declares no write set is not automatically undetermined —
+            // the typed `SubtaskKind` (#641) the planner stamps on the node is evidence too. A
+            // kind that does not ask for a change (`SubtaskKind::asks_for_change`, the same typed
+            // flag #765 reads) is a reader: it promised no edit, so any number may overlap. A
+            // record carrying neither a set nor a kind is still silence, which still serialises.
+            None if declares_read_only(&node.fields) => readers.push(id.clone()),
             // Silence is not evidence of independence: it runs alone.
             None => undetermined = true,
             Some(files) if files.is_empty() => readers.push(id.clone()),
@@ -447,6 +453,21 @@ fn sets_overlap(
 /// — the case a plain string comparison called disjoint and widened a round over.
 fn paths_overlap(left: &str, right: &str) -> bool {
     crate::agents::claim_covers(left, right) || crate::agents::claim_covers(right, left)
+}
+
+/// Whether a subtask is **read-only by its typed kind** (#120 part 2).
+///
+/// Read from the node's typed `SubtaskKind` (#641) — assigned by code, never from prose and never
+/// from a text scan, the same typed source #765 reads. Only the kind whose whole work is obtaining
+/// information [`SubtaskKind::Investigate`] counts: it is the one kind that, by its own definition,
+/// cannot damage anything, so any number of such rows may share a checkout.
+///
+/// `Check` is deliberately NOT read-only even though it asks for no change: a test, build or script
+/// writes build outputs and fixtures, which collide in a shared checkout exactly as two writers do.
+/// `Edit` asks for a change. A record carrying no kind at all is an abstention — absence is not
+/// permission, so it stays undetermined and serialises the round.
+fn declares_read_only(fields: &serde_json::Value) -> bool {
+    jack_graph::SubtaskKind::of_fields(fields) == Some(jack_graph::SubtaskKind::Investigate)
 }
 
 /// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
@@ -3032,6 +3053,154 @@ mod tests {
             peak.load(Ordering::SeqCst),
             1,
             "no two writers were ever executing at the same instant"
+        );
+    }
+
+    /// #120 RED: **two independent READ-ONLY nodes run one-at-a-time.**
+    ///
+    /// A subtask's read-only-ness is already recorded ON THE NODE: `SubtaskKind` (#641) is assigned
+    /// by code from the subtask's own text, and the planner writes it into the node's `kind` field.
+    /// But [`safe_round`] classifies a row from its `write_set` ALONE, so a subtask that carries
+    /// `kind: "investigate"` and no `write_set` reads as *undetermined* — and the rule that makes
+    /// the pool safe, "unknown means serialise", then collapses the round to one row. The census in
+    /// this branch's WIP checkpoint is the observation that makes this a defect and not a theory:
+    /// none of the serial-run subtask nodes from the operator's session carried `write_set`, so
+    /// every read-only row of a real plan serialised. Readers-many existed in the code and never in
+    /// a real plan.
+    ///
+    /// The RED arm below is that shape at test speed: two independent subtasks that both say
+    /// `kind: "investigate"` and declare no write set at all, so the typed kind is the only evidence
+    /// they are readers. The pool must put both in ONE round and let them overlap. Today it retires
+    /// one and leaves the other `pending` — one-at-a-time.
+    ///
+    /// The SCOPE arm beside it is the constraint a fix must keep: silence is still not permission,
+    /// so two nodes that declare neither a write set nor a kind still serialise. Without that arm a
+    /// fix that simply read a missing `write_set` as empty would pass the RED arm and delete the
+    /// rule that stops two shell-capable writers sharing a checkout.
+    #[test]
+    fn two_independent_read_only_nodes_share_one_round() {
+        let expected = max_width().clamp(1, 2);
+        let dir = scratch("readonly-wide");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    // The typed kind is the ONLY evidence of read-only-ness here: there is no
+                    // `write_set` field at all, which is the journal shape the census found.
+                    fields: json!({ "summary": "read the caller of foo", "kind": "investigate" }),
+                })
+                .expect("subtask");
+            journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+
+        // Peak in-flight executions, measured INSIDE the executors: "they overlapped" is then an
+        // observation about the pool rather than a claim about what the round was told. `arrived` is
+        // a monotone rendezvous counter (never decremented, as in the sibling test above) so a truly
+        // concurrent round leaves the barrier at once, while a serialised one times out and fails
+        // the assertion below instead of hanging the suite.
+        let (arrived, live, peak) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let execute = |_id: &str,
+                       _prompt: &str,
+                       _declared: Option<Vec<String>>,
+                       _iso: Option<crate::agents::Isolation>| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            arrived.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while arrived.load(Ordering::SeqCst) < expected {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            live.fetch_sub(1, Ordering::SeqCst);
+            SubtaskRun::done("done", 1)
+        };
+        let report =
+            run_graph_workers(&journal, dir.join("claims"), execute).expect("no store fault");
+
+        // THE RED assertion: one round retires both readers. A serialising build retires one and
+        // hands the other back as `pending`, which is the one-at-a-time defect stated as a number.
+        assert_eq!(
+            report.done, 2,
+            "#120: two independent READ-ONLY subtasks (kind=investigate, no write_set) must be \
+             retired by ONE round; they ran one-at-a-time instead: done={} pending={} \
+             max_width_used={}",
+            report.done, report.pending, report.max_width_used
+        );
+        assert_eq!(
+            report.pending, 0,
+            "#120: no read-only row may be left over once the round has run"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            expected,
+            "#120: read-only rows must actually overlap at the pool (cap allows {expected})"
+        );
+
+        // SCOPE ARM: neither a kind nor a write set — silence. It must still serialise.
+        let dir = scratch("readonly-absent");
+        let narrow_journal = Journal::new(dir.join("g.ndjson"));
+        narrow_journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            narrow_journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "summary": "tidy the module" }),
+                })
+                .expect("subtask");
+            narrow_journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        let narrow = run_graph_workers(
+            &narrow_journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| SubtaskRun::done("done", 1),
+        )
+        .expect("no store fault");
+        assert_eq!(
+            narrow.done, 1,
+            "#120 scope: an untyped row that declares nothing is still undetermined and must \
+             serialise — silence is not permission"
+        );
+        assert_eq!(
+            narrow.pending, 1,
+            "#120 scope: the second undetermined row is left for the next call, not run beside it"
         );
     }
 }

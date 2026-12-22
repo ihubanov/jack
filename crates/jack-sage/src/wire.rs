@@ -235,6 +235,121 @@ pub fn domain_for_memory_type(memory_type: crate::request::MemoryType) -> String
     }
 }
 
+/// #764: every domain ONE real recall must cover.
+///
+/// The node filters `domain_tag` by **EXACT** equality, and it refuses an UNSCOPED candidate set
+/// with HTTP 422 (`"Too many candidates require authorization; choose a domain, provider, tag, or
+/// tighter status filter."`) **before** `top_k` or `min_confidence` are applied. A recall that
+/// sends `domain_tag: ""` is therefore dead on any store of size — which is what #764 measured
+/// for two days while `jack vitals` reported PASS. The split domains Jack writes into are
+/// **siblings**, not children, so no single `domain_tag` reaches them all: a recall asks each one
+/// and merges ([`scoped_recall_requests`]).
+///
+/// The set is **Jack's home domain** ([`split_base_domain`]: `JACK_SAGE_DOMAIN` when the operator
+/// set one, else the companion's owned home) — where the legacy pre-split rows live, and where
+/// `POST /v1/memory/submit` falls back when a write names no domain — plus the two leaves Jack's
+/// own writes land in: [`facts_domain`] (the model's `remember_fact` and the harness's fact path)
+/// and [`observations_domain`] (turn-end records, reflections, inferences).
+///
+/// [`tasks_domain`] is deliberately **not** in the set: since #436 a task record never reaches
+/// SAGE memory (`submit_body` refuses `memory_type:"task"`, the board is Jack's local store and
+/// the write route that filled that leaf is refused), so nothing writes it and no Jack feature
+/// reads it — including it would cost one signed round-trip on every recall for rows nothing
+/// surfaces. There is no read-domain configuration knob in the code: the only domain
+/// configuration that exists is `JACK_SAGE_DOMAIN`, reached through [`split_base_domain`].
+#[must_use]
+pub fn recall_domains() -> Vec<String> {
+    let mut domains: Vec<String> = Vec::new();
+    for domain in [split_base_domain(), facts_domain(), observations_domain()] {
+        if !domain.trim().is_empty() && !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    domains
+}
+
+/// #764: the **ONE** recall request constructor. The real recall path
+/// ([`HookedSage::mid_turn_recall`](crate::HookedSage::mid_turn_recall) and
+/// [`HookedSage::session_start`](crate::HookedSage::session_start)) and `jack vitals`'s canary
+/// both build their request HERE, so the two cannot drift apart again (#643: the canary scoped
+/// itself by hand while the real path sent `domain_tag: ""`, so vitals reported PASS for two days
+/// over a node that was refusing every real recall with HTTP 422).
+///
+/// The request carries Jack's home domain ([`split_base_domain`]) — never an empty `domain_tag`.
+/// It is the single-domain form of the recall: a home-scoped recall is expanded by the transport
+/// into the full [`recall_domains`] fan-out ([`scoped_recall_requests`]), so this is its first
+/// scoped request.
+#[must_use]
+pub fn recall_request(query: impl Into<String>) -> RecallRequest {
+    let mut request = RecallRequest::new(query);
+    request.domain = Some(split_base_domain());
+    request
+}
+
+/// #764: the scoped requests ONE recall issues — one per domain in [`recall_domains`] when the
+/// request is scoped to Jack's home domain (or names no domain at all), else exactly the ONE
+/// domain the caller named (a per-call `domain` still scopes).
+///
+/// Every returned request carries a **non-empty** `domain_tag`: a caller-named blank is treated as
+/// the unset case rather than sent, because the node refuses an unscoped candidate set with 422.
+#[must_use]
+pub fn scoped_recall_requests(request: &RecallRequest) -> Vec<RecallRequest> {
+    let named = request
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty());
+    let home = split_base_domain();
+    match named {
+        Some(domain) if domain != home => {
+            let mut one = request.clone();
+            one.domain = Some(domain.to_string());
+            vec![one]
+        }
+        _ => recall_domains()
+            .into_iter()
+            .map(|domain| {
+                let mut scoped = request.clone();
+                scoped.domain = Some(domain);
+                scoped
+            })
+            .collect(),
+    }
+}
+
+/// #764: merge the per-domain result lists of one scoped recall.
+///
+/// There is **no per-record similarity score on the wire** — `results[]` is ranked by array
+/// position (§2.3) and the only score a record carries is its `confidence_score`. The merge key is
+/// therefore the record's `confidence_score` (descending), with a **stable** tie-break that keeps
+/// the domain order of [`recall_domains`] and, inside one domain, the node's own rank. Records are
+/// de-duplicated by `memory_id` (a row reached twice keeps the higher confidence), and the merged
+/// list is truncated to the caller's effective `top_k` — so a fan-out never widens the answer.
+fn merge_scoped_results(records: Vec<WireMemoryRecord>, top_k: u32) -> Vec<WireMemoryRecord> {
+    let mut merged: Vec<WireMemoryRecord> = Vec::new();
+    for record in records {
+        match merged
+            .iter_mut()
+            .find(|known| known.memory_id == record.memory_id)
+        {
+            Some(known) => {
+                if record.confidence_score > known.confidence_score {
+                    *known = record;
+                }
+            }
+            None => merged.push(record),
+        }
+    }
+    // Stable: equal confidences keep the domain order (and, within a domain, the node's rank).
+    merged.sort_by(|a, b| {
+        b.confidence_score
+            .partial_cmp(&a.confidence_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    merged.truncate(top_k as usize);
+    merged
+}
+
 /// The observed `status_filter` (recall only sees committed memory).
 pub const OBSERVED_STATUS_FILTER: &str = "committed";
 /// The status a memory the gate HELD for review carries (#436 S3): still `proposed`, not
@@ -369,6 +484,17 @@ impl RecallLane {
     #[must_use]
     pub fn semantic_degraded(self) -> bool {
         self == Self::Keyword
+    }
+}
+
+/// #764: which lane a multi-domain fetch reports when the domains did not all answer on the same
+/// one — the WEAKEST lane wins (`Keyword` < `Semantic` < `Hybrid`), so a merged answer never claims
+/// reranker ordering it only got from some of its rows.
+fn lane_rank(lane: RecallLane) -> u8 {
+    match lane {
+        RecallLane::Keyword => 0,
+        RecallLane::Semantic => 1,
+        RecallLane::Hybrid => 2,
     }
 }
 /// The observed agent-key env (an explicit override of the default key path).
@@ -2348,11 +2474,12 @@ impl HttpSageTransport {
         federated: &FederationSend,
     ) -> Result<Vec<u8>, SageError> {
         let wire = MemoryQueryRequest {
-            // #436 S3: recall is UNSCOPED unless the caller names a domain. The node filters
-            // `domain_tag` by EXACT equality, and memories now live in sibling sub-domains
-            // (facts/tasks/observations) while legacy rows live in the base itself; scoping to
-            // the configured base would miss every new write. A caller that truly wants one
-            // domain passes `domain` on the request.
+            // #71 G1 fence, kept honest: the RAW body builder sends exactly the domain the caller
+            // named and the empty string when they named none — it never invents a default, so a
+            // future "helpful" default cannot silently appear here. The #764 guarantee that a real
+            // recall never ships `domain_tag: ""` is enforced ONE level up, at the recall boundary:
+            // every request [`Self::recall_fetch`] builds comes from [`scoped_recall_requests`],
+            // which names ONE concrete domain per body (see [`recall_domains`]).
             domain_tag: request.domain.clone().unwrap_or_default(),
             embedding,
             embedding_provider: space
@@ -2438,40 +2565,41 @@ impl HttpSageTransport {
     /// the fallback is visible rather than silent. Only when **both** lanes fail does the error
     /// travel up to the #345 degradation arm; a [`SageError::Config`] (unreadable key, blocked
     /// egress) is not a missing route and is returned as-is.
-    fn recall_fetch(
+    /// One SCOPED recall round-trip: `request` names ONE concrete domain (the fan-out in
+    /// [`Self::recall_fetch`] guarantees that), and the federation decision is already made.
+    /// Returns the node's answer, the lane that served it, and the lane's own note — the
+    /// federation note is merged by the caller, so the keyword and hybrid arms cannot disagree.
+    fn recall_lane_scoped(
         &self,
         request: &RecallRequest,
-        embedding: Vec<f64>,
+        embedding: &[f64],
         space: Option<&str>,
         status_filter: &str,
+        federation: &FederationSend,
     ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
-        // #683: the federation decision is made ONCE per recall, before any body is built, so the
-        // keyword and hybrid/vector lanes cannot disagree about what was asked. Default is a
-        // local recall with nothing extra on the wire and no note.
-        let federation = self.resolve_federation(request);
         if space == Some(NON_SEMANTIC_EMBEDDING_SPACE) {
-            let response = self.search_text(request, status_filter, &federation.send)?;
-            return Ok((response, RecallLane::Keyword, federation.note));
+            let response = self.search_text(request, status_filter, federation)?;
+            return Ok((response, RecallLane::Keyword, None));
         }
         let body = self.recall_body_with(
             request,
-            embedding.clone(),
+            embedding.to_vec(),
             space,
             status_filter,
-            &federation.send,
+            federation,
         )?;
         match self.post_recall_lanes(&body) {
-            Ok((response, lane, note)) => Ok((response, lane, merge_notes(federation.note, note))),
+            Ok((response, lane, note)) => Ok((response, lane, note)),
             // A misconfiguration (an unreadable agent key, a blocked egress declaration) is not a
             // missing route: the legacy lane would fail the same way, and falling into the #345
             // degraded arm would report the cause as a recall failure instead of a config error.
             Err(err) if matches!(&err, SageError::Config(_)) => Err(err),
-            Err(federated_err) if federation.send.asked() => {
+            Err(federated_err) if federation.asked() => {
                 // #683: a node that REFUSES federation must not fail the recall. Re-send the SAME
                 // query with the federation fields dropped — a local recall — and state WHY once.
                 let local = self.recall_body_with(
                     request,
-                    embedding,
+                    embedding.to_vec(),
                     space,
                     status_filter,
                     &FederationSend::default(),
@@ -2501,6 +2629,101 @@ impl HttpSageTransport {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// The recall fetch for ONE request, fanned out over every domain it must cover (#764).
+    ///
+    /// The node filters `domain_tag` by EXACT equality and refuses an unscoped candidate set with
+    /// HTTP 422 before `top_k`/`min_confidence`, so a single scoped body cannot reach Jack's home
+    /// domain and its `facts`/`observations` leaves. The request is therefore expanded by
+    /// [`scoped_recall_requests`]: one scoped body per domain, merged by `confidence_score`
+    /// ([`merge_scoped_results`]) and cut back to the caller's `top_k`.
+    ///
+    /// A domain that fails (422, transport, malformed) is stated on the returned note and does not
+    /// discard the rows the other domains returned; the error travels up — and into the #345
+    /// degraded arm — only when **no** domain could be read.
+    fn recall_fetch(
+        &self,
+        request: &RecallRequest,
+        embedding: Vec<f64>,
+        space: Option<&str>,
+        status_filter: &str,
+    ) -> Result<(WireQueryResponse, RecallLane, Option<String>), SageError> {
+        // #683: the federation decision is made ONCE per recall, before any body is built, so the
+        // keyword and hybrid/vector lanes cannot disagree about what was asked. Default is a
+        // local recall with nothing extra on the wire and no note.
+        let FederationRecall { send, note } = self.resolve_federation(request);
+        let scoped = scoped_recall_requests(request);
+        if let [only] = scoped.as_slice() {
+            let (response, lane, inner) =
+                self.recall_lane_scoped(only, &embedding, space, status_filter, &send)?;
+            return Ok((response, lane, merge_notes(note, inner)));
+        }
+
+        // #764: more than one domain to cover — one scoped request per domain, merged by score.
+        let mut notes = note;
+        let mut records: Vec<WireMemoryRecord> = Vec::new();
+        let mut hidden: i64 = 0;
+        let mut floor: f64 = 0.0;
+        let mut lane: Option<RecallLane> = None;
+        let mut answered = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for one in &scoped {
+            let domain = one.domain.clone().unwrap_or_default();
+            match self.recall_lane_scoped(one, &embedding, space, status_filter, &send) {
+                Ok((response, served, inner)) => {
+                    answered += 1;
+                    lane = Some(match lane {
+                        Some(prev) if lane_rank(prev) >= lane_rank(served) => prev,
+                        _ => served,
+                    });
+                    records.extend(response.results);
+                    hidden += response.filtered.hidden_by_confidence_floor;
+                    floor = floor.max(response.filtered.confidence_floor);
+                    notes = merge_notes(notes, inner);
+                }
+                // A misconfiguration is not a per-domain failure: every arm would fail the same
+                // way, and the #345 arm would report it as a recall failure.
+                Err(SageError::Config(detail)) => return Err(SageError::Config(detail)),
+                Err(err) => failed.push(format!("`{domain}`: {err}")),
+            }
+        }
+        if answered == 0 {
+            return Err(SageError::Rejected {
+                tool: "sage_recall".into(),
+                detail: format!(
+                    "every scoped recall failed ({} domains): {}",
+                    scoped.len(),
+                    failed.join("; ")
+                ),
+            });
+        }
+        let top_k = recall_top_k(request.top_k, self.config.top_k);
+        let merged = merge_scoped_results(records, top_k);
+        let total_count = merged.len() as i64;
+        if !failed.is_empty() {
+            let message = format!(
+                "recall could not read {of} of {total} scoped domain(s) ({list}); the rows above \
+                 come from the domains that answered",
+                of = failed.len(),
+                total = scoped.len(),
+                list = failed.join("; ")
+            );
+            notes = merge_notes(notes, Some(message));
+        }
+        Ok((
+            WireQueryResponse {
+                results: merged,
+                total_count,
+                filtered: WireFiltered {
+                    by: Vec::new(),
+                    confidence_floor: floor,
+                    hidden_by_confidence_floor: hidden,
+                },
+            },
+            lane.unwrap_or(RecallLane::Hybrid),
+            notes,
+        ))
     }
 
     /// The hybrid→legacy-query fallback over one already-serialized body (#683 extraction).
@@ -2778,7 +3001,9 @@ impl HttpSageTransport {
         // empty `FederationSend` inserts no key, which keeps the default text-lane body
         // byte-identical to the pre-#683 wire.
         let mut body = json!({
-            // #436 S3: unscoped unless the caller names a domain (see `query`).
+            // #71 G1 fence, as in `recall_body_with`: the raw builder sends exactly what the
+            // caller named, `""` when nothing was named; the #764 never-empty guarantee is applied
+            // at the recall boundary by [`scoped_recall_requests`].
             "domain_tag": request.domain.clone().unwrap_or_default(),
             "min_confidence": request.min_confidence.unwrap_or(self.config.min_confidence),
             "provider": self.config.provider.clone(),
@@ -6060,12 +6285,23 @@ mod egress_tests {
         let addr = listener.local_addr().expect("stub node addr");
         let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_writer = Arc::clone(&seen);
+        // #764: the write read-back is a recall, and an unscoped one fans out over every read
+        // domain, so the stub must serve more than the fixed 4 connections it used to script.
+        // Serve by shape until the test is done rather than counting round-trips here.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_writer = Arc::clone(&done);
 
         let server = std::thread::spawn(move || {
-            for _ in 0..4u8 {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let _ = listener.set_nonblocking(true);
+            loop {
+                if done_writer.load(Ordering::SeqCst) {
                     break;
+                }
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
                 };
+                sock.set_nonblocking(false).ok();
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
@@ -6170,6 +6406,7 @@ mod egress_tests {
             "the outcome report must name the node id, saw {seen:?}"
         );
         drop(seen);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = server.join();
     }
 
@@ -7326,21 +7563,26 @@ mod egress_tests {
     /// empty map return byte-identical envelopes (both records, same order).
     #[test]
     fn the_replaces_recall_is_unchanged_with_the_flag_off() {
-        let control = {
-            let (endpoint, _seen) = serve_scripted(vec![
-                semantic_embed_response(),
+        // #764: an unscoped recall fans out over `recall_domains`, so the scripted node answers
+        // ONE hybrid recall per domain; nothing is refused, so neither envelope gains a note and
+        // the two remain byte-identical.
+        let script = || {
+            let mut responses = vec![semantic_embed_response()];
+            responses.resize(
+                1 + crate::recall_domains().len(),
                 hybrid_response_with_both_records(),
-            ]);
+            );
+            responses
+        };
+        let control = {
+            let (endpoint, _seen) = serve_scripted(script());
             let transport = transport_with_replaces(&endpoint, false);
             transport
                 .call("sage_recall", &json!({"query":"the port"}))
                 .unwrap()
         };
         let with_map = {
-            let (endpoint, _seen) = serve_scripted(vec![
-                semantic_embed_response(),
-                hybrid_response_with_both_records(),
-            ]);
+            let (endpoint, _seen) = serve_scripted(script());
             let transport = transport_with_replaces(&endpoint, false);
             transport
                 .applied_replacements
@@ -7391,6 +7633,10 @@ mod egress_tests {
     /// reranker orders the results — and reports `recall_mode: "hybrid"`.
     #[test]
     fn a_semantic_or_unstamped_node_recalls_through_the_hybrid_lane() {
+        // #764: an unscoped recall fans out over every read domain (`recall_domains`), so the
+        // scripted node must answer ONE hybrid recall per domain. A happy fan-out is still a happy
+        // lane: nothing was refused, so the envelope carries no warning note.
+        let domains = crate::recall_domains();
         for embed in [
             r#"{"embedding":[0.1,0.2],"dim":2,"embedding_provider":"openai-compatible:gte-Qwen2:1536"}"#,
             r#"{"embedding":[0.1,0.2],"dim":2}"#,
@@ -7401,7 +7647,9 @@ mod egress_tests {
                     "domain_tag":"d","confidence_score":0.8,"status":"committed",
                     "created_at":"2026-10-30T08:30:00Z"}],"total_count":1}"#,
             );
-            let (endpoint, seen) = serve_scripted(vec![http_response("200 OK", embed), hybrid]);
+            let mut script = vec![http_response("200 OK", embed)];
+            script.resize(1 + domains.len(), hybrid.clone());
+            let (endpoint, seen) = serve_scripted(script);
             let t = transport(&endpoint);
             let out = t.call("sage_recall", &json!({"query":"the fact"})).unwrap();
             assert_eq!(out["recall_mode"], RECALL_MODE_HYBRID, "{out}");
@@ -7412,19 +7660,35 @@ mod egress_tests {
                 "the happy hybrid lane carries no warning note: {out}"
             );
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 2, "one embed, one hybrid recall");
-            assert!(
-                seen[1].starts_with("POST /v1/memory/hybrid "),
-                "the default recall lane is hybrid: {}",
-                seen[1].lines().next().unwrap_or("")
-            );
-            assert_eq!(request_body(&seen[1])["query"], "the fact");
             assert_eq!(
-                request_body(&seen[1])["embedding"],
-                json!([0.1, 0.2]),
-                "the hybrid body carries the vector the embed produced: {}",
-                request_body(&seen[1])
+                seen.len(),
+                1 + domains.len(),
+                "one embed, one hybrid recall per scoped domain"
             );
+            for raw in &seen[1..] {
+                assert!(
+                    raw.starts_with("POST /v1/memory/hybrid "),
+                    "the default recall lane is hybrid: {}",
+                    raw.lines().next().unwrap_or("")
+                );
+                let body = request_body(raw);
+                assert_eq!(body["query"], "the fact");
+                assert_eq!(
+                    body["embedding"],
+                    json!([0.1, 0.2]),
+                    "the hybrid body carries the vector the embed produced: {body}"
+                );
+            }
+            let asked: Vec<String> = seen[1..]
+                .iter()
+                .map(|raw| {
+                    request_body(raw)["domain_tag"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(asked, domains, "each scoped body names one read domain");
         }
     }
 
@@ -7695,7 +7959,13 @@ mod egress_tests {
             )
             .into_boxed_str(),
         );
-        let (endpoint, seen) = serve_by_path(vec![(HYBRID_PATH, empty_held), (queue_path, queue)]);
+        let domains = crate::recall_domains();
+        // #764: the held lane is a real recall too, so it fans out over every read domain — the
+        // scripted node answers ONE held query per domain before the review-queue read.
+        let mut script: Vec<(&'static str, String)> = Vec::new();
+        script.resize(domains.len(), (HYBRID_PATH, empty_held));
+        script.push((queue_path, queue));
+        let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
         let mut envelope = RecallEnvelope {
             memories: Vec::new(),
@@ -7724,11 +7994,25 @@ mod egress_tests {
             "a held row invisible to the ranked lane must still be announced: {text}"
         );
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "one held-lane query + one queue read");
+        assert_eq!(
+            seen.len(),
+            1 + domains.len(),
+            "one held-lane query per domain + one queue read"
+        );
         assert!(
-            seen[1].starts_with("GET /v1/dashboard/memory/review-queue?"),
+            seen[..domains.len()]
+                .iter()
+                .all(|raw| raw.starts_with("POST /v1/memory/hybrid ")),
+            "the held lane asks the node's hybrid route: {:?}",
+            seen[..domains.len()]
+                .iter()
+                .map(|raw| raw.lines().next().unwrap_or(""))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            seen[domains.len()].starts_with("GET /v1/dashboard/memory/review-queue?"),
             "the count must come from the node's review queue route, not a recall query: {}",
-            seen[1].lines().next().unwrap_or("")
+            seen[domains.len()].lines().next().unwrap_or("")
         );
     }
 
@@ -8953,9 +9237,13 @@ mod egress_tests {
                 http_response("201 Created", r#"{"memory_id":"m","status":"proposed"}"#),
             ));
             // #487: every write is read back before it counts as stored, so a reflected part
-            // costs its embed plus the confirming query on top of the submit.
+            // costs its embed plus the confirming query on top of the submit. #764: that read-back
+            // is an unscoped recall, so it fans out over every read domain — one hybrid answer per
+            // domain per part.
             script.push((EMBED_PATH, embed_answer()));
-            script.push((HYBRID_PATH, committed_answer("m")));
+            for _ in 0..crate::recall_domains().len() {
+                script.push((HYBRID_PATH, committed_answer("m")));
+            }
         }
         let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
@@ -9027,27 +9315,33 @@ mod egress_tests {
     fn sage_reflect_never_submits_a_part_the_validators_rejected() {
         // #487: each ACCEPTED part now costs a submit plus its confirming read-back (embed + the
         // committed query), so the script must carry those responses in the order they are asked.
-        let script: Vec<(&'static str, String)> = vec![
+        // #764: the confirming read-back is an unscoped recall and fans out over every read
+        // domain, so each accepted part needs one hybrid answer per domain.
+        let mut script: Vec<(&'static str, String)> = vec![
             ("/v1/memory/pre-validate", pre_validate_answer(true, "ok")),
             (
                 SUBMIT_PATH,
                 http_response("201 Created", r#"{"memory_id":"m"}"#),
             ),
             (EMBED_PATH, embed_answer()),
-            (HYBRID_PATH, committed_answer("m")),
-            // The [DO] half is refused by the validators and never submitted — no read-back either.
-            (
-                "/v1/memory/pre-validate",
-                pre_validate_answer(false, "content too short (4 chars, minimum 20)"),
-            ),
-            ("/v1/memory/pre-validate", pre_validate_answer(true, "ok")),
-            (
-                SUBMIT_PATH,
-                http_response("201 Created", r#"{"memory_id":"m"}"#),
-            ),
-            (EMBED_PATH, embed_answer()),
-            (HYBRID_PATH, committed_answer("m")),
         ];
+        for _ in 0..crate::recall_domains().len() {
+            script.push((HYBRID_PATH, committed_answer("m")));
+        }
+        // The [DO] half is refused by the validators and never submitted — no read-back either.
+        script.push((
+            "/v1/memory/pre-validate",
+            pre_validate_answer(false, "content too short (4 chars, minimum 20)"),
+        ));
+        script.push(("/v1/memory/pre-validate", pre_validate_answer(true, "ok")));
+        script.push((
+            SUBMIT_PATH,
+            http_response("201 Created", r#"{"memory_id":"m"}"#),
+        ));
+        script.push((EMBED_PATH, embed_answer()));
+        for _ in 0..crate::recall_domains().len() {
+            script.push((HYBRID_PATH, committed_answer("m")));
+        }
         let (endpoint, seen) = serve_by_path(script);
         let t = transport(&endpoint);
         let mut request = ReflectRequest::new("a rejected half is never submitted");
@@ -10469,8 +10763,12 @@ mod egress_tests {
     /// #683, arm ON with a live node that has peers: the ask rides the SAME signed recall body.
     #[test]
     fn federation_on_with_a_live_node_sends_scope_and_chains() {
-        // The pre-check reads health FIRST, then the recall is posted.
-        let (endpoint, seen) = serve_scripted(vec![health_with_peers("2"), one_local_row()]);
+        // The pre-check reads health FIRST, then the recall is posted. #764: an unscoped recall
+        // fans out over `recall_domains`, so the node answers ONE federated recall per domain.
+        let domains = crate::recall_domains();
+        let mut script = vec![health_with_peers("2")];
+        script.resize(1 + domains.len(), one_local_row());
+        let (endpoint, seen) = serve_scripted(script);
         let mut t = transport(&endpoint);
         t.config.federation = RecallScope::Federated;
 
@@ -10490,8 +10788,8 @@ mod egress_tests {
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen.len(),
-            2,
-            "the pre-check plus one recall: {:?}",
+            1 + domains.len(),
+            "the pre-check plus one scoped recall per domain: {:?}",
             seen.len()
         );
         let preflight = seen[0]
@@ -10503,13 +10801,15 @@ mod egress_tests {
             preflight, DASHBOARD_HEALTH_PATH,
             "the pre-check must read the node's own health report"
         );
-        let body = request_body(&seen[1]);
-        assert_eq!(body["scope"], "federated", "the ask is on the body: {body}");
-        assert_eq!(
-            body["federate_chains"],
-            json!(["chain-a", "chain-b"]),
-            "exact chain ids, blanks dropped: {body}"
-        );
+        for raw in &seen[1..] {
+            let body = request_body(raw);
+            assert_eq!(body["scope"], "federated", "the ask is on the body: {body}");
+            assert_eq!(
+                body["federate_chains"],
+                json!(["chain-a", "chain-b"]),
+                "exact chain ids, blanks dropped: {body}"
+            );
+        }
     }
 
     /// #683, arm ON but the node has NO federation listener: the recall degrades to local, states
@@ -10581,31 +10881,77 @@ mod egress_tests {
             );
         }
 
-        // Unscoped: nothing named, so the body carries the empty string — NOT the configured base.
-        // This is the G1 hole, pinned so a future "helpful" default cannot silently appear.
-        let (endpoint, seen) = serve_scripted(vec![health_with_peers("1"), one_local_row()]);
-        let mut t = transport(&endpoint);
-        t.config.federation = RecallScope::Federated;
-
+        // Unscoped: the RAW body builder still sends the empty string — NOT the configured base.
+        // That G1 fence is pinned here so a future "helpful" default cannot silently appear inside
+        // the builder. #764 does not move that fence: it closes the hole one level up, where the
+        // recall path builds the bodies it posts (`scoped_recall_requests`), so nothing the
+        // transport actually sends carries `domain_tag: ""`.
+        let t_offline = transport("http://127.0.0.1:9");
         let unscoped = RecallRequest::new("q");
         assert_eq!(
             unscoped.domain, None,
             "the request starts with no domain by construction"
         );
+        let raw = t_offline
+            .recall_body_with(
+                &unscoped,
+                vec![0.1, 0.2],
+                None,
+                OBSERVED_STATUS_FILTER,
+                &FederationSend::default(),
+            )
+            .expect("serialise");
+        let raw: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            raw["domain_tag"], "",
+            "no domain named must send the empty string, not the configured base: {raw}"
+        );
+
+        // …and the recall path itself never ships that empty body: an unscoped request fans out
+        // over every read domain (#764), so the node is asked once per domain, each body scoped.
+        let domains = crate::recall_domains();
+        let mut responses = vec![health_with_peers("1")];
+        for _ in 0..domains.len() {
+            responses.push(one_local_row());
+        }
+        let (endpoint, seen) = serve_scripted(responses);
+        let mut t = transport(&endpoint);
+        t.config.federation = RecallScope::Federated;
         t.recall_fetch(&unscoped, vec![0.1, 0.2], None, OBSERVED_STATUS_FILTER)
             .expect("an unscoped recall succeeds");
 
         let seen = seen.lock().unwrap();
-        let body = request_body(&seen[1]);
         assert_eq!(
-            body["domain_tag"], "",
-            "no domain named must send the empty string, not the configured base: {body}"
+            seen.len(),
+            1 + domains.len(),
+            "the pre-check plus one scoped recall per domain"
         );
+        let asked: Vec<String> = seen[1..]
+            .iter()
+            .map(|raw| {
+                request_body(raw)["domain_tag"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
         assert_eq!(
-            body.get("scope").and_then(Value::as_str),
-            Some("federated"),
-            "the unscoped body is still the federated one — the hole is the scope, not the arm"
+            asked, domains,
+            "every read domain is asked exactly once, in order"
         );
+        assert!(
+            asked.iter().all(|domain| !domain.trim().is_empty()),
+            "the recall path must never send an empty domain_tag: {asked:?}"
+        );
+        for raw in &seen[1..] {
+            let body = request_body(raw);
+            assert_eq!(
+                body.get("scope").and_then(Value::as_str),
+                Some("federated"),
+                "each scoped body is still the federated one — the hole was the scope, not the \
+                 arm: {body}"
+            );
+        }
     }
 
     /// #561 MEDIUM: the read-back is scoped to the spooled body's DOMAIN and AGENT, so another
