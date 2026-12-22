@@ -161,20 +161,41 @@ pub fn promoted_text(spawn_id: &str, description: &str, promote: Duration) -> St
     )
 }
 
-/// #797: the tool result a **continuation** that outlived its budget returns.
+/// **#797**: why a foreground wait gave up and handed the run away.
 ///
-/// The same contract as [`promoted_text`] — the work continues without the lead, the reply arrives
-/// on the report channel, and the lead must not re-send what it already sent — but this one is a
-/// `SendMessage` to a name, so the way to reach the child again is by name rather than by a spawn
-/// id.
+/// Both arms detach the same way; they differ only in what the lead is told. The distinction is
+/// kept because the two want opposite follow-ups — [`Self::Budget`] says "wait for the report",
+/// an operator interrupt says "answer me first, the report is still coming".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The promote budget ran out — the §11.3 hand-off.
+    Budget,
+    /// The operator spoke while the run was streaming: their message outranks the wait, so the run
+    /// detaches at once and the lead gets the message without waiting out a 2 h call (#797).
+    Operator,
+}
+
+/// **#797**: the tool result when the wait was given up for one of the two [`Stop`] reasons.
+///
+/// The connectives differ because the causes do. A budget hand-off explains the budget; an operator
+/// hand-off says the operator interrupted, which is why this call returned early at all — otherwise
+/// a 40 s `Agent` call returning its `[subagent moved to background]` marker with no budget named
+/// reads as the tool having broken.
 #[must_use]
-pub fn detached_continuation_text(name: &str, budget: Duration) -> String {
+pub fn moved_text(spawn_id: &str, description: &str, promote: Duration, stop: Stop) -> String {
+    let why = match stop {
+        Stop::Budget => format!("is still running after {}s", promote.as_secs()),
+        Stop::Operator => "is still running and the operator has sent a message".to_string(),
+    };
     format!(
-        "{PROMOTED_MARKER} The sub-agent \"{name}\" is still working on the message after {}s, so the \
-         continuation has been moved to the background. It keeps running without you and its reply \
-         will arrive as a teammate notification attributed to this continuation. Do not send the \
-         message again — wait for the reply.",
-        budget.as_secs()
+        "{PROMOTED_MARKER} The sub-agent (\"{description}\", spawn {spawn_id}) {why}, so it has \
+         been moved to the background. It continues without you; its report will arrive as a \
+         teammate notification attributed to this spawn. {}. Do not start this work again — wait \
+         for the report.",
+        match stop {
+            Stop::Budget => "Answer the operator first",
+            Stop::Operator => "Read the operator's message and carry on",
+        }
     )
 }
 
@@ -258,18 +279,100 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    match race_with_watch(work, thresholds, on_hint, None).await {
+        Ok(value) => Ok(value),
+        Err((suspended, _)) => Err(suspended),
+    }
+}
+
+/// **#797**: [`race_with_hint`] with a second, outranking signal — the operator spoke.
+///
+/// The budget alone bounds a foreground wait in *minutes*; the operator bounds it in *seconds*,
+/// which is what §797 asks for. Without `watch` this is exactly [`race_with_hint`] (the quiet path
+/// — an embedder with no queued-prompt channel pays nothing and sees no behavioural change), and
+/// with it, a prompt arriving mid-run detaches the child and hands the lead to the message instead
+/// of holding the lead inside a tool call that can run for hours.
+///
+/// `watch` is a **boxed** future because the caller builds it only sometimes: boxing is the one
+/// way to carry "some future, or none" through a signature without a second monomorphised copy.
+/// The operator arm is checked last, after the work, so a run that finishes at the same instant a
+/// message arrives still keeps its result inline.
+pub async fn race_with_watch<F>(
+    work: F,
+    thresholds: Thresholds,
+    on_hint: impl FnOnce(),
+    watch: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+) -> Result<F::Output, (RunFut<F::Output>, Stop)>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     let boxed: RunFut<F::Output> = Box::pin(work);
     let Some(hint) = thresholds.hint else {
-        return race_boxed(boxed, thresholds.promote).await;
+        return race_supervised(boxed, thresholds.promote, watch).await;
     };
-    match race_boxed(boxed, hint).await {
+    match race_supervised(boxed, hint, watch).await {
         // Finished inside the hint: the run never had to be told it was slow.
         Ok(value) => Ok(value),
-        Err(suspended) => {
+        Err((suspended, Stop::Budget)) => {
             on_hint();
-            race_boxed(suspended, thresholds.promote.saturating_sub(hint)).await
+            race_supervised(suspended, thresholds.promote.saturating_sub(hint), None).await
         }
+        // The operator outranks the hint: announcing "still running" would be telling the lead to
+        // keep waiting for the very run it is being given back.
+        Err((suspended, stop)) => Err((suspended, stop)),
     }
+}
+
+/// [`race_boxed`] plus the operator signal, reporting **which** arm fired.
+///
+/// `watch` is consumed once it fires (`Option::take`), so the same signal cannot be re-armed after
+/// the caller has already been handed back — the hint stage passes `None` for exactly that reason.
+async fn race_supervised<T>(
+    mut work: RunFut<T>,
+    budget: Duration,
+    mut watch: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+) -> Result<T, (RunFut<T>, Stop)> {
+    let mut timer = Box::pin(after(budget));
+    let ready = futures_util::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        // Work before the two signals, for the reason `race` documents.
+        if let std::task::Poll::Ready(value) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(value));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(Stop::Budget));
+        }
+        if let Some(signal) = watch.as_mut() {
+            if signal.as_mut().poll(cx).is_ready() {
+                watch = None;
+                return std::task::Poll::Ready(Err(Stop::Operator));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    match ready {
+        Ok(value) => Ok(value),
+        Err(stop) => Err((work, stop)),
+    }
+}
+
+/// **#797**: resolve once an operator prompt is waiting undelivered on `queue`.
+///
+/// `has_undelivered` rather than `len` — a prompt this turn already folded in is still queued until
+/// the turn settles, and re-detaching on one of those would loop. `register_waker` is the same
+/// [`crate::agent::PromptQueue`] seam #744 uses to make a blocked lead yield to the operator, so
+/// here it does the same job for a blocked *tool call*.
+pub async fn operator_spoke(queue: crate::agent::PromptQueue) {
+    futures_util::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        queue.register_waker(cx.waker());
+        if queue.has_undelivered() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// Resolve once `delay` has elapsed.

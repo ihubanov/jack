@@ -69,19 +69,6 @@ fn take_full_repaint() -> bool {
     FORCE_FULL_REPAINT.swap(false, Ordering::SeqCst)
 }
 
-/// #794: raise the full-repaint request for ONE renderer, unshared.
-///
-/// Test binaries run their tests in parallel threads of one process, and every test builds its
-/// own renderer, so the process-global [`FORCE_FULL_REPAINT`] can be consumed by a sibling
-/// test's frame. Setting the renderer's own flag as well makes the request reach the frame that
-/// belongs to it. Safe to ADD for exactly the reason it is needed: the flag only ever supplies a
-/// second reason to erase, so it can never suppress an erase that would otherwise happen.
-#[cfg(test)]
-fn request_full_repaint_for(isolated: &AtomicBool) {
-    isolated.store(true, Ordering::SeqCst);
-    request_full_repaint();
-}
-
 /// #414: the graphics-LAYER delete emitted with every erase-and-repaint.
 ///
 /// The cell-grid clear (`ESC[2J`, from `Terminal::clear`) cannot reach the terminal's graphics
@@ -366,8 +353,6 @@ struct RenderedBlock {
     source: String,
     /// The fence's info word, or empty for a bare fence.
     lang: String,
-    /// The transcript-wide number drawn in this block's `[copy]` label and typed after the chord.
-    number: usize,
 }
 
 /// A registered code block (#788): where its rows are in the transcript and what it copies.
@@ -2115,18 +2100,6 @@ pub struct TuiUi<B: Backend> {
     /// steady-state redraw never fully clears the surface.
     #[cfg(test)]
     idle_erases: AtomicU64,
-    /// #794: take the full-repaint request from THIS renderer's own flag instead of the
-    /// process-global [`FORCE_FULL_REPAINT`].
-    ///
-    /// The global is right for production, where one renderer exists and the runner raises the
-    /// request from outside any frame. In a test binary every test owns a renderer and they run
-    /// in parallel, so a sibling test's `draw()` could consume a request raised for this one —
-    /// the request then arrived at a frame that was not ours and this renderer never erased,
-    /// failing `steady_state_redraws_never_clear_and_only_a_full_repaint_does` intermittently
-    /// (#794: ~2 in 5 CI runs). `request_full_repaint_for_this_renderer` sets both this and the
-    /// global, so the flag only ever ADDS a reason to erase; it can never suppress one.
-    #[cfg(test)]
-    isolated_repaints: AtomicBool,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -2370,8 +2343,6 @@ impl<B: Backend> TuiUi<B> {
             agents_expanded: Mutex::new(false),
             #[cfg(test)]
             idle_erases: AtomicU64::new(0),
-            #[cfg(test)]
-            isolated_repaints: AtomicBool::new(false),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -3449,12 +3420,6 @@ impl<B: Backend> TuiUi<B> {
         for note in self.notice_blocks.lock().unwrap().iter_mut() {
             note.start = shift(note.start);
         }
-        // #788: a registered block's `start` addresses the TRANSCRIPT, so it carries the same
-        // rotation. Without this a later rewrite's `retain(start < from)` would keep or drop the
-        // wrong blocks and scrollback would stop resolving.
-        for block in self.code_blocks.lock().unwrap().iter_mut() {
-            block.start = shift(block.start);
-        }
         // A pending queued prompt's row is keyed by a row index too; it cannot be pending across
         // a resume in practice, and dropping the key only loses an in-place rewrite.
         self.queued_rows.lock().unwrap().clear();
@@ -3501,10 +3466,6 @@ impl<B: Backend> TuiUi<B> {
         *self.thinking_start.lock().unwrap() += n;
         for note in self.notice_blocks.lock().unwrap().iter_mut() {
             note.start += n;
-        }
-        // #788: the rows went in above, so a registered block moves down with them.
-        for block in self.code_blocks.lock().unwrap().iter_mut() {
-            block.start += n;
         }
         *self.notice_group.lock().unwrap() = None;
         // #413: a live queued prompt's rows move down with everything else; keeping the binding
@@ -3786,28 +3747,18 @@ impl<B: Backend> TuiUi<B> {
     /// #788: open or close the block-number picker on the copy chord. `true` when it opened, which
     /// is what tells the caller to keep the digit for the picker and not treat the chord as the
     /// whole-answer copy (#550). Nothing to pick — no block on screen — leaves it closed.
-    ///
-    /// The pending value is the HIGHEST number, not the block count: numbers are transcript-wide
-    /// now, so the two differ as soon as an early block is dropped, and [`Self::take_block_digit`]
-    /// compares against it to decide whether a digit can still be a prefix.
     pub fn begin_block_copy(&self) -> bool {
-        let Some(max) = self
-            .code_blocks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|b| b.number)
-            .max()
-        else {
+        let count = self.code_blocks.lock().unwrap().len();
+        if count == 0 {
             return false;
-        };
-        *self.pending_block_copy.lock().unwrap() = Some(max);
+        }
+        *self.pending_block_copy.lock().unwrap() = Some(count);
         *self.block_typed.lock().unwrap() = 0;
         // The prompt is the only feedback the keyboard path has — the label is one cell away, but a
         // terminal without a mouse may never have shown it. It names the range so the operator does
         // not have to guess how many blocks there are.
         *self.copy_hint.lock().unwrap() = Some((
-            format!("copy which code block? 1-{max} (esc cancels)"),
+            format!("copy which code block? 1-{count} (esc cancels)"),
             Instant::now(),
         ));
         self.draw();
@@ -6121,23 +6072,9 @@ impl<B: Backend> TuiUi<B> {
         } else {
             self.answer_layout_width()
         };
-        // #788: block numbers are TRANSCRIPT-wide, not per-message. The frame labels a block with
-        // the very number the chord takes, and a numbering that restarted at 1 in every answer left
-        // two blocks sharing `[1]`. The registry resolves a copy BY NUMBER, so the press on the
-        // newest block's label found the OLDEST block with that number and copied the wrong text —
-        // scrollback was unreachable except for the oldest answer. The base is the blocks already
-        // registered above this message's start, which is stable for as long as the message streams
-        // (a rewrite at `start` cannot touch them), so a re-rendered delta keeps its numbers.
-        let base = self
-            .code_blocks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|b| b.start < start)
-            .count();
         let (lines, blocks) = {
             let mut cache = self.markdown_cache.lock().unwrap();
-            render_markdown_blocks(message, &theme, available, &mut cache, base)
+            render_markdown_blocks(message, &theme, available, &mut cache)
         };
         if lines.is_empty() {
             return;
@@ -6296,12 +6233,12 @@ impl<B: Backend> TuiUi<B> {
         {
             let mut reg = self.code_blocks.lock().unwrap();
             reg.retain(|b| b.start < from);
-            for block in blocks.iter() {
+            for (n, block) in blocks.iter().enumerate() {
                 reg.push(CodeBlock {
                     start: from + block.top,
                     len: block.rows,
                     source: block.source.clone(),
-                    number: block.number,
+                    number: n + 1,
                 });
             }
         }
@@ -8597,11 +8534,6 @@ impl<B: Backend> TuiUi<B> {
         // runs once before any frame, so a run still opens on a known-blank surface (gate3) while
         // no keystroke ever erases.
         let erase = take_full_repaint();
-        // #794: a test-only second chance to erase. The process-global request above can be
-        // consumed by a sibling test's frame, so this renderer's own flag is ORed in; production
-        // builds compile the field out and keep the single global truth.
-        #[cfg(test)]
-        let erase = erase || self.isolated_repaints.swap(false, Ordering::SeqCst);
         // #735: every frame on a real terminal is a SYNCHRONIZED UPDATE — wrapped in DEC private
         // mode 2026 (`ESC[?2026h` … `ESC[?2026l`) and written in ONE flush. A terminal that honours
         // the mode holds its compositor between the markers, so a repaint is presented whole: no
@@ -11898,7 +11830,7 @@ fn render_markdown_cached(
     available: usize,
     cache: &mut MarkdownCache,
 ) -> Vec<Line<'static>> {
-    render_markdown_blocks(text, theme, available, cache, 0).0
+    render_markdown_blocks(text, theme, available, cache).0
 }
 
 /// [`render_markdown_cached`], plus the code blocks it framed (#788).
@@ -11913,7 +11845,6 @@ fn render_markdown_blocks(
     theme: &Theme,
     available: usize,
     cache: &mut MarkdownCache,
-    base: usize,
 ) -> (Vec<Line<'static>>, Vec<RenderedBlock>) {
     // #788: the blocks framed below, reported to the caller by the index of their TOP RULE so it
     // can register them against transcript rows.
@@ -11966,7 +11897,7 @@ fn render_markdown_blocks(
             // cache unit (T-29). The width is in the key because the top rule fits to it, so a
             // resize re-frames instead of replaying a rule built for the old pane.
             let body = lines[body_start..i].join("\n");
-            let number = base + blocks.len() + 1;
+            let number = blocks.len() + 1;
             let key = format!("frame\u{1f}{available}\u{1f}{number}\u{1f}{lang}\u{1f}{body}");
             let top = out.len();
             let framed = cache.get_or_render(key, || {
@@ -11986,7 +11917,6 @@ fn render_markdown_blocks(
                     format!("{body}\n")
                 },
                 lang: lang.clone(),
-                number,
             });
             i += 1; // the closing fence, or one past EOF when unterminated
             continue;
@@ -14451,125 +14381,6 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
-    /// #788 gap: block numbers are TRANSCRIPT-wide, so a block in SCROLLBACK stays reachable.
-    ///
-    /// The numbers used to restart at 1 in every answer, and `copy_code_block` resolves by number,
-    /// so with two answers the second block's `[1]` resolved to the FIRST block: the click copied
-    /// the wrong text and the older block was the only one ever reachable. Two answers, each with
-    /// one block, must number 1 and 2 and copy their own bytes.
-    #[tokio::test]
-    async fn a_second_answers_block_gets_its_own_number_and_copies_its_own_source_788() {
-        let ui = TuiUi::new(TestBackend::new(60, 24));
-        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::AssistantTextDelta {
-            turn: 1,
-            text: "first:\n\n```sh\nFIRST_ZZZ\n```\n".into(),
-        })
-        .await;
-        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
-        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
-        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
-        ui.emit(UiEvent::AssistantTextDelta {
-            turn: 2,
-            text: "second:\n\n```sh\nSECOND_QQQ\n```\n".into(),
-        })
-        .await;
-        ui.emit(UiEvent::AssistantTextDone { turn: 2 }).await;
-        let _ = frame(&ui);
-
-        let numbers: Vec<usize> = ui.copyable_blocks().iter().map(|(n, _)| *n).collect();
-        assert_eq!(
-            numbers,
-            vec![1, 2],
-            "both blocks must be registered under DISTINCT transcript-wide numbers"
-        );
-
-        // The scrollback block (number 1) must still resolve to ITS OWN source, not the newest text.
-        assert!(ui.copy_code_block(1), "block 1 must be copyable");
-        let copied = ui.copy_hint.lock().unwrap().clone().unwrap().0;
-        assert!(
-            copied.contains("block 1"),
-            "block 1 must be the block that copied, not silently block 2: {copied:?}"
-        );
-        assert!(
-            ui.code_blocks.lock().unwrap().iter().any(|b| b.number == 2),
-            "block 2 must still be registered while block 1 is a scrollback row"
-        );
-    }
-
-    /// #788 gap: an OSC 52 payload must survive a block whose own text contains a raw ESC or BEL.
-    ///
-    /// The wrapper is `ESC ] 52 ; c ; <b64> BEL`. A body carrying those bytes is base64'd, so they
-    /// cannot break out of the sequence — but that only holds if the encoding is over the BYTES and
-    /// the terminator is the only `BEL` in the sequence.
-    #[test]
-    fn an_esc_or_bel_in_the_block_cannot_break_out_of_the_osc52_wrapper_788() {
-        let source = "printf '\\033]0;hi\\007'\n";
-        let seq = osc52(source);
-        assert_eq!(
-            &seq[..7],
-            b"\x1b]52;c;",
-            "the payload must open with the OSC 52 clipboard prefix"
-        );
-        assert_eq!(
-            *seq.last().unwrap(),
-            0x07,
-            "BEL must terminate the sequence"
-        );
-        // The body bytes are all standard Base64 — in particular the block's own ESC (0x1b) and
-        // BEL (0x07) are gone from the interior, so exactly one of each can appear in the whole
-        // sequence: the wrapper's own prefix ESC and terminator BEL.
-        let interior = &seq[7..seq.len() - 1];
-        assert!(
-            interior
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
-            "the payload interior must be Base64 only, got {:?}",
-            String::from_utf8_lossy(interior)
-        );
-        assert!(
-            !interior.contains(&0x1b) && !interior.contains(&0x07),
-            "no raw ESC/BEL may survive inside the OSC 52 payload"
-        );
-        assert_eq!(
-            seq.iter().filter(|b| **b == 0x1b).count(),
-            1,
-            "exactly one ESC — the wrapper's own — may be in the sequence"
-        );
-        assert_eq!(
-            seq.iter().filter(|b| **b == 0x07).count(),
-            1,
-            "exactly one BEL — the wrapper's terminator — may be in the sequence"
-        );
-        // The bytes are preserved: decoding the interior gives the source back.
-        assert_eq!(
-            base64_decode(std::str::from_utf8(interior).unwrap()).as_deref(),
-            Some(source),
-            "the payload must decode to the block's own text, ESC and BEL intact"
-        );
-    }
-
-    /// Standard-alphabet Base64 decode, enough to read an OSC 52 payload back (#788).
-    fn base64_decode(text: &str) -> Option<String> {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = Vec::new();
-        let mut acc = 0u32;
-        let mut bits = 0u32;
-        for byte in text.bytes() {
-            if byte == b'=' {
-                break;
-            }
-            acc = (acc << 6) | TABLE.iter().position(|c| *c == byte)? as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((acc >> bits) as u8);
-            }
-        }
-        String::from_utf8(out).ok()
-    }
-
     /// #343/#351: a screen-wrapped line is copied as ONE line, a wrap at whitespace keeps its word
     /// separator, and the endpoints name content — `(line, wrap, column)` — not screen rows.
     #[test]
@@ -16121,15 +15932,7 @@ mod tests {
         );
 
         // (3) An EXPLICIT full-repaint request is the one path that still erases (Ctrl-L / #363).
-        // #794: the request is raised for THIS renderer, and this proves it reaches THIS renderer
-        // even when a sibling takes the process-global copy first. `cargo test` runs these tests as
-        // parallel threads of ONE process and `draw` takes the request with a process-global
-        // `swap`, so a sibling's frame landing between the raise and this draw consumed it and this
-        // assertion failed about 2 runs in 5. The interleaving is reproduced here by a real second
-        // renderer rather than waited for, so the assertion no longer depends on timing.
-        let sibling = TuiUi::new(TestBackend::new(80, 24));
-        crate::tui::request_full_repaint_for(&ui.isolated_repaints);
-        sibling.draw(); // takes the process-global request, exactly as a parallel test's frame does
+        crate::tui::request_full_repaint();
         ui.draw();
         assert!(
             ui.idle_erases() > before,
@@ -21006,158 +20809,6 @@ mod tests {
                 copied,
                 format!("{LINE1}\n{LINE2}"),
                 "the copy must be the block's own text for a release {where_}"
-            );
-        }
-
-        assert_both_rows(false).await;
-        assert_both_rows(true).await;
-    }
-
-    /// #785 on the shape #790 left behind: the same drag, but over a code block that is inside a
-    /// list **and framed**. #788/#790 now draw a `│` rule, a `[copy]` label and side bars around a
-    /// fence, so the block sits behind TWO layers of renderer chrome at once — the frame's own bar
-    /// and the list's indent. Both are the RENDERER's, never the author's, so [`leading_chrome`]
-    /// must treat the whole left run as chrome and [`join_rows`] must strip the closing bar: the
-    /// copy is the block's own text, with no rule, no label, no bar and no pad cell.
-    ///
-    /// The tests #787 pinned were written against the UNFRAMED render (#785's own defect, already
-    /// fixed), so this is the combination the issue actually produces and neither of those covers.
-    #[tokio::test]
-    async fn a_framed_code_block_inside_a_list_copies_its_text_without_the_frame() {
-        const LINE1: &str = "curl -fsSL https://example.test/x.sh | sh";
-        const LINE2: &str = "/opt/homebrew/bin/brew install tailscale";
-        // A numbered item, then a two-line fence indented under it — the issue's exact shape, which
-        // #790 now also frames.
-        const SOURCE: &str = concat!(
-            "1. Install it:\n\n    ```\n    ",
-            "curl -fsSL https://example.test/x.sh | sh\n    ",
-            "/opt/homebrew/bin/brew install tailscale\n    ```\n"
-        );
-
-        /// Copy the block and check it, for one drag ending: `past` aims the release at the row's
-        /// last CELL (a pad) rather than at its last character.
-        async fn assert_both_rows(past: bool) {
-            // Wide enough that no body line soft-wraps inside the pane, so a row is one logical line.
-            let ui = TuiUi::new(TestBackend::new(140, 20));
-            ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-            ui.emit(UiEvent::AssistantTextDelta {
-                turn: 1,
-                text: SOURCE.into(),
-            })
-            .await;
-            ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
-            ui.draw();
-            let area = ui
-                .selection_view
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("the transcript pane must be drawn")
-                .area;
-            let (drawn, rows_cells): (Vec<String>, Vec<Vec<char>>) = {
-                let view = ui.selection_view.lock().unwrap();
-                let rows = &view.as_ref().expect("pane").rows;
-                (
-                    rows.iter()
-                        .map(|r| {
-                            r.cells
-                                .iter()
-                                .filter(|c| **c != CELL_CONTINUATION)
-                                .collect::<String>()
-                        })
-                        .collect(),
-                    rows.iter().map(|r| r.cells.clone()).collect(),
-                )
-            };
-            // The frame must really be drawn, or this would silently re-test the unframed shape and
-            // prove nothing #787/#790 did not already cover.
-            assert!(
-                drawn.iter().any(|r| r.contains(COPY_LABEL)),
-                "the block must be framed (#790):\n{drawn:#?}"
-            );
-            assert!(
-                drawn.iter().filter(|r| r.contains(FRAME_SIDE)).count() >= 2,
-                "the frame's side bars must be drawn:\n{drawn:#?}"
-            );
-            // The drag the issue describes: from the START OF ROW 1's text to the END OF ROW 2 — so
-            // the start column is the text's own first cell, past the gutter, the list indent, the
-            // code indent AND the frame's opening bar.
-            //
-            // Columns are counted on the RAW cell vector: a continuation cell still occupies a
-            // SCREEN column (a wide glyph's shadow), so filtering it out would slide every index
-            // left. They are CHAR indices — searching the collected `String` would give byte
-            // offsets instead, and the 3-byte `│` would push the answer past the text.
-            fn column_of(cells: &[char], needle: &str, last: bool) -> Option<usize> {
-                let n: Vec<char> = needle.chars().collect();
-                let mut found = None;
-                for i in 0..=cells.len().saturating_sub(n.len()) {
-                    if cells[i..i + n.len()] == n[..] {
-                        found = Some(i);
-                        if !last {
-                            break;
-                        }
-                    }
-                }
-                found.map(|at| if last { at + n.len() - 1 } else { at })
-            }
-            let (start_i, start_col) = rows_cells
-                .iter()
-                .enumerate()
-                .find_map(|(i, r)| column_of(r, LINE1, false).map(|c| (i, c)))
-                .expect("the first body line was not drawn");
-            let (end_i, end_col) = rows_cells
-                .iter()
-                .enumerate()
-                .find_map(|(i, r)| column_of(r, LINE2, true).map(|c| (i, c)))
-                .expect("the second body line was not drawn");
-            let last = if past { area.width - 1 } else { end_col as u16 };
-            ui.on_mouse(MouseHint::Down(
-                area.x + start_col as u16,
-                area.y + start_i as u16,
-            ));
-            ui.on_mouse(MouseHint::Drag(area.x + last, area.y + end_i as u16));
-            let sel = ui
-                .selection
-                .lock()
-                .unwrap()
-                .expect("the drag must open a selection");
-            let copied = ui.selection_text(sel);
-            let where_ = if past {
-                "past the end"
-            } else {
-                "on the last char"
-            };
-            // Exactly the two lines: the last character kept, a newline between them, and nothing of
-            // the gutter, the list indent, the opening bar or the closing bar left behind.
-            assert_eq!(
-                copied,
-                format!("{LINE1}\n{LINE2}"),
-                "the copy must be the block's own text for a release {where_}"
-            );
-            // Belt and braces on the same property, so a failure names the leak rather than only
-            // reporting a diff: no frame glyph, no label, no bar-styled pad, no stray indent.
-            assert!(
-                !copied.contains(FRAME_SIDE),
-                "the frame's bars leaked into the copy ({where_}): {copied:?}"
-            );
-            assert!(
-                !copied.contains(COPY_LABEL),
-                "the `[copy]` label leaked into the copy ({where_}): {copied:?}"
-            );
-            for line in copied.lines() {
-                assert_eq!(
-                    line.trim_end(),
-                    line,
-                    "pad cells survived a release {where_}: {line:?}"
-                );
-                assert!(
-                    !line.starts_with(' '),
-                    "renderer chrome survived a release {where_}: {line:?}"
-                );
-            }
-            assert!(
-                copied.ends_with(LINE2),
-                "the last character was dropped ({where_}): {copied:?}"
             );
         }
 

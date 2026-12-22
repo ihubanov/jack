@@ -1102,11 +1102,11 @@ fn neutralise_tag_delimiters(text: &str) -> String {
     for ch in text.chars() {
         match ch {
             // #486 part 2: `&` is escaped first (in the same single pass) so a literal
-            // `&lt;/bash-stdout&gt;` printed by the command cannot collide with our own escape
+            // `</bash-stdout>` printed by the command cannot collide with our own escape
             // and decode back into a delimiter.
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
+            '&' => out.push('&'),
+            '<' => out.push('<'),
+            '>' => out.push('>'),
             other => out.push(other),
         }
     }
@@ -3035,10 +3035,6 @@ pub async fn run_interactive(
             reports_inbox.clone(),
             Some(Arc::new(move || report_wake_for_monitor.notify_one())),
         )
-        // #789: the same registry the driver holds, so the id the tool result prints is an id
-        // `TaskStop` resolves. Registered with `background: false`, so the panel keeps drawing a
-        // watch through the `on_change` rows below rather than twice.
-        .with_tasks(Arc::clone(&tasks))
         .with_on_change(Arc::new(move |watches| {
             // #617: the watches themselves ride the same event as their count, so the
             // background-task panel can list one under the `description` it was armed with and the
@@ -4496,10 +4492,7 @@ pub async fn run_interactive(
     // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
     // continues, and nothing is recorded unless something can continue it.
-    // #797: a continuation that outlives its budget is detached, and its late reply lands on the
-    // same session inbox a background child reports through — so the lead gets it back as an
-    // ordinary teammate notification instead of holding its turn for the child's whole run.
-    let spawned = Arc::new(jack_core::SpawnedAgents::new().with_reports(reports_inbox.clone()));
+    let spawned = Arc::new(jack_core::SpawnedAgents::new());
     // #609 (3): ONE cell for this session's write-set violations, shared by the lead and every
     // graph subtask's guard, so a refusal inside a child is counted where the frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -4562,6 +4555,9 @@ pub async fn run_interactive(
         // there, so the frame reports the run tree's totals rather than the lead's alone.
         Arc::clone(&api_ms),
         Arc::clone(&children_usage),
+        // #797: the queue the REPL answers from, so an operator message typed while a foreground
+        // child streams detaches it and the message reaches the model instead of sitting queued.
+        Some(queued_prompts.clone()),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -8769,17 +8765,7 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
 fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
     let mut cancelled = 0usize;
     for entry in tasks.snapshot() {
-        // #789: a `Monitor` watch is a registry entry now too, and it registers `background: false`
-        // (it holds a supervisor slot, it is not a dispatched child), so the flag alone would sweep
-        // it up here. #431 keeps a watch alive across the keystroke deliberately — and
-        // `kill_live_children` below could not end it even if we cancelled it, because a monitor's
-        // process group is NOT in bash's live-group table. Cancelling without signalling would
-        // leave the row dead while the script kept printing.
-        if !entry.background
-            && !entry.is_monitor()
-            && entry.status.is_live()
-            && tasks.cancel(&entry.id)
-        {
+        if !entry.background && entry.status.is_live() && tasks.cancel(&entry.id) {
             cancelled += 1;
         }
     }
@@ -8816,10 +8802,7 @@ async fn stop_running_agents(
 ) {
     let mut stopped = 0usize;
     for entry in tasks.snapshot() {
-        // #789: a watch is stopped by `stop_all` below, which also clears its registry row. Taking
-        // it here as well would cancel it twice and count it in both figures, so the notice would
-        // claim more than was running.
-        if entry.status.is_live() && !entry.is_monitor() && tasks.cancel(&entry.id) {
+        if entry.status.is_live() && tasks.cancel(&entry.id) {
             stopped += 1;
         }
     }

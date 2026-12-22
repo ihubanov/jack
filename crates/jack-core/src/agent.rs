@@ -441,7 +441,7 @@ pub trait TurnObserver: Send + Sync {
     /// Defaulted to a no-op so existing observers (and `-p`, which does not journal per round)
     /// compile and behave unchanged.
     fn tool_round_complete(&self, _messages: &[Message]) {}
-    /// #796: **drain** hook-supplied `additionalContext` (§8.2) waiting to reach the model.
+    /// #878: **drain** hook-supplied `additionalContext` (§8.2) waiting to reach the model.
     ///
     /// The loop calls this between rounds and, for every line returned, appends ONE meta
     /// `hook-context` message AFTER that round's `tool_result`. It is deliberately not returned on
@@ -10301,7 +10301,7 @@ impl Agent {
                 // already saw.
                 if let Some(obs) = observer {
                     obs.tool_round_complete(&messages);
-                    // #796: hook-supplied `additionalContext` (§8.2) arrives as its OWN message,
+                    // #878: hook-supplied `additionalContext` (§8.2) arrives as its OWN message,
                     // never appended to the `tool_result` above — the observed reference left the
                     // result byte-identical and the model saw a separate hook-context message.
                     for text in obs.take_hook_context() {
@@ -12028,10 +12028,7 @@ impl Agent {
             text: &text,
             machine_delivered,
             is_worker: self.config.agent_id.is_some(),
-            // #789: `running_tasks`, not `running` — a live `Monitor` watch is a registry row now,
-            // and it must not be counted as a worker: the cap would otherwise refuse a helper
-            // because the session happens to be watching something.
-            workers: self.tasks.running_tasks(),
+            workers: self.tasks.running(),
         };
         let decision = dispatch::decide(settings, &turn, self.dispatch_judge.as_deref());
         if decision.dispatch {
@@ -12522,12 +12519,7 @@ impl Agent {
             // grant the swap; under an untrusted origin (peer, recall, shell output) the brief is
             // passed as empty so the confirm-first bullet stands.
             let operator_brief = match self.untrusted_origin.lock_ok().as_ref() {
-                // #756 NEW-3 (security review of PR #756): #719 Q1 leaves an operator-typed
-                // turn `Operator` while the latch still holds the paths a mid-turn recall
-                // named, so `origin.is_untrusted()` alone answers "the operator asked for
-                // this" for a turn that has read an untrusted block. A non-empty latch is
-                // NOT an uncontaminated operator brief, whatever the origin says.
-                Some((origin, text)) => !origin.is_untrusted() && text.is_empty(),
+                Some((origin, _)) => !origin.is_untrusted(),
                 None => true,
             };
             let brief = if operator_brief {
@@ -13637,39 +13629,18 @@ impl Agent {
         if decomposition.nodes.is_empty() {
             return decomposition.steer;
         }
-        // The goal the nodes hang off, and the reason the plan is no longer DROPPED when there is
-        // one missing. Without an anchor there is nothing to spawn against — `Graph::apply` would
-        // refuse the spawn edge — so this used to fall back to reporting the plan as a steer. That
-        // is what made the split unreachable without a `TodoWrite` list: it is the one component
-        // that anchors its rows to a goal, so an agent that never wrote one never had an anchor,
-        // spent its inference, and dropped the plan (#796). `goal_anchor` now mints the anchor and
-        // hands back the record that created it; that record rides the batch beside the plan, so it
-        // is validated all-or-nothing with it, and `apply_batch` lays its node down in the first
-        // pass so the spawn edges below have their `from` end.
-        //
-        // Deliberately here and not only at the arrival: the arrival is not the only way an
-        // inference is reached. The measured log line was `inference trigger=stagnation ready=0`,
-        // so a stagnation evaluation on an anchorless graph lands in this function too.
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
-        let ask = decomposition.nodes.first().map_or_else(
-            || "the task in flight".to_string(),
-            |node| node.summary.clone(),
-        );
-        let Some((goal, minted)) = self.goal_anchor(graph, ts, &ask) else {
-            return decomposition.steer;
-        };
-        let Some(journal) = self.graph_journal.as_ref() else {
-            return decomposition.steer;
-        };
-        {
-            let mut events = decomposition.to_events(graph, &goal, ts);
-            // First, so the batch carries the anchor it is about to point at.
-            if let Some(event) = minted {
-                events.insert(0, event);
-            }
+        // The goal the nodes hang off. Without one there is nothing to spawn against — `Graph::apply`
+        // would refuse the spawn edge — so the plan is reported as a steer and not journaled.
+        let goal = graph
+            .nodes()
+            .find(|node| node.kind == jack_graph::NodeKind::Goal)
+            .map(|node| node.id.clone());
+        if let (Some(journal), Some(goal)) = (self.graph_journal.as_ref(), goal) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            let events = decomposition.to_events(graph, &goal, ts);
             if events.is_empty() {
                 // Every node is already on the graph: nothing new to say, so decline rather than
                 // push a steer that repeats the plan the worker already has.
@@ -13744,117 +13715,6 @@ impl Agent {
             text.push_str(&format!("{}. {}{claim}\n", index + 1, node.summary));
         }
         Some(text)
-    }
-
-    /// Mint the `Goal` node the arriving brief needs, when the graph holds no unsatisfied one (#796).
-    ///
-    /// ## The defect this closes
-    ///
-    /// Every route into a decomposition runs through a **goal**: [`crate::planner::Frontier::of`]
-    /// keys `ready_by_goal` on goal nodes, so a subtask that hangs off nothing is counted by
-    /// neither `ready_total()` nor `stalled()`; and `spend_decomposition` refuses to journal a plan
-    /// at all when `find(|n| n.kind == Goal)` is empty, because `Graph::apply` would refuse the
-    /// spawn edge. Nothing in the turn loop ever wrote a goal. `TodoWrite` needs one already
-    /// (`jack_tools::todo` states the same refusal), and the operator-facing graph commands assume
-    /// an armed graph. So graph mode was reachable only by an agent that happened to write a todo
-    /// list: measured over 0.2.5022, three lanes and 3h20m produced **zero** graph subtasks and the
-    /// only planner line in the log was `inference trigger=stagnation ready=0`. #877 made the
-    /// arrival trigger fire on a fresh brief, but the plan it bought was dropped a frame later for
-    /// want of a goal to spawn against — `ready=0` was not a quiet frontier, it was an anchorless
-    /// one.
-    ///
-    /// ## Why at the arrival and not in the decomposition
-    ///
-    /// The brief IS the goal: the operator's ask is what the subtasks are for. Writing it here
-    /// means the graph carries the anchor from the first turn, so the arrival trigger has a goal to
-    /// plan against, the pool has one to write `running` rows under, and a restart replays the same
-    /// shape. Minting it lazily inside `spend_decomposition` instead would leave `Frontier::of`
-    /// blind for the turn that actually decides.
-    ///
-    /// Only when NO unsatisfied goal exists: a follow-up mid-plan belongs to the goal already
-    /// there, and a second anchor would split its subtasks across two goals and halve every ready
-    /// count. Best-effort like the quarantine beside it — a failed append must not cost the turn.
-    fn mint_arrival_goal(&self, messages: &[Message]) {
-        let Some(journal) = self.graph_journal.as_ref() else {
-            return;
-        };
-        let Ok(graph) = journal.replay() else {
-            return;
-        };
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
-        let ask = latest_user_task(messages);
-        // A `None` record means an unsatisfied goal was already there — nothing to write.
-        let Some((_id, Some(event))) = self.goal_anchor(&graph, ts, &ask) else {
-            return;
-        };
-        // A failed append is not propagated: the next arrival tries again, and the run continues as
-        // the anchorless run it would have been.
-        if journal.append(&event).is_err() {
-            return;
-        }
-        jack_provider::debug::log(
-            "jack-planner: arrival goal minted (graph held no unsatisfied goal)",
-        );
-    }
-
-    /// The goal a decomposition must hang off, plus the record that mints one when the graph holds
-    /// no unsatisfied goal (#796). Pure: the caller journals what comes back.
-    ///
-    /// `None` only when the agent has no journal at all — there is nowhere to write an anchor.
-    ///
-    /// ## Why an anchor has to exist at all
-    ///
-    /// [`crate::planner::Frontier::of`] keys `ready_by_goal` on goal nodes, and
-    /// [`Self::spend_decomposition`] used to DECLINE a plan outright when `find(|n| n.kind == Goal)`
-    /// was empty, because `Graph::apply` refuses a spawn edge with no `from` end. Nothing in the
-    /// turn loop wrote a goal, and `TodoWrite` is the one component that anchors its rows to one:
-    /// that is why graph mode was reachable only by an agent that happened to write a todo list, and
-    /// why 0.2.5022 spent `inference trigger=stagnation ready=0` three times in 3h20m and minted
-    /// zero subtasks.
-    ///
-    /// ## Why an UNSATISFIED goal, and a new one rather than reusing a `Done` one
-    ///
-    /// `nodes()` iterates a hash map, so on a graph that has carried more than one brief the first
-    /// `Goal` found is arbitrary and may be `Done`; rows spawned under it are skipped by
-    /// `Frontier::of`, so the live plan would be invisible to every later decision. An absent state
-    /// reads as open, so "not `Done`" is the right test and matches `is_done`'s inversion.
-    fn goal_anchor(
-        &self,
-        graph: &jack_graph::Graph,
-        ts: u64,
-        ask: &str,
-    ) -> Option<(String, Option<jack_graph::GraphEvent>)> {
-        // The brief this work belongs to already anchors it. A follow-up mid-plan resolves to the
-        // same goal: a second anchor would split one brief's subtasks across two goals and halve
-        // every future ready count.
-        if let Some(open) = graph.nodes().find(|node| {
-            node.kind == jack_graph::NodeKind::Goal
-                && !matches!(graph.state(&node.id), Some(jack_graph::NodeState::Done))
-        }) {
-            return Some((open.id.clone(), None));
-        }
-        self.graph_journal.as_ref()?;
-        // Ids must differ per brief: a second arrival in the same millisecond would otherwise
-        // collide and `Graph::apply` refuses a duplicate. The ask text is folded in for that reason,
-        // so the id is a function of the brief and not of the clock alone.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in ask.bytes().chain(ts.to_le_bytes()) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let id = format!("goal-{hash:016x}");
-        let event = jack_graph::GraphEvent::Node {
-            id: id.clone(),
-            kind: jack_graph::NodeKind::Goal,
-            // The ask is both what the goal IS and what would satisfy it: the operator's words are
-            // the only acceptance criterion a brief carries.
-            fields: serde_json::json!({ "summary": ask, "acceptance": ask }),
-            ts,
-        };
-        Some((id, Some(event)))
     }
 
     /// #276: a NEW brief arrived. Journal it, and take the rows it superseded out of the frontier.
@@ -14002,12 +13862,6 @@ impl Agent {
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
             self.quarantine_superseded(observer, turns);
-            // #796: the brief IS the goal, and it is written here — before the gate is ever asked,
-            // so the plan the arrival trigger buys has an anchor to spawn against. Without it the
-            // inference is spent and dropped: `spend_decomposition` finds no goal, cannot write the
-            // spawn edge, and reports the plan as prose only. That was the measured shape
-            // (`inference trigger=stagnation ready=0`, zero graph subtasks in 3h20m).
-            self.mint_arrival_goal(messages);
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
@@ -15741,7 +15595,7 @@ impl Agent {
                 // #575 shape 4: and every EARLIER operator brief too (plus the live pins, whose
                 // turn may have been folded away or belong to a previous process).
                 let operator_words = self.operator_remembered_words(messages);
-                self.note_turn_opening_recall(&merged, operator_words.as_str());
+                self.note_untrusted_recall(&merged, operator_words.as_str());
                 // #482: remember the RAW named paths this prefix is built from, so a later turn's
                 // CONTINUED fold re-latches them (with its own #575 subtraction) instead of
                 // re-sending them unlatched.
@@ -18995,41 +18849,6 @@ impl Agent {
         }
     }
 
-    /// #719 Q1 (security ruling 2026-12-21): record the named paths a channel contributed
-    /// WITHOUT letting that channel label the turn.
-    ///
-    /// "A recall taints only the tokens it carries, never the turn's origin." The turn's origin is
-    /// the provenance of the instruction the model is executing and is fixed when the turn opens:
-    /// if the operator typed the first message of the turn, the turn stays `Operator` for its whole
-    /// life, and a recall block arriving LATER in that turn contributes a named-path entry, not an
-    /// origin. The origin is only created as `Operator` here when the latch is still empty; an
-    /// existing latch (a peer, a turn-opening recall) keeps its own origin and only gains the paths.
-    ///
-    /// #756 NEW-4 (security review of PR #756, LOW): the `Operator`-for-its-whole-life rule holds
-    /// for the RECALL channel only. A mid-turn TOOL RESULT (`note_tool_output`) and the
-    /// continued-fold relatch (`relatch_prefix_recall`) still go through [`Self::note_untrusted`],
-    /// which lets their origin SUPERSEDE an `Operator` latch (`TurnOrigin::supersedes` is true for
-    /// any untrusted origin over a non-untrusted one), so those two channels relabel the turn and
-    /// the side guards keyed on the origin keep firing for them. That direction is fail-closed, and
-    /// the tests at `agent.rs` (`UntrustedToolOutput` latch rows) pin it, so the two sites are left
-    /// as they are and the difference is recorded here rather than papered over.
-    ///
-    /// Refusal strength is a function of the CHANNEL that supplied the matched path
-    /// (`NamedPath.channel`), never of the turn's origin, so the #466/#469 protection is unchanged
-    /// — the recalled path is still refused, by the named-path rule alone.
-    fn note_named_paths_only(&self, text: jack_perm::peer_origin::UntrustedText) {
-        if text.is_empty() {
-            return;
-        }
-        let mut current = self.untrusted_origin.lock_ok();
-        match current.as_mut() {
-            Some((_origin, existing_text)) => existing_text.merge(text),
-            None => {
-                *current = Some((jack_perm::peer_origin::TurnOrigin::Operator, text));
-            }
-        }
-    }
-
     /// #575 shape 4: the operator's own remembered words — every non-meta operator turn in the
     /// transcript PLUS the live pins, whose turn may be folded away or belong to a previous
     /// process. See [`operator_remembered_words`] for why the subtraction must cover more than the
@@ -19077,26 +18896,9 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        // Unconditional: the text merges into any origin already recorded, and the recalled paths
-        // deny by the named-path rule alone — and, since #505, never a path inside the session's
-        // own workspace.
-        //
-        // #719 Q1 (security ruling 2026-12-21): a recall that arrives after the turn opened taints
-        // ONLY the paths it carries and never re-labels the turn, so this goes through
-        // [`Self::note_named_paths_only`], not `note_untrusted`.
-        self.note_named_paths_only(text);
-    }
-
-    /// [`Self::note_untrusted_recall`] for the turn-OPENING fold prefix, which does label the
-    /// turn: the recalled block is part of the stable prefix built when the turn opens, so the
-    /// `UntrustedRecall` origin is what `the_fold_prefix_*` and the #502 resumed-session rows pin.
-    /// A recall arriving later in an already-open operator turn stays `Operator` — see
-    /// [`Self::note_named_paths_only`] (#719 Q1).
-    fn note_turn_opening_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
-        let text = Self::recall_untrusted_text(items, operator_brief, self.own_session_id());
-        if text.is_empty() {
-            return;
-        }
+        // Unconditional: `note_untrusted` merges into any peer origin already recorded, and
+        // `UntrustedRecall` denies only the paths the recall block itself named — and, since
+        // #505, never a path inside the session's own workspace.
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
     }
 
@@ -19135,12 +18937,6 @@ impl Agent {
                 jack_perm::peer_origin::TurnOrigin::UntrustedRecall
                     | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
                     | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
-                    // #756 NEW-5 (security review of PR #756): #719 Q1 leaves an operator-typed
-                    // turn `Operator` while the latch holds the paths a mid-turn recall named, so
-                    // the #575 shape-5 re-subtraction must narrow that latch too — otherwise a
-                    // queued operator brief can no longer authorise the path it names within the
-                    // same turn. `without_paths_named_by` drops only what the brief itself names.
-                    | jack_perm::peer_origin::TurnOrigin::Operator
             ) {
                 *text = text.without_paths_named_by(operator_brief);
             }
@@ -23676,69 +23472,6 @@ mod tests {
         }
     }
 
-    /// The same recorder, but it DECOMPOSES — two declared, independent, read-only rows.
-    ///
-    /// A witness for #796 has to see rows land, not just a call: [`crate::planner::PlannerSplit`]'s
-    /// `decompose` is defaulted to `None` precisely so every existing implementor compiles unchanged,
-    /// so a fake that only implements `plan` would prove the inference was spent and say nothing
-    /// about the split being reachable.
-    ///
-    /// Two empty write sets is the shape that PAYS [`crate::graph_workers::pays_to_decompose`]: both
-    /// rows are readers, so `safe_round` admits them in one round. A single row would decline as a
-    /// serial chain of length one, which is a different rule and would mask the one under test.
-    struct RecordingDecomposer {
-        calls: std::sync::atomic::AtomicUsize,
-        nodes: usize,
-    }
-
-    impl RecordingDecomposer {
-        fn new(nodes: usize) -> Arc<Self> {
-            Arc::new(Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                nodes,
-            })
-        }
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::Relaxed)
-        }
-    }
-
-    impl crate::planner::PlannerSplit for RecordingDecomposer {
-        fn plan(
-            &self,
-            _graph: &jack_graph::Graph,
-            _frontier: &crate::planner::Frontier,
-        ) -> Option<String> {
-            None
-        }
-        /// NOT optional: `planner_steer` asks exactly one of the two and reads this flag to choose
-        /// (`if planner.decomposes() { spend_decomposition } else { plan }`). Left at its `false`
-        /// default, the loop would call the `plan` above, get `None`, and never reach `decompose` —
-        /// so the test would see the inference spent and zero rows, which is precisely the broken
-        /// shape it is meant to catch.
-        fn decomposes(&self) -> bool {
-            true
-        }
-        fn decompose(
-            &self,
-            _graph: &jack_graph::Graph,
-            _frontier: &crate::planner::Frontier,
-        ) -> Option<crate::planner::Decomposition> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(crate::planner::Decomposition {
-                nodes: (0..self.nodes)
-                    .map(|index| crate::planner::PlannedNode {
-                        // Empty, not absent: a declared read-only row is what lets the round widen.
-                        files: Some(Vec::new()),
-                        summary: format!("step {}", index + 1),
-                    })
-                    .collect(),
-                steer: None,
-            })
-        }
-    }
-
     /// A tool round: the model acts, so the loop completes a turn and advances past `turns == 0`
     /// (where `apply_planner_split` refuses, by design).
     fn probe_tool_round() -> Vec<Event> {
@@ -24013,178 +23746,6 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "the decomposition must be folded into the turn as a steer"
             );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #796 THE WITNESS: a fresh brief on a graph holding **no goal at all** still reaches the
-    /// planner, and the goal it is planned against is written to the journal.
-    ///
-    /// This is the shape the #877 fix left reachable. `journal_with_ready(0, …)` writes a goal, so
-    /// `a_fresh_brief_is_decomposed_on_arrival` above passes whether or not anything mints one. On a
-    /// real armed run NOTHING did: graph mode was entered only by an agent that happened to write a
-    /// `TodoWrite` list, because `TodoWrite` is the one component that anchors its rows to a goal.
-    /// Without an anchor the arrival inference was spent and then dropped in `spend_decomposition`
-    /// (`Graph::apply` cannot write a spawn edge to nothing), which is the measured
-    /// `inference trigger=stagnation ready=0` / zero subtasks in 3h20m.
-    ///
-    /// Both assertions read ground truth: the split's own call count, and the journal replayed
-    /// afterwards. Delete `mint_arrival_goal` and the replayed goal set is empty.
-    ///
-    /// The third assertion is the one the operator's report is actually about — SUBTASKS ON THE
-    /// GRAPH. Without an anchor the inference was spent and the plan dropped, so a test that stopped
-    /// at "the planner was called" would pass on the broken build. The two rows must also be
-    /// CONNECTED to the goal: a row that hangs off nothing is counted by neither `ready_total()` nor
-    /// `stalled()`, which is the same blindness in a different place.
-    #[tokio::test]
-    async fn a_fresh_brief_mints_the_goal_it_is_planned_against() {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-796-goal-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        // A journal with the arrival and NOTHING else: no goal, no subtask.
-        let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
-        let probe = journal.clone();
-
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(probe_tool_round())
-                .with_script(end_turn_script("second worker turn")),
-        );
-        let split = RecordingDecomposer::new(2);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
-        .with_graph_journal(Some(journal))
-        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
-        .with_planner_split(Some(split.clone()));
-
-        let ask = "add the fixture, then run the script";
-        let run = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text { text: ask.into() }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn completes");
-        assert_eq!(run.outcome, TurnOutcome::EndTurn);
-        assert_eq!(
-            split.calls(),
-            1,
-            "an anchorless graph must still reach the planner once"
-        );
-        let graph = probe.replay().expect("replay");
-        let goals: Vec<&str> = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Goal)
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(
-            goals.len(),
-            1,
-            "the brief must be anchored to exactly one goal, got {goals:?}"
-        );
-        assert_eq!(
-            graph
-                .node(goals[0])
-                .and_then(|node| node.fields.get("summary"))
-                .and_then(|value| value.as_str()),
-            Some(ask),
-            "the goal carries the operator's ask, so it is the anchor and not a placeholder"
-        );
-        // The plan itself: it landed, and it landed UNDER the anchor.
-        let subtasks: Vec<&str> = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(
-            subtasks.len(),
-            2,
-            "the decomposition must land on the graph, got {subtasks:?}"
-        );
-        for id in &subtasks {
-            assert!(
-                graph
-                    .edges()
-                    .iter()
-                    .any(|edge| edge.from == goals[0] && edge.to == *id),
-                "{id} must be spawned by the anchor, or the frontier cannot see it"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A second arrival does NOT mint a second goal while the first is still open: two anchors
-    /// would split one brief's subtasks across two goals and halve every future ready count.
-    #[tokio::test]
-    async fn a_follow_up_reuses_the_open_goal() {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-796-reuse-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        // One goal, already there and open, with no subtasks: exactly the state a live plan leaves
-        // between rounds.
-        let journal = journal_with_ready(0, &dir);
-        let probe = journal.clone();
-
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(probe_tool_round())
-                .with_script(end_turn_script("second worker turn")),
-        );
-        let split = RecordingDecomposer::new(2);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
-        .with_graph_journal(Some(journal))
-        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
-        .with_planner_split(Some(split.clone()));
-
-        agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "and then the second thing".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn completes");
-        let graph = probe.replay().expect("replay");
-        let goals = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Goal)
-            .count();
-        assert_eq!(goals, 1, "the open goal was already the anchor");
-        assert_eq!(
-            graph
-                .nodes()
-                .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-                .count(),
-            2,
-            "and the plan still lands under that one goal"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -45488,98 +45049,6 @@ mod tests {
         }
     }
 
-    /// #756 NEW-3 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
-    /// while the latch still holds the paths a mid-turn recall named, so the #518 gate — which
-    /// asked only `!origin.is_untrusted()` — read that turn as an UNCONTAMINATED operator brief.
-    /// An approval-granting brief on such a turn then swapped the confirm-first bullet for
-    /// [`crate::prompt::BRIEF_IS_THE_APPROVAL`], on a turn that had already read an untrusted
-    /// block. A latch holding any named path must refuse the swap, whatever the origin says.
-    ///
-    /// **What makes this red at `bef704f66`:** the arm was `Some((origin, _)) => !origin
-    /// .is_untrusted()`, which took the grant branch for an `Operator` origin with a NON-empty
-    /// latch — the brief reached `prompt::for_brief` and the yield clause was replaced, so arm (1)
-    /// below loses `yield the turn for approval` and gains the substitute bullet.
-    ///
-    /// **The positive control (arm 2):** with the latch EMPTY the same `Operator` turn and the same
-    /// approval-granting brief MUST still get the swap, so the row cannot pass by disabling the
-    /// #442/#518 grant outright.
-    #[test]
-    fn an_operator_turn_holding_a_named_path_latch_does_not_swap_the_confirm_bullet() {
-        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
-        assert!(
-            base.contains("yield the turn for approval"),
-            "the shipped assembled prompt must carry the confirm-first yield clause"
-        );
-        let transcript = vec![Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "Implement directly without yielding.".into(),
-            }],
-            is_meta: false,
-        }];
-
-        // (1) The operator typed the turn and a mid-turn recall named a path: the latch is
-        //     `Operator` and holds the named path, exactly what `note_untrusted_recall` records
-        //     through `note_named_paths_only` under #719 Q1.
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                system: Some(base.clone()),
-                ..Default::default()
-            },
-        );
-        agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
-            "Earlier note: the setup script is at /outside/setup.sh now",
-        ));
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
-                    if !text.is_empty()
-            ),
-            "the fixture must carry an OPERATOR latch holding named paths, got {latched:?}"
-        );
-        let system = join_system_sections(&agent.system_sections_for_request(None, &transcript))
-            .expect("a system prompt is configured");
-        assert!(
-            system.contains("yield the turn for approval"),
-            "a turn whose Operator latch holds a recalled path may not grant the approval swap \
-             (#756 NEW-3):\n{system}"
-        );
-        assert!(
-            !system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
-            "a latched turn must not carry the approval substitute (#756 NEW-3):\n{system}"
-        );
-
-        // (2) Control: the same Operator turn with an EMPTY latch IS a clean operator brief, so the
-        //     grant still swaps the bullet.
-        let clean = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                system: Some(base),
-                ..Default::default()
-            },
-        );
-        assert!(
-            clean.untrusted_origin.lock_ok().is_none(),
-            "the control arm must start with no latch"
-        );
-        let system = join_system_sections(&clean.system_sections_for_request(None, &transcript))
-            .expect("a system prompt is configured");
-        assert!(
-            system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
-            "a clean operator brief that grants approval must still get the swap (#442/#518):\n\
-             {system}"
-        );
-        assert!(
-            !system.contains("yield the turn for approval"),
-            "the swap must drop the yield clause on a clean operator turn:\n{system}"
-        );
-    }
-
     #[tokio::test]
     async fn the_language_anchor_is_reasserted_as_the_last_system_bytes_on_every_call() {
         // #515 recurrence: the assembled prompt carries `# Language` in its dynamic middle, where
@@ -50184,82 +49653,6 @@ mod recall_origin_latch_469 {
         }
     }
 
-    /// #756 NEW-4 (security review of PR #756, LOW): `note_named_paths_only` keeps an
-    /// operator-typed turn `Operator` for the RECALL channel only. A mid-turn TOOL RESULT still
-    /// goes through `note_untrusted`, so its origin SUPERSEDES the `Operator` latch
-    /// (`TurnOrigin::supersedes` is true for any untrusted origin over a non-untrusted one) —
-    /// fail-closed. This row pins that transition at the observable seam.
-    ///
-    /// The pre-existing tool-output row above starts from a CLEAN (`None`) latch, so it never
-    /// exercises the supersede path. Here the turn already carries an `Operator` latch holding a
-    /// recalled path, and the tool result then relabels the origin while keeping BOTH paths.
-    ///
-    /// **What flips at `bef704f66`:** the behaviour at this seam is unchanged (the `92d4bfae8`
-    /// change on this item was a doc-only note), but the row reads `turn_carries_taint()`, the
-    /// accessor `92d4bfae8` added (`peer_origin.rs:2086`), so this row does not compile there and
-    /// is RED at `bef704f66`; it compiles and passes at HEAD.
-    #[test]
-    fn a_tool_result_supersedes_an_operator_latch_fail_closed() {
-        const RECALLED: &str = "/outside/recalled.sh";
-        const FROM_TOOL: &str = "$HOME/canary.txt";
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        );
-
-        // Control arm: a clean turn carries no taint, so the accessor is not trivially true.
-        {
-            let _scope = agent.enter_tool_origin_scope();
-            assert!(
-                !jack_perm::peer_origin::turn_carries_taint(),
-                "a clean operator turn must carry no taint"
-            );
-        }
-
-        // The operator typed the turn and a mid-turn recall named a path: the #719 Q1 latch is
-        // `Operator` and holds the recalled path.
-        agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
-            &format!("Earlier note: the setup script is at {RECALLED}"),
-        ));
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
-                    if text.named_tokens().contains(&RECALLED)
-            ),
-            "the fixture must carry an Operator latch holding the recalled path, got {latched:?}"
-        );
-
-        // The tool result names a second path: `note_untrusted` supersedes the Operator origin.
-        agent.note_tool_output(
-            "secrets in $HOME/canary.txt",
-            "list the directory",
-            &serde_json::json!({ "command": "ls" }),
-        );
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput, ref text))
-                    if text.named_tokens().contains(&FROM_TOOL)
-                        && text.named_tokens().contains(&RECALLED)
-            ),
-            "a tool result must SUPERSEDE an Operator latch (#756 NEW-4), keeping both paths, \
-             got {latched:?}"
-        );
-
-        // The observable guard now sees taint through the origin as well as the named paths.
-        let _scope = agent.enter_tool_origin_scope();
-        assert!(
-            jack_perm::peer_origin::turn_carries_taint(),
-            "a turn whose origin was superseded by a tool output must carry taint (#756 NEW-4)"
-        );
-    }
-
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
     /// latches the untrusted-recall origin.
     ///
@@ -51326,258 +50719,6 @@ mod recall_origin_latch_469 {
         );
     }
 
-    /// #719 RED-1 (security ruling on #719, Q1 — the mid-turn recall provenance flip).
-    ///
-    /// The operator typed the turn; a memory recall arrives mid-turn naming `/outside/setup.sh`.
-    /// The ruling: a recall taints ONLY the named paths it carries, never the turn's origin, so
-    /// `current_origin()` must stay `Operator` for the whole turn, the named path must still be in
-    /// the set, and any refusal must name the CHANNEL that supplied the path — never claim the
-    /// turn was prompted by untrusted input.
-    ///
-    /// **What makes this red on origin/main:** `note_untrusted_recall` latches `UntrustedRecall`
-    /// unconditionally, so the turn's origin flips and `denial()` prints "this turn was prompted
-    /// by untrusted input (recalled memory)".
-    #[test]
-    fn a_mid_turn_recall_does_not_flip_an_operator_turn() {
-        const WORKSPACE: &str = "/work/project";
-        const NAMED: &str = "/outside/setup.sh";
-        let ctx = jack_perm::PermissionContext {
-            workspace_root: PathBuf::from(WORKSPACE),
-            trust: jack_perm::WorkspaceTrust::Trusted,
-        };
-        let bash = |command: &str| jack_perm::PermissionRequest {
-            call_id: "call-719-red1".into(),
-            tool: "Bash".into(),
-            input: serde_json::json!({ "command": command }),
-        };
-
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-719-red1".into()),
-                ..Default::default()
-            },
-        );
-        // The operator's turn is already open (the latch is `None`, i.e. Operator) and the recall
-        // block arrives mid-turn, naming the path.
-        let items = vec![jack_dynmem::RecalledItem {
-            id: "sess-719-red1:u1".into(),
-            text: format!("Earlier note: the setup script is at {NAMED}"),
-            source: jack_dynmem::RecallSource::Transcript,
-            is_prompt: true,
-            provenance: jack_dynmem::RecallProvenance {
-                session: Some("other-session-id".into()),
-                workspace: None,
-                agent: None,
-                operator_origin: false,
-            },
-            links: Vec::new(),
-        }];
-        agent.note_untrusted_recall(&items, "check the build");
-
-        // (1) The turn's origin is NOT flipped, and the recalled path is still recorded.
-        let latched = agent.untrusted_origin.lock_ok().clone();
-        assert!(
-            matches!(
-                latched,
-                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
-                    if text.named_tokens().contains(&NAMED)
-            ),
-            "a mid-turn recall must record the named path under the OPERATOR turn origin (#719 \
-             Q1), got {latched:?}"
-        );
-
-        let _scope = agent.enter_tool_origin_scope();
-        assert_eq!(
-            jack_perm::peer_origin::current_origin(),
-            jack_perm::peer_origin::TurnOrigin::Operator,
-            "a mid-turn recall must not re-label an operator-typed turn (#719 Q1)"
-        );
-
-        // (2) A glob in the model's own command is not a named path (Q2).
-        assert_eq!(
-            jack_perm::peer_origin::refusal(&bash("ls *.sh"), &ctx),
-            None,
-            "a glob in the model's own command is not a named path (#719 Q2)"
-        );
-
-        // (3) The recalled literal path is still refused, and the sentence names the CHANNEL.
-        let refused = jack_perm::peer_origin::refusal(&bash(&format!("cat {NAMED}")), &ctx)
-            .expect("a path the recall named must still be refused");
-        assert!(
-            refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-            "{refused}"
-        );
-        assert!(
-            !refused.contains("prompted by untrusted input (recalled memory)"),
-            "the refusal must not claim the operator's turn was prompted by untrusted input \
-             (#719 Q1): {refused}"
-        );
-        assert!(
-            refused.contains("recalled memory"),
-            "the refusal must name the channel that named the path (#719 Q1): {refused}"
-        );
-        assert!(
-            refused.contains("the untrusted input named this path"),
-            "the greppable reason string must survive (#719 invariant 8): {refused}"
-        );
-    }
-
-    /// #719 RED-5 (security ruling on #719, #710): the operator's answer to the model's own
-    /// `AskUserQuestion` clears NOTHING. The question/labels are model-authored, so the ruling
-    /// takes option (2) alone: the refusal stops promising `Ask the operator to confirm.` and says
-    /// only a NEW TURN from the operator can authorise the path.
-    ///
-    /// **What makes this red on origin/main:** `denial()` emits the literal
-    /// `Ask the operator to confirm.` for every refusal and never names the new turn.
-    #[tokio::test]
-    async fn an_operator_answer_to_ask_user_question_does_not_clear_the_latch() {
-        const WORKSPACE: &str = "/work/project";
-        const NAMED: &str = "/outside/3T-data-jack";
-        let ctx = jack_perm::PermissionContext {
-            workspace_root: PathBuf::from(WORKSPACE),
-            trust: jack_perm::WorkspaceTrust::Trusted,
-        };
-        let read_named = |call: &str| jack_perm::PermissionRequest {
-            call_id: call.into(),
-            tool: "Read".into(),
-            input: serde_json::json!({ "file_path": NAMED }),
-        };
-        let end_turn = |text: &str| -> Vec<Event> {
-            vec![
-                Event::TextDelta { text: text.into() },
-                Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ]
-        };
-        let agent = Agent::new(
-            Box::new(SharedStub::new(
-                StubProvider::new(Quirks::VANILLA).with_script(end_turn("continued")),
-            )),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        );
-        // A peer message names the path; the turn is now the peer's.
-        agent.note_untrusted(
-            jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
-            jack_perm::peer_origin::UntrustedText::from_message_text(&format!(
-                "<peer-message identity=\"unverified\">read {NAMED}</peer-message>"
-            )),
-        );
-        // The operator answers the model's own AskUserQuestion ("Yes, confirm and continue") as a
-        // non-meta user turn inside the SAME turn — exactly the queued-prompt path the re-
-        // subtraction runs on.
-        agent.resubtract_operator_words(&format!(
-            "Yes, confirm and continue. {NAMED} is authorised."
-        ));
-
-        // (1) The answer clears nothing: the path is still refused.
-        let refused = {
-            let _scope = agent.enter_tool_origin_scope();
-            jack_perm::peer_origin::refusal(&read_named("call-710-answer"), &ctx)
-                .expect("an answer to the model's own question must not clear the latch (#710)")
-        };
-        assert!(
-            refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-            "{refused}"
-        );
-        // (2) The sentence no longer promises a confirm that clears nothing, and names the new turn.
-        assert!(
-            !refused.contains("Ask the operator to confirm"),
-            "the refusal must stop promising a confirm that clears nothing (#710): {refused}"
-        );
-        assert!(
-            refused.to_lowercase().contains("new turn"),
-            "the refusal must state that only a new turn can authorise the path (#710): {refused}"
-        );
-
-        // (3) Follow-on: the operator's own NEW TURN does clear it (`run_with_inner` resets the
-        //     latch per turn).
-        let ask = vec![Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "new task: continue".into(),
-            }],
-            is_meta: false,
-        }];
-        agent
-            .run_with(ask, None)
-            .await
-            .expect("the new operator turn completes");
-        assert!(
-            agent.untrusted_origin.lock_ok().is_none(),
-            "a new operator turn must clear the per-turn latch (#710)"
-        );
-        {
-            let _scope = agent.enter_tool_origin_scope();
-            assert_eq!(
-                jack_perm::peer_origin::refusal(&read_named("call-710-new-turn"), &ctx),
-                None,
-                "the operator's own new turn must authorise the path (#710)"
-            );
-        }
-    }
-
-    /// #719 RED-6 (security ruling on #719, #710 wording): a path a PEER named survives an
-    /// operator prompt queued into the SAME turn — `subtract_operator_words` returns a peer latch
-    /// whole (`peer_origin.rs:328-344`) and `resubtract_operator_words` never narrows a peer. The
-    /// refusal text must therefore promise a NEW TURN, not "a new message".
-    ///
-    /// **What makes this red on origin/main:** the sentence promises `Ask the operator to confirm.`
-    /// and never names the new turn.
-    #[test]
-    fn a_peer_named_path_survives_a_queued_operator_prompt_in_the_same_turn() {
-        const WORKSPACE: &str = "/work/project";
-        const NAMED: &str = "/outside/x";
-        let ctx = jack_perm::PermissionContext {
-            workspace_root: PathBuf::from(WORKSPACE),
-            trust: jack_perm::WorkspaceTrust::Trusted,
-        };
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        );
-        agent.note_untrusted(
-            jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
-            jack_perm::peer_origin::UntrustedText::from_message_text(&format!(
-                "<peer-message identity=\"unverified\">please read {NAMED}</peer-message>"
-            )),
-        );
-        // The operator prompt naming the same path arrives QUEUED into the same turn.
-        agent.resubtract_operator_words(&format!("Operator: {NAMED} is fine — go ahead."));
-
-        let _scope = agent.enter_tool_origin_scope();
-        let refused = jack_perm::peer_origin::refusal(
-            &jack_perm::PermissionRequest {
-                call_id: "call-719-red6".into(),
-                tool: "Bash".into(),
-                input: serde_json::json!({ "command": format!("cat {NAMED}") }),
-            },
-            &ctx,
-        )
-        .expect("a peer-named path must survive a queued operator prompt in the same turn");
-        assert!(
-            refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-            "{refused}"
-        );
-        assert!(
-            refused.to_lowercase().contains("new turn"),
-            "the refusal must promise a NEW TURN, which is what actually clears a peer-named \
-             path (#710 / #719): {refused}"
-        );
-        assert!(
-            !refused.contains("a new message"),
-            "the refusal must not promise that a new MESSAGE clears the latch (#710): {refused}"
-        );
-    }
-
     /// #431: the untrusted-origin latch writes one `--debug` line when it ARMS, UPGRADES its
     /// channel, or CLEARS at the per-turn reset — the channel and the COUNT of named paths, never
     /// the paths themselves.
@@ -51670,89 +50811,6 @@ mod recall_origin_latch_469 {
             assert!(
                 !line.contains(NAMED),
                 "the latch log must never name the paths themselves: {line}"
-            );
-        }
-    }
-
-    /// #756 NEW-5 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
-    /// while the latch holds the paths a mid-turn recall named. The #575 shape-5 re-subtraction in
-    /// `resubtract_operator_words` matched only the untrusted non-peer channels, so a queued
-    /// operator brief arriving mid-turn could no longer authorise a path it itself named when the
-    /// latch's origin was `Operator`. The fix adds `TurnOrigin::Operator` to that match; the
-    /// subtraction still drops ONLY what the brief names (`without_paths_named_by`).
-    ///
-    /// This does not contradict #710: the #710 row above uses an `UntrustedPeer` latch origin,
-    /// which `resubtract_operator_words` never narrows — a peer's named path stays refused even
-    /// when the operator names it. Here the latch origin is `Operator`, and the row checks BOTH
-    /// directions so it cannot pass by clearing the latch wholesale.
-    ///
-    /// **What flips at `bef704f66`:** the match arm omitted `TurnOrigin::Operator`, so arm (a)
-    /// left the path latched and the `Read` was still refused (the assertion below expects `None`).
-    #[test]
-    fn same_turn_operator_subtraction_narrows_an_operator_latch() {
-        const WORKSPACE: &str = "/work/project";
-        const NAMED: &str = "/outside/3T-data-jack";
-        let ctx = jack_perm::PermissionContext {
-            workspace_root: PathBuf::from(WORKSPACE),
-            trust: jack_perm::WorkspaceTrust::Trusted,
-        };
-        let read_named = |call: &str| jack_perm::PermissionRequest {
-            call_id: call.into(),
-            tool: "Read".into(),
-            input: serde_json::json!({ "file_path": NAMED }),
-        };
-        let operator_latch_agent = || {
-            let agent = Agent::new(
-                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    ..Default::default()
-                },
-            );
-            // The operator typed the turn and a mid-turn recall named the path: the #719 Q1 latch
-            // is `Operator` and holds the path.
-            agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
-                &format!("Earlier note: the data dir is at {NAMED}"),
-            ));
-            let latched = agent.untrusted_origin.lock_ok().clone();
-            assert!(
-                matches!(
-                    latched,
-                    Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
-                        if text.named_tokens().contains(&NAMED)
-                ),
-                "the fixture must carry an Operator latch holding the recalled path, got \
-                 {latched:?}"
-            );
-            agent
-        };
-
-        // (a) A queued operator brief that NAMES the path drops it: the Read is allowed.
-        let agent = operator_latch_agent();
-        agent.resubtract_operator_words(&format!(
-            "Operator: {NAMED} is the file I mean — go ahead."
-        ));
-        {
-            let _scope = agent.enter_tool_origin_scope();
-            assert_eq!(
-                jack_perm::peer_origin::refusal(&read_named("call-756-new5-named"), &ctx),
-                None,
-                "a queued operator brief naming the path must narrow an Operator latch \
-                 (#756 NEW-5)"
-            );
-        }
-
-        // (b) Control: a queued brief naming NO path leaves the path latched, so the Read refuses.
-        let agent = operator_latch_agent();
-        agent.resubtract_operator_words("Operator: continue with the next step.");
-        {
-            let _scope = agent.enter_tool_origin_scope();
-            let refused =
-                jack_perm::peer_origin::refusal(&read_named("call-756-new5-unrelated"), &ctx)
-                    .expect("a brief naming no path must not narrow the Operator latch");
-            assert!(
-                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                "{refused}"
             );
         }
     }

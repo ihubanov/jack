@@ -14,11 +14,8 @@
 //! 1. `ssh` / `sftp` / `scp` / `rsync` / `ssh-keyscan` to a destination host that is not on the
 //!    allowlist. The allowlist is **default-deny** and built from:
 //!    - loopback (`localhost`, `127.0.0.1`, `::1`), which is not egress;
-//!    - every host named in the operator's own settings `env.JACK_SSH_ALLOW_HOSTS` and in the
-//!      inherited [`SSH_ALLOW_HOSTS_ENV`] (`JACK_SSH_ALLOW_HOSTS`, comma/whitespace separated),
-//!      the documented operator/brief override. The two are **unioned**, and the settings file is
-//!      re-read on every resolution so an edit applies to the next command (#782). A peer
-//!      session, a memory entry or tool output cannot widen the list — only files on disk do.
+//!    - every host named in [`SSH_ALLOW_HOSTS_ENV`] (`JACK_SSH_ALLOW_HOSTS`, comma/whitespace
+//!      separated), the documented operator/brief override.
 //!
 //!    **No machine is compiled in** ([`DEFAULT_ALLOW_HOSTS`] is empty). Which hosts exist is a
 //!    deployment fact, not a product fact, so a literal here goes stale at the first rename and
@@ -72,7 +69,6 @@
 //! is the observation, and the contract is stated against it.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -128,19 +124,7 @@ const SSH_OPTS_WITH_ARG: &[char] = &[
     'w',
 ];
 
-/// The settings layers for the **current** process: the cwd and the one config home
-/// (`$JACK_CONFIG_DIR` when non-empty, else `$HOME/.jack`), resolved through the same
-/// [`jack_config::resolve_config_home`] every other config reader uses so the allowlist is read
-/// from the files the operator actually edits.
-fn process_layers() -> jack_config::SettingsLayers {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let config_home =
-        jack_config::resolve_config_home(std::env::var("JACK_CONFIG_DIR").ok().as_deref(), &home);
-    jack_config::SettingsLayers::resolve(&cwd, &config_home)
-}
-
-/// The allowlist and its provenance, resolved per call (#782).
+/// The allowlist and its provenance, resolved once per session.
 ///
 /// `sources` is human text used in the refusal ("consulted the built-in defaults and
 /// `JACK_SSH_ALLOW_HOSTS`"), so the model and the operator can tell which list was applied.
@@ -174,96 +158,30 @@ impl SshPolicy {
         }
     }
 
-    /// The policy for this process, re-resolved on **every** call (#782): the built-in defaults,
-    /// the operator's own settings `env` and the inherited process environment.
+    /// The policy for this process: the built-in defaults, extended by [`SSH_ALLOW_HOSTS_ENV`].
     ///
-    /// Re-resolving is the point. The settings layers are read here rather than once at launch, so
-    /// an operator edit to `env.JACK_SSH_ALLOW_HOSTS` applies to the next command instead of
-    /// needing a restart, and the inherited variable is **unioned** with the settings value rather
-    /// than one silently beating the other — a launcher that already exported the variable would
-    /// otherwise keep the settings value from ever being seen.
-    ///
-    /// Only the operator's **own** settings file (`<config-home>/settings.json`) and the inherited
-    /// environment contribute. A peer session, a memory entry or tool output cannot widen this list;
-    /// they would have to be written into a settings file first.
-    ///
-    /// The project and local layers (`<cwd>/.jack/`) deliberately do **not** contribute. `.jack/` is
-    /// not gitignored beyond `debug/`, so those files arrive with a `git clone` and a cloned repo
-    /// would otherwise widen egress for whoever runs Jack inside it. This is narrower than
-    /// `egress::resolve_policy`, which reads every layer: the SSH allowlist is the one an operator
-    /// reasons about as "my own list", so the trust set here is the operator only.
+    /// Read once at construction (like `Bash`'s `JACK_SANDBOX`), so a turn cannot rewrite the
+    /// allowlist mid-session.
     #[must_use]
     pub fn from_process() -> Self {
-        Self::from_settings_layers(&process_layers())
+        Self::from_values(std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref())
     }
 
-    /// [`Self::from_process`] over explicit settings layers (pure with respect to cwd/config-home).
-    ///
-    /// Only the **user** layer is read. `env.{SSH_ALLOW_HOSTS_ENV}` in `<cwd>/.jack/settings.json`
-    /// or `settings.local.json` is *not* applied: `.jack/` is not gitignored, so those files arrive
-    /// with a `git clone` and an arbitrary repo would otherwise widen egress for whoever runs Jack
-    /// in it. Losing them is the fail-closed direction — the built-in floor and the operator's own
-    /// list still apply.
-    ///
-    /// A layer that is absent, unparsable or carries no such key contributes nothing.
-    #[must_use]
-    pub fn from_settings_layers(layers: &jack_config::SettingsLayers) -> Self {
-        let mut settings: Vec<(String, String)> = Vec::new();
-        let Ok(Some(value)) = jack_config::read_layer(&layers.user) else {
-            return Self::from_parts(
-                &settings,
-                std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref(),
-            );
-        };
-        let raw = value
-            .get("env")
-            .and_then(|env| env.get(SSH_ALLOW_HOSTS_ENV))
-            .and_then(Value::as_str);
-        if let Some(raw) = raw {
-            settings.push((format!("`{}` env", layers.user.display()), raw.to_string()));
-        }
-        Self::from_parts(
-            &settings,
-            std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref(),
-        )
-    }
-
-    /// The union of the built-in defaults with every settings contribution and the inherited
-    /// environment value — pure, so the rule is tested without touching the filesystem.
-    ///
-    /// Union, never override, and widen-only: each source can add hosts and none can remove one.
-    /// A source is named in `sources` only when it actually contributed a host, so the refusal
-    /// text names what widened the list rather than every file that happened to be consulted.
-    #[must_use]
-    pub fn from_parts(settings: &[(String, String)], inherited: Option<&str>) -> Self {
-        let mut policy = Self::default_allowlist();
-        for (source, value) in settings {
-            policy.absorb(source, value);
-        }
-        if let Some(value) = inherited {
-            policy.absorb(&format!("inherited `{SSH_ALLOW_HOSTS_ENV}`"), value);
-        }
-        policy
-    }
-
-    /// [`Self::from_process`] over an explicit environment value only.
+    /// [`Self::from_process`] over an explicit environment value — pure, so the rule is tested
+    /// without mutating process-global state.
     #[must_use]
     pub fn from_values(value: Option<&str>) -> Self {
-        Self::from_parts(&[], value)
-    }
-
-    /// Add the hosts in `value` under `source`, naming that source only if something was added.
-    fn absorb(&mut self, source: &str, value: &str) {
-        let mut added = false;
-        for host in value.split([',', ' ', '\t', '\n']) {
-            let host = host.trim();
-            if !host.is_empty() {
-                added |= self.allow.insert(normalize_host(host));
+        let mut policy = Self::default_allowlist();
+        if let Some(value) = value {
+            policy.sources.push(format!("`{SSH_ALLOW_HOSTS_ENV}`"));
+            for host in value.split([',', ' ', '\t', '\n']) {
+                let host = host.trim();
+                if !host.is_empty() {
+                    policy.allow.insert(normalize_host(host));
+                }
             }
         }
-        if added {
-            self.sources.push(source.to_string());
-        }
+        policy
     }
 
     /// Extend this policy with more hosts (the programmatic form of the environment override).
@@ -495,8 +413,6 @@ impl SshPolicy {
     }
 
     fn sources_description(&self) -> String {
-        // `default_allowlist` always seeds `sources` with "built-in defaults", so this is never
-        // empty; the arm is kept for a policy assembled without that seeding.
         match self.sources.as_slice() {
             [] => "the built-in defaults".to_string(),
             [one] => one.clone(),
@@ -1438,7 +1354,6 @@ fn normalize_host(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     /// A policy carrying the two fixture hosts the command cases name. The built-in list is
     /// empty (see [`DEFAULT_ALLOW_HOSTS`]), so every allow case must come from somewhere
@@ -1821,193 +1736,5 @@ mod tests {
         assert!(reason.contains("`evil.example`"), "{reason}");
         assert!(reason.contains("built-in defaults"), "{reason}");
         assert!(reason.contains("ask the supervisor"), "{reason}");
-    }
-
-    /// A unique scratch config home under the OS temp dir.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jack-782-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
-    }
-
-    /// Serialises the two `from_process` cases: both point `JACK_CONFIG_DIR` at their own scratch
-    /// home, and the variable is process-global.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Write `env.JACK_SSH_ALLOW_HOSTS` into the user settings layer of `dir`.
-    fn write_user_env(dir: &Path, hosts: &str) -> jack_config::SettingsLayers {
-        std::fs::write(
-            dir.join("settings.json"),
-            format!(r#"{{"env":{{"JACK_SSH_ALLOW_HOSTS":"{hosts}"}}}}"#),
-        )
-        .expect("write settings");
-        jack_config::SettingsLayers::resolve(&std::env::current_dir().expect("cwd"), dir)
-    }
-
-    /// #782 parts 1 and 2, through the production entry point: `from_process` reads the operator's
-    /// own settings `env` on EVERY call, and unions it with the inherited variable.
-    ///
-    /// Both halves fail on the pre-#782 code: the settings value was never read at all, so the
-    /// `first.example` host was refused, and with the variable also exported the settings host
-    /// stayed refused because the inherited value alone was used.
-    #[test]
-    fn from_process_reads_settings_live_and_unions_it_with_the_inherited_env() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let home = scratch("union");
-        write_user_env(&home, "settings-only.example");
-        std::env::set_var("JACK_CONFIG_DIR", &home);
-        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "env-only.example");
-
-        let policy = SshPolicy::from_process();
-        assert!(
-            policy.allows("settings-only.example"),
-            "the settings host must be applied to the next command: {policy:?}"
-        );
-        assert!(
-            policy.allows("env-only.example"),
-            "the inherited host is still allowed — the union only ever widens"
-        );
-        assert!(policy.allows("localhost"), "loopback is never lost");
-        assert!(
-            policy.check_command("ssh absent.example true").is_err(),
-            "a host in NEITHER source is still refused"
-        );
-        // Both contributing sources are named, so the model can tell which lists applied.
-        let sources = policy.sources_description();
-        for needle in ["settings.json", SSH_ALLOW_HOSTS_ENV] {
-            assert!(
-                sources.contains(needle),
-                "`{needle}` missing from {sources}"
-            );
-        }
-
-        // A live edit — no restart, no new policy object, just the next call.
-        write_user_env(&home, "settings-only.example,added-later.example");
-        let after = SshPolicy::from_process();
-        assert!(
-            after.allows("added-later.example"),
-            "an edit to the settings file must apply to the next resolution: {after:?}"
-        );
-        assert!(
-            after.allows("settings-only.example"),
-            "the earlier host stays"
-        );
-
-        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
-        std::env::remove_var("JACK_CONFIG_DIR");
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A cloned repo must not be able to widen egress: only the operator's own settings file may
-    /// add hosts. `crates/jack-perm`'s project and local layers live at `<cwd>/.jack/`, and `.jack/`
-    /// is not gitignored beyond `debug/` (`.gitignore`), so a repo can ship its own list. Here the
-    /// operator's home carries `user.example` and the repo's two layers carry hosts of their own.
-    #[test]
-    fn a_cloned_repo_cannot_widen_the_allowlist() {
-        let layers = scratch_layers("cloned-repo");
-        write_layer_env(&layers.user, "user.example");
-        write_layer_env(&layers.project, "project.example");
-        write_layer_env(&layers.local, "local.example");
-
-        let policy = SshPolicy::from_settings_layers(&layers);
-        assert!(
-            policy.allows("user.example"),
-            "the operator's own settings file still widens: {policy:?}"
-        );
-        assert!(
-            !policy.allows("project.example"),
-            "a committed `.jack/settings.json` must not widen egress: {policy:?}"
-        );
-        assert!(
-            !policy.allows("local.example"),
-            "`settings.local.json` in a clone must not widen egress: {policy:?}"
-        );
-
-        // The refusal names the one file that actually applied, not every file consulted.
-        let sources = policy.sources_description();
-        assert!(sources.contains("settings.json"), "{sources}");
-        assert_eq!(
-            sources.matches(".jack").count(),
-            0,
-            "no repo layer is named as a widening source: {sources}"
-        );
-    }
-
-    /// The operator's file is named first and the inherited variable after it, so the refusal reads
-    /// in the order the policy was built.
-    #[test]
-    fn the_operator_file_is_named_before_the_inherited_variable() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let layers = scratch_layers("order");
-        write_layer_env(&layers.user, "user.example");
-        write_layer_env(&layers.project, "project.example");
-        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "env.example");
-
-        let policy = SshPolicy::from_settings_layers(&layers);
-        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
-        let sources = policy.sources_description();
-        let file = sources.find("settings.json").expect("user file named");
-        let inherited = sources
-            .find(SSH_ALLOW_HOSTS_ENV)
-            .unwrap_or_else(|| panic!("inherited value not named: {sources}"));
-        assert!(
-            file < inherited,
-            "the settings source must be named before the inherited one: {sources}"
-        );
-        assert!(
-            policy.allows("env.example"),
-            "the inherited host still applies: {policy:?}"
-        );
-    }
-
-    /// A scratch [`jack_config::SettingsLayers`] with all four paths under one temp root, and the
-    /// parent directories created. Distinct from [`scratch`] because these cases must not depend on
-    /// the process cwd or on `JACK_CONFIG_DIR`.
-    fn scratch_layers(tag: &str) -> jack_config::SettingsLayers {
-        let root = scratch(tag);
-        let user = root.join("user");
-        let project = root.join("project");
-        std::fs::create_dir_all(&user).expect("user dir");
-        std::fs::create_dir_all(&project).expect("project dir");
-        jack_config::SettingsLayers {
-            managed: root.join("managed-settings.json"),
-            user: user.join("settings.json"),
-            project: project.join(".jack/settings.json"),
-            local: project.join(".jack/settings.local.json"),
-        }
-    }
-
-    /// Write `env.{SSH_ALLOW_HOSTS_ENV}` into an arbitrary layer path.
-    fn write_layer_env(path: &Path, hosts: &str) {
-        std::fs::create_dir_all(path.parent().expect("layer parent")).expect("layer dir");
-        std::fs::write(
-            path,
-            format!(r#"{{"env":{{"{SSH_ALLOW_HOSTS_ENV}":"{hosts}"}}}}"#),
-        )
-        .expect("write layer");
-    }
-
-    /// A source that adds nothing is not named, so the refusal does not imply an empty list was
-    /// consulted and the sources stay honest.
-    #[test]
-    fn a_source_that_contributes_nothing_is_not_named() {
-        let policy = SshPolicy::from_parts(&[], None);
-        assert_eq!(policy.sources_description(), "built-in defaults");
-
-        let partial = SshPolicy::from_parts(
-            &[("empty-settings".to_string(), String::new())],
-            Some("h.example"),
-        );
-        assert!(partial.allows("h.example"));
-        assert!(
-            !partial.sources_description().contains("empty-settings"),
-            "{}",
-            partial.sources_description()
-        );
     }
 }

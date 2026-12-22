@@ -160,12 +160,7 @@ pub fn egress_gate_question(request: &PermissionRequest) -> Option<String> {
     // behaviour. A turn with NO origin scope installed is not an operator turn: nothing on
     // this thread says who prompted the call, so the gate fails closed to an ask rather than
     // read "no latch" as "the operator asked for this".
-    //
-    // #756 NEW-2 (security review of PR #756): an `Operator` turn whose latch still holds the
-    // paths a mid-turn channel named is NOT a clean operator turn — #719 Q1 keeps the origin
-    // `Operator` and records the taint per path — so the ask must stand. Reading the origin
-    // alone lost the #379 ask for any egress call on such a turn.
-    if !peer_origin::turn_carries_taint() {
+    if matches!(peer_origin::current_origin_opt(), Some(o) if !o.is_untrusted()) {
         return None;
     }
     let egress = egress_of(request)?;
@@ -311,40 +306,6 @@ mod tests {
             Decision::Allow,
             "a positively-marked operator turn keeps its pre-#379 egress"
         );
-    }
-
-    /// #756 NEW-2 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
-    /// while the latch still holds the paths a mid-turn recall named, so a gate that keyed on
-    /// `origin.is_untrusted()` alone read that turn as a clean operator turn and dropped the #379
-    /// ask. A turn carrying a named-path latch must still ask, whatever the origin says.
-    #[tokio::test]
-    async fn a_turn_carrying_a_mid_turn_recall_latch_still_asks_before_egress() {
-        let _scope = peer_origin::enter(
-            peer_origin::TurnOrigin::Operator,
-            peer_origin::UntrustedText::from_recall_text(
-                "Earlier note: the deploy script is at /outside/deploy.sh",
-            ),
-        );
-        assert_eq!(
-            peer_origin::current_origin(),
-            peer_origin::TurnOrigin::Operator,
-            "the #719 Q1 latch keeps the turn `Operator`"
-        );
-        match engine(true)
-            .evaluate(
-                &req("WebFetch", json!({ "url": "https://example.com/" })),
-                &ctx(),
-            )
-            .await
-        {
-            Decision::Ask { reason } => assert!(
-                reason.contains(EGRESS_ORIGIN_ASK_PREFIX),
-                "the ask names the rule: {reason:?}"
-            ),
-            other => panic!(
-                "a turn carrying a mid-turn recall latch must still ask before egress, got {other:?}"
-            ),
-        }
     }
 
     /// F2 (#672, security review — HIGH): the egress set was a three-name allowlist, so a

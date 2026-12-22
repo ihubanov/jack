@@ -2850,15 +2850,6 @@ fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
         .sum()
 }
 
-/// #797: a process-local counter for detached-continuation report ids.
-///
-/// The report log dedupes a deposit by spawn id, so two continuations must never share one — a
-/// pid alone collides across continuations inside the same process.
-fn next_continuation_seq() -> u64 {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The named spawns this session can continue (#420).
 ///
 /// The captured `Agent` description promises two separate behaviours a lead must not confuse:
@@ -2873,24 +2864,43 @@ fn next_continuation_seq() -> u64 {
 /// kept, together with the conversation it ended on; `SendMessage {to: name}` runs that same child
 /// again with the new message appended, so it resumes with its context instead of starting over.
 pub struct SpawnedAgents {
-    /// Shared (`Arc`) rather than plainly owned: a continuation that outlives its budget is handed
-    /// to a detached task that must put the child back when it finally ends (#797).
-    entries: Arc<std::sync::Mutex<Vec<(String, SpawnedAgent)>>>,
-    /// #797: where a **detached** continuation's late report is deposited. `None` leaves the
-    /// budget's expiry with no way to deliver, so the wait is left unbounded.
-    channel: Option<NotificationChannel>,
-    /// #797: how long one foreground continuation may hold the lead's turn before it is handed
-    /// back. Same rule as the spawn budget ([`crate::promotion::PROMOTE_SECS`], #576): expiry
-    /// means *detached*, never failed. `None` awaits exactly as before, for an embedder that has
-    /// no way to collect a detached reply.
-    continue_budget: Option<std::time::Duration>,
+    entries: std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
+    /// **#797**: how a continuation that outlives its budget is detached. Installed by the runner at
+    /// the first spawn, because the registry is built before the runner and `SendMessage` continues a
+    /// name through the registry alone — the continuation path therefore never sees the runner.
+    /// `None` (an embedder with no dispatcher) keeps the bare, unbounded wait.
+    detach: std::sync::Mutex<Option<Arc<DetachContext>>>,
+}
+
+/// **#797**: the runner state a detached continuation needs after the lead is handed back.
+///
+/// A continuation runs off the lead's turn once it is adopted, so everything the join touches — the
+/// channel its report lands on, the registry row it closes, the tree row it settles, the hook seam
+/// that fires `SubagentStop` — must be reachable from the registry, not only from the borrowed
+/// runner.
+struct DetachContext {
+    dispatcher: Arc<dyn BackgroundDispatcher>,
+    channel: NotificationChannel,
+    thresholds: crate::promotion::Thresholds,
+    hooks: Option<SubagentHookSeam>,
+    tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    observer: Option<Arc<dyn TurnObserver>>,
+    /// The operator arm: a message arriving mid-continuation detaches it at once.
+    prompts: Option<crate::agent::PromptQueue>,
 }
 
 /// One continuable spawn: idle (holding its child and history) or mid-continuation.
 enum SpawnedAgent {
     Idle {
         /// The child agent, reusable: [`Agent::run_with`] takes `&self`.
-        child: Arc<Agent>,
+        ///
+        /// Held **by value**, not in an `Arc`: #797 makes a continuation a run that can be handed to
+        /// the dispatcher, and `AdoptedJob::run` yields the owned `Agent` back. An `Arc` here would
+        /// need unwrapping at that seam for nothing — a continuation takes the child out of the
+        /// registry outright and no other holder exists while it runs. Boxed for the same reason an
+        /// `Arc` would be one allocation: an `Agent` dwarfs the `Busy` variant and tripped
+        /// `clippy::large_enum_variant`, so the indirection keeps the enum one pointer wide.
+        child: Box<Agent>,
         /// The conversation the child ended on — the context a continuation resumes with.
         messages: Vec<Message>,
     },
@@ -2907,35 +2917,42 @@ impl Default for SpawnedAgents {
 
 impl SpawnedAgents {
     /// An empty registry.
-    ///
-    /// #797: the continuation budget defaults to the SAME live threshold the spawn path promotes
-    /// on ([`crate::promotion::thresholds`]), read here so one operator `JACK_PROMOTE_SECS`
-    /// override moves both. An `Agent` run is legitimately slower than a shell command, but it is
-    /// the same kind of run, so it answers to the same knob rather than adding a second number.
     pub fn new() -> Self {
         Self {
-            entries: Arc::new(std::sync::Mutex::new(Vec::new())),
-            channel: None,
-            continue_budget: Some(crate::promotion::thresholds().promote),
+            entries: std::sync::Mutex::new(Vec::new()),
+            detach: std::sync::Mutex::new(None),
         }
     }
 
-    /// #797: where a continuation that outlives its budget reports. The session's own channel, so a
-    /// detached reply arrives as the same teammate notification a background child sends.
-    #[must_use]
-    pub fn with_reports(mut self, channel: NotificationChannel) -> Self {
-        self.channel = Some(channel);
-        self
-    }
-
-    /// #797: bound a foreground continuation, or `None` to await it to the end.
-    ///
-    /// The same setter shape as [`crate::SubagentRunner::with_promote_thresholds`], for a test that
-    /// must not wait out the shipping budget.
-    #[must_use]
-    pub fn with_continue_budget(mut self, budget: Option<std::time::Duration>) -> Self {
-        self.continue_budget = budget;
-        self
+    /// **#797**: arm continuation detaching. Called by the runner at each spawn (where every part is
+    /// finally in place), so a `SendMessage` continuation — which reaches the registry and never the
+    /// runner — gets the same bounded, operator-aware wait a fresh foreground spawn does. A later
+    /// call replaces an earlier one: there is one session and one dispatcher behind it, and the
+    /// observer/hooks can be re-armed between spawns.
+    // Eight arguments (one over the bound): the first two are where the run is handed and the
+    // remaining six are verbatim [`DetachContext`] fields, which the runner already holds as
+    // separate members. Bundling them into a struct here would only move the same six values into a
+    // literal at the one call site.
+    #[allow(clippy::too_many_arguments)]
+    fn install_detach(
+        &self,
+        dispatcher: Arc<dyn BackgroundDispatcher>,
+        channel: NotificationChannel,
+        thresholds: crate::promotion::Thresholds,
+        hooks: Option<SubagentHookSeam>,
+        tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+        observer: Option<Arc<dyn TurnObserver>>,
+        prompts: Option<crate::agent::PromptQueue>,
+    ) {
+        *self.detach.lock_ok() = Some(Arc::new(DetachContext {
+            dispatcher,
+            channel,
+            thresholds,
+            hooks,
+            tasks,
+            observer,
+            prompts,
+        }));
     }
 
     /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
@@ -2952,7 +2969,7 @@ impl SpawnedAgents {
         let entry = (
             name.to_owned(),
             SpawnedAgent::Idle {
-                child: Arc::new(child),
+                child: Box::new(child),
                 messages,
             },
         );
@@ -2983,7 +3000,7 @@ impl SpawnedAgents {
             let mut entries = self.entries.lock_ok();
             let index = entries.iter().position(|(existing, _)| existing == name)?;
             match std::mem::replace(&mut entries[index].1, SpawnedAgent::Busy) {
-                SpawnedAgent::Idle { child, messages } => Some((child, messages)),
+                SpawnedAgent::Idle { child, messages } => Some((*child, messages)),
                 SpawnedAgent::Busy => None,
             }
         };
@@ -3011,96 +3028,86 @@ impl SpawnedAgents {
             }],
             is_meta: false,
         });
-        // #797: bound the wait. A continuation is a FOREGROUND `Agent` await like any spawn, and
-        // §11.3 already says such an await must not hold the lead's turn indefinitely — the spawn
-        // path has done that since #576, but this one did not, so `SendMessage {to: name}` to a
-        // long child blocked the lead's thread for as long as that child ran (2 h 23 min in the
-        // incident). With no budget, or no channel to deliver a detached reply on, await exactly
-        // as before.
-        let budget = match (&self.channel, self.continue_budget) {
-            (Some(_), Some(budget)) => budget,
-            _ => {
-                let outcome = child.run_with(messages.clone(), None).await;
-                return Some(self.continuation_output(name, child, messages, outcome));
+        // #797: a continuation is a foreground wait like any other and used to be a bare
+        // `run_with(...).await` with no budget — the whole 2 h 23 min in the incident. It races the
+        // same operator arm and budget a fresh spawn does.
+        //
+        // The future owns the child (`run_with` borrows), so it can outlive this frame when the run
+        // is adopted — which is why the type is taken here, before the child moves into it.
+        let agent_type = child
+            .config()
+            .agent_type
+            .clone()
+            .unwrap_or_else(|| CONTINUATION_AGENT_TYPE.to_owned());
+        let work = run_continuation_owned(child, messages.clone());
+        // The detach context is installed by the runner at each spawn; a registry with none (an
+        // embedder, a unit test) keeps the bare unbounded wait it always had.
+        let context = self.detach.lock_ok().clone();
+        let Some(context) = context else {
+            let (child, outcome) = work.await;
+            return Some(self.finish_continuation(name, child, messages, outcome));
+        };
+        let thresholds = context.thresholds;
+        let promote = thresholds.promote;
+        let description = format!("continuation of \"{name}\"");
+        let watch: Option<crate::promotion::RunFut<()>> = context.prompts.as_ref().map(|queue| {
+            let queue = queue.clone();
+            Box::pin(crate::promotion::operator_spoke(queue)) as crate::promotion::RunFut<()>
+        });
+        let hint = {
+            let observer = context.observer.clone();
+            let hint_description = description.clone();
+            move || {
+                if let Some(observer) = &observer {
+                    observer.notice(&crate::promotion::hint_text(&hint_description, promote));
+                }
             }
         };
-        // The raced future must OWN the child, not borrow it: on elapse it is moved into a spawned
-        // task, which needs `'static`.
-        let running_child = Arc::clone(&child);
-        let running_messages = messages.clone();
-        let work = async move { running_child.run_with(running_messages, None).await };
-        match crate::promotion::race(work, budget).await {
-            // Finished inside the budget: nothing changed for the lead.
-            crate::promotion::Race::Finished(outcome) => {
-                Some(self.continuation_output(name, child, messages, outcome))
-            }
-            // The budget expired with the run still suspended. Hand the run ITSELF to a detached
-            // task — never a fresh `SendMessage`, which would redo the work it already did.
-            crate::promotion::Race::Elapsed(suspended) => {
-                let entries = Arc::clone(&self.entries);
-                let channel = self
-                    .channel
-                    .clone()
-                    .expect("a channel is why this branch was taken");
-                let owned_name = name.to_owned();
-                // Unique per continuation: the report log dedupes a deposit by spawn id, so two
-                // continuations of one name must not share one.
-                let handle = SpawnHandle::new(
-                    format!("continuation-{name}-{}", next_continuation_seq()),
-                    text.to_owned(),
-                );
-                let child_again = Arc::clone(&child);
-                let history = messages.clone();
-                tokio::spawn(async move {
-                    let deposited = match suspended.await {
-                        Ok(result) => {
-                            let reply = append_bound_note(
-                                final_report(&result),
-                                &result,
-                                &crate::ChildPartial::ThisResult,
-                            );
-                            Self::restore_in(
-                                &entries,
-                                &owned_name,
-                                child_again,
-                                result.messages.clone(),
-                            );
-                            (reply, false)
-                        }
-                        Err(err) => {
-                            // Same rule as the inline path: the child is not lost, so a failed
-                            // continuation can be retried by name.
-                            Self::restore_in(&entries, &owned_name, child_again, history);
-                            (subagent_error(&err), true)
-                        }
-                    };
-                    channel.notify(crate::agent::CompletionNotification {
-                        handle,
-                        report: deposited.0,
-                        bound_note: None,
-                        brief: None,
-                        is_error: deposited.1,
-                        terminal: true,
-                    });
+        match crate::promotion::race_with_watch(work, thresholds, hint, watch).await {
+            Ok((child, outcome)) => Some(self.finish_continuation(name, child, messages, outcome)),
+            Err((suspended, stop)) => {
+                let spawn_id = uuid::Uuid::new_v4().to_string();
+                // Nothing restores the child to `Idle` at the join (this registry has no resume
+                // hook there), so the name is dropped below rather than left `Busy` forever. The
+                // work is not lost: it keeps running detached and reports on the channel.
+                let adopted = context.dispatcher.adopt(AdoptedJob {
+                    handle: SpawnHandle::new(spawn_id.clone(), description.clone()),
+                    run: suspended,
+                    channel: context.channel.clone(),
+                    hooks: context.hooks.clone(),
+                    tasks: context.tasks.clone(),
+                    tree: context.observer.clone(),
+                    agent_type,
                 });
+                if adopted.is_ok() {
+                    self.forget(name);
+                }
                 Some(ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    content: crate::promotion::detached_continuation_text(name, budget),
+                    content: match &adopted {
+                        Ok(()) => {
+                            crate::promotion::moved_text(&spawn_id, &description, promote, stop)
+                        }
+                        Err(err) => format!(
+                            "the continuation of \"{name}\" passed its foreground budget but \
+                             could not be moved to the background: {err}"
+                        ),
+                    },
                     blocks: None,
                     transcript: None,
-                    is_error: false,
+                    is_error: adopted.is_err(),
                     outcome: None,
                 })
             }
         }
     }
 
-    /// The lead-facing result of a continuation that ended inside its budget (or with no budget).
-    fn continuation_output(
+    /// The result of a continuation that stayed in the foreground.
+    fn finish_continuation(
         &self,
         name: &str,
-        child: Arc<Agent>,
+        child: Agent,
         messages: Vec<Message>,
         outcome: Result<RunResult, ProviderError>,
     ) -> ToolOutput {
@@ -3114,7 +3121,7 @@ impl SpawnedAgents {
                     &result,
                     &crate::ChildPartial::ThisResult,
                 );
-                self.restore(name, Arc::clone(&child), result.messages.clone());
+                self.restore(name, child, result.messages.clone());
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
@@ -3142,22 +3149,21 @@ impl SpawnedAgents {
         }
     }
 
-    /// Put a child back to idle after a continuation (a no-op if a newer spawn took the name).
-    fn restore(&self, name: &str, child: Arc<Agent>, messages: Vec<Message>) {
-        Self::restore_in(&self.entries, name, child, messages);
+    /// Drop `name` from the registry (a detached continuation's child is no longer idle here).
+    fn forget(&self, name: &str) {
+        self.entries
+            .lock_ok()
+            .retain(|(existing, _)| existing != name);
     }
 
-    /// [`Self::restore`] over a borrowed `Arc` cell, for the detached task that no longer has
-    /// `&self` (#797).
-    fn restore_in(
-        entries: &std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
-        name: &str,
-        child: Arc<Agent>,
-        messages: Vec<Message>,
-    ) {
-        let mut entries = entries.lock_ok();
+    /// Put a child back to idle after a continuation (a no-op if a newer spawn took the name).
+    fn restore(&self, name: &str, child: Agent, messages: Vec<Message>) {
+        let mut entries = self.entries.lock_ok();
         if let Some((_, slot)) = entries.iter_mut().find(|(existing, _)| existing == name) {
-            *slot = SpawnedAgent::Idle { child, messages };
+            *slot = SpawnedAgent::Idle {
+                child: Box::new(child),
+                messages,
+            };
         }
     }
 }
@@ -3430,6 +3436,11 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// override applies. A test pins short budgets here instead of writing process-wide variables,
     /// which would race every other test's children.
     promote_thresholds: Option<crate::promotion::Thresholds>,
+    /// **#797**: the session's queued-operator-prompt channel. A foreground run races its budget
+    /// **and** this: a prompt arriving mid-run outranks the wait, so the run detaches at once and
+    /// the lead is handed back to the operator's message. `None` keeps the pre-#797 behaviour
+    /// exactly — a runner with no channel waits out the budget as it always did.
+    prompts: Option<crate::agent::PromptQueue>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -3448,6 +3459,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             ceiling: None,
             auto_background: false,
             promote_thresholds: None,
+            prompts: None,
         }
     }
 
@@ -3475,6 +3487,23 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
     #[must_use]
     pub fn with_promote_thresholds(mut self, thresholds: crate::promotion::Thresholds) -> Self {
         self.promote_thresholds = Some(thresholds);
+        self
+    }
+
+    /// **#797**: let an operator message preempt a foreground wait.
+    ///
+    /// Hand the **same** queue the lead's own turn peeks (`Agent::with_queued_prompts`). A prompt
+    /// typed into a busy session is then delivered without waiting a long tool call out: the run
+    /// detaches to the background and the lead's turn continues to its next pass, where the queue
+    /// is read. Without this a 2 h foreground `Agent` held the lead for 2 h with the operator's
+    /// stop request sitting unread (issue #797).
+    ///
+    /// Not gated on a dispatcher: a run with no dispatcher still benefits, because the lead stops
+    /// blocking on it and reaches the message — the child is simply awaited further down the same
+    /// turn rather than adopted.
+    #[must_use]
+    pub fn with_queued_prompts(mut self, prompts: crate::agent::PromptQueue) -> Self {
+        self.prompts = Some(prompts);
         self
     }
 
@@ -3748,12 +3777,34 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
         // It needs all three of a dispatcher, a channel to report on, and the switch; without them
         // there is nowhere to hand the run and it is awaited exactly as it always was.
+        //
+        // #797: the wait also races the operator. A message typed into the session while this run
+        // streams hands the run back at once — the lead must not be held inside one tool call for
+        // hours with the operator's text unread.
         let handoff = match (self.dispatcher.as_ref(), self.channel.as_ref()) {
             (Some(dispatcher), Some(channel)) if self.auto_background => {
                 Some((dispatcher, channel))
             }
             _ => None,
         };
+        // #797: arm the SAME hand-off for continuations. `SendMessage` reaches a named child through
+        // the registry and never through this runner, so without this install a continuation kept the
+        // bare unbounded wait — the second half of the incident (a continuation is exactly what the
+        // operator was blocked behind). Installed here because it is the one place all the parts
+        // exist; a later spawn re-arms it, which is what keeps a mid-session observer or hook seam
+        // current.
+        if let (Some(spawned), Some((dispatcher, channel))) = (self.spawned.as_ref(), handoff) {
+            spawned.install_detach(
+                Arc::clone(dispatcher),
+                channel.clone(),
+                self.promote_thresholds
+                    .unwrap_or_else(crate::promotion::thresholds),
+                self.hooks.clone(),
+                self.tasks.clone(),
+                self.observer.clone(),
+                self.prompts.clone(),
+            );
+        }
         let (child, run) = if let Some((dispatcher, channel)) = handoff {
             let thresholds = self
                 .promote_thresholds
@@ -3768,12 +3819,19 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     }
                 }
             };
-            match crate::promotion::race_with_hint(run_fut, thresholds, hint).await {
+            // #797: the operator arm. Boxed so `None` costs nothing on a runner with no channel.
+            let watch: Option<crate::promotion::RunFut<()>> = self.prompts.as_ref().map(|queue| {
+                let queue = queue.clone();
+                Box::pin(crate::promotion::operator_spoke(queue))
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            });
+            match crate::promotion::race_with_watch(run_fut, thresholds, hint, watch).await {
                 // Finished inside the budget: nothing changed for the lead.
                 Ok(pair) => pair,
-                // The budget expired with the run still suspended. Hand the run itself over —
-                // never a fresh dispatch, which would redo every tool call it has already made.
-                Err(suspended) => {
+                // The budget expired (or the operator spoke) with the run still suspended. Hand the
+                // run itself over — never a fresh dispatch, which would redo every tool call it has
+                // already made.
+                Err((suspended, stop)) => {
                     let adopted = dispatcher.adopt(AdoptedJob {
                         handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
                         run: suspended,
@@ -3786,12 +3844,19 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     if let Err(err) = adopted {
                         // #563's shape: the lead must not be told to wait for a report nobody is
                         // producing. Close what this path opened and say why, as an error.
-                        let text = format!(
-                            "sub-agent (\"{}\") ran past {}s but could not be moved to the \
-                             background: {err}",
-                            spec.description,
-                            promote.as_secs()
-                        );
+                        let text = match stop {
+                            crate::promotion::Stop::Budget => format!(
+                                "sub-agent (\"{}\") ran past {}s but could not be moved to the \
+                                 background: {err}",
+                                spec.description,
+                                promote.as_secs()
+                            ),
+                            crate::promotion::Stop::Operator => format!(
+                                "the operator spoke while sub-agent (\"{}\") was running, but it \
+                                 could not be moved to the background: {err}",
+                                spec.description
+                            ),
+                        };
                         if let Some(observer) = &self.observer {
                             observer.subagent_finished(&agent_id, false, Some(&text));
                         }
@@ -3850,10 +3915,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     return ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        content: crate::promotion::promoted_text(
+                        content: crate::promotion::moved_text(
                             &agent_id,
                             &spec.description,
                             promote,
+                            stop,
                         ),
                         blocks: None,
                         transcript: None,
@@ -4489,6 +4555,25 @@ async fn run_child_for_report_owned(
     observer: Option<Arc<dyn TurnObserver>>,
 ) -> (Agent, Result<RunResult, ProviderError>) {
     let result = run_child_for_report(&child, &label, messages, observer.as_deref()).await;
+    (child, result)
+}
+
+/// #797: the `agent_type` a detached continuation reports under, when the child itself has none.
+/// A continuation is not a fresh spawn, but saying "continuation" for a child whose `AgentConfig`
+/// already carries a type would lose the type the `SubagentStart` fired with.
+pub const CONTINUATION_AGENT_TYPE: &str = "continuation";
+
+/// [`continue_named`](SpawnedAgents::continue_named)'s run, over an **owned** child.
+///
+/// #797: a continuation is now a bounded foreground wait, and a run that outlives the budget is
+/// adopted — so the future cannot borrow the caller's frame, for the same reason #576 gave
+/// [`run_child_for_report_owned`]. The child comes back because the in-budget path restores it to
+/// the registry.
+async fn run_continuation_owned(
+    child: Agent,
+    messages: Vec<Message>,
+) -> (Agent, Result<RunResult, ProviderError>) {
+    let result = child.run_with(messages, None).await;
     (child, result)
 }
 
@@ -7798,121 +7883,6 @@ mod tests {
         );
     }
 
-    /// #797 — a **continuation** is a foreground `Agent` await too, and it had no budget at all.
-    ///
-    /// `SendMessage {to: name}` to a long child held the lead's thread for the child's whole run
-    /// (2 h 23 min in the incident). The spawn path was bounded by #576; this one must be too, by
-    /// the same rule: expiry means *detached*, never failed. The child keeps running, it is put
-    /// back continuable by name when it ends, and the reply arrives on the report channel.
-    #[tokio::test]
-    async fn a_long_foreground_continuation_is_detached_and_still_reports() {
-        let gate = Gate::closed();
-        let channel = NotificationChannel::new();
-        let spawned = SpawnedAgents::new()
-            .with_reports(channel.clone())
-            .with_continue_budget(Some(std::time::Duration::from_millis(120)));
-
-        // Recorded straight into the registry: the spawn is not what this test is about, so the
-        // only run is the continuation — and the gate then blocks exactly that.
-        let child = Agent::new(
-            Box::new(GatedProvider {
-                gate: Arc::clone(&gate),
-                text: "child report: fixed line 12".into(),
-            }),
-            crate::AgentConfig::default(),
-        );
-        spawned.record(
-            "scout",
-            child,
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "find the lexer".into(),
-                }],
-                is_meta: false,
-            }],
-        );
-
-        // THE RED: on unmodified `main` this await never returns while the child runs, so the
-        // lead's turn is held for the child's whole life.
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            spawned.continue_named("scout", "now fix it"),
-        )
-        .await
-        .expect("the foreground continuation outlived its budget and never handed the turn back")
-        .expect("a recorded name is continuable");
-
-        assert!(
-            !out.is_error,
-            "a detached continuation is not an error: {}",
-            out.content
-        );
-        assert!(
-            out.content.contains(crate::promotion::PROMOTED_MARKER),
-            "the lead must be told the run moved to the background: {}",
-            out.content
-        );
-        assert!(
-            out.content.contains("scout"),
-            "the notice names the child it detached: {}",
-            out.content
-        );
-        assert!(
-            !out.content.contains("child report"),
-            "the report cannot be in hand yet: {}",
-            out.content
-        );
-        assert!(
-            channel.is_empty(),
-            "no report until the detached continuation actually finishes"
-        );
-
-        // The child was handed off, not restarted and not lost: releasing it produces the reply.
-        gate.open();
-        let notifications = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let drained = channel.drain();
-                if !drained.is_empty() {
-                    break drained;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the released continuation reports on the channel");
-
-        assert_eq!(notifications.len(), 1, "exactly one terminal report");
-        assert!(notifications[0].terminal);
-        assert!(
-            notifications[0]
-                .handle
-                .id
-                .starts_with("continuation-scout-"),
-            "the report is attributed to this continuation: {}",
-            notifications[0].handle.id
-        );
-        assert!(
-            notifications[0].report.contains("child report"),
-            "report: {}",
-            notifications[0].report
-        );
-
-        // And the child is continuable again — a detached run must not leave the name `Busy`.
-        let again = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            spawned.continue_named("scout", "and the parser"),
-        )
-        .await
-        .expect("a second continuation is accepted, not blocked on a stale Busy slot")
-        .expect("the child is still recorded");
-        assert!(
-            !again.content.contains("already continuing"),
-            "the detached run put the child back: {}",
-            again.content
-        );
-    }
-
     /// Records the harness notices a lead would receive, so a `notice` can be graded (#576).
     ///
     /// Entries are tagged: `'n'` for a `notice`, `'t'` for a tool result. Both live in one Vec so a
@@ -8178,6 +8148,272 @@ mod tests {
             folded,
             "a promoted child's report reaches the lead like any background report"
         );
+    }
+
+    /// #797 RED — a **named continuation** is a foreground wait like every other one.
+    ///
+    /// This is the incident's shape exactly: one `Agent` call was followed 2 h 23 min later by a
+    /// `SendMessage` continuation ("749 fixer resume"), and the lead was held for the whole run. The
+    /// #576 race lives in `spawn()`, but a continuation reaches the child through
+    /// `SpawnedAgents::continue_named` (via `SendMessageRunner`) and never through the runner at all —
+    /// so `continue_named`'s bare `run_with(..).await` had no budget, no hint and no adopter.
+    ///
+    /// RED before the fix: the continuation is awaited to completion, blowing the budget.
+    #[tokio::test]
+    async fn a_named_continuation_outliving_the_budget_detaches_instead_of_blocking_the_lead() {
+        let gate = Gate::closed();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let factory = {
+            let gate = std::sync::Arc::clone(&gate);
+            let calls = std::sync::Arc::clone(&calls);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(OpensOnceThenGates {
+                        gate: std::sync::Arc::clone(&gate),
+                        calls: std::sync::Arc::clone(&calls),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let spawned = std::sync::Arc::new(SpawnedAgents::new());
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory)
+                .with_spawned(std::sync::Arc::clone(&spawned))
+                .with_background(
+                    std::sync::Arc::new(ThreadDispatcher {
+                        done: std::sync::Arc::new(std::sync::Mutex::new(done_tx)),
+                    }),
+                    channel.clone(),
+                )
+                .with_auto_background(true)
+                .with_promote_thresholds(crate::promotion::Thresholds {
+                    // Generous enough that the child's *first* turn (an immediate stub) completes
+                    // inside it, so the name really is recorded; short enough that a bounded wait
+                    // still returns well inside this test's patience.
+                    promote: std::time::Duration::from_millis(300),
+                    hint: None,
+                }),
+        );
+        // The dispatch answers at once, so the child is kept continuable under its name.
+        let dispatch = runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "fix the resume",
+                    "prompt": "fix the resume",
+                    "name": "fixer",
+                }),
+            )
+            .await;
+        assert!(!dispatch.is_error, "{}", dispatch.content);
+
+        let scratch = std::env::temp_dir().join(format!("jack-797-{}", uuid::Uuid::new_v4()));
+        let sender = crate::team::SendMessageRunner::new(crate::team::TeammateBus::new(
+            &scratch,
+            "team-lead",
+            "default",
+        ))
+        .with_spawned(std::sync::Arc::clone(&spawned));
+
+        // The child's SECOND turn blocks on the gate; the 50 ms budget runs out well inside this.
+        let started = std::time::Instant::now();
+        let continued = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            sender.run(
+                "call-2",
+                "SendMessage",
+                &serde_json::json!({ "to": "fixer", "message": "now the second half" }),
+            ),
+        )
+        .await
+        .expect("797: the continuation must return inside the budget, not when the child finishes");
+        let elapsed = started.elapsed();
+        witness(&format!(
+            "797 continuation came back in {elapsed:?} with: {}",
+            continued.content
+        ));
+
+        assert!(!continued.is_error, "{}", continued.content);
+        assert!(
+            continued
+                .content
+                .contains(crate::promotion::PROMOTED_MARKER),
+            "the lead must be told the run moved to the background: {}",
+            continued.content
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the budget must bound the wait, not the child's lifetime: {elapsed:?}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the detached continuation really was running its second turn"
+        );
+        // It is DETACHED, not finished: the gate is still closed and nothing has reported yet.
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the child must still be running when the lead is handed back"
+        );
+        assert!(channel.is_empty(), "no report until the child finishes");
+
+        // The work is not lost: releasing it lands the report on the channel like any detached run,
+        // so the lead's next turn folds it in.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released continuation finishes");
+        assert!(report.contains("child report"), "report: {report}");
+        assert_eq!(channel.drain().len(), 1, "exactly one terminal report");
+    }
+
+    /// #797 RED (second half, independent of the first) — an operator message typed while a
+    /// foreground `Agent` call streams must reach the lead instead of sitting queued.
+    ///
+    /// In the incident the operator typed at 10:40 and the TUI said "(queued) — the model sees it at
+    /// the next tool call". There was no next tool call for 2 h: the queue is only consumed at the
+    /// TOP of a turn, and a tool call IS the turn. So one long call starves the queue entirely.
+    ///
+    /// The promote budget is TEN seconds here and the message is typed at 100 ms, so only the
+    /// operator arm can bring the call back inside this test's patience.
+    #[tokio::test]
+    async fn an_operator_message_detaches_a_streaming_foreground_child() {
+        let gate = Gate::closed();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let queue = crate::agent::PromptQueue::new();
+        let factory = {
+            let gate = std::sync::Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: std::sync::Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(
+                std::sync::Arc::new(ThreadDispatcher {
+                    done: std::sync::Arc::new(std::sync::Mutex::new(done_tx)),
+                }),
+                channel.clone(),
+            )
+            .with_auto_background(true)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(10),
+                hint: None,
+            })
+            // The very wiring `interactive.rs`/`turn.rs` now hand the runner.
+            .with_queued_prompts(queue.clone());
+
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?")),
+        );
+        let agent = Agent::new(Box::new(lead), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        // The operator types while the child is streaming. A plain thread: the queue is thread-safe
+        // and wakes the tool's waker, so this needs no runtime timer feature.
+        let typer = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                queue.enqueue(crate::agent::QueuedPrompt::operator(
+                    "stop and tell me what you have",
+                ));
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            agent.run(vec![user("delegate this")]),
+        )
+        .await
+        .expect("797: an operator message must preempt the wait, not wait out the 10 s budget");
+        let elapsed = started.elapsed();
+        typer.join().expect("the typing thread joins");
+
+        witness(&format!(
+            "797 an operator message came back to the lead in {elapsed:?}"
+        ));
+        let first = first.unwrap();
+        // The lead's turn ended on its own, having been handed the message — it did not sit inside
+        // the tool call waiting out the child.
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        match &first.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let text = content.as_str().unwrap_or_default();
+                assert!(!is_error, "an operator detach is not an error: {text}");
+                assert!(
+                    text.contains(crate::promotion::PROMOTED_MARKER),
+                    "the lead must be told the run moved to the background: {text}"
+                );
+                assert!(
+                    text.contains("the operator has sent a message"),
+                    "the result must say WHY it returned early, not blame a budget: {text}"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        // Still queued for the next pass — nothing consumed the operator's text on the tool path.
+        assert_eq!(
+            queue.peek().len(),
+            1,
+            "the message is waiting for the next pass"
+        );
+        assert!(channel.is_empty(), "no report until the child finishes");
+    }
+
+    /// `GatedProvider`, but its FIRST stream answers at once: a continuation test needs the initial
+    /// turn to finish (so the child is kept and named) and the second one to block.
+    struct OpensOnceThenGates {
+        gate: std::sync::Arc<Gate>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Provider for OpensOnceThenGates {
+        fn name(&self) -> &str {
+            "opens-once-then-gates"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let gate = std::sync::Arc::clone(&self.gate);
+            let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let inner = futures_util::stream::once(async move {
+                if !first {
+                    gate.wait().await;
+                }
+                futures_util::stream::iter(vec![
+                    Ok(Event::TextDelta {
+                        text: "child report: found it".into(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])
+            });
+            Ok(Box::pin(futures_util::StreamExt::flatten(inner)))
+        }
     }
 
     /// The child's provider blocks inside `stream` until the test releases it, so the registry is
