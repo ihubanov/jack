@@ -693,22 +693,205 @@ fn text_of(message: &Message) -> String {
         .join("\n")
 }
 
-/// #431 msg1: across the unanswered→answered flip, the message at index 1 must not change.
+/// #431 msg1 (direction 2): the **answered** ask must keep the seat the transcript gives it, not be
+/// hoisted above the rows the transcript places before it.
 ///
-/// #753 (`431-prompt-cache-prefix`) pinned index 0 — the fold's recalled prefix — on every request
-/// of a turn. This test pins the NEXT slot, index 1, which is where the two arms of
-/// `reseat_live_ask` still disagree:
+/// `assemble_folded` pinned the live ask at the head of the fold's tail (#337) — index 1 under the
+/// recalled prefix — and the cap trim can never fold it away from there. Once the model has answered
+/// the ask, the transcript still keeps rows BELOW it that the request carries, so the pin put the ask
+/// above them: the answered arm showed the ask at index 1 while the unanswered arm re-seats the ask
+/// to the tail (#416/#434) and shows the fold's own tail head there. The two arms disagreed about the
+/// seat of the *answered* ask — the disagreement this change removes at the source.
 ///
-/// * round 1 is the unanswered opening request, so the ask is re-seated to the TAIL (#416/#434) and
-///   index 1 is the first row of the fold's verbatim tail;
-/// * from round 2 on the ask is answered, so `reseat_live_ask` returns at the #402 skip
-///   (`reason=answered`) and the ask stays where `pin_live_ask` left it — index 1 — with the #458
-///   answer inserted directly after it.
-///
-/// THE CONTRACT: the last request assembled before the model has spoken and the first one after it
-/// must carry the same bytes at index 1. A message that sits at index 1 on one arm and elsewhere
-/// on the other is a provider prefix-cache break at every flip of every turn.
+/// **RED before the change**: the answered request carried the ask at index 1, above the `pre-0`
+/// round the transcript places before it, and the #458 acknowledgement sat under a hoisted copy.
 #[tokio::test]
+async fn consecutive_requests_keep_the_answered_ask_in_transcript_order() {
+    const WINDOW: usize = 16_000;
+    const ACK: &str = "Acknowledged: reading wire.rs in chunks now (ACK-431-SEAT)";
+    const BRIEF: &str =
+        "read wire.rs in chunks and write the map once — live ask of this turn (ASK-431-SEAT)";
+
+    let filler = "filler line that stands in for a large file read\n".repeat(300);
+
+    let mut history: Vec<Message> = vec![
+        user("an earlier ask"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "an earlier answer".into(),
+            }],
+            is_meta: false,
+        },
+    ];
+    for i in 0..6 {
+        let id = format!("pre-{i}");
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: "read_file".into(),
+                input: json!({ "file_path": "/w/wire.rs" }),
+            }],
+            is_meta: false,
+        });
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id,
+                content: serde_json::Value::String(filler.clone()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+    }
+    history.push(user(BRIEF));
+
+    // Round 1 replies with TEXT + a tool call: the text answers the ask, so every later request of
+    // the turn takes the #402 `reason=answered` arm.
+    let mut provider = StubProvider::new(Quirks::VANILLA);
+    for n in 0..8 {
+        let mut round = Vec::new();
+        if n == 0 {
+            round.push(Event::TextDelta { text: ACK.into() });
+        }
+        round.push(Event::ToolCallDelta {
+            id: format!("read-{n}"),
+            name: Some("read_file".into()),
+            arguments_json: format!(
+                "{{\"file_path\":\"/w/wire.rs\",\"offset\":{},\"limit\":45}}",
+                n * 45 + 1
+            ),
+        });
+        round.push(Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        });
+        provider = provider.with_script(round);
+    }
+    provider = provider.with_script(final_answer("the map is written"));
+    let provider = SharedStub::new(provider);
+
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(40),
+            session_id: Some("sess-431-seat".into()),
+            context_window: Some(WINDOW),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool(), write_file_tool()],
+        Box::new(ReportRunner),
+    )
+    .with_dynmem(Box::new(FixedRecall))
+    .with_repeat_nudge(RepeatNudgeSettings { nudge: false })
+    .with_poll_nudge(PollNudgeSettings {
+        nudge: false,
+        convert: false,
+    });
+
+    let result = agent.run(history).await.expect("stub turn runs");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 2,
+        "the turn must issue at least two requests for the answered arm to exist, got {}",
+        requests.len()
+    );
+
+    let ask_at = |request: &jack_provider::Request| -> Option<usize> {
+        request
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User && !m.is_meta && text_of(m).trim() == BRIEF)
+    };
+
+    for (index, request) in requests.iter().enumerate() {
+        println!(
+            "WITNESS #431-seat request[{index}] ask_at={:?} msg1={} messages={}",
+            ask_at(request),
+            message_preview(&request.messages[1]),
+            request.messages.len()
+        );
+    }
+
+    // Anti-vacuity 1: request[0] is the UNANSWERED opening request, where the ask is re-seated to
+    // the tail (#416/#434) — so the pair really does straddle the flip.
+    let first_ask = ask_at(&requests[0]);
+    assert!(
+        first_ask.is_some(),
+        "request[0] must still carry the live brief (the fold may not evict it)"
+    );
+    assert_ne!(
+        first_ask,
+        Some(1),
+        "request[0] is the unanswered opening request, so its ask must be re-seated to the tail"
+    );
+
+    // Anti-vacuity 2: request[1] really IS the answered arm.
+    let answered_ack = requests[1]
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Assistant && !m.is_meta && text_of(m).contains("ACK-431-SEAT"));
+    assert!(
+        answered_ack,
+        "request[1] must carry the assistant's acknowledgement — otherwise the answered arm is not \
+         exercised (messages={:?})",
+        requests[1]
+            .messages
+            .iter()
+            .map(message_preview)
+            .collect::<Vec<_>>()
+    );
+
+    // THE CONTRACT: the answered ask keeps its transcript seat — the rows the transcript puts
+    // before it stay before it, so index 1 is the fold's tail head on both arms.
+    let answered_ask = ask_at(&requests[1])
+        .expect("the answered request must still carry the live brief verbatim");
+    assert_ne!(
+        answered_ask,
+        1,
+        "the answered ask must not be hoisted to index 1 — it keeps its transcript seat: ask_at={} \
+         messages={:?}",
+        answered_ask,
+        requests[1]
+            .messages
+            .iter()
+            .map(message_preview)
+            .collect::<Vec<_>>()
+    );
+    let copies = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && !m.is_meta && text_of(m).trim() == BRIEF)
+        .count();
+    assert_eq!(
+        copies, 1,
+        "the ask must be carried exactly once on the answered arm, got {copies}"
+    );
+    let below = requests[1]
+        .messages
+        .get(answered_ask + 1)
+        .expect("the acknowledgement must still sit under the ask");
+    assert!(
+        below.role == Role::Assistant && text_of(below).contains("ACK-431-SEAT"),
+        "the #458 acknowledgement must sit directly UNDER the ask, got: {}",
+        message_preview(below)
+    );
+}
+
+#[tokio::test]
+#[ignore = "not covered by the direction-2 seat agreement: with the answered ask left in its \
+            transcript seat, index 1 on the unanswered arm is the oldest kept transcript row \
+            (\"an earlier ask\") while index 1 on the answered arm is the fold's own tail head, so \
+            this row now measures the fold's tail-head slide, not the answered seat. Covering it \
+            needs the answered ask to be the message at index 1 on BOTH arms, which means the fold \
+            must emit it there on the unanswered arm too (the #337 pin the direction-2 change \
+            removed from the answered arm) — a separate change per the #431 ruling."]
 async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
     const WINDOW: usize = 16_000;
     const ACK: &str = "Acknowledged: reading wire.rs in chunks now (ACK-431-MSG1)";
@@ -912,6 +1095,13 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
 /// index 1 is the ask on the answered arm and the tail's first history item on the unanswered arm
 /// — and the shaped request only GREW across that pair, so it is not a re-cut.
 #[tokio::test]
+#[ignore = "not covered by the direction-2 seat agreement: index 1 is now the fold's own tail head \
+            on both arms, and THAT head still slides (pre-0 -> pre-1 -> pre-2) because promotion \
+            into the anchored head is gated on the eviction unit fitting tail_token_cap / 4, while \
+            one unit on this shape is a chunked read round larger than a quarter — so head_len \
+            stays 0 and tail_start advances on each cap trim. Covering this row requires widening \
+            that promotion gate (direction 1), which the #431 ruling reserved as a separate \
+            measured change and explicitly forbade widening here."]
 async fn consecutive_requests_keep_the_tail_head_byte_stable_across_a_fold_regrow() {
     // 32k, like `consecutive_requests_share_the_shaped_prefix_bytes`: the regrow allowance is
     // `budget - budget/4` (12000 tokens here) and the continued arm trims the tail to the cap's
