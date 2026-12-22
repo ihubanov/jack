@@ -113,6 +113,21 @@ pub fn version() -> &'static str {
     }
 }
 
+/// The commit this binary was built from, as the stamp bakes it in (#774).
+///
+/// The same compile-time value [`build_stamp`] renders, but on its own: the updater has to compare
+/// an OFFERED `main-<sha>` against the commit that is RUNNING, and reading it out of the formatted
+/// stamp string would mean re-parsing what this crate just formatted.
+///
+/// `None` under the [module rule] — no variable, or a value that is not an object id — so a caller
+/// falls back to comparing versions rather than trusting a sha it does not have.
+#[must_use]
+pub fn commit() -> Option<&'static str> {
+    option_env!("JACK_BUILD_COMMIT")
+        .map(str::trim)
+        .filter(|s| is_sha(s))
+}
+
 /// The build this binary came from, read from the values `build.rs` baked in at compile time.
 ///
 /// Compile-time constants are the point: a run-time lookup would name whatever checkout the caller
