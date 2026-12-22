@@ -56,7 +56,7 @@ const READY_BUDGET: Duration = Duration::from_secs(30);
 /// How long an owned browser may sit unused before it is closed.
 const IDLE: Duration = Duration::from_secs(120);
 
-/// The CDP port of the browser on `profile`, if a live one advertises itself.
+/// The CDP port the browser on `profile` advertises, if a live one does.
 ///
 /// Chrome writes `DevToolsActivePort` as its port on line one and its WebSocket path on line two.
 /// A file left by a killed browser is why the port is then actually probed rather than trusted.
