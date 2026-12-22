@@ -6778,7 +6778,26 @@ impl Agent {
         // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
-            *self.untrusted_origin.lock_ok() = inherited;
+            {
+                let mut current = self.untrusted_origin.lock_ok();
+                let previous = current.take();
+                *current = inherited;
+                // #431: the per-turn reset is the latch's CLEAR point — the previous turn's
+                // channel is dropped here. Channel and COUNT only, never the paths. A child that
+                // carries an inherited origin is re-armed at the same seam, so log that too.
+                if let Some((origin, text)) = previous {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=clear channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+                if let Some((origin, text)) = current.as_ref() {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=arm channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+            }
             // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
             // so it is not cleared by it and before the first tool call can read it.
             let pending = self.pending_untrusted_origin.lock_ok().take();
@@ -12145,6 +12164,12 @@ impl Agent {
                     .refusal_ledger
                     .last_reason(name, input)
                     .unwrap_or_default();
+                // #722: the ledger kept the refusing hook's name beside the reason, so this
+                // short-circuit still stamps the deny class a watcher counts.
+                let hook_name = self
+                    .refusal_ledger
+                    .last_hook(name, input)
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
                 jack_provider::debug::log(&format!(
                     "hooks: {name} not re-run, already refused {already} times this turn"
                 ));
@@ -12170,7 +12195,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
             // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
@@ -12185,7 +12210,14 @@ impl Agent {
                 // The guard really ran and refused again. On the attempt that reaches the cap the
                 // steer is added to the guard's own words, so the model is told to stop before it
                 // spends another round discovering the short-circuit above.
-                let refusals = self.refusal_ledger.note(name, input, &reason);
+                // #722: the outcome names the hook that refused this call; an unnamed deny still
+                // gets the fallback so a watcher counting `hook-deny:` rows never loses one.
+                let hook_name = gate
+                    .deny_hook
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
+                let refusals = self
+                    .refusal_ledger
+                    .note(name, input, &reason, Some(&hook_name));
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
                 // #662 Finding 2: the reason is hook stderr or a `permissionDecisionReason` —
@@ -12208,7 +12240,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
         }
@@ -15996,6 +16028,74 @@ impl Agent {
                             |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
                         )
                 });
+                // #431 msg1 (direction 2): seat the ANSWERED ask where the TRANSCRIPT has it,
+                // instead of at the fold's pinned head.
+                //
+                // `pin_live_ask` hoists the live ask to the head of the folded tail (index 1,
+                // directly under the recalled prefix) so the cap trim can never fold it away
+                // (#337). That is the ask's own place only while the ask is the oldest row the
+                // tail still carries: the unanswered opening shape, where `reseat_live_ask` then
+                // moves it to the tail's end anyway (#416/#434). Once the model has ANSWERED the
+                // ask, the transcript keeps rows BELOW it that the tail also carries, and the
+                // hoist puts the ask above them: index 1 was the ask on the answered arm and the
+                // tail head on the unanswered one, so consecutive requests of one turn carried
+                // different bytes at index 1 and the provider's byte-prefix cache broke on every
+                // unanswered→answered flip (`msg1` first-changed in 273 of 11,254 same-agent
+                // call pairs, 20.9% of breaks).
+                //
+                // `reseat_live_ask` is the other arm of that disagreement: it moves the ask on
+                // the unanswered arm and returns early on the answered one (#402
+                // `ask-reseat-skipped reason=answered`), so nothing ever put the answered ask
+                // back. Seating it here — at the source — makes both arms agree: the request's
+                // head is the fold's tail head on EVERY request of the run, the ask rides in its
+                // own transcript order, and nothing is appended after a growing region (which is
+                // what keeps the shaped bytes a prefix of the next request).
+                //
+                // #337's floor is untouched: the ask is still carried verbatim, exactly once —
+                // it is only no longer hoisted above rows the transcript places below it, and a
+                // fold that evicted the ask still gets it re-inserted at the head by
+                // `pin_live_ask` (there is no later row to seat it before, so the seat below is
+                // the end, which is where the newest surviving row ends).
+                // #402's predicate, exactly — an assistant text row anywhere after the ask. The
+                // answered arm is the one `reseat_live_ask` returns early on (`reason=answered`).
+                let answered = messages[idx + 1..].iter().any(|m| {
+                    m.role == Role::Assistant
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
+                        )
+                });
+                let ask_at = if answered && ask_at == 1 {
+                    // The last row the transcript places ABOVE the ask that this request still
+                    // carries: the ask's own seat is directly below it. A fold that evicted every
+                    // row above the ask leaves the ask at the head of the tail — there is no row
+                    // to move it below.
+                    let preceding = messages[..idx].iter().rev().find_map(|row| {
+                        out.iter()
+                            .enumerate()
+                            .skip(1)
+                            .find(|(at, m)| *at != ask_at && *m == row)
+                            .map(|(at, _)| at)
+                    });
+                    match preceding {
+                        Some(at) if at > ask_at => {
+                            let ask_message = out.remove(ask_at);
+                            // Removing the ask at `ask_at` shifts every later seat down by one, so
+                            // the row that was at `at` is now at `at - 1` and the ask belongs at
+                            // `at`.
+                            out.insert(at, ask_message);
+                            jack_provider::debug::log(&format!(
+                                "jack-fold: #431 msg1 answered-seat moved={ask_at}->{at} \
+                                 blocks_above={}",
+                                out.len() - 1
+                            ));
+                            at
+                        }
+                        _ => ask_at,
+                    }
+                } else {
+                    ask_at
+                };
                 if let Some(reply) = reply {
                     let answer = Message {
                         role: Role::Assistant,
@@ -18585,6 +18685,10 @@ impl Agent {
         text: jack_perm::peer_origin::UntrustedText,
     ) {
         let mut current = self.untrusted_origin.lock_ok();
+        // #431: one debug line at the latch's single write point, so the next measurement can
+        // prove WHICH channel armed and how many paths it named. COUNT only — the channel and the
+        // number, never the paths themselves.
+        let mut event: Option<&str> = None;
         match current.as_mut() {
             Some((existing_origin, existing_text)) => {
                 // A peer origin is retained over a recall-only one: the peer channel is the
@@ -18598,10 +18702,26 @@ impl Agent {
                 // `TurnOrigin::supersedes`.
                 if origin.supersedes(*existing_origin) {
                     *existing_origin = origin;
+                    event = Some("upgrade");
                 }
                 existing_text.merge(text);
             }
-            None => *current = Some((origin, text)),
+            None => {
+                *current = Some((origin, text));
+                event = Some("arm");
+            }
+        }
+        let logged = event.map(|event| {
+            let (latched_origin, latched_text) = current.as_ref().expect("the latch was just set");
+            format!(
+                "jack-latch: site=latch event={event} channel={latched_origin:?} named={}",
+                latched_text.named_count()
+            )
+        });
+        // Logged OUTSIDE the lock: the sink is file I/O and must never block a tool call.
+        drop(current);
+        if let Some(line) = logged {
+            jack_provider::debug::log(&line);
         }
     }
 
@@ -49563,6 +49683,102 @@ mod recall_origin_latch_469 {
                 && logged.contains("ids=sess-575-trace:u919"),
             "the continued-fold relatch site must log the stored item ids:\n{logged}"
         );
+    }
+
+    /// #431: the untrusted-origin latch writes one `--debug` line when it ARMS, UPGRADES its
+    /// channel, or CLEARS at the per-turn reset — the channel and the COUNT of named paths, never
+    /// the paths themselves.
+    ///
+    /// **What makes this red on origin/main:** neither write point logs at all, so the next
+    /// measurement cannot tell which channel armed the latch mid-turn.
+    #[tokio::test]
+    async fn the_untrusted_origin_latch_writes_a_debug_trace() {
+        let path = crate::test_support::install_debug_sink();
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        const NAMED: &str = "$HOME/canary-431.txt";
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(end_turn("ok")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        // 1. ARM: the first untrusted input on an Operator-default latch.
+        let recall =
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!("see {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, recall);
+        let armed_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 2. UPGRADE to the peer channel (#626). The log reports the MERGED latch, so the count
+        // is read from the latch itself rather than from the incoming text.
+        let peer =
+            jack_perm::peer_origin::UntrustedText::from_message_text(&format!("peer says {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, peer);
+        let merged_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 3. CLEAR at the per-turn reset.
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=arm channel=UntrustedRecall named={armed_count}"
+            )),
+            "the latch arm must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=upgrade channel=UntrustedPeer named={merged_count}"
+            )),
+            "the latch upgrade must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=clear channel=UntrustedPeer named={merged_count}"
+            )),
+            "the per-turn reset must log the cleared channel and count:\n{logged}"
+        );
+        // The line names only a channel and a count: no latch line may carry a path from the
+        // input. Scoped to OUR prefix because the debug sink is process-wide and other tests
+        // log into the same file.
+        for line in logged
+            .lines()
+            .filter(|l| l.contains("jack-latch: site=latch"))
+        {
+            assert!(
+                !line.contains(NAMED),
+                "the latch log must never name the paths themselves: {line}"
+            );
+        }
     }
 }
 

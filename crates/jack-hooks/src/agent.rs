@@ -346,7 +346,10 @@ pub fn outcome_for_verdict(
             } else {
                 user_prompt_submit_block_text(&reason, prompt_text)
             };
-            HookOutcome::Blocked { reason: text }
+            HookOutcome::Blocked {
+                reason: text,
+                hook: None,
+            }
         }
     }
 }
@@ -577,7 +580,8 @@ mod tests {
             HookOutcome::Blocked {
                 reason:
                     "PreToolUse:Bash hook error: Agent hook condition was not met: danger found"
-                        .into()
+                        .into(),
+                hook: None,
             }
         );
         assert!(crate::prompt::blocking_verdict(&[outcome]).is_some());
@@ -633,10 +637,16 @@ mod tests {
             &|_, _, _| Ok(block.clone()),
             None,
         );
-        let HookOutcome::Blocked { reason: ups_text } = ups else {
+        let HookOutcome::Blocked {
+            reason: ups_text, ..
+        } = ups
+        else {
             panic!("expected a block: {ups:?}");
         };
-        let HookOutcome::Blocked { reason: ptu_text } = ptu else {
+        let HookOutcome::Blocked {
+            reason: ptu_text, ..
+        } = ptu
+        else {
             panic!("expected a block: {ptu:?}");
         };
         assert_eq!(
@@ -708,7 +718,8 @@ mod tests {
         assert_eq!(
             outcome,
             HookOutcome::Blocked {
-                reason: "PreToolUse:Bash hook error: Agent hook condition was not met: ".into()
+                reason: "PreToolUse:Bash hook error: Agent hook condition was not met: ".into(),
+                hook: None,
             }
         );
         // The schema is what makes this a real state, not a malformed call.

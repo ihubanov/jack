@@ -43,7 +43,7 @@
 ///
 /// Rendered into the debug line by [`FailureClass::tag`]. Every variant is a constant word, so the
 /// field's width is bounded regardless of what the tool returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailureClass {
     /// The command ran and exited nonzero. Carries the code and nothing else.
     NonzeroExit(i32),
@@ -62,9 +62,12 @@ pub enum FailureClass {
     InvalidArguments,
     /// The auto-dispatch gate refused a local call while a hand-off was owed (#390, §11.5).
     DispatchRefused,
-    /// A `PreToolUse` hook refused the call (#388). Stamped at the hook seam, never classified
-    /// from the text: the reason is the operator's own script output and has no prefix to match.
-    HookBlocked,
+    /// A `PreToolUse` hook refused the call (#388, #722). Stamped at the hook seam, never
+    /// classified from the text: the reason is the operator's own script output and has no prefix
+    /// to match. Carries the bounded, log-safe **name** of the hook that refused it, so the
+    /// `--debug` line reads `failure=hook-deny:<hook name>` and a watcher can count denies — and
+    /// tell two guards apart — from the log alone.
+    HookDenied(String),
     /// The tool was not available at all (removed, or never advertised).
     Unavailable,
     /// The child's progress bound stopped the run, so the call was answered without running (#441).
@@ -107,7 +110,7 @@ impl FailureClass {
             Self::FileNotFound => TAG_FILE_NOT_FOUND.to_string(),
             Self::InvalidArguments => TAG_INVALID_ARGUMENTS.to_string(),
             Self::DispatchRefused => TAG_DISPATCH_REFUSED.to_string(),
-            Self::HookBlocked => TAG_HOOK_BLOCKED.to_string(),
+            Self::HookDenied(hook) => format!("{TAG_HOOK_DENY_PREFIX}{hook}"),
             Self::Unavailable => TAG_UNAVAILABLE.to_string(),
             Self::ChildBound => TAG_CHILD_BOUND.to_string(),
             Self::ReadBudget => TAG_READ_BUDGET.to_string(),
@@ -140,7 +143,15 @@ pub const TAG_CONFINEMENT: &str = "confinement";
 pub const TAG_FILE_NOT_FOUND: &str = "file-not-found";
 /// The tag [`FailureClass::DispatchRefused`] renders.
 pub const TAG_DISPATCH_REFUSED: &str = "dispatch-refused";
-/// The tag [`FailureClass::HookBlocked`] renders.
+/// The stem [`FailureClass::HookDenied`] renders before the hook's name (#722).
+///
+/// The name that follows is bounded and log-safe by construction — see
+/// [`jack_hooks::hook_name`], which sanitises it to `[A-Za-z0-9._-]`, caps its length, and refuses
+/// any candidate carrying an `=` or a `/`, so this stays a bounded field whatever the operator's
+/// hook is called.
+pub const TAG_HOOK_DENY_PREFIX: &str = "hook-deny:";
+/// The tag the retired constant-word spelling rendered (#388, before #722 carried the hook's name).
+/// Kept because [`crate::reasoning`]'s closed list and its tests name it; no path emits it now.
 pub const TAG_HOOK_BLOCKED: &str = "hook-blocked";
 /// The tag [`FailureClass::Unavailable`] renders.
 pub const TAG_UNAVAILABLE: &str = "unavailable";
