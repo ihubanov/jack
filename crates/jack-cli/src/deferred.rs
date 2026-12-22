@@ -1318,6 +1318,7 @@ pub(crate) mod tests {
             let Some(registered) = self.set.get(tool) else {
                 return ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("no such tool: {tool}"),
                     blocks: None,
                     transcript: None,
@@ -1328,6 +1329,7 @@ pub(crate) mod tests {
             let output = match registered.call(input.clone(), &ctx()).await {
                 Outcome::Ok { content, .. } => ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content,
                     blocks: None,
                     transcript: None,
@@ -1336,6 +1338,7 @@ pub(crate) mod tests {
                 },
                 Outcome::Error { message, .. } => ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: message,
                     blocks: None,
                     transcript: None,
@@ -1344,6 +1347,7 @@ pub(crate) mod tests {
                 },
                 other => ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("{other:?}"),
                     blocks: None,
                     transcript: None,

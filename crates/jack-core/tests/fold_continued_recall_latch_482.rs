@@ -220,6 +220,7 @@ impl ToolRunner for GuardedRunner {
         match refusal {
             Some(reason) => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("DENIED: {reason}"),
                 blocks: None,
                 transcript: None,
@@ -228,6 +229,7 @@ impl ToolRunner for GuardedRunner {
             },
             None => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "127.0.0.1 localhost".into(),
                 blocks: None,
                 transcript: None,

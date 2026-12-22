@@ -11512,6 +11512,7 @@ impl ToolRunner for SessionRunner {
                     Ok(mcp) => crate::turn::tool_output(mcp.call(input.clone(), &ctx).await),
                     Err(message) => ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: message,
                         blocks: None,
                         transcript: None,

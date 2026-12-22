@@ -76,6 +76,7 @@ impl ToolRunner for SlowRunner {
         std::thread::sleep(TOOL_DELAY);
         ToolOutput {
             harness_authored: false,
+            floor_refused: false,
             content: "the header check rejects the bundle".into(),
             blocks: None,
             transcript: None,

@@ -140,6 +140,7 @@ impl ToolRunner for GuardedRunner {
             // names the path it refused, which is exactly why the latch must not re-read it.
             return ToolOutput {
                 harness_authored: true,
+                floor_refused: false,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -155,6 +156,7 @@ impl ToolRunner for GuardedRunner {
             .unwrap_or_default();
         ToolOutput {
             harness_authored,
+            floor_refused: false,
             content,
             blocks: None,
             transcript: None,

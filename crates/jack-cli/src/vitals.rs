@@ -80,15 +80,25 @@ const CANARY_QUERY: &str = "jack vitals canary";
 /// The canary is about *which lane the path reports*, not what is recalled, so scoping it costs the
 /// check nothing and makes the probe answerable on a real node.
 ///
-/// The domain comes from [`jack_sage::split_base_domain`] rather than a literal: `JACK_SAGE_DOMAIN`
-/// when the operator set one (the domain their memories actually live under), and Jack's owned home
-/// domain otherwise — the same base the companion's own writes and reads land on, so the two cannot
-/// drift.
+/// #764: this must build its request through the SAME constructor the real recall path uses, so
+/// the two cannot drift again — that drift is how `jack vitals` said PASS for two days while every
+/// real recall got 422. [`recall_request_for`] is the ONE seam here; when `jack-sage` exposes the
+/// shared constructor there is one line to change, and neither the canary nor the real path
+/// hand-builds a domain again.
 #[must_use]
 fn canary_request() -> jack_sage::RecallRequest {
-    let mut request = jack_sage::RecallRequest::new(CANARY_QUERY);
-    request.domain = Some(jack_sage::split_base_domain());
-    request
+    recall_request_for(CANARY_QUERY)
+}
+
+/// The one place the canary's recall request is built (#764).
+///
+/// It calls `jack_sage::recall_request` — the SAME constructor the real recall path uses — so the
+/// canary and the real path cannot drift again. That drift is how `jack vitals` said PASS for two
+/// days while every real recall got HTTP 422: the canary scoped `domain` by hand (#643) and the
+/// real path sent `domain_tag: ""`.
+#[must_use]
+fn recall_request_for(query: &str) -> jack_sage::RecallRequest {
+    jack_sage::recall_request(query)
 }
 
 /// Whether a `#345` degrade note names a **transport** failure — i.e. the node never answered.
@@ -339,6 +349,17 @@ pub enum Expectation {
     /// The evidence is the session's own live counters, so a fresh `jack vitals` process has none
     /// and SKIPs.
     SituationWithheld,
+    /// The last N **real** recalls did not all come back `query_failed` — #764.
+    ///
+    /// The miss: `jack vitals` said PASS for two days while every real recall was failing. The
+    /// canary scoped its own `domain_tag` by hand (#643), so it answered 200; the real path sent
+    /// `domain_tag: ""`, the node answered HTTP 422 `"Too many candidates require authorization…"`,
+    /// and the #345 degrade arm swallowed that into an `Ok` envelope carrying `query_failed` — which
+    /// no surface counted. This row reads a bounded ring of the last
+    /// [`RECALL_HEALTH_WINDOW`] real recalls (written at the real recall choke points, never by
+    /// the canary) and FAILs when every one of them came back `query_failed`. An empty history SKIPs (#217): nothing has been
+    /// recorded yet, so nothing has been judged.
+    RecallNotRefused,
 }
 
 impl Expectation {
@@ -374,6 +395,9 @@ impl Expectation {
             Self::WatchesRestored => "watches",
             Self::StopEvidenceArmed => "stop-evidence-armed",
             Self::OutcomeFeedback => "outcome-feedback",
+            // #764: the last N real recalls' `query_failed` flags — beside `outcome-feedback`
+            // because both read a small persisted record the real path wrote.
+            Self::RecallNotRefused => "recall-not-refused",
             Self::SituationWithheld => "situation-withheld",
         }
     }
@@ -471,6 +495,9 @@ impl Expectation {
             Self::SituationWithheld => {
                 "the situation-match rule withholds few of the directives it votes on, and the \
                  ratio is visible while the session runs (#351)"
+            }
+            Self::RecallNotRefused => {
+                "the last N real recalls did not all come back query_failed (#764)"
             }
         }
     }
@@ -606,6 +633,12 @@ impl Expectation {
                 "a high withheld share is a `current=` that resolved to empty: re-read the \
                  `directive … rule=armed match=unknown` debug lines for the failure tags behind it \
                  and confirm `recovery_situation_for` places them (a mapped tag withholds nothing)",
+            ),
+            Self::RecallNotRefused => Some(
+                "every one of the last real recalls came back query_failed, so the node refused \
+                 them: read the reason on the `recall refused:` debug line (or the node's own \
+                 `/v1/memory/query` refusal), then check the node's disclosure bound and the \
+                 domain the recall is scoped to",
             ),
         }
     }
@@ -776,6 +809,9 @@ pub fn run_all() -> Vec<Check> {
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
         check_outcome_feedback(config_home.as_deref()),
+        // #764: beside the outcome-feedback row because both read a small persisted record the real
+        // path wrote — this one the last N real recalls' `query_failed` flags.
+        check_recall_not_refused(config_home.as_deref()),
         check_dense_tier_engaged(config_home.as_deref()),
         check_language_drift(),
         check_hooks(config_home.as_deref()),
@@ -4420,6 +4456,229 @@ fn outcome_feedback_row_at(path: &Path) -> Check {
     Check::skip(expectation, evidence)
 }
 
+/// #764: how many of the last real recalls the `recall-not-refused` row reads.
+///
+/// `N = 5`: `SageSurface::recall` is one call per turn, so five consecutive `query_failed`
+/// recalls is the shortest window that spans a couple of turns' worth of reads without a single
+/// stale sample deciding a FAIL — and the file stays a few hundred bytes.
+const RECALL_HEALTH_WINDOW: usize = 5;
+
+/// #764: the ring's file name, written beside the config home (the same place
+/// [`crate::outcome_tally`] keeps its tally).
+const RECALL_HEALTH_FILE_NAME: &str = "recall-health.json";
+
+/// #764: one recorded real recall: whether its query failed, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecallSample {
+    /// `RecallEnvelope::query_failed` — `true` iff the #345 degrade arm swallowed a failed query.
+    query_failed: bool,
+    /// Unix seconds the recall was recorded.
+    at: u64,
+}
+
+/// #764: the bounded ring of the last [`RECALL_HEALTH_WINDOW`] **real** recalls.
+///
+/// The miss it exists for: on 2026-12-22 `jack vitals` said PASS for two days while the real
+/// recall path was dead. The canary scoped its own `domain_tag` by hand (#643) so it answered
+/// 200; every real recall sent `domain_tag: ""` and got HTTP 422 "Too many candidates require
+/// authorization…", which the #345 degrade arm swallowed into an `Ok` envelope carrying
+/// `query_failed`. Nothing counted those.
+///
+/// The canary is deliberately NOT recorded here: it is scoped, so it answers 200 even while the
+/// real path fails — which is exactly the drift this row exists to catch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RecallHealth {
+    /// The last [`RECALL_HEALTH_WINDOW`] real recalls, oldest first.
+    samples: Vec<RecallSample>,
+}
+
+impl RecallHealth {
+    /// Append one outcome, keeping only the last [`RECALL_HEALTH_WINDOW`] samples.
+    fn record(&mut self, query_failed: bool, at: u64) {
+        self.samples.push(RecallSample { query_failed, at });
+        if self.samples.len() > RECALL_HEALTH_WINDOW {
+            let excess = self.samples.len() - RECALL_HEALTH_WINDOW;
+            self.samples.drain(..excess);
+        }
+    }
+
+    /// The last `n` samples' `query_failed` flags, for the vitals verdict.
+    #[cfg(any(feature = "live-transport", test))]
+    fn flags(&self) -> Vec<bool> {
+        self.samples
+            .iter()
+            .map(|sample| sample.query_failed)
+            .collect()
+    }
+
+    /// Whether the window is **full** (at least [`RECALL_HEALTH_WINDOW`] samples) AND every sample
+    /// in it came back `query_failed` — the FAIL the row reports. An empty history is NOT a FAIL:
+    /// no recall has been recorded yet, so there is nothing to judge (#217: that is a SKIP).
+    #[cfg(any(feature = "live-transport", test))]
+    fn all_recent_failed(&self) -> bool {
+        self.samples.len() >= RECALL_HEALTH_WINDOW
+            && self.samples.iter().all(|sample| sample.query_failed)
+    }
+
+    /// Whether the history is empty (no real recall recorded yet) — the row's SKIP case.
+    #[cfg(any(feature = "live-transport", test))]
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// The ring as the small JSON object the file holds.
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "samples": self
+                .samples
+                .iter()
+                .map(|sample| serde_json::json!({
+                    "query_failed": sample.query_failed,
+                    "at": sample.at,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// Read the ring back. Missing or malformed fields read as empty/none so a hand-edited file
+    /// never hides the real last outcomes.
+    fn from_value(value: &serde_json::Value) -> Self {
+        let samples = value
+            .get("samples")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| {
+                        let query_failed = item.get("query_failed")?.as_bool()?;
+                        let at = item
+                            .get("at")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        Some(RecallSample { query_failed, at })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut health = Self { samples };
+        // Keep the ring bounded even if a hand-edited file holds more samples than the window.
+        if health.samples.len() > RECALL_HEALTH_WINDOW {
+            let excess = health.samples.len() - RECALL_HEALTH_WINDOW;
+            health.samples.drain(..excess);
+        }
+        health
+    }
+
+    /// Write the ring beside the config home. Best-effort, like [`crate::outcome_tally`]: a
+    /// read-only home leaves the previous file (if any) in place.
+    fn write_to(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            path,
+            serde_json::to_vec(&self.to_value()).unwrap_or_default(),
+        );
+    }
+
+    /// Read the ring the last real recall wrote. `None` when the file does not exist or cannot be
+    /// parsed — the row SKIPs either way.
+    fn read_from(path: &Path) -> Option<Self> {
+        let body = std::fs::read_to_string(path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+        Some(Self::from_value(&value))
+    }
+}
+
+/// #764: where the ring lives under the config home; the row reads the same path.
+fn recall_health_path(home: &Path) -> PathBuf {
+    home.join(RECALL_HEALTH_FILE_NAME)
+}
+
+/// #764: record one REAL recall outcome, appending it to the ring at the resolved config home.
+///
+/// Best-effort and cheap: the file is small, and [`config_home`] is the same home the rest of
+/// jack-cli writes under. Called from the two real recall paths in [`crate::sage`] and NEVER from
+/// the vitals canary, so the canary cannot mask the drift this row exists to catch.
+///
+/// Ungated: the real recall paths that call it exist only with `live-transport`, and the ring is
+/// read by the unconditional registry, so without the feature nothing calls this.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+pub(crate) fn record_real_recall_query_failed(query_failed: bool) {
+    let Some(home) = config_home() else {
+        return;
+    };
+    let path = recall_health_path(&home);
+    let mut health = RecallHealth::read_from(&path).unwrap_or_default();
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    health.record(query_failed, at);
+    health.write_to(&path);
+}
+
+/// #764: the last N **real** recalls did not all come back `query_failed`.
+///
+/// Reads the bounded ring [`record_real_recall_query_failed`] persists beside the config home. An
+/// empty (or absent) history SKIPs: no real recall has been recorded yet, so nothing has been
+/// judged (#217).
+#[cfg(feature = "live-transport")]
+fn check_recall_not_refused(config_home: Option<&Path>) -> Check {
+    let Some(home) = config_home else {
+        return Check::skip(
+            Expectation::RecallNotRefused,
+            "no config home could be resolved",
+        );
+    };
+    recall_not_refused_row_at(&recall_health_path(home))
+}
+
+/// #764: without `live-transport` no real recall can be recorded at all, so the row SKIPs.
+#[cfg(not(feature = "live-transport"))]
+fn check_recall_not_refused(_config_home: Option<&Path>) -> Check {
+    Check::skip(
+        Expectation::RecallNotRefused,
+        "this build has no live transport, so no real recall is recorded",
+    )
+}
+
+/// Pure core of [`check_recall_not_refused`]: one ring file in, one `Check` out.
+///
+/// Gated on `live-transport` or `test` for the same reason as [`outcome_feedback_row_at`].
+#[cfg(any(feature = "live-transport", test))]
+fn recall_not_refused_row_at(path: &Path) -> Check {
+    let expectation = Expectation::RecallNotRefused;
+    let Some(health) = RecallHealth::read_from(path) else {
+        return Check::skip(
+            expectation,
+            format!(
+                "no real-recall history at {} — no real recall has been recorded yet",
+                path.display()
+            ),
+        );
+    };
+    if health.is_empty() {
+        return Check::skip(
+            expectation,
+            format!("the real-recall history at {} is empty", path.display()),
+        );
+    }
+    let failed = health.flags().iter().filter(|flag| **flag).count();
+    let window = health.flags().len();
+    let evidence = format!(
+        "{failed} of the last {window} real recall(s) came back query_failed (ring of the last \
+         {RECALL_HEALTH_WINDOW} at {})",
+        path.display()
+    );
+    if health.all_recent_failed() {
+        return Check::fail(
+            expectation,
+            format!("{evidence} — every real recall is being refused by the node"),
+        );
+    }
+    Check::pass(expectation, evidence)
+}
+
 /// The pure core of [`check_stop_evidence`]: a directory and the switch, so every arm is testable
 /// without an environment or a process handle.
 ///
@@ -7441,6 +7700,89 @@ mod tests {
         let check = outcome_feedback_row_at(&path);
         assert_eq!(check.level, Level::Pass, "{}", check.evidence);
         assert!(check.evidence.contains("2 accepted"), "{}", check.evidence);
+    }
+
+    /// #764: the `recall-not-refused` row — the FAIL that closes the two-day blind spot.
+    ///
+    /// The miss: `jack vitals` reported PASS while every REAL recall got HTTP 422 from the node,
+    /// because the canary scoped its own `domain_tag` by hand (#643) and the real path sent
+    /// `domain_tag: ""`. This row reads the ring the real recall choke points write and FAILs only
+    /// when the last [`RECALL_HEALTH_WINDOW`] real recalls ALL came back `query_failed`.
+    #[test]
+    fn the_recall_not_refused_row_fails_only_when_every_recent_recall_failed() {
+        let dir = tempdir::TempDir::new("jack-recall-health").expect("temp dir");
+        let path = recall_health_path(dir.path());
+
+        // No ring yet => SKIP, never PASS: nothing was observed (#217).
+        let missing = recall_not_refused_row_at(&path);
+        assert_eq!(missing.level, Level::Skip, "{}", missing.evidence);
+        assert_eq!(missing.expectation, Expectation::RecallNotRefused);
+
+        // A ring that holds no samples => SKIP too.
+        RecallHealth::default().write_to(&path);
+        let empty = recall_not_refused_row_at(&path);
+        assert_eq!(empty.level, Level::Skip, "{}", empty.evidence);
+
+        // Every one of the last N came back query_failed => FAIL.
+        let mut all_failed = RecallHealth::default();
+        for at in 0..RECALL_HEALTH_WINDOW {
+            all_failed.record(true, at as u64);
+        }
+        all_failed.write_to(&path);
+        let failed = recall_not_refused_row_at(&path);
+        assert_eq!(failed.level, Level::Fail, "{}", failed.evidence);
+        assert_eq!(failed.expectation, Expectation::RecallNotRefused);
+        assert!(
+            failed.evidence.contains(&format!(
+                "{RECALL_HEALTH_WINDOW} of the last {RECALL_HEALTH_WINDOW}"
+            )),
+            "the FAIL must count the ring: {}",
+            failed.evidence
+        );
+
+        // A MIX => PASS: one good recall is a working path, not a refusal.
+        let mut mixed = RecallHealth::default();
+        mixed.record(false, 1);
+        mixed.record(true, 2);
+        mixed.record(false, 3);
+        mixed.write_to(&path);
+        let pass = recall_not_refused_row_at(&path);
+        assert_eq!(pass.level, Level::Pass, "{}", pass.evidence);
+
+        // A short ring of ALL failures is not N yet => PASS (the window is not full).
+        let mut short = RecallHealth::default();
+        short.record(true, 1);
+        short.record(true, 2);
+        short.write_to(&path);
+        let short_check = recall_not_refused_row_at(&path);
+        assert_eq!(short_check.level, Level::Pass, "{}", short_check.evidence);
+    }
+
+    /// #764: the canary request is the REAL recall request, built by the one shared constructor.
+    ///
+    /// This is the assertion that would have caught the two-day drift: before #764 the canary set
+    /// `domain` by hand (#643) while the real path sent `domain_tag: ""`. Both now go through
+    /// `jack_sage::recall_request`, so the canary cannot pass over a node that is refusing every
+    /// real recall.
+    #[test]
+    fn the_canary_request_carries_the_same_domain_the_real_recall_does() {
+        let canary = canary_request();
+        let real = jack_sage::recall_request("any query the real path would send");
+        assert_eq!(
+            canary.domain, real.domain,
+            "the canary and the real recall must be scoped identically"
+        );
+        assert!(
+            canary
+                .domain
+                .as_deref()
+                .is_some_and(|domain| !domain.trim().is_empty()),
+            "the canary recall must never go out with an empty domain: {:?}",
+            canary.domain
+        );
+        // The #643 manual scoping is gone: the constructor's domain is the home domain.
+        let home = jack_sage::split_base_domain();
+        assert_eq!(canary.domain.as_deref(), Some(home.as_str()));
     }
 
     /// #796: the report is a TABLE. The golden rows below are the whole contract: a named

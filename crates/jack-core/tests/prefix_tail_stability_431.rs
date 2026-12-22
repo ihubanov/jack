@@ -129,6 +129,7 @@ impl ToolRunner for ReportRunner {
         if tool == "write_file" {
             return ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "wrote".into(),
                 blocks: None,
                 transcript: None,
@@ -157,6 +158,7 @@ impl ToolRunner for ReportRunner {
             .join("\n");
         ToolOutput {
             harness_authored: false,
+            floor_refused: false,
             content: body,
             blocks: None,
             transcript: None,

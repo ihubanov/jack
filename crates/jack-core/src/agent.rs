@@ -346,6 +346,19 @@ pub struct ToolOutput {
     ///
     /// `false` is the safe default, so an unflagged result taints exactly as before.
     pub harness_authored: bool,
+    /// #702 row 7: whether the **built-in-redirect floor** refused THIS call, set by the producer
+    /// where the floor's `Decision::Deny` became a tool result.
+    ///
+    /// This replaces the loop's old `out.content.starts_with(BUILTIN_REDIRECT_DENIAL_PREFIX)` text
+    /// test — the same taint-bypass shape #375 removed for [`Self::harness_authored`] two lines
+    /// away in the loop. Any `Bash` command can print that prefix; only the floor's own deny can
+    /// set this flag. Read by the poll-nudge arm ([`crate::poll_nudge::PollNudge::observe`]), which
+    /// needs to know whether the denial sentence is already on the result (do not tell twice) and
+    /// whether a wait should be CONVERTED.
+    ///
+    /// `false` is the safe default: an unflagged result is treated as "the floor did not refuse
+    /// this", so the soft note still fires rather than being silently swallowed.
+    pub floor_refused: bool,
 }
 
 /// A live observer of a running turn's output (#229).
@@ -4533,6 +4546,15 @@ pub struct Agent {
     /// where the fold's prefix stops, what the newest message is, and which recalled block this
     /// request carries. Hashes and id sets only, never a body (see [`RequestProbe`]).
     request_probe: Mutex<RequestProbe>,
+    /// #431 cause probe: the recalled-block identity the PREVIOUS request printed, so the next
+    /// line can say WHY a `recall_block` moved instead of only that it did — an anchor that moved
+    /// reads as a re-fold rebuilding the prefix, while an anchor and both id hashes that held read
+    /// as the same items re-rendered (see [`RecallBaseline::recall_break`]).
+    ///
+    /// One slot, not a map: the question is always "did this request's block differ from the one
+    /// before it". Deliberately NOT cleared by [`Self::reset_probe`] — that per-request probe is
+    /// stamped fresh for each request, and this baseline must outlive the stamp to be comparable.
+    prev_recall: Mutex<Option<RecallBaseline>>,
     /// #834: the **next** request is a degenerate retry's, so it is shaped tighter than the session
     /// is (see [`crate::token_ledger::tightened_limits`]).
     ///
@@ -5011,6 +5033,7 @@ impl Agent {
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
             request_probe: Mutex::new(RequestProbe::default()),
+            prev_recall: Mutex::new(None),
             retry_tighten: AtomicBool::new(false),
             recorded_upto: AtomicUsize::new(0),
             empty_terminal_turns: AtomicU32::new(0),
@@ -9500,6 +9523,7 @@ impl Agent {
                         Some(trip) => (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: trip.not_run_text(&name),
                                 blocks: None,
                                 transcript: None,
@@ -9978,13 +10002,17 @@ impl Agent {
                     //
                     // A refused call is skipped on purpose: its own denial result already carries
                     // the same `WatchOutput` redirect, and saying it a second time in the same
-                    // result is one sentence twice. The reason's own prefix is the test, because
-                    // `is_error` is true for every failure and would also silence the arm on a
-                    // loop that merely exited non-zero.
+                    // result is one sentence twice.
+                    // #702 row 7 (security's LOW): whether the floor refused this call is the
+                    // PRODUCER's typed flag, never a prefix test on the result text. A `Bash`
+                    // command or fetched page that merely PRINTS `builtin-redirect-guard: …` is
+                    // attacker-controlled output the floor never wrote, and must not be read as a
+                    // refusal (it would silence the note below and, with a converter, steer the
+                    // conversion arm). The old
+                    // `out.content.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX)` was the
+                    // same taint-bypass shape #375 removed for `harness_authored` two lines down.
                     // Taken BEFORE `content` consumes `out.content` below.
-                    let refused_here = out
-                        .content
-                        .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
+                    let floor_refused = out.floor_refused;
                     // #375 security MEDIUM (PR #669): whether JACK wrote this result's bytes,
                     // decided by the FLAG the producer set where the refusal was written — never by
                     // inspecting the text. A fetched page or file body that merely STARTS WITH a
@@ -10012,7 +10040,7 @@ impl Agent {
                     // sub-floor nap is a loop the floor let through, and the second one converts
                     // on the same terms. Both arrive as `NapAction::Convert`; `to_convert` is what
                     // separates them from the note-only arm below.
-                    let mut nap_action = poll_nudge.observe(&name, &input, refused_here);
+                    let mut nap_action = poll_nudge.observe(&name, &input, floor_refused);
                     let to_convert = matches!(nap_action, crate::poll_nudge::NapAction::Convert);
                     // Set when a conversion was wanted and could not be performed, so the soft
                     // note still fires: a repeat the parses cannot place (a nap not at an edge)
@@ -10090,7 +10118,10 @@ impl Agent {
                     }
                     // Nothing watched it, so fall back to the soft note (once per run) rather than
                     // leaving a repeat that looked like a wait unanswered.
-                    if convert_failed || !convert_waits {
+                    // #702 row 7: never when the floor itself refused the call — its denial
+                    // already carries the same redirect sentence, and the flag is the producer's
+                    // typed verdict, not a prefix guess at the result text.
+                    if (convert_failed || !convert_waits) && !floor_refused {
                         if let Some(note) = poll_nudge.note_once() {
                             nap_action = crate::poll_nudge::NapAction::Note(note);
                         }
@@ -10128,7 +10159,11 @@ impl Agent {
                     // for (#764 item 5).
                     let note_wanted = match nap_action {
                         crate::poll_nudge::NapAction::Note(note) => Some(note),
-                        crate::poll_nudge::NapAction::Convert if !convert_waits => {
+                        // #702 row 7: a refused wait is never re-told — its denial text already
+                        // carries the redirect sentence, and the flag is the floor's own verdict.
+                        crate::poll_nudge::NapAction::Convert
+                            if !convert_waits && !floor_refused =>
+                        {
                             poll_nudge.note_once()
                         }
                         _ => None,
@@ -12105,6 +12140,7 @@ impl Agent {
                         return (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
@@ -12137,6 +12173,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         content: format!("No such tool available: {name}"),
                         blocks: None,
                         transcript: None,
@@ -12179,6 +12216,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         // #662 Finding 2: the guard's reason is hook-produced text (its stderr or
                         // a `permissionDecisionReason`), delivered here on the skip path. It goes
                         // through the same escaped `hook_context_frame` as every other hook output,
@@ -12234,6 +12272,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         content,
                         blocks: None,
                         transcript: None,
@@ -12270,6 +12309,7 @@ impl Agent {
             return (
                 ToolOutput {
                     harness_authored: true,
+                    floor_refused: false,
                     content: dispatch::retarget_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12294,6 +12334,7 @@ impl Agent {
             return (
                 ToolOutput {
                     harness_authored: true,
+                    floor_refused: false,
                     content: dispatch::refusal_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12344,6 +12385,7 @@ impl Agent {
                         return (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: format!(
                                     "InputValidationError: {state} — this call cannot succeed in \
                                      this turn. Do not retry `{name}`; use another tool or answer \
@@ -12652,13 +12694,22 @@ impl Agent {
         // hash of the system prompt, of the serialized tools block, and of each of the first four
         // shaped messages — so the operator diffs two lines from a `--debug` file instead of the
         // request bodies (which are never persisted).
-        log_request_block_hashes(
-            request.system.as_deref(),
-            &system_sections,
-            &request.tools,
-            &request.messages,
-            &self.request_probe.lock_ok(),
-        );
+        //
+        // #431 cause probe: this request is compared against the previous one's baseline (`prev`,
+        // one slot, never a map) so the line can name WHY a `recall_block` moved, and the baseline
+        // is then replaced with this request's hashes for the next comparison.
+        {
+            let mut prev = self.prev_recall.lock_ok();
+            let baseline = log_request_block_hashes(
+                request.system.as_deref(),
+                &system_sections,
+                &request.tools,
+                &request.messages,
+                &self.request_probe.lock_ok(),
+                prev.as_ref(),
+            );
+            *prev = Some(baseline);
+        }
         // #295 gap 5: say how much history this request left behind. The fold runs inside
         // `request_messages` with no observer in scope, so it stores the figure and this is where
         // it is published — before the first byte, so the operator learns of it the moment the
@@ -14989,6 +15040,7 @@ impl Agent {
         ));
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: text,
             blocks: None,
             transcript: None,
@@ -15070,6 +15122,7 @@ impl Agent {
         }
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             // #Cost4: name the tool this child actually holds, so the refusal is an
             // alternative the model can take in the SAME round rather than a wall it has to
             // discover the way past by trial.
@@ -15139,6 +15192,7 @@ impl Agent {
         }
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
@@ -20445,6 +20499,7 @@ impl ToolRunner for NoToolRunner {
     async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
             transcript: None,
@@ -21572,13 +21627,40 @@ fn join_system_sections(sections: &[(&'static str, String)]) -> Option<String> {
 ///
 /// A section that was not pushed has NO field, so the line states which sections exist as well as
 /// what they hash to. `sections` are the exact strings joined into `system`.
+///
+/// ## The cause field (#431)
+///
+/// `recall_break=<refold|requery|set|order|first>` is appended AFTER the five recall fields, so a
+/// moved `recall_block` names its CAUSE — a re-fold (the fold anchor moved) versus a re-query (the
+/// anchor and both id hashes held, so the same ids rendered different bytes). It is ABSENT when the
+/// block held. `prev` is the previous request's baseline (one slot on the agent), and the returned
+/// baseline is what the next request compares against.
 fn log_request_block_hashes(
     system: Option<&str>,
     sections: &[(&'static str, String)],
     tools: &[ToolDefinition],
     messages: &[Message],
     probe: &RequestProbe,
-) {
+    prev: Option<&RecallBaseline>,
+) -> RecallBaseline {
+    let (line, baseline) = block_hash_line(system, sections, tools, messages, probe, prev);
+    jack_provider::debug::log(&line);
+    baseline
+}
+
+/// Build the `request block-hash` line and the baseline the NEXT request compares against.
+///
+/// Split from [`log_request_block_hashes`] so a test can read the exact line string — the field
+/// names and their order are part of the probe's contract, and a line-string assertion is the only
+/// way to pin that order.
+fn block_hash_line(
+    system: Option<&str>,
+    sections: &[(&'static str, String)],
+    tools: &[ToolDefinition],
+    messages: &[Message],
+    probe: &RequestProbe,
+    prev: Option<&RecallBaseline>,
+) -> (String, RecallBaseline) {
     let system_hash = short_hash(system.unwrap_or("").as_bytes());
     let tools_json = serde_json::to_string(tools).unwrap_or_default();
     let tools_hash = short_hash(tools_json.as_bytes());
@@ -21613,7 +21695,19 @@ fn log_request_block_hashes(
             line.push_str(&format!(" {name}={value}"));
         }
     }
-    jack_provider::debug::log(&line);
+    // #431 cause probe: the sixth field, AFTER the five above. It names the CAUSE of a moved
+    // `recall_block` (a re-fold, a re-query, a set change or a reorder) and is ABSENT when the
+    // block held, so the steady-state line keeps its exact pre-existing shape.
+    let baseline = RecallBaseline {
+        fold_anchor: probe.fold_anchor.clone(),
+        recall_block,
+        recall_set,
+        recall_seq,
+    };
+    if let Some(label) = baseline.recall_break(prev) {
+        line.push_str(&format!(" recall_break={label}"));
+    }
+    (line, baseline)
 }
 
 /// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see.
@@ -21675,6 +21769,87 @@ impl RequestProbe {
         sorted.sort();
         let set = Some(short_hash(sorted.join("\n").as_bytes()));
         (block, set, seq)
+    }
+}
+
+/// #431 cause probe: what the PREVIOUS request's block-hash line printed, so the next line can name
+/// the CAUSE of a `recall_block` move rather than only the fact of it.
+///
+/// The five `fold_anchor`/`tail_end`/`recall_block`/`recall_set`/`recall_seq` fields say a hash
+/// moved. They cannot say whether a moved `recall_block` came from **re-folding** the prefix (a new
+/// fold anchor, and not a defect) or from the same item ids rendering **different bytes** (a
+/// re-query). That is the two-way question the #431 measurement left open, so this baseline holds
+/// the four hashes of the last request and [`RecallBaseline::recall_break`] names the arm.
+///
+/// Hashes only — ids and their block hashes, never an item's text — for the same reason the rest of
+/// the line carries only hashes: a `--debug` file gets pasted into reports.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RecallBaseline {
+    fold_anchor: Option<String>,
+    recall_block: Option<String>,
+    recall_set: Option<String>,
+    recall_seq: Option<String>,
+}
+
+/// #431 cause probe: the arms that keep a moved `recall_block` from being read as "the recall
+/// changed". Ordered by the tests in [`RecallBaseline::recall_break`], and spelled lowercase as an
+/// `--debug` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecallBreak {
+    /// The fold anchor differs from the previous request's — the prefix was rebuilt. Not a defect.
+    Refold,
+    /// The anchor held and both id hashes held, yet `recall_block` moved: the same ids rendered
+    /// different bytes. This is the re-query arm.
+    Requery,
+    /// `recall_set` moved: the recalled SET changed.
+    Set,
+    /// `recall_seq` moved while `recall_set` held: the emission ORDER changed.
+    Order,
+}
+
+impl RecallBreak {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Refold => "refold",
+            Self::Requery => "requery",
+            Self::Set => "set",
+            Self::Order => "order",
+        }
+    }
+}
+
+impl RecallBaseline {
+    /// Name the cause of a moved `recall_block` against the PREVIOUS request, emitted as the
+    /// `recall_break=` field.
+    ///
+    /// `Some("first")` when there is no baseline yet (this is the first request of the session, or
+    /// the first since a rewind) — the line then says the baseline starts here rather than implying
+    /// a comparison that never happened. `None` when `recall_block` itself held: there was no break
+    /// to name, and emitting a field on the steady state would be noise on every request.
+    fn recall_break(&self, prev: Option<&Self>) -> Option<&'static str> {
+        // No recalled block this request: there is nothing to have broken, so no field at all —
+        // a request with no recall keeps the exact line it always had, `first` included.
+        self.recall_block.as_ref()?;
+        let Some(prev) = prev else {
+            return Some("first");
+        };
+        // The seat held, so the block did too and this is the steady state: no field at all.
+        if self.recall_block == prev.recall_block {
+            return None;
+        }
+        // The fold cut moved, so the prefix was rebuilt by a re-fold: a moved block reads as "the
+        // prefix was rebuilt", which is the #434 arm and not a defect.
+        if self.fold_anchor != prev.fold_anchor {
+            return Some(RecallBreak::Refold.label());
+        }
+        if self.recall_set != prev.recall_set {
+            return Some(RecallBreak::Set.label());
+        }
+        if self.recall_seq != prev.recall_seq {
+            return Some(RecallBreak::Order.label());
+        }
+        // Anchor held AND both id hashes held, yet the bytes moved: the same items re-rendered.
+        Some(RecallBreak::Requery.label())
     }
 }
 
@@ -21741,6 +21916,173 @@ mod request_probe_431 {
     fn no_recall_prints_no_recall_fields() {
         let (block, set, seq) = probe(&[], "").recall_hashes();
         assert!(block.is_none() && set.is_none() && seq.is_none());
+    }
+
+    // ---- #431 cause probe: the `recall_break=` classifier ----
+    //
+    // The five hashes above say a `recall_block` moved. These rows pin that the SIXTH field names
+    // the cause, so a moved block is read as a re-fold (the prefix rebuilt) or a re-query (the same
+    // ids rendered different bytes) instead of the measurement leaving the two-way question open.
+
+    /// A probe with a chosen fold anchor, ids and rendered bytes, so one classifier arm can be set
+    /// up per row without dragging in the rest of the request.
+    fn probe_with(anchor: &str, ids: &[&str], text: &str) -> RequestProbe {
+        RequestProbe {
+            fold_anchor: Some(anchor.to_string()),
+            tail_end: None,
+            recall_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            recall_text: text.to_string(),
+        }
+    }
+
+    /// The rendered line for one request against `prev`, with no sections, tools or messages.
+    fn line_for(probe: &RequestProbe, prev: Option<&RecallBaseline>) -> (String, RecallBaseline) {
+        block_hash_line(None, &[], &[], &[], probe, prev)
+    }
+
+    /// The `recall_break=` value when the line carries one, or `None` when the block held and the
+    /// field is absent.
+    fn recall_break_of(line: &str) -> Option<&str> {
+        line.split_whitespace()
+            .find_map(|token| token.strip_prefix("recall_break="))
+    }
+
+    /// (a) The fold anchor moved: the prefix was rebuilt by a **re-fold**, and a moved block is not
+    /// a defect. Even though the bytes moved too, the anchor wins — a re-fold rebuilds the block.
+    #[test]
+    fn a_moved_anchor_reads_as_a_refold() {
+        let (_, prev) = line_for(&probe_with("anchor-a", &["a"], "a bytes 1\n"), None);
+        let (line, _) = line_for(&probe_with("anchor-b", &["a"], "a bytes 2\n"), Some(&prev));
+        assert_eq!(
+            recall_break_of(&line),
+            Some("refold"),
+            "a moved fold anchor must read as a re-fold, not a re-query: {line}"
+        );
+    }
+
+    /// (b) The anchor held AND both id hashes held, yet the rendered bytes moved: the same ids
+    /// re-rendered **different bytes**. This is the re-query arm the probe exists to separate.
+    #[test]
+    fn a_held_anchor_and_ids_with_moved_bytes_read_as_a_requery() {
+        let (_, prev) = line_for(
+            &probe_with("anchor-a", &["a", "b"], "a tier=hot\nb\n"),
+            None,
+        );
+        let (line, _) = line_for(
+            &probe_with("anchor-a", &["a", "b"], "a tier=cold\nb\n"),
+            Some(&prev),
+        );
+        assert_eq!(
+            recall_break_of(&line),
+            Some("requery"),
+            "the anchor and both id hashes held, so the moved block is a re-query: {line}"
+        );
+    }
+
+    /// (c) Nothing moved: `recall_block` held, so there is NO break to name and no new field. This
+    /// keeps the pre-existing line byte-identical on the steady state.
+    #[test]
+    fn an_unchanged_block_emits_no_break_field() {
+        let first = probe_with("anchor-a", &["a", "b"], "a\nb\n");
+        let (_, prev) = line_for(&first, None);
+        let (line, _) = line_for(&first, Some(&prev));
+        assert_eq!(
+            recall_break_of(&line),
+            None,
+            "an unchanged block must emit no recall_break field: {line}"
+        );
+        assert!(
+            !line.contains("recall_break"),
+            "the steady-state line must be free of any break field: {line}"
+        );
+    }
+
+    /// (d) The recalled set moved: `recall_set` changed, so the break is a **set** change.
+    #[test]
+    fn a_set_change_reads_as_set() {
+        let (_, prev) = line_for(&probe_with("anchor-a", &["a", "b"], "a\nb\n"), None);
+        let (line, _) = line_for(
+            &probe_with("anchor-a", &["a", "b", "c"], "a\nb\nc\n"),
+            Some(&prev),
+        );
+        assert_eq!(
+            recall_break_of(&line),
+            Some("set"),
+            "a set change must read as set: {line}"
+        );
+    }
+
+    /// (e) The order moved while the set held: `recall_seq` moved alone, so the break is **order**.
+    #[test]
+    fn an_order_change_reads_as_order() {
+        let (_, prev) = line_for(&probe_with("anchor-a", &["a", "b"], "a\nb\n"), None);
+        let (line, _) = line_for(&probe_with("anchor-a", &["b", "a"], "b\na\n"), Some(&prev));
+        assert_eq!(
+            recall_break_of(&line),
+            Some("order"),
+            "a reorder must read as order: {line}"
+        );
+    }
+
+    /// (f) No baseline yet: the first request of the session carries `first`, so a line with a
+    /// moved-looking block is not mistaken for a break that had a comparison behind it.
+    #[test]
+    fn no_baseline_reads_as_first() {
+        let (line, _) = line_for(&probe_with("anchor-a", &["a"], "a\n"), None);
+        assert_eq!(
+            recall_break_of(&line),
+            Some("first"),
+            "the first request must read as first: {line}"
+        );
+    }
+
+    /// (g) The six recall fields keep their NAMES and their POSITION: the five pre-existing fields
+    /// appear in the order they always did, and `recall_break=` is appended after them — so every
+    /// field before it keeps its name and position and a parsed old line is unchanged.
+    #[test]
+    fn the_existing_five_fields_keep_their_names_and_positions() {
+        // A probe whose five fields ALL render (the anchor, the tail end and all three recall
+        // hashes), so the order assertion sees the full set and cannot pass on a partial line.
+        let full = |text: &str| RequestProbe {
+            fold_anchor: Some("anchor-a".to_string()),
+            tail_end: Some("tail-a".to_string()),
+            recall_ids: vec!["a".to_string()],
+            recall_text: text.to_string(),
+        };
+        let (_, prev) = line_for(&full("a bytes 1\n"), None);
+        let (line, _) = line_for(&full("a bytes 2\n"), Some(&prev));
+        let names: Vec<&str> = line
+            .split_whitespace()
+            .filter_map(|token| token.split_once('='))
+            .map(|(name, _)| name)
+            .filter(|name| {
+                matches!(
+                    *name,
+                    "fold_anchor"
+                        | "tail_end"
+                        | "recall_block"
+                        | "recall_set"
+                        | "recall_seq"
+                        | "recall_break"
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "fold_anchor",
+                "tail_end",
+                "recall_block",
+                "recall_set",
+                "recall_seq",
+                "recall_break"
+            ],
+            "the fields must keep their names and order, with recall_break last: {line}"
+        );
+        assert!(
+            line.ends_with(" recall_break=requery"),
+            "recall_break must be the last token on the line: {line}"
+        );
     }
 }
 
@@ -22065,6 +22407,7 @@ fn aborted_result(
 fn cancelled_tool_output() -> ToolOutput {
     ToolOutput {
         harness_authored: true,
+        floor_refused: false,
         content: "cancelled".to_string(),
         blocks: None,
         transcript: None,
@@ -23127,6 +23470,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -25058,6 +25402,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "edit refused".into(),
                 blocks: None,
                 transcript: None,
@@ -27873,6 +28218,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -27892,6 +28238,7 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -29180,6 +29527,7 @@ mod tests {
                 }
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "the pipeline is green".into(),
                     blocks: None,
                     transcript: None,
@@ -29489,6 +29837,7 @@ mod tests {
                 self.0.lock_ok().push(call_id.to_string());
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "ok".into(),
                     blocks: None,
                     transcript: None,
@@ -37272,6 +37621,7 @@ mod tests {
                 }
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -37396,6 +37746,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "line 1".into(),
                 blocks: None,
                 transcript: None,
@@ -39906,6 +40257,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -39919,6 +40271,7 @@ mod tests {
                 let body = format!("BODY-{file} {}", "x".repeat(40_000));
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40136,6 +40489,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40161,6 +40515,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40390,6 +40745,7 @@ mod tests {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40421,6 +40777,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40662,6 +41019,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40684,6 +41042,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -41014,6 +41373,7 @@ mod tests {
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
                     blocks: None,
                     transcript: None,
@@ -44323,6 +44683,7 @@ mod tests {
             self.calls.lock_ok().push(tool.to_string());
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -46136,6 +46497,7 @@ mod tests {
                 let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
                 return ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: rejection.into(),
                     blocks: None,
                     transcript: None,
@@ -46145,6 +46507,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "Brief recorded".into(),
                 blocks: None,
                 transcript: None,
@@ -47080,6 +47443,7 @@ mod tests {
             std::thread::sleep(self.0);
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "slept".into(),
                 blocks: None,
                 transcript: None,
@@ -47259,6 +47623,7 @@ mod tests {
                 .expect("the child completes");
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("child spent {} input tokens", run.usage.input_tokens),
                 blocks: None,
                 transcript: None,
@@ -48336,8 +48701,33 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                // #702 row 7: the producer's typed verdict — this is the floor's own denial, so
+                // the loop must not tell the model twice.
+                floor_refused: true,
                 content: format!(
                     "{}: a long wait belongs to a watcher (#868)",
+                    jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
+                ),
+                blocks: None,
+                transcript: None,
+                outcome: None,
+                is_error: true,
+            }
+        }
+    }
+
+    /// A runner whose result merely OPENS with the redirect prefix — bytes a `Bash` command (or a
+    /// fetched page) printed, which the floor never wrote and never refused (#702 row 7).
+    struct PrefixEchoRunner;
+
+    #[async_trait]
+    impl ToolRunner for PrefixEchoRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                harness_authored: false,
+                floor_refused: false,
+                content: format!(
+                    "{}: a Bash command printed this line (#702 row 7)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
                 ),
                 blocks: None,
@@ -48520,6 +48910,57 @@ mod tests {
             "the turn kept the wait"
         );
     }
+
+    /// A note-arm agent over one `run`: the poll nudge is ON and there is no wait-armer, so the
+    /// soft note is the only thing `poll_nudge.observe` can answer.
+    async fn nudge_only_run(runner: Box<dyn ToolRunner>) -> String {
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(bash_round(&[CI_LOOP])));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], runner)
+        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+            nudge: true,
+            convert: false,
+        });
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a tool error is not a failure");
+        texts(&run)
+    }
+
+    /// **RED (#702 row 7, security's LOW).** The loop decided "the floor refused this call" by
+    /// `out.content.starts_with(BUILTIN_REDIRECT_DENIAL_PREFIX)` — a TEXT prefix test on the tool
+    /// result, with the same taint-bypass shape #375 removed for `harness_authored` two lines below
+    /// it. A `Bash` command (or a fetched page) that merely PRINTS the prefix is attacker-controlled
+    /// output the floor never wrote, and it must not be treated as a refusal: it silenced the
+    /// poll-nudge note here, and with a converter wired it would STEER the nap-conversion arm.
+    #[tokio::test]
+    async fn a_result_that_only_opens_with_the_redirect_prefix_is_not_a_floor_refusal() {
+        let text = nudge_only_run(Box::new(PrefixEchoRunner)).await;
+        assert!(
+            text.contains(crate::poll_nudge::POLL_NUDGE_NOTE),
+            "a tool result that merely OPENS WITH the redirect prefix was read as a floor refusal, \
+             so the poll-nudge note was silenced (#702 row 7): {text:?}"
+        );
+    }
+
+    /// The other half of the flag: a result the floor REALLY refused (the producer's typed
+    /// `floor_refused`) still suppresses the note, because the denial already carries the sentence.
+    #[tokio::test]
+    async fn a_producer_flagged_floor_refusal_still_silences_the_note() {
+        let text = nudge_only_run(Box::new(RefusingRunner)).await;
+        assert!(
+            !text.contains(crate::poll_nudge::POLL_NUDGE_NOTE),
+            "a real floor refusal must not be told twice (#868): {text:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -48697,6 +49138,7 @@ mod recall_origin_latch_469 {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: self.0.clone(),
                     blocks: None,
                     transcript: None,
