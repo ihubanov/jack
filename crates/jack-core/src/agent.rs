@@ -5423,6 +5423,14 @@ impl Agent {
         let execute = self.graph_execute.as_ref()?;
         let journal = self.graph_journal.as_ref()?;
         let claims = self.graph_claims.as_ref()?;
+        // #816: install the turn's OWN origin on this thread for the hand-off, so the pool can
+        // capture the truth a few lines below. The thread-local alone is not enough here: the
+        // per-turn latch lives in `untrusted_origin`, and only `enter_tool_origin_scope` turns it
+        // into a thread-local — per TOOL CALL. This seam is in the loop BETWEEN tool calls, where
+        // the ambient scope is still the entry point's plain `Operator` latch, so capturing without
+        // this would read `Operator` on an untrusted turn and lose the taint silently, exactly the
+        // bug being fixed. The guard drops on return; the capture has already taken its copy.
+        let _origin = self.enter_tool_origin_scope();
         let report =
             crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
         self.note_pool_report(report.as_ref());
@@ -5450,6 +5458,11 @@ impl Agent {
         let execute = self.graph_execute.as_ref()?;
         let journal = self.graph_journal.as_ref()?;
         let claims = self.graph_claims.as_ref()?;
+        // #816: same reason as [`Self::run_graph_pool`] — the round is SPAWNED here, on this
+        // thread, and the capture inside `spawn_graph_workers` must see the turn's real origin
+        // rather than the enclosing `Operator` latch. `spawn_graph_workers` is synchronous, so the
+        // guard is still installed while it reads.
+        let _origin = self.enter_tool_origin_scope();
         Some(crate::graph_workers::spawn_graph_workers(
             journal.clone(),
             claims.clone(),
