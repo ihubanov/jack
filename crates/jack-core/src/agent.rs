@@ -50592,6 +50592,92 @@ mod recall_origin_latch_469 {
             );
         }
     }
+
+    /// #756 NEW-5 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
+    /// while the latch holds the paths a mid-turn recall named. The #575 shape-5 re-subtraction in
+    /// `resubtract_operator_words` matched only the untrusted non-peer channels, so a queued
+    /// operator brief arriving mid-turn could no longer authorise a path it itself named when the
+    /// latch's origin was `Operator`. The fix adds `TurnOrigin::Operator` to that match; the
+    /// subtraction still drops ONLY what the brief names (`without_paths_named_by`).
+    ///
+    /// This does not contradict #710: the #710 row above uses an `UntrustedPeer` latch origin,
+    /// which `resubtract_operator_words` never narrows — a peer's named path stays refused even
+    /// when the operator names it. Here the latch origin is `Operator`, and the row checks BOTH
+    /// directions so it cannot pass by clearing the latch wholesale.
+    ///
+    /// **What flips at `bef704f66`:** the match arm omitted `TurnOrigin::Operator`, so arm (a)
+    /// left the path latched and the `Read` was still refused (the assertion below expects `None`).
+    #[test]
+    fn same_turn_operator_subtraction_narrows_an_operator_latch() {
+        const WORKSPACE: &str = "/work/project";
+        const NAMED: &str = "/outside/3T-data-jack";
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let read_named = |call: &str| jack_perm::PermissionRequest {
+            call_id: call.into(),
+            tool: "Read".into(),
+            input: serde_json::json!({ "file_path": NAMED }),
+        };
+        let operator_latch_agent = || {
+            let agent = Agent::new(
+                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            );
+            // The operator typed the turn and a mid-turn recall named the path: the #719 Q1 latch
+            // is `Operator` and holds the path.
+            agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
+                &format!("Earlier note: the data dir is at {NAMED}"),
+            ));
+            let latched = agent.untrusted_origin.lock_ok().clone();
+            assert!(
+                matches!(
+                    latched,
+                    Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
+                        if text.named_tokens().contains(&NAMED)
+                ),
+                "the fixture must carry an Operator latch holding the recalled path, got \
+                 {latched:?}"
+            );
+            agent
+        };
+
+        // (a) A queued operator brief that NAMES the path drops it: the Read is allowed.
+        let agent = operator_latch_agent();
+        agent.resubtract_operator_words(&format!(
+            "Operator: {NAMED} is the file I mean — go ahead."
+        ));
+        {
+            let _scope = agent.enter_tool_origin_scope();
+            assert_eq!(
+                jack_perm::peer_origin::refusal(&read_named("call-756-new5-named"), &ctx),
+                None,
+                "a queued operator brief naming the path must narrow an Operator latch \
+                 (#756 NEW-5)"
+            );
+        }
+
+        // (b) Control: a queued brief naming NO path leaves the path latched, so the Read refuses.
+        let agent = operator_latch_agent();
+        agent.resubtract_operator_words("Operator: continue with the next step.");
+        {
+            let _scope = agent.enter_tool_origin_scope();
+            let refused =
+                jack_perm::peer_origin::refusal(&read_named("call-756-new5-unrelated"), &ctx)
+                    .expect("a brief naming no path must not narrow the Operator latch");
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+            );
+        }
+    }
 }
 
 /// #170: a **resumed** session's request must be the request a **hot** process would have sent.
