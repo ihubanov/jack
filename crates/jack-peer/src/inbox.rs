@@ -20,8 +20,9 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use std::io;
 
@@ -411,6 +412,41 @@ impl PeerInbox {
         authorize_peer(&stream, expected_uid)?;
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
+        // #775 (reopened): the READ side runs on its own thread for the life of this connection,
+        // and delivery runs on the caller's. The EOF is therefore written by the reader the
+        // instant the sender half-closes, whether or not `on_message` is inside a callback.
+        //
+        // #717 put the EOF behind `on_message`; #778 moved it in front by PROBING for a half-close
+        // with a fixed grace. The probe is still a guess about the sender's timing: a sender that
+        // closes later than the grace leaves the read loop blocked inside the callback anyway —
+        // the same linger, one constant further out (proven by
+        // `a_sender_that_half_closes_later_than_the_grace_is_still_released_promptly`, which fails
+        // on the 200 ms #778 shipped). Running the read side off-thread removes the guess.
+        //
+        // Delivery stays on the caller's thread, so no `Sync` bound is added to `on_message`, and
+        // the single FIFO channel preserves the order the frames were read in. `scope` ends the
+        // reader before this returns, so a caller's post-connection work is unchanged.
+        let (deliver_tx, deliver_rx) = mpsc::channel::<Frame>();
+        std::thread::scope(|scope| {
+            let reader_side =
+                scope.spawn(move || Self::pump(&mut reader, &mut writer, &deliver_tx, seen));
+            for frame in deliver_rx {
+                on_message(frame);
+            }
+            reader_side
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("the peer read thread panicked")))
+        })
+    }
+
+    /// The read loop: acknowledge each line, hand deliveries to the caller's thread, end at EOF.
+    #[cfg(unix)]
+    fn pump(
+        reader: &mut BufReader<UnixStream>,
+        writer: &mut UnixStream,
+        deliver_tx: &mpsc::Sender<Frame>,
+        seen: Option<&SeenIds>,
+    ) -> io::Result<()> {
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line)? == 0 {
@@ -478,126 +514,20 @@ impl PeerInbox {
                 writer.write_all(&reply)?;
                 writer.flush()?;
             }
-            // #717: the sender may have HALF-CLOSED right after writing its line — the official
-            // runtime does (`Shutdown::Write` at 0.128 s in the supervisor trace). If so there is
-            // nothing more to read on this connection, and the EOF that would normally end the
-            // loop is only seen by the NEXT `read_line`, which sits behind `on_message` — a call
-            // that blocks on a turn's lock for seconds. A sender waiting for the connection to
-            // close would wait all that out and report "Timed out sending" against a receipt that
-            // had already arrived.
-            //
-            // So when the read side is already at EOF, shut our write side down BEFORE the
-            // callback: the sender gets its EOF at once and stops waiting. Delivery still happens
-            // — `on_message` runs below — and the loop then ends, because there is nothing more to
-            // read. The EOF check is what makes this safe for a live multi-frame connection
-            // (`ping_gets_pong_and_unknown_gets_error` sends a second line on the same socket): a
-            // sender that has NOT half-closed leaves a read that would BLOCK, not an EOF, so this
-            // arm is not taken.
-            let half_closed = Self::sender_closed(&mut reader)?;
-            if half_closed {
-                // Best-effort: the peer may already have gone, and a failed shutdown must not
-                // turn an acknowledgement that did land into an error.
-                let _ = writer.shutdown(std::net::Shutdown::Write);
-            }
+            // #775: the frame is handed to the caller's thread, which owns delivery. A send only
+            // fails if that thread has gone, and the `join` below surfaces that.
             if let Some(frame) = deliver {
-                on_message(frame);
-            }
-            if half_closed {
-                break;
+                let _ = deliver_tx.send(frame);
             }
         }
+        // The sender reached EOF, so there is nothing more to read and the caller's thread may
+        // still be inside a callback. THE EOF IS WHAT THE SENDER IS WAITING ON, so send it now
+        // rather than waiting out the turn — unconditionally, not only when a probe happened to
+        // catch the FIN (#717 for the position, #775 for it no longer being a guess).
+        // Best-effort: a peer that has already gone must not turn a delivery that landed into an
+        // error.
+        let _ = writer.shutdown(std::net::Shutdown::Write);
         Ok(())
-    }
-
-    /// How long to wait for the peer's next word before treating the connection as still live.
-    ///
-    /// The official runtime half-closes about 0.1 s after it has read the receipt (measured: 0.128 s
-    /// in the #717 trace), so an instantaneous peek almost always runs before the FIN arrives. This
-    /// bound is far inside the sender's own receipt timeout and short enough that a genuinely idle
-    /// multi-frame sender only ever pays it once, at the end.
-    #[cfg(unix)]
-    const CLOSE_GRACE: Duration = Duration::from_millis(200);
-
-    /// Whether the peer has closed its write side (sending an EOF), waiting a short grace for it.
-    ///
-    /// Three outcomes, in order:
-    ///
-    /// * buffered bytes already in the `BufReader` — data to read next, never an EOF;
-    /// * the fd becomes readable within [`PeerInbox::CLOSE_GRACE`] — a `MSG_PEEK` then separates an
-    ///   orderly EOF (`0`) from pending bytes (`> 0`), i.e. a real half-close from a live
-    ///   multi-frame sender;
-    /// * nothing readable within the grace — still open with nothing to say, so stay LIVE.
-    ///
-    /// A single instantaneous peek is not enough (#775): the official runtime reads the receipt
-    /// first and only then shuts its write side down, so at peek time the FIN is usually still in
-    /// flight, the connection looks live, the callback runs, and the EOF queues behind it — the
-    /// sender waits that out and reports "Timed out sending" for a message that landed.
-    ///
-    /// `poll(2)` only reads readiness and `MSG_PEEK` leaves any byte where it is, so this consumes
-    /// no input: the `BufReader` is untouched and the socket's own mode is never changed (it is
-    /// shared across the dup'd fds and across threads).
-    #[cfg(unix)]
-    fn sender_closed(reader: &mut BufReader<UnixStream>) -> io::Result<bool> {
-        if !reader.buffer().is_empty() {
-            return Ok(false);
-        }
-        let fd = reader.get_ref().as_raw_fd();
-        if !Self::readable_within(fd, Self::CLOSE_GRACE)? {
-            // Woke on the timeout: still open, and nothing to say yet.
-            return Ok(false);
-        }
-        let mut probe = [0u8; 1];
-        // SAFETY: `fd` is a live connected socket owned by the stream, `probe` is a valid
-        // one-byte out-buffer whose length is passed, and the flags only read (`MSG_PEEK`) and
-        // never block (`MSG_DONTWAIT`).
-        let n = unsafe {
-            libc::recv(
-                fd,
-                probe.as_mut_ptr().cast(),
-                probe.len(),
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if n == 0 {
-            return Ok(true);
-        }
-        if n > 0 {
-            return Ok(false);
-        }
-        let err = io::Error::last_os_error();
-        match err.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
-            // The peer is gone either way; there is nothing left to write to it.
-            io::ErrorKind::ConnectionReset => Ok(true),
-            _ => Err(err),
-        }
-    }
-
-    /// Whether `fd` becomes readable within `within`, via `poll(2)` so no socket mode is touched.
-    #[cfg(unix)]
-    fn readable_within(fd: std::os::unix::io::RawFd, within: Duration) -> io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is one initialised `pollfd` and the count matches it; `poll` only writes
-        // `revents` back into that struct and does not retain the pointer.
-        let rc =
-            unsafe { libc::poll(&mut pfd, 1, within.as_millis().min(i32::MAX as u128) as i32) };
-        match rc {
-            0 => Ok(false),
-            // Any readiness, including `POLLHUP`/`POLLERR` (the peer is gone): let `recv` say which.
-            n if n > 0 => Ok(true),
-            _ => {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    Ok(false)
-                } else {
-                    Err(err)
-                }
-            }
-        }
     }
 }
 
@@ -1205,6 +1135,111 @@ mod tests {
         );
 
         // The frame itself still reached the callback, which the gate is still holding.
+        assert!(
+            matches!(
+                seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Frame::Message { .. })
+            ),
+            "the message must still be delivered to the callback"
+        );
+
+        drop(gate);
+        let _ = handle.join();
+    }
+
+    /// **#775 reopened**: the release must not depend on WHEN the sender half-closes.
+    ///
+    /// #778 waits a fixed 200 ms for the FIN and then runs `on_message` **on the read loop's own
+    /// thread**. A sender that closes later than that grace leaves the loop blocked inside the
+    /// callback, so the EOF waits the whole turn out and the sender reports "Timed out sending" for
+    /// a message that landed — the same symptom, one constant further out. The official sender is
+    /// under no obligation to close inside 200 ms: it reads the receipt first, and a Remote Control
+    /// sender may hold the connection open outright. So no grace value can fix this on its own.
+    ///
+    /// Here the sender holds the connection 600 ms before closing — far past any grace a probe
+    /// could have waited — so no probe saves a loop that delivers inline.
+    /// Only a loop that keeps reading while the callback runs can answer the FIN promptly; a loop
+    /// that calls the callback inline has its read sitting behind the gate and fails.
+    #[test]
+    fn a_sender_that_half_closes_later_than_the_grace_is_still_released_promptly() {
+        let path = tmp_socket("eof-past-grace");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        // Closed only when the test drops it: the callback outlasts the whole send.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    seen_tx.send(f).unwrap();
+                    // Stands in for the turn holding the lock delivery needs.
+                    let _ = gate_rx.recv();
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        // The official envelope, verbatim (the same capture the other official tests use).
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-775-late","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#775-LATE: inert fixture. No action requested.\n\n"#,
+            r#"</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.write_all(wire.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
+        assert_eq!(
+            crate::official::parse_receipt(&line),
+            Some(crate::official::OfficialReceipt::Queued),
+            "the receipt must still be in the sender's own dialect, got {line:?}"
+        );
+
+        // Sleep well past anything a probe could have waited in #778, so the callback is certainly
+        // running. Whatever produces the EOF now has to happen while it blocks.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        reader
+            .get_mut()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        let closed_at = std::time::Instant::now();
+
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .unwrap();
+        let mut tail = String::new();
+        match reader.read_line(&mut tail) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF after the receipt, got {n} more bytes: {tail:?}"),
+            Err(err) => panic!(
+                "the EOF waited out the callback ({:?}) because delivery ran on the read loop — \
+                 a sender closing after the grace still times out (#775)",
+                err.kind()
+            ),
+        }
+        let waited = closed_at.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(300),
+            "the EOF must follow the sender's close promptly, not after the callback: {waited:?}"
+        );
+
+        // Delivery still happened, and still reached the callback.
         assert!(
             matches!(
                 seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
