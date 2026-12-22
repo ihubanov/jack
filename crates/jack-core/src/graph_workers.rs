@@ -236,18 +236,7 @@ where
             Some(flag) => pool.with_cancel(flag),
             None => pool,
         };
-        // #816 F3 (security review of PR #823): carry the caller's origin into the rows here too.
-        // `run_ready` is `pub` and reaches this same `pool.run` without any scope of its own, so
-        // without this a public caller's taint was lost exactly as the spawn/sync seams lost it.
-        // Captured on the caller's thread, reinstalled per row, dropped with the closure — the same
-        // discipline as the execute closure below. Redundant (and harmless) on the graph_workers
-        // path, where `execute` installs its own captured scope inside.
-        let captured = jack_perm::peer_origin::capture();
-        let scoped = |id: &str| {
-            let _scope = jack_perm::peer_origin::enter_captured(captured.clone());
-            execute(id)
-        };
-        pool.run(&round, scoped)?
+        pool.run(&round, &execute)?
     };
     // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
     // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
@@ -1039,18 +1028,12 @@ impl Drop for BackgroundRound {
 /// [`run_graph_workers`] is taken by value here — the journal is a path and the executor is an
 /// `Arc` — which is what makes the round a thread the caller does not have to drain before it can
 /// go on and deliver an operator's message.
-///
-/// #816: the turn's untrusted origin is captured **before** the spawn, i.e. still on the caller's
-/// (turn) thread. This is the only place the real origin can be read on this path: the closure body
-/// is already a fresh thread, where the thread-local is empty and therefore reads as clean. The
-/// captured scope rides into the pool and is reinstalled per subtask there.
 #[must_use]
 pub fn spawn_graph_workers(
     journal: Journal,
     claims_dir: PathBuf,
     execute: GraphExecute,
 ) -> BackgroundRound {
-    let captured_origin = jack_perm::peer_origin::capture();
     let state = std::sync::Arc::new(RoundState {
         done: std::sync::atomic::AtomicBool::new(false),
         cancel: AtomicBool::new(false),
@@ -1067,7 +1050,6 @@ pub fn spawn_graph_workers(
             claims_dir,
             move |id, brief, writes, iso| execute(id, brief, writes, iso),
             Some(cancel),
-            captured_origin,
         )
         .ok();
         *thread_state
@@ -1108,34 +1090,19 @@ pub fn run_graph_workers(
     execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
         + Sync,
 ) -> Result<RunReport, PoolError> {
-    // #816: the origin is captured HERE, on the caller's thread — the turn thread in the live loop —
-    // because that is where the turn's real scope is installed. `run_graph_workers` is synchronous,
-    // so its caller is the thread that holds it.
-    let captured = jack_perm::peer_origin::capture();
-    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured)
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None)
 }
 
 /// #744: [`run_graph_workers`] with a cancel flag the round's owner can set to stop new claims.
 ///
 /// A separate function rather than an extra parameter on `run_graph_workers` so every existing
 /// caller keeps its exact signature; `None` is the whole pre-#744 behaviour.
-///
-/// #816: `captured_origin` is the untrusted scope read off the thread that HANDED the work over,
-/// reinstalled on each pool worker for the duration of one subtask (see
-/// [`jack_perm::peer_origin::enter_captured`]).
-/// It is a parameter rather than a read inside this function because the two callers stand in
-/// different places: the synchronous one is on the turn thread, while [`spawn_graph_workers`] has
-/// already left it — so only the caller can read the real origin.
 pub(crate) fn run_graph_workers_with_cancel(
     journal: &Journal,
     claims_dir: impl Into<PathBuf> + Send,
     execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
         + Sync,
     cancel: Option<&AtomicBool>,
-    captured_origin: Option<(
-        jack_perm::peer_origin::TurnOrigin,
-        jack_perm::peer_origin::UntrustedText,
-    )>,
 ) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
@@ -1159,20 +1126,10 @@ pub(crate) fn run_graph_workers_with_cancel(
     // parent *why it is re-planning*, the observation tells the successor *what the last attempt
     // already established*. Neither is a substitute for the other.
     let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-    // #816: the turn's origin, captured on the caller's thread and reinstalled on the worker for
-    // exactly ONE subtask. `_scope` is a guard, so the discipline is the drop: the worker returns
-    // (or unwinds) and the scope goes with it, leaving the thread exactly as it was found.
-    //
-    // That drop is what makes a REUSED pool thread safe. A worker thread serves row after row, so a
-    // scope left installed past its subtask would make the next row read the previous row's origin —
-    // a clean plan following an untrusted one would be built tainted. #723 (d) made this one ROUND
-    // per call, and a round's threads are fresh per `Pool::run`, so the row-to-row drop is the whole
-    // of the discipline; a guard held for the pass would only leak within a round.
     let mut report = run_ready_with_cancel(
         journal,
         claims_dir,
         |id| {
-            let _scope = jack_perm::peer_origin::enter_captured(captured_origin.clone());
             let started = std::time::Instant::now();
             // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
             // that starts after an earlier one finished must see the observations the earlier round

@@ -181,6 +181,11 @@ impl Owned {
             .arg("--no-default-browser-check")
             .arg("about:blank")
             .env("DISPLAY", display.display())
+            // #811: the display refuses a client that presents no cookie, so the browser needs the
+            // private one. `XAUTHORITY` is NOT secret-bearing by `child_env`'s matcher (no
+            // `_`-delimited marker segment, no `_KEY`/`_API_KEY` suffix), so the scrub below keeps
+            // it; a `child_env` test pins that so a wider matcher cannot start stripping it here.
+            .env("XAUTHORITY", display.xauthority())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

@@ -230,6 +230,10 @@ mod tests {
             "USER",
             "SSH_AUTH_SOCK",
             "XDG_RUNTIME_DIR",
+            // #811: the private display refuses a client with no cookie and the browser is given the
+            // cookie path here. It names an auth *file*, not a credential, so it must survive the
+            // scrub — the X server enforces the secrecy, not the variable's absence.
+            "XAUTHORITY",
             // `TOKENS`, not `TOKEN`: a segment match on the plural would strip a budget setting.
             "JACK_MAX_OUTPUT_TOKENS",
             "JACK_CHILD_ENV_ALLOW",

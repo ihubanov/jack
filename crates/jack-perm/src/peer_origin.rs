@@ -2353,57 +2353,6 @@ pub fn current_named_text() -> Option<UntrustedText> {
     CURRENT.with(|current| current.borrow().as_ref().map(|active| active.text.clone()))
 }
 
-/// The whole active scope on this thread, for carrying it across a **thread boundary** (#816).
-///
-/// The scope is a thread-local, so nothing carries it to a pool worker on its own. A caller that
-/// hands work to a thread it does not own (the graph pool) reads this on the thread that still holds
-/// the turn's real origin, and the worker reinstalls it with [`enter_captured`] around the work.
-///
-/// `None` is "no scope on this thread", and that is a distinct answer from "a clean scope": the
-/// caller decides whether an absent scope is [`TurnOrigin::Operator`] or unknown. It is the same
-/// distinction [`current_origin_opt`] draws, in the shape a thread needs to move it.
-#[must_use]
-pub fn capture() -> Option<(TurnOrigin, UntrustedText)> {
-    CURRENT.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .map(|active| (active.origin, active.text.clone()))
-    })
-}
-
-/// Reinstall a scope [`capture`]d on another thread, for the duration of one pooled subtask (#816).
-///
-/// The returned [`Scope`] is the whole of the discipline: the worker holds it for exactly one
-/// subtask and drops it after, which matters because **pool threads are reused**. A scope left
-/// installed past the subtask would taint the next row on that thread — a clean plan after an
-/// untrusted one would build its children from the previous row's origin.
-///
-/// `None` means "nothing on this thread says who prompted the call", and that must **fail CLOSED**
-/// (security review of PR #823, F1). An earlier cut made `None` install *nothing* and argued that
-/// was closed because [`current_origin_opt`] would stay `None` and [`turn_carries_taint`] would
-/// report `true`. That held for the accessor but not for the GUARD: [`refusal_in`] reads
-/// [`current_origin`], which spells "no scope" as [`TurnOrigin::Operator`], and
-/// [`untrusted_denies_in`] returns early for an operator origin carrying no named text. An
-/// un-latched worker therefore still read `/etc/hosts` un-refused — the same fail-OPEN the
-/// `unwrap_or_else` this replaced produced, just moved one layer down.
-///
-/// So `None` now latches the strictest untrusted origin, [`TurnOrigin::UntrustedPeer`], with empty
-/// text: it is the one variant [`denies_outside_workspace`] admits, and with no text the named-path
-/// rule is inert, so an unknown-origin call gets exactly the outside-the-workspace rule. A caller
-/// that DID latch is unaffected — `run_graph_workers`/`spawn_graph_workers` are `pub`, but
-/// `Agent::enter_tool_origin_scope` always latches, so real turns carry a real origin and only a
-/// genuinely un-scoped embedder reaches this arm.
-///
-/// A returned [`Scope`] is still produced either way, so a latch that DID exist on the thread is
-/// restored on drop rather than silently discarded.
-pub fn enter_captured(captured: Option<(TurnOrigin, UntrustedText)>) -> Scope {
-    match captured {
-        Some((origin, text)) => enter(origin, text),
-        None => enter(TurnOrigin::UntrustedPeer, UntrustedText::default()),
-    }
-}
-
 /// Whether the tool call on this thread is carrying any untrusted taint — by origin OR by the
 /// named paths an `Operator` latch holds.
 ///
