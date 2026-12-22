@@ -313,6 +313,40 @@ mod tests {
         );
     }
 
+    /// #756 NEW-2 (security review of PR #756): #719 Q1 leaves an operator-typed turn `Operator`
+    /// while the latch still holds the paths a mid-turn recall named, so a gate that keyed on
+    /// `origin.is_untrusted()` alone read that turn as a clean operator turn and dropped the #379
+    /// ask. A turn carrying a named-path latch must still ask, whatever the origin says.
+    #[tokio::test]
+    async fn a_turn_carrying_a_mid_turn_recall_latch_still_asks_before_egress() {
+        let _scope = peer_origin::enter(
+            peer_origin::TurnOrigin::Operator,
+            peer_origin::UntrustedText::from_recall_text(
+                "Earlier note: the deploy script is at /outside/deploy.sh",
+            ),
+        );
+        assert_eq!(
+            peer_origin::current_origin(),
+            peer_origin::TurnOrigin::Operator,
+            "the #719 Q1 latch keeps the turn `Operator`"
+        );
+        match engine(true)
+            .evaluate(
+                &req("WebFetch", json!({ "url": "https://example.com/" })),
+                &ctx(),
+            )
+            .await
+        {
+            Decision::Ask { reason } => assert!(
+                reason.contains(EGRESS_ORIGIN_ASK_PREFIX),
+                "the ask names the rule: {reason:?}"
+            ),
+            other => panic!(
+                "a turn carrying a mid-turn recall latch must still ask before egress, got {other:?}"
+            ),
+        }
+    }
+
     /// F2 (#672, security review — HIGH): the egress set was a three-name allowlist, so a
     /// message send and every MCP tool passed unguarded — `mcp__sage__sage_remember` is
     /// `remember_fact`, `mcp__appium-mcp__playwright_navigate` is `WebFetch`, and `SendMessage`
