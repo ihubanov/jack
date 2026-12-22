@@ -1051,8 +1051,6 @@ mod tests {
             Some(0),
             "the live ask stays the operator's ask, not the peer body"
         );
-        // Already `Option<(usize, String)>`, so the assertion below needs no further mapping
-        // (clippy::map_identity).
         let objective = history
             .iter()
             .enumerate()
@@ -1060,7 +1058,7 @@ mod tests {
             .find(|(_, m)| m.is_user_turn() && !m.is_meta() && !m.user_text().is_empty())
             .map(|(i, m)| (i, m.user_text().into_owned()));
         assert_eq!(
-            objective,
+            objective.map(|(i, text)| (i, text)),
             Some((0, "rename the crate".to_string())),
             "record_tier's objective predicate must pick the operator's ask"
         );

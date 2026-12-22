@@ -282,17 +282,6 @@ fn tarball_with_symlinks(files: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -
 /// The directory is leaked rather than dropped, because the updater fetches from it after this
 /// returns. The asset name carries the version so two publishes cannot collide.
 fn publish(home: &Home, version: &str, tarball: &[u8]) -> String {
-    publish_from_commit(
-        home,
-        version,
-        "0123456789abcdef0123456789abcdef01234567",
-        tarball,
-    )
-}
-
-/// [`publish`] with the manifest's `sha` chosen by the caller — the field that names the commit the
-/// artifacts were built from, which is what #774 compares against the running build.
-fn publish_from_commit(home: &Home, version: &str, commit: &str, tarball: &[u8]) -> String {
     let _ = home;
     let dir = tempdir::TempDir::new("jack-update-served").expect("served dir");
     let asset = dir.path().join(format!("jack-{version}.tar.gz"));
@@ -306,7 +295,7 @@ fn publish_from_commit(home: &Home, version: &str, commit: &str, tarball: &[u8])
         .collect();
     let manifest = serde_json::json!({
         "version": version,
-        "sha": commit,
+        "sha": "0123456789abcdef0123456789abcdef01234567",
         "platforms": {
             (slug()): {
                 "url": url,
@@ -1244,88 +1233,4 @@ fn a_tarball_with_an_internal_symlink_is_accepted() {
         .expect("internal symlink kept")
         .file_type()
         .is_symlink());
-}
-
-/// The commit this test binary's own `--version` stamp names, or `None` when it recorded none.
-///
-/// The stamp is a BUILD INPUT (`JACK_BUILD_COMMIT`), baked in at compile time, so a build without it
-/// prints `unknown` and the commit half of #774 is untestable against it. Same extractor shape as
-/// the updater's: the first parenthesised token that is all hex and long enough to be a sha.
-fn stamped_commit() -> Option<String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
-        .arg("--version")
-        .output()
-        .expect("run jack --version");
-    assert!(out.status.success(), "`jack --version` failed");
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.match_indices('(')
-        .filter_map(|(i, _)| text[i + 1..].split_once(')'))
-        .filter_map(|(inner, _)| inner.split_whitespace().next())
-        .find(|token| token.len() >= 7 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_owned)
-}
-
-/// #774: the report must not call the RUNNING commit "newer" — the issue is a fresh prefix, so the
-/// ledger line says `no versioned install yet` and the verdict used to say "newer" anyway.
-///
-/// A `main-<sha>` offer outranks every numeric version by CHANNEL alone (`is_newer`: `(true, false)
-/// => true`), and a running build is always NAMED by a numeric version (#700), so re-offering the
-/// commit already running read as an update. The manifest's `sha` is the field that settles it: equal
-/// to the running commit is up to date, a different one is genuinely newer.
-#[test]
-fn check_reports_the_running_commit_offered_as_main_as_up_to_date() {
-    let _s = serial();
-    let home = Home::new();
-    let Some(full) = stamped_commit() else {
-        // Unbindable build (no `JACK_BUILD_COMMIT`): the channel verdict is the documented
-        // fallback, so this asserts that half rather than silently passing on nothing.
-        let url = publish_from_commit(
-            &home,
-            "main-c07868e852c6",
-            "c07868e852c643e0d097b4eba3da0f3598b168a8",
-            &good_tarball(),
-        );
-        let (code, stdout, stderr) =
-            jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
-        assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
-        assert!(
-            stdout.contains("newer"),
-            "a build with no recorded commit keeps the channel verdict: {stdout}"
-        );
-        return;
-    };
-
-    // The issue's own shape: the offer carries the SHORT sha (`main-<sha12>`), the stamp the full
-    // one. A prefix comparison is what has to match these.
-    let short = &full[..full.len().min(12)];
-    let url = publish_from_commit(&home, &format!("main-{short}"), &full, &good_tarball());
-    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
-    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
-    assert!(
-        stdout.contains("no versioned install yet"),
-        "precondition: this is the fresh-prefix case of the issue: {stdout}"
-    );
-    assert!(
-        stdout.contains("up to date"),
-        "the commit that is already running must read as up to date, not as an update: {stdout}"
-    );
-    assert!(
-        !stdout.contains("available"),
-        "nothing may be offered for the running commit: {stdout}"
-    );
-    assert_eq!(
-        home.current_version(),
-        None,
-        "--check must still not install"
-    );
-
-    // A DIFFERENT commit on the same channel is still an offer.
-    let other = "0000000000000000000000000000000000000000";
-    let url = publish_from_commit(&home, "main-000000000000", other, &good_tarball());
-    let (code, stdout, stderr) = jack(&home, &["update", "--check"], &[("JACK_UPDATE_URL", &url)]);
-    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
-    assert!(
-        stdout.contains("newer") && stdout.contains("main-000000000000"),
-        "a different commit must still be offered: {stdout}"
-    );
 }

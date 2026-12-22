@@ -1315,22 +1315,6 @@ pub struct Applied {
     pub removed: Vec<String>,
 }
 
-/// Whether two commit names are the same commit.
-///
-/// The manifest may carry a SHORT sha (`main-<sha12>`) while a stamp carries the full one, so this
-/// is a prefix match, not equality, and case-insensitive because the two are rendered by different
-/// producers. The shorter side must still be at least git's minimum useful abbreviation, so a
-/// truncated or empty value cannot match everything.
-#[must_use]
-fn same_commit(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    short.len() >= 7
-        && long
-            .to_ascii_lowercase()
-            .starts_with(&short.to_ascii_lowercase())
-}
-
 /// Whether `candidate` is strictly newer than `installed`.
 ///
 /// A release version is `MAJOR.MINOR.BUILD`; the rolling `main` arm is `main-<sha12>`, which is a
@@ -1525,18 +1509,6 @@ pub fn install_and_flip(
 #[must_use]
 fn running_version() -> &'static str {
     jack_tui::build_stamp::version()
-}
-
-/// The commit the build that is RUNNING was built from, or `None` when it recorded none.
-///
-/// Read from the very stamp `jack --version` prints, through the one extractor that already parses
-/// it ([`stamped_commit`], which [`smoke`] also uses), so this names the BINARY's commit and never
-/// the checkout's. `None` — `unknown`, or a stamp with no parenthesised commit — is
-/// [`stamped_commit`]'s documented "unbindable" case, and callers fall back to the channel verdict
-/// rather than guessing at one.
-#[must_use]
-fn running_commit() -> Option<String> {
-    stamped_commit(&jack_tui::build_stamp::build_stamp()).map(str::to_owned)
 }
 
 /// The version a manifest offers, as the installer records it: the leading `v` stripped, so
@@ -2481,20 +2453,6 @@ fn interpret_manifest(bytes: &[u8], sig: &str) -> ManifestCheck {
 /// The one place the comparison against the running build happens, so the unit tests can pin that
 /// the floor is the stamped build version and not the manifest literal.
 fn verdict_for(manifest: &Manifest) -> ManifestCheck {
-    verdict_against(manifest, running_version(), running_commit().as_deref())
-}
-
-/// [`verdict_for`] with the running build handed in, so every case is pinnable without a build that
-/// happens to carry a particular stamp.
-///
-/// `running_commit` is `None` for a build that recorded no commit, and that build keeps the channel
-/// verdict: there is nothing to compare a commit to, and guessing would be worse than the noisy
-/// answer.
-fn verdict_against(
-    manifest: &Manifest,
-    running: &str,
-    running_commit: Option<&str>,
-) -> ManifestCheck {
     // #439: an invalid offered version is not a release, so it must read as `Unavailable` rather
     // than being compared (and possibly advertised as newer).
     let offered = match offered_version(manifest) {
@@ -2505,18 +2463,7 @@ fn verdict_against(
             }
         }
     };
-    // #774: a `main` offer of the commit that is already RUNNING is nothing to install. `is_newer`
-    // alone cannot see that — it settles on the channel first, and a `main-<sha>` candidate
-    // outranks every numeric version unconditionally while a running build is always NAMED by one
-    // (#700) — so `--check` told an operator on that very commit to update, led there by the
-    // fresh-prefix line having no ledger to contradict it. Only the `main` channel carries a commit
-    // to match: a tag's identity is its version, which the comparison below already decides.
-    if offered.starts_with("main-")
-        && running_commit.is_some_and(|running_commit| same_commit(&manifest.sha, running_commit))
-    {
-        return ManifestCheck::UpToDate { offered };
-    }
-    if is_newer(&offered, running) {
+    if is_newer(&offered, running_version()) {
         ManifestCheck::Newer { version: offered }
     } else {
         ManifestCheck::UpToDate { offered }
@@ -3453,56 +3400,6 @@ mod tests {
         assert!(!is_newer("main-abc123", "main-abc123"));
     }
 
-    /// #774: commit identity is a case-insensitive PREFIX match, because the manifest carries a
-    /// short sha while a stamp carries the full one — but a value too short to be an abbreviation
-    /// must not match everything.
-    #[test]
-    fn a_commit_is_the_same_by_prefix_either_way_round() {
-        let full = "c07868e852c643e0d097b4eba3da0f3598b168a8";
-        assert!(same_commit("c07868e852c6", full), "short offer, full stamp");
-        assert!(same_commit(full, "c07868e852c6"), "order must not matter");
-        assert!(same_commit(full, full), "identical");
-        assert!(same_commit("C07868E852C6", full), "case-insensitive");
-        assert!(!same_commit("c07868e852c7", full), "a different commit");
-        assert!(
-            !same_commit("c07868", full),
-            "6 chars is too short to abbreviate"
-        );
-        assert!(
-            same_commit("c07868e", full),
-            "7 is git's minimum abbreviation"
-        );
-        assert!(!same_commit("", ""), "empty must not match everything");
-    }
-
-    /// #774: the decision the INSTALL path makes is deliberately NOT the `--check` verdict.
-    ///
-    /// `install_and_flip` deliberately still takes a `main-<sha>` offer of the running commit: on a
-    /// tag build of that same commit it moves the operator onto the `main` channel, which is a real
-    /// switch of channel and of installed version string. Only the report claims "up to date", which
-    /// is what the issue is about. Pinned here so a later change to either side is deliberate.
-    #[test]
-    fn the_install_gate_still_takes_a_main_offer_of_the_running_commit() {
-        let commit = "c07868e852c643e0d097b4eba3da0f3598b168a8";
-        // `install_and_flip`'s gate is `is_newer` on the VERSION strings, untouched by #774.
-        assert!(is_newer("main-c07868e852c6", "0.2.4986"));
-        // ...while the report compares commits and says there is nothing to do.
-        let manifest = Manifest {
-            version: "main-c07868e852c6".to_owned(),
-            sha: commit.to_owned(),
-            platforms: BTreeMap::new(),
-        };
-        assert!(matches!(
-            verdict_against(&manifest, "0.2.4986", Some(commit)),
-            ManifestCheck::UpToDate { .. }
-        ));
-        // A build with no recorded commit keeps the channel verdict.
-        assert!(matches!(
-            verdict_against(&manifest, "0.2.4986", None),
-            ManifestCheck::Newer { .. }
-        ));
-    }
-
     /// The stamp parser behind the sha binding, including both shapes that are NOT a mismatch.
     #[test]
     fn a_stamp_yields_the_commit_or_nothing() {
@@ -3631,79 +3528,6 @@ mod tests {
         match verdict_for(&manifest(&format!("v{bumped}"))) {
             ManifestCheck::Newer { version } => assert_eq!(version, bumped),
             other => panic!("a bumped patch must be newer, got {other:?}"),
-        }
-    }
-
-    /// #774: a `main-<sha>` offer of the commit this build IS RUNNING is up to date, not an update.
-    ///
-    /// `is_newer` on its own cannot see this: it decides on the CHANNEL first and a `main-<sha>`
-    /// candidate outranks every numeric version unconditionally, while a running build is always
-    /// NAMED by a numeric version (#700) — even when it was built from `main`. So re-offering the
-    /// very commit that is running read as an update, and `--check` told an operator who was already
-    /// on that commit to run `jack update`; on a fresh prefix there is no ledger to contradict it.
-    ///
-    /// The commit comes from this binary's own stamp (`JACK_BUILD_COMMIT` is a build INPUT), so this
-    /// runs the real accessor rather than an injected value. A build that recorded no commit is the
-    /// other half of the contract and is asserted too: it must keep the channel verdict.
-    #[test]
-    fn a_main_offer_of_the_running_commit_is_up_to_date() {
-        fn manifest(sha: &str, version: &str) -> Manifest {
-            Manifest {
-                version: version.to_owned(),
-                sha: sha.to_owned(),
-                platforms: BTreeMap::new(),
-            }
-        }
-        let stamp = jack_tui::build_stamp::build_stamp();
-        let Some(full) = stamped_commit(&stamp) else {
-            // Unbindable build: today's channel verdict stands — a `main` offer still outranks it,
-            // because there is no commit to compare and guessing one would be worse than the
-            // noisy answer.
-            assert!(
-                matches!(
-                    verdict_for(&manifest("c07868e852c6", "main-c07868e852c6")),
-                    ManifestCheck::Newer { .. }
-                ),
-                "an unbindable build must keep the channel verdict"
-            );
-            return;
-        };
-
-        // The issue's shape: the manifest carries a SHORT sha (12, as `main-<sha12>` holds it)
-        // against the full running commit. Without the prefix rule this is the reported line.
-        let short = &full[..full.len().min(12)];
-        match verdict_for(&manifest(short, &format!("main-{short}"))) {
-            ManifestCheck::UpToDate { offered } => {
-                assert_eq!(offered, format!("main-{short}"), "the offer is echoed back");
-            }
-            other => {
-                panic!("the same commit offered as main-{short} must be up to date: {other:?}")
-            }
-        }
-
-        // The same answer when the manifest names the FULL running sha instead of a prefix.
-        match verdict_for(&manifest(full, &format!("main-{short}"))) {
-            ManifestCheck::UpToDate { .. } => {}
-            other => panic!("the full running sha must be up to date too: {other:?}"),
-        }
-
-        // A DIFFERENT commit on the same channel is still an update.
-        let different = "0000000000000000000000000000000000000000";
-        match verdict_for(&manifest(different, "main-000000000000")) {
-            ManifestCheck::Newer { version } => assert_eq!(version, "main-000000000000"),
-            other => panic!("a different commit is still an update: {other:?}"),
-        }
-
-        // And the tag channel keeps its existing ordering, unaffected by the commit rule: the same
-        // numeric version is a no-op, a raised one is an update.
-        match verdict_for(&manifest(different, &format!("v{}", running_version()))) {
-            ManifestCheck::UpToDate { .. } => {}
-            other => panic!("the same version must stay up to date: {other:?}"),
-        }
-        let bumped = bump_patch(running_version());
-        match verdict_for(&manifest(different, &format!("v{bumped}"))) {
-            ManifestCheck::Newer { version } => assert_eq!(version, bumped),
-            other => panic!("a bumped patch must stay newer: {other:?}"),
         }
     }
 
