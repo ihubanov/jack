@@ -1665,6 +1665,7 @@ impl jack_core::ToolRunner for WriteSetRunner {
                 // #375 security review: the write-set refusal is JACK's own sentence about the
                 // call — harness-authored, so it must not taint the turn.
                 harness_authored: true,
+                floor_refused: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3424,6 +3425,7 @@ mod tests {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 jack_core::ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -4903,6 +4905,7 @@ mod tests {
             self.gate.wait().await;
             jack_core::ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -5275,6 +5278,7 @@ mod tests {
             }
             jack_core::ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "saw cancel".into(),
                 blocks: None,
                 transcript: None,

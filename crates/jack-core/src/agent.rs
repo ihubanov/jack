@@ -346,6 +346,19 @@ pub struct ToolOutput {
     ///
     /// `false` is the safe default, so an unflagged result taints exactly as before.
     pub harness_authored: bool,
+    /// #702 row 7: whether the **built-in-redirect floor** refused THIS call, set by the producer
+    /// where the floor's `Decision::Deny` became a tool result.
+    ///
+    /// This replaces the loop's old `out.content.starts_with(BUILTIN_REDIRECT_DENIAL_PREFIX)` text
+    /// test — the same taint-bypass shape #375 removed for [`Self::harness_authored`] two lines
+    /// away in the loop. Any `Bash` command can print that prefix; only the floor's own deny can
+    /// set this flag. Read by the poll-nudge arm ([`crate::poll_nudge::PollNudge::observe`]), which
+    /// needs to know whether the denial sentence is already on the result (do not tell twice) and
+    /// whether a wait should be CONVERTED.
+    ///
+    /// `false` is the safe default: an unflagged result is treated as "the floor did not refuse
+    /// this", so the soft note still fires rather than being silently swallowed.
+    pub floor_refused: bool,
 }
 
 /// A live observer of a running turn's output (#229).
@@ -9500,6 +9513,7 @@ impl Agent {
                         Some(trip) => (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: trip.not_run_text(&name),
                                 blocks: None,
                                 transcript: None,
@@ -9978,13 +9992,17 @@ impl Agent {
                     //
                     // A refused call is skipped on purpose: its own denial result already carries
                     // the same `WatchOutput` redirect, and saying it a second time in the same
-                    // result is one sentence twice. The reason's own prefix is the test, because
-                    // `is_error` is true for every failure and would also silence the arm on a
-                    // loop that merely exited non-zero.
+                    // result is one sentence twice.
+                    // #702 row 7 (security's LOW): whether the floor refused this call is the
+                    // PRODUCER's typed flag, never a prefix test on the result text. A `Bash`
+                    // command or fetched page that merely PRINTS `builtin-redirect-guard: …` is
+                    // attacker-controlled output the floor never wrote, and must not be read as a
+                    // refusal (it would silence the note below and, with a converter, steer the
+                    // conversion arm). The old
+                    // `out.content.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX)` was the
+                    // same taint-bypass shape #375 removed for `harness_authored` two lines down.
                     // Taken BEFORE `content` consumes `out.content` below.
-                    let refused_here = out
-                        .content
-                        .starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
+                    let floor_refused = out.floor_refused;
                     // #375 security MEDIUM (PR #669): whether JACK wrote this result's bytes,
                     // decided by the FLAG the producer set where the refusal was written — never by
                     // inspecting the text. A fetched page or file body that merely STARTS WITH a
@@ -10012,7 +10030,7 @@ impl Agent {
                     // sub-floor nap is a loop the floor let through, and the second one converts
                     // on the same terms. Both arrive as `NapAction::Convert`; `to_convert` is what
                     // separates them from the note-only arm below.
-                    let mut nap_action = poll_nudge.observe(&name, &input, refused_here);
+                    let mut nap_action = poll_nudge.observe(&name, &input, floor_refused);
                     let to_convert = matches!(nap_action, crate::poll_nudge::NapAction::Convert);
                     // Set when a conversion was wanted and could not be performed, so the soft
                     // note still fires: a repeat the parses cannot place (a nap not at an edge)
@@ -10090,7 +10108,10 @@ impl Agent {
                     }
                     // Nothing watched it, so fall back to the soft note (once per run) rather than
                     // leaving a repeat that looked like a wait unanswered.
-                    if convert_failed || !convert_waits {
+                    // #702 row 7: never when the floor itself refused the call — its denial
+                    // already carries the same redirect sentence, and the flag is the producer's
+                    // typed verdict, not a prefix guess at the result text.
+                    if (convert_failed || !convert_waits) && !floor_refused {
                         if let Some(note) = poll_nudge.note_once() {
                             nap_action = crate::poll_nudge::NapAction::Note(note);
                         }
@@ -10128,7 +10149,11 @@ impl Agent {
                     // for (#764 item 5).
                     let note_wanted = match nap_action {
                         crate::poll_nudge::NapAction::Note(note) => Some(note),
-                        crate::poll_nudge::NapAction::Convert if !convert_waits => {
+                        // #702 row 7: a refused wait is never re-told — its denial text already
+                        // carries the redirect sentence, and the flag is the floor's own verdict.
+                        crate::poll_nudge::NapAction::Convert
+                            if !convert_waits && !floor_refused =>
+                        {
                             poll_nudge.note_once()
                         }
                         _ => None,
@@ -12105,6 +12130,7 @@ impl Agent {
                         return (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
@@ -12137,6 +12163,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         content: format!("No such tool available: {name}"),
                         blocks: None,
                         transcript: None,
@@ -12179,6 +12206,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         // #662 Finding 2: the guard's reason is hook-produced text (its stderr or
                         // a `permissionDecisionReason`), delivered here on the skip path. It goes
                         // through the same escaped `hook_context_frame` as every other hook output,
@@ -12234,6 +12262,7 @@ impl Agent {
                 return (
                     ToolOutput {
                         harness_authored: true,
+                        floor_refused: false,
                         content,
                         blocks: None,
                         transcript: None,
@@ -12270,6 +12299,7 @@ impl Agent {
             return (
                 ToolOutput {
                     harness_authored: true,
+                    floor_refused: false,
                     content: dispatch::retarget_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12294,6 +12324,7 @@ impl Agent {
             return (
                 ToolOutput {
                     harness_authored: true,
+                    floor_refused: false,
                     content: dispatch::refusal_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12344,6 +12375,7 @@ impl Agent {
                         return (
                             ToolOutput {
                                 harness_authored: true,
+                                floor_refused: false,
                                 content: format!(
                                     "InputValidationError: {state} — this call cannot succeed in \
                                      this turn. Do not retry `{name}`; use another tool or answer \
@@ -14989,6 +15021,7 @@ impl Agent {
         ));
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: text,
             blocks: None,
             transcript: None,
@@ -15070,6 +15103,7 @@ impl Agent {
         }
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             // #Cost4: name the tool this child actually holds, so the refusal is an
             // alternative the model can take in the SAME round rather than a wall it has to
             // discover the way past by trial.
@@ -15139,6 +15173,7 @@ impl Agent {
         }
         Some(ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
@@ -20445,6 +20480,7 @@ impl ToolRunner for NoToolRunner {
     async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
             harness_authored: true,
+            floor_refused: false,
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
             transcript: None,
@@ -22065,6 +22101,7 @@ fn aborted_result(
 fn cancelled_tool_output() -> ToolOutput {
     ToolOutput {
         harness_authored: true,
+        floor_refused: false,
         content: "cancelled".to_string(),
         blocks: None,
         transcript: None,
@@ -23127,6 +23164,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -25058,6 +25096,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "edit refused".into(),
                 blocks: None,
                 transcript: None,
@@ -27873,6 +27912,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -27892,6 +27932,7 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -29180,6 +29221,7 @@ mod tests {
                 }
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "the pipeline is green".into(),
                     blocks: None,
                     transcript: None,
@@ -29489,6 +29531,7 @@ mod tests {
                 self.0.lock_ok().push(call_id.to_string());
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "ok".into(),
                     blocks: None,
                     transcript: None,
@@ -37272,6 +37315,7 @@ mod tests {
                 }
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -37396,6 +37440,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "line 1".into(),
                 blocks: None,
                 transcript: None,
@@ -39906,6 +39951,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -39919,6 +39965,7 @@ mod tests {
                 let body = format!("BODY-{file} {}", "x".repeat(40_000));
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40136,6 +40183,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40161,6 +40209,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40390,6 +40439,7 @@ mod tests {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40421,6 +40471,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -40662,6 +40713,7 @@ mod tests {
                 if tool == "write_file" {
                     return ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -40684,6 +40736,7 @@ mod tests {
                     .join("\n");
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -41014,6 +41067,7 @@ mod tests {
                 let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
                     blocks: None,
                     transcript: None,
@@ -44323,6 +44377,7 @@ mod tests {
             self.calls.lock_ok().push(tool.to_string());
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -46136,6 +46191,7 @@ mod tests {
                 let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
                 return ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: rejection.into(),
                     blocks: None,
                     transcript: None,
@@ -46145,6 +46201,7 @@ mod tests {
             }
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "Brief recorded".into(),
                 blocks: None,
                 transcript: None,
@@ -47080,6 +47137,7 @@ mod tests {
             std::thread::sleep(self.0);
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: "slept".into(),
                 blocks: None,
                 transcript: None,
@@ -47259,6 +47317,7 @@ mod tests {
                 .expect("the child completes");
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("child spent {} input tokens", run.usage.input_tokens),
                 blocks: None,
                 transcript: None,
@@ -48336,8 +48395,33 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
+                // #702 row 7: the producer's typed verdict — this is the floor's own denial, so
+                // the loop must not tell the model twice.
+                floor_refused: true,
                 content: format!(
                     "{}: a long wait belongs to a watcher (#868)",
+                    jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
+                ),
+                blocks: None,
+                transcript: None,
+                outcome: None,
+                is_error: true,
+            }
+        }
+    }
+
+    /// A runner whose result merely OPENS with the redirect prefix — bytes a `Bash` command (or a
+    /// fetched page) printed, which the floor never wrote and never refused (#702 row 7).
+    struct PrefixEchoRunner;
+
+    #[async_trait]
+    impl ToolRunner for PrefixEchoRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                harness_authored: false,
+                floor_refused: false,
+                content: format!(
+                    "{}: a Bash command printed this line (#702 row 7)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
                 ),
                 blocks: None,
@@ -48520,6 +48604,57 @@ mod tests {
             "the turn kept the wait"
         );
     }
+
+    /// A note-arm agent over one `run`: the poll nudge is ON and there is no wait-armer, so the
+    /// soft note is the only thing `poll_nudge.observe` can answer.
+    async fn nudge_only_run(runner: Box<dyn ToolRunner>) -> String {
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(bash_round(&[CI_LOOP])));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], runner)
+        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+            nudge: true,
+            convert: false,
+        });
+        let run = agent
+            .run_with(wait_task(), None)
+            .await
+            .expect("a tool error is not a failure");
+        texts(&run)
+    }
+
+    /// **RED (#702 row 7, security's LOW).** The loop decided "the floor refused this call" by
+    /// `out.content.starts_with(BUILTIN_REDIRECT_DENIAL_PREFIX)` — a TEXT prefix test on the tool
+    /// result, with the same taint-bypass shape #375 removed for `harness_authored` two lines below
+    /// it. A `Bash` command (or a fetched page) that merely PRINTS the prefix is attacker-controlled
+    /// output the floor never wrote, and it must not be treated as a refusal: it silenced the
+    /// poll-nudge note here, and with a converter wired it would STEER the nap-conversion arm.
+    #[tokio::test]
+    async fn a_result_that_only_opens_with_the_redirect_prefix_is_not_a_floor_refusal() {
+        let text = nudge_only_run(Box::new(PrefixEchoRunner)).await;
+        assert!(
+            text.contains(crate::poll_nudge::POLL_NUDGE_NOTE),
+            "a tool result that merely OPENS WITH the redirect prefix was read as a floor refusal, \
+             so the poll-nudge note was silenced (#702 row 7): {text:?}"
+        );
+    }
+
+    /// The other half of the flag: a result the floor REALLY refused (the producer's typed
+    /// `floor_refused`) still suppresses the note, because the denial already carries the sentence.
+    #[tokio::test]
+    async fn a_producer_flagged_floor_refusal_still_silences_the_note() {
+        let text = nudge_only_run(Box::new(RefusingRunner)).await;
+        assert!(
+            !text.contains(crate::poll_nudge::POLL_NUDGE_NOTE),
+            "a real floor refusal must not be told twice (#868): {text:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -48697,6 +48832,7 @@ mod recall_origin_latch_469 {
             async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: self.0.clone(),
                     blocks: None,
                     transcript: None,
