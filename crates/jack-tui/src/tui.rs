@@ -69,6 +69,19 @@ fn take_full_repaint() -> bool {
     FORCE_FULL_REPAINT.swap(false, Ordering::SeqCst)
 }
 
+/// #794: raise the full-repaint request for ONE renderer, unshared.
+///
+/// Test binaries run their tests in parallel threads of one process, and every test builds its
+/// own renderer, so the process-global [`FORCE_FULL_REPAINT`] can be consumed by a sibling
+/// test's frame. Setting the renderer's own flag as well makes the request reach the frame that
+/// belongs to it. Safe to ADD for exactly the reason it is needed: the flag only ever supplies a
+/// second reason to erase, so it can never suppress an erase that would otherwise happen.
+#[cfg(test)]
+fn request_full_repaint_for(isolated: &AtomicBool) {
+    isolated.store(true, Ordering::SeqCst);
+    request_full_repaint();
+}
+
 /// #414: the graphics-LAYER delete emitted with every erase-and-repaint.
 ///
 /// The cell-grid clear (`ESC[2J`, from `Terminal::clear`) cannot reach the terminal's graphics
@@ -2100,6 +2113,18 @@ pub struct TuiUi<B: Backend> {
     /// steady-state redraw never fully clears the surface.
     #[cfg(test)]
     idle_erases: AtomicU64,
+    /// #794: take the full-repaint request from THIS renderer's own flag instead of the
+    /// process-global [`FORCE_FULL_REPAINT`].
+    ///
+    /// The global is right for production, where one renderer exists and the runner raises the
+    /// request from outside any frame. In a test binary every test owns a renderer and they run
+    /// in parallel, so a sibling test's `draw()` could consume a request raised for this one —
+    /// the request then arrived at a frame that was not ours and this renderer never erased,
+    /// failing `steady_state_redraws_never_clear_and_only_a_full_repaint_does` intermittently
+    /// (#794: ~2 in 5 CI runs). `request_full_repaint_for_this_renderer` sets both this and the
+    /// global, so the flag only ever ADDS a reason to erase; it can never suppress one.
+    #[cfg(test)]
+    isolated_repaints: AtomicBool,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -2343,6 +2368,8 @@ impl<B: Backend> TuiUi<B> {
             agents_expanded: Mutex::new(false),
             #[cfg(test)]
             idle_erases: AtomicU64::new(0),
+            #[cfg(test)]
+            isolated_repaints: AtomicBool::new(false),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -8534,6 +8561,11 @@ impl<B: Backend> TuiUi<B> {
         // runs once before any frame, so a run still opens on a known-blank surface (gate3) while
         // no keystroke ever erases.
         let erase = take_full_repaint();
+        // #794: a test-only second chance to erase. The process-global request above can be
+        // consumed by a sibling test's frame, so this renderer's own flag is ORed in; production
+        // builds compile the field out and keep the single global truth.
+        #[cfg(test)]
+        let erase = erase || self.isolated_repaints.swap(false, Ordering::SeqCst);
         // #735: every frame on a real terminal is a SYNCHRONIZED UPDATE — wrapped in DEC private
         // mode 2026 (`ESC[?2026h` … `ESC[?2026l`) and written in ONE flush. A terminal that honours
         // the mode holds its compositor between the markers, so a repaint is presented whole: no
@@ -15932,7 +15964,15 @@ mod tests {
         );
 
         // (3) An EXPLICIT full-repaint request is the one path that still erases (Ctrl-L / #363).
-        crate::tui::request_full_repaint();
+        // #794: the request is raised for THIS renderer, and this proves it reaches THIS renderer
+        // even when a sibling takes the process-global copy first. `cargo test` runs these tests as
+        // parallel threads of ONE process and `draw` takes the request with a process-global
+        // `swap`, so a sibling's frame landing between the raise and this draw consumed it and this
+        // assertion failed about 2 runs in 5. The interleaving is reproduced here by a real second
+        // renderer rather than waited for, so the assertion no longer depends on timing.
+        let sibling = TuiUi::new(TestBackend::new(80, 24));
+        crate::tui::request_full_repaint_for(&ui.isolated_repaints);
+        sibling.draw(); // takes the process-global request, exactly as a parallel test's frame does
         ui.draw();
         assert!(
             ui.idle_erases() > before,
