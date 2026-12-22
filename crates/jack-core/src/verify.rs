@@ -7343,6 +7343,42 @@ mod tests {
         );
     }
 
+    /// #779, from the operator's tg-setup transcript (06:29Z): a brief told a read-only helper
+    /// "do not read the project's info.txt (it holds secrets)". The reply then named `info.txt`
+    /// only to RESTATE the prohibition, and the (A) check ordered the helper to "serve it and
+    /// fetch it" — a file the brief had just marked as unreadable, so the extra rounds argued a
+    /// point that was never a deliverable.
+    ///
+    /// The brief is the only thing that can settle it, and it says "do not read": a path under a
+    /// negation is an INPUT whose absence is the task's own premise, never an artifact to produce.
+    #[test]
+    fn a_path_the_brief_forbids_reading_is_not_an_artifact() {
+        let brief = "READ-ONLY web research task. Do not connect to any host, do not edit any \
+                     file, do not read the project's info.txt (it holds secrets). You are only \
+                     producing a written report as your final message.";
+        let task = TaskStatement::from_text(brief);
+        assert!(
+            !task
+                .criteria
+                .iter()
+                .any(|c| matches!(c, Criterion::Artifact { name } if name.contains("info.txt"))),
+            "a file the brief forbade reading must yield no artifact criterion, got {:?}",
+            task.criteria
+        );
+        // The prohibition must not take an ordinary output brokered by the same sentence with it:
+        // "do not read X, write Y" leaves Y as the deliverable.
+        let both = TaskStatement::from_text(
+            "Do not read the project's info.txt (it holds secrets), write the report to out.md.",
+        );
+        assert_eq!(
+            both.criteria,
+            vec![Criterion::Artifact {
+                name: "out.md".to_string()
+            }],
+            "the output named beside the prohibition is still the deliverable"
+        );
+    }
+
     #[test]
     fn a_host_prefix_that_merely_starts_with_localhost_is_not_rewritten() {
         // The scan takes the whole host token: `localhostfoo` must stay `localhostfoo`, not become
