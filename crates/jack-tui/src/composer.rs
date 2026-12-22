@@ -488,12 +488,13 @@ mod tests {
         m.set("alpha beta\ngamma delta");
         m.home();
         for _ in 0..13 {
-            m.move_right(); // past "alpha beta\ngamma " → inside the last word
+            m.move_right(); // line 1 starts at offset 11, so 13 is column 2 — inside "gamma"
         }
-        assert_eq!(m.line_col(), (1, 3));
+        assert_eq!(m.line_col(), (1, 2));
         m.kill_word_back();
-        assert_eq!(m.text(), "alpha beta\ngam", "`del` goes, line 0 untouched");
-        assert_eq!(m.line_col(), (1, 3));
+        // "ga" goes: the kill is confined to line 1 and never crosses the `\n` into "beta".
+        assert_eq!(m.text(), "alpha beta\nmma delta", "line 0 untouched");
+        assert_eq!(m.line_col(), (1, 0));
     }
 
     #[test]
