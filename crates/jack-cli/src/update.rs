@@ -2476,6 +2476,46 @@ fn interpret_manifest(bytes: &[u8], sig: &str) -> ManifestCheck {
     verdict_for(&manifest)
 }
 
+/// Whether an offer and the running build are the SAME BUILD, by commit and channel (#774).
+///
+/// [`running_version`] is always NUMERIC, even on a `main` build — the stamp derives
+/// `MAJOR.MINOR.PATCH` from the tag and the commit count, and the manifest offers the `main-<sha12>`
+/// channel string. So [`is_newer`] alone sees a channel mismatch on every main build and takes its
+/// `(true, false) => true` arm: the rolling build reports "newer" against its OWN commit, and with
+/// no `versions/` ledger (a fresh prefix) there is nothing else to correct it.
+///
+/// The commit settles it, prefix-aware in both directions, because the manifest carries a short sha
+/// and the stamp may carry a longer one. The offered commit is the `main-` suffix for a rolling
+/// offer, or the manifest's own `sha` for a tag offer — and a tag is only "the same build" when its
+/// version EQUALS the running one too, or an older tag built from the running commit would read as
+/// up to date instead of a downgrade.
+///
+/// `false` hands the caller back to [`is_newer`], which is also what an unstamped build (no known
+/// commit), a non-sha offer and a sha-less tag manifest get: a missing value must never turn into
+/// an invented answer.
+///
+/// The running commit is passed rather than read, so a test binary without a build stamp can still
+/// pin every arm; [`verdict_against`] is the production caller that reads it.
+#[must_use]
+fn same_build(
+    offered: &str,
+    manifest_sha: &str,
+    running: &str,
+    running_commit: Option<&str>,
+) -> bool {
+    let Some(running_commit) = running_commit else {
+        return false;
+    };
+    let offered_commit = match offered.strip_prefix("main-") {
+        Some(suffix) => suffix,
+        // A tag: the manifest's `sha` is the only commit it names, and only an equal version is
+        // the same build.
+        None if offered == running => manifest_sha,
+        None => return false,
+    };
+    same_commit(offered_commit, running_commit)
+}
+
 /// Compare a VERIFIED manifest's offered version with the running build.
 ///
 /// The one place the comparison against the running build happens, so the unit tests can pin that
@@ -2511,9 +2551,7 @@ fn verdict_against(
     // (#700) — so `--check` told an operator on that very commit to update, led there by the
     // fresh-prefix line having no ledger to contradict it. Only the `main` channel carries a commit
     // to match: a tag's identity is its version, which the comparison below already decides.
-    if offered.starts_with("main-")
-        && running_commit.is_some_and(|running_commit| same_commit(&manifest.sha, running_commit))
-    {
+    if same_build(&offered, &manifest.sha, running, running_commit) {
         return ManifestCheck::UpToDate { offered };
     }
     if is_newer(&offered, running) {
@@ -3589,6 +3627,82 @@ mod tests {
     #[test]
     fn the_running_version_is_the_stamped_build_version() {
         assert_eq!(running_version(), jack_tui::build_stamp::version());
+    }
+
+    /// #774: the running build's own commit makes its own manifest "up to date", prefix-aware in
+    /// both directions — the manifest's sha12 is a prefix of the full running sha, and a longer
+    /// offered sha is a prefix match the other way.
+    #[test]
+    fn the_running_commit_is_not_an_update_against_itself() {
+        let full = "c07868e852c643e0d097b4eba3da0f3598b168a8";
+        assert!(same_build("main-c07868e852c6", "", "0.2.4986", Some(full)));
+        assert!(same_build(
+            &format!("main-{full}"),
+            "",
+            "0.2.4986",
+            Some(full)
+        ));
+        // Case is not a difference: git shas are hex, and a stamp may be uppercased by hand.
+        assert!(same_build("main-C07868E852C6", "", "0.2.4986", Some(full)));
+        // A DIFFERENT main build is still a real update — the fix must not swallow it.
+        assert!(!same_build("main-aaaabbbbcccc", "", "0.2.4986", Some(full)));
+    }
+
+    /// #774: a TAGGED manifest is the same build only when its version matches too, so an older tag
+    /// built from the running commit still compares as the downgrade it is.
+    #[test]
+    fn a_tag_offer_is_the_same_build_only_at_the_same_version() {
+        let sha = "c07868e852c643e0d097b4eba3da0f3598b168a8";
+        assert!(same_build("0.2.4986", sha, "0.2.4986", Some(sha)));
+        assert!(!same_build("0.2.4985", sha, "0.2.4986", Some(sha)));
+    }
+
+    /// #774: the fallback arms. No running commit (an unstamped build), a sha-less tag manifest, and
+    /// an offer whose sha is not hex all leave the answer to `is_newer` rather than inventing one.
+    #[test]
+    fn a_missing_commit_falls_back_to_the_version_comparison() {
+        let sha = "c07868e852c643e0d097b4eba3da0f3598b168a8";
+        assert!(!same_build("main-c07868e852c6", "", "0.2.4986", None));
+        assert!(!same_build(
+            "main-c07868e852c6",
+            "",
+            "0.2.4986",
+            Some("unknown")
+        ));
+        assert!(!same_build(
+            "main-c07868e852c6",
+            "",
+            "0.2.4986",
+            Some("short")
+        ));
+        assert!(!same_build("main-notahash", "", "0.2.4986", Some(sha)));
+        assert!(!same_build("main-", "", "0.2.4986", Some(sha)));
+        assert!(!same_build("0.2.4986", "", "0.2.4986", Some(sha)));
+    }
+
+    /// #774: the shipped bug, end to end through `verdict_for` — a fresh-prefix check against the
+    /// running commit's own manifest says up to date instead of offering a no-op upgrade, and a
+    /// different sha still says newer.
+    #[test]
+    fn a_manifest_for_the_running_commit_is_up_to_date() {
+        let commit = jack_tui::build_stamp::commit();
+        // The unit-test binary is only stamped under a release build; without a commit the fallback
+        // is all these cases can prove, which the two tests above already pin.
+        let Some(commit) = commit else { return };
+        let manifest = |version: &str, sha: &str| Manifest {
+            version: version.to_owned(),
+            sha: sha.to_owned(),
+            platforms: BTreeMap::new(),
+        };
+        match verdict_for(&manifest(&format!("main-{commit}"), commit)) {
+            ManifestCheck::UpToDate { offered } => assert_eq!(offered, format!("main-{commit}")),
+            other => panic!("the running commit must be up to date, got {other:?}"),
+        }
+        let other_sha = "0000000000000000000000000000000000000000";
+        match verdict_for(&manifest("main-000000000000", other_sha)) {
+            ManifestCheck::Newer { version } => assert_eq!(version, "main-000000000000"),
+            other => panic!("a different commit must still be newer, got {other:?}"),
+        }
     }
 
     /// A manifest's `v`-prefixed version compares as the installer records it: `v0.0.1` must be
