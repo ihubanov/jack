@@ -13646,10 +13646,10 @@ impl Agent {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or(0);
-        let ask = decomposition
-            .nodes
-            .first()
-            .map_or_else(|| "the task in flight".to_string(), |node| node.summary.clone());
+        let ask = decomposition.nodes.first().map_or_else(
+            || "the task in flight".to_string(),
+            |node| node.summary.clone(),
+        );
         let Some((goal, minted)) = self.goal_anchor(graph, ts, &ask) else {
             return decomposition.steer;
         };
@@ -13787,7 +13787,9 @@ impl Agent {
         if journal.append(&event).is_err() {
             return;
         }
-        jack_provider::debug::log("jack-planner: arrival goal minted (graph held no unsatisfied goal)");
+        jack_provider::debug::log(
+            "jack-planner: arrival goal minted (graph held no unsatisfied goal)",
+        );
     }
 
     /// The goal a decomposition must hang off, plus the record that mints one when the graph holds
