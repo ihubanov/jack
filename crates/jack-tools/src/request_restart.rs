@@ -170,7 +170,13 @@ impl Tool for RequestRestart {
         // explicit `Restart now` is a No — the default answer is No, and so is a timeout.
         match asker.ask(vec![question]).await {
             Some(answer) if answer_is_approved(&answer) => Outcome::ok_with_data(
-                format!("Restart approved by the human ({reason})."),
+                format!(
+                    "Restart approved by the human ({reason}). The restart does NOT happen yet: it \
+                     runs at the END of this turn. Carry on in THIS process until you finish the \
+                     turn — a change that needs the restart will still look unapplied until then, \
+                     so do not re-test it in this process and do not call RequestRestart again. \
+                     End the turn now."
+                ),
                 json!({ "restartApproved": true, "reason": reason }),
             ),
             Some(_) => Outcome::ok_with_data(
@@ -319,5 +325,37 @@ mod tests {
             .call(json!({}), &ctx(Some(asker)))
             .await;
         assert!(seen.lock().unwrap()[0].question.contains("no reason given"));
+    }
+
+    /// #782 part 3: `approved` must say the restart happens at the END of THIS turn. The model
+    /// read "approved", carried on in the same process, hit the same refusal, and was then told
+    /// by the repeat-call guard that "nothing changed" — so the text has to say plainly that the
+    /// restart is deferred to the turn end and the model should end the turn now.
+    #[tokio::test]
+    async fn an_approval_says_the_restart_runs_at_the_end_of_this_turn() {
+        let (asker, _) = interviewer(Some(answer_with(RESTART_NOW)));
+        let out = RequestRestart::new()
+            .call(json!({ "reason": "0.2.3928 installed" }), &ctx(Some(asker)))
+            .await;
+        let Outcome::Ok { content, data } = out else {
+            panic!("expected the approval Ok");
+        };
+        assert_eq!(
+            restart_approved_data(&data.unwrap()),
+            Some("0.2.3928 installed")
+        );
+        let lower = content.to_lowercase();
+        assert!(
+            lower.contains("end of this turn"),
+            "the result must say WHEN the restart happens: {content}"
+        );
+        assert!(
+            lower.contains("end the turn now"),
+            "the result must tell the model to end the turn: {content}"
+        );
+        assert!(
+            lower.contains("does not happen yet"),
+            "the result must say it is not immediate: {content}"
+        );
     }
 }
