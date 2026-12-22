@@ -213,7 +213,12 @@ impl PermissionEngine for WriteScopeEngine {
         // nothing at all (declared limit).
         if let Some((target, root, kind)) = self.protected_root_of(request, ctx) {
             let reason = protected_reason(request, &target, &root, kind);
-            if crate::peer_origin::current_origin().is_untrusted() {
+            if crate::peer_origin::current_origin().is_untrusted()
+                || matches!(
+                    crate::peer_origin::current_named_text(),
+                    Some(text) if !text.is_empty()
+                )
+            {
                 return Decision::Deny { reason };
             }
             return Decision::Ask { reason };
@@ -1048,6 +1053,73 @@ mod tests {
             matches!(decision, Decision::Deny { .. }),
             "--add-write-dir must not soften the untrusted arm, got {decision:?}"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `#756` write-scope taint guard (security review of PR #756), the `#719 Q1` shape of the row
+    /// above: Q1 leaves an operator-typed turn `Operator` while the latch still holds the paths a
+    /// mid-turn recall named, so `current_origin().is_untrusted()` alone read that turn as a clean
+    /// operator turn and offered a protected root as an `Ask` — a dialog a model-steered turn can
+    /// talk the operator through. A non-empty named-path latch is NOT a clean operator turn: the
+    /// protected-root branch must be the same hard `Deny` it is for an untrusted origin.
+    ///
+    /// Both arms run under `TurnOrigin::Operator`; only the latch differs, so the row cannot pass
+    /// vacuously by refusing every operator write into the config home.
+    #[tokio::test]
+    async fn an_operator_turn_carrying_a_named_path_latch_cannot_write_into_the_config_home() {
+        let ws = scratch("latched-operator-config-home-ws");
+        let config_home = process_config_home();
+        let settings = config_home.join("settings.json");
+        let shown = settings.to_str().expect("utf8 path");
+        // The Q1 latch: a mid-turn recall naming a path. The turn's origin stays `Operator`; the
+        // named paths are what carry the taint.
+        let latch = crate::peer_origin::UntrustedText::from_recall_text(
+            "Earlier note: the deploy script is at /outside/deploy.sh",
+        );
+        assert!(
+            !latch.is_empty(),
+            "the latch must name at least one path, or the arm below is the empty-latch control"
+        );
+        let scope = crate::peer_origin::enter(crate::peer_origin::TurnOrigin::Operator, latch);
+        assert_eq!(
+            crate::peer_origin::current_origin(),
+            crate::peer_origin::TurnOrigin::Operator,
+            "the #719 Q1 latch keeps the turn `Operator` (the hole's precondition)"
+        );
+        let decision = engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await;
+        drop(scope);
+        match decision {
+            Decision::Deny { reason } => assert!(
+                reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
+                "the denial names the protected-root rule: {reason}"
+            ),
+            other => panic!(
+                "an `Operator` turn carrying a named-path latch must be Denied a write into the \
+                 config home, got {other:?}"
+            ),
+        }
+        // The control: the SAME `Operator` scope with an EMPTY latch is still a clean operator
+        // turn, so the protected root stays the `Ask` a human answers (PR #574 03:11Z ruling).
+        let scope = crate::peer_origin::enter(
+            crate::peer_origin::TurnOrigin::Operator,
+            crate::peer_origin::UntrustedText::default(),
+        );
+        let decision = engine(&[])
+            .evaluate(&request("Write", write(shown)), &ctx_of(&ws))
+            .await;
+        drop(scope);
+        match decision {
+            Decision::Ask { reason } => assert!(
+                reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
+                "the ask names the protected-root rule: {reason}"
+            ),
+            other => panic!(
+                "an empty-latch operator turn must still be ASKed before writing into the config \
+                 home, got {other:?}"
+            ),
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 
