@@ -2209,7 +2209,11 @@ mod tests {
             .await;
         assert!(again.is_error, "a stopped watch is no longer running");
         let unknown = stop
-            .run("c3", "TaskStop", &serde_json::json!({ "task_id": "monitor-nope" }))
+            .run(
+                "c3",
+                "TaskStop",
+                &serde_json::json!({ "task_id": "monitor-nope" }),
+            )
             .await;
         assert!(
             unknown.is_error && unknown.content.contains("no running task"),
