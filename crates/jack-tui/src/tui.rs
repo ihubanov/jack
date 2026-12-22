@@ -6624,6 +6624,18 @@ impl<B: Backend> TuiUi<B> {
                     }
                 }
             }
+            // #807 F1: a registered block's `start` is a transcript row like the others, so it
+            // carries the same shift. Without it a block below an expansion keeps a stale anchor,
+            // the later `retain(start < from)` keeps a block the rewrite should drop, the numbering
+            // base no longer matches the retained set, and `[copy]` resolves to a stranger's text.
+            {
+                let mut blocks = self.code_blocks.lock().unwrap();
+                for block in blocks.iter_mut() {
+                    if block.start >= end {
+                        block.start = (block.start as isize + delta).max(0) as usize;
+                    }
+                }
+            }
         }
         drop(assistant_start);
         drop(t);
@@ -7083,6 +7095,16 @@ impl<B: Backend> TuiUi<B> {
                 }
                 if *thinking_start >= tail {
                     *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
+                }
+                // #807 F1: same rule as `splice_block` — a registered block below the rewritten
+                // span follows the rows it moved past, so its anchor cannot go stale.
+                {
+                    let mut blocks = self.code_blocks.lock().unwrap();
+                    for block in blocks.iter_mut() {
+                        if block.start >= tail {
+                            block.start = (block.start as isize + delta).max(0) as usize;
+                        }
+                    }
                 }
             }
         } else {
@@ -14484,6 +14506,40 @@ mod tests {
             "both blocks must be registered under DISTINCT transcript-wide numbers"
         );
 
+        // #807 F2: the name claims each block copies its OWN source, so assert the bytes and not
+        // only the hint. The hint is formatted from the ARGUMENT number, so it stays "copied block
+        // 1" even if number 1 resolved to block 2's text — the exact bug the numbering fixed.
+        // One block per number, and number 1 is the scrollback source, not the newest.
+        let by_number: Vec<(usize, String)> = ui
+            .code_blocks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| (b.number, b.source.clone()))
+            .collect();
+        let source_for = |number: usize| {
+            by_number
+                .iter()
+                .find(|(n, _)| *n == number)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_else(|| panic!("no block registered under {number}"))
+        };
+        assert!(
+            source_for(1).contains("FIRST_ZZZ"),
+            "number 1 must be the FIRST answer's own source, got {:?}",
+            source_for(1)
+        );
+        assert!(
+            !source_for(1).contains("SECOND_QQQ"),
+            "number 1 must not carry the newest block's text, got {:?}",
+            source_for(1)
+        );
+        assert!(
+            source_for(2).contains("SECOND_QQQ"),
+            "number 2 must be the SECOND answer's own source, got {:?}",
+            source_for(2)
+        );
+
         // The scrollback block (number 1) must still resolve to ITS OWN source, not the newest text.
         assert!(ui.copy_code_block(1), "block 1 must be copyable");
         let copied = ui.copy_hint.lock().unwrap().clone().unwrap().0;
@@ -14494,6 +14550,58 @@ mod tests {
         assert!(
             ui.code_blocks.lock().unwrap().iter().any(|b| b.number == 2),
             "block 2 must still be registered while block 1 is a scrollback row"
+        );
+    }
+
+    /// #807 F1: a splice above a registered block must move the block's anchor with the rows.
+    ///
+    /// `splice_block` translates every other anchor by `delta` — thinking blocks, tool runs, the
+    /// live starts, notice details, queued rows — but not `code_blocks`, so the block's `start` was
+    /// left stale. That re-opens exactly the mismatch #788 closed: a later `retain(start < from)`
+    /// keeps a block the rewrite should have dropped, the numbering base no longer matches the
+    /// retained set, and a `[copy]` press resolves by number to a DIFFERENT block's text.
+    ///
+    /// The anchor is position-based, not a blanket shift: a block above the splice stays put.
+    #[tokio::test]
+    async fn an_expansion_above_a_block_moves_its_anchor_807() {
+        let ui = TuiUi::new(TestBackend::new(60, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "first:\n\n```sh\nFIRST_ZZZ\n```\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 2,
+            text: "second:\n\n```sh\nSECOND_QQQ\n```\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 2 }).await;
+        let _ = frame(&ui);
+
+        let (first, first_len, second) = {
+            let reg = ui.code_blocks.lock().unwrap();
+            assert_eq!(reg.len(), 2, "both blocks must be registered");
+            (reg[0].start, reg[0].len, reg[1].start)
+        };
+        // Replace one row with two, in the gap strictly between the blocks (what expanding a tool
+        // card or reasoning block above the second answer does).
+        let gap = first + first_len;
+        assert!(gap < second, "the gap must sit strictly between the blocks");
+        ui.splice_block(gap, 1, &[Line::from("x"), Line::from("y")]);
+
+        let (after_first, after_second) = {
+            let reg = ui.code_blocks.lock().unwrap();
+            (reg[0].start, reg[1].start)
+        };
+        assert_eq!(after_first, first, "a block ABOVE the splice must not move");
+        assert_eq!(
+            after_second,
+            second + 1,
+            "a block BELOW the splice must follow the rows it moved past"
         );
     }
 
