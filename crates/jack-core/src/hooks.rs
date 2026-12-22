@@ -1590,6 +1590,7 @@ mod tests {
             std::fs::write(&self.tool_marker, "the tool ran").expect("write tool marker");
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1613,6 +1614,7 @@ mod tests {
             std::fs::write(&self.marker, "the tool ran").expect("write tool marker");
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1708,6 +1710,7 @@ mod tests {
                 .push(input["command"].as_str().unwrap_or_default().to_owned());
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,

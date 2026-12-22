@@ -182,6 +182,7 @@ impl ToolRunner for StopWorkerRunner {
                 Some(inner) => inner.run(call_id, tool, input).await,
                 None => ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -197,6 +198,7 @@ impl ToolRunner for StopWorkerRunner {
         match self.tasks.stop(who) {
             Some(id) => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!(
                     "stopped worker `{id}` (matched `{}`); every other worker is still running",
                     who.trim()
@@ -208,6 +210,7 @@ impl ToolRunner for StopWorkerRunner {
             },
             None => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!(
                     "no single running worker matches `{}`: nothing was stopped (the name is \
                      unknown, already finished, or matches more than one worker — pass a more \
@@ -328,6 +331,7 @@ pub fn task_stop_tool_definition() -> ToolDefinition {
 fn task_tool_output(content: String, is_error: bool) -> ToolOutput {
     ToolOutput {
         harness_authored: false,
+        floor_refused: false,
         content,
         blocks: None,
         transcript: None,
