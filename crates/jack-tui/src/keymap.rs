@@ -205,6 +205,17 @@ impl Key {
     pub const PAGE_DOWN: Self = Self::plain(KeyCode::PageDown);
     /// Backspace — delete before the caret (#289, T-48).
     pub const BACKSPACE: Self = Self::plain(KeyCode::Backspace);
+    /// Alt+Backspace — delete the word before the caret (#771).
+    ///
+    /// The chord a terminal sends for readline's `unix-word-rubout` on the Esc-prefixed path, so it
+    /// is the second binding of the action `Ctrl-W` carries; the issue asks for it "if unbound", and
+    /// nothing here claimed it.
+    pub const ALT_BACKSPACE: Self = Self {
+        code: KeyCode::Backspace,
+        ctrl: false,
+        alt: true,
+        shift: false,
+    };
     /// Delete — delete under the caret (#289, T-48).
     pub const DELETE: Self = Self::plain(KeyCode::Delete);
     /// Ctrl+A — the start of the caret's line (`beginning-of-line`), and the keystroke a
@@ -266,6 +277,13 @@ impl Key {
     /// `Ctrl-K` is the readline partner for kill-to-line-END and is **not** available: it stops the
     /// background sub-agents (#371). Only the line-start half is wired, and `/help` says so.
     pub const CTRL_U: Self = Self::ctrl_char('u');
+    /// Ctrl+W — delete the word before the caret (#771, readline's `unix-word-rubout`).
+    ///
+    /// Free: no other composer action binds a `Ctrl-W`, it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
+    /// binding it here takes the chord from nothing. Paired with [`Key::ALT_BACKSPACE`], which is
+    /// what the same readline verb arrives as on a terminal's Esc path.
+    pub const CTRL_W: Self = Self::ctrl_char('w');
     /// Ctrl+X — stop the row the open background-task list has selected (#617).
     ///
     /// Free: no other composer action binds a `Ctrl-X`, it is not on the `Ctrl-C`/`Ctrl-D` policy
@@ -409,6 +427,12 @@ impl Key {
             KeyCode::End => "end".to_string(),
             KeyCode::PageUp => "pgup".to_string(),
             KeyCode::PageDown => "pgdn".to_string(),
+            // #771: `alt+bsp` must not render as a bare `bsp` — the hint would then advertise a
+            // chord it cannot tell apart from the plain delete.
+            KeyCode::Backspace if self.alt => "alt+bsp".to_string(),
+            // #771: `alt+bsp` must not render as a bare `bsp` — the hint would then advertise a
+            // chord it cannot tell apart from the plain delete.
+            KeyCode::Backspace if self.alt => "alt+bsp".to_string(),
             KeyCode::Backspace => "bsp".to_string(),
             KeyCode::Delete => "del".to_string(),
             KeyCode::Enter => "enter".to_string(),
@@ -548,6 +572,13 @@ pub enum ComposerKey {
     /// (`Ctrl-K`, the kill-to-line-END partner this table cannot also bind). The kill is confined to
     /// the caret's own line, so a multiline draft keeps its earlier lines.
     DeleteToLineStart,
+    /// `Ctrl-W` / `alt+bsp` — delete from the caret back to the start of the previous word (#771).
+    ///
+    /// Readline's `unix-word-rubout`, the word-sized sibling of [`ComposerKey::DeleteToLineStart`].
+    /// Line-confined like that kill: it stops at the caret's own line start rather than eating the
+    /// `\n` and joining lines. `Ctrl-W` was free (the reader's raw fall-through ignores an unbound
+    /// ctrl letter), and `alt+bsp` is its second binding for the terminals that send the Esc path.
+    DeleteWordBack,
     /// `Tab` — complete the composer from the open dropdown (#289, T-48).
     ///
     /// Completion used to be a raw-key special case in the reader (`KeyCode::Tab` compared
@@ -659,6 +690,8 @@ impl ComposerKey {
             }
             "stop-background-row" | "stop_background_row" => Some(Self::StopBackgroundRow),
             "delete-to-line-start" | "delete_to_line_start" => Some(Self::DeleteToLineStart),
+            // #771: readline's `unix-word-rubout`, the word-sized sibling of the line kill above.
+            "delete-word-back" | "delete_word_back" => Some(Self::DeleteWordBack),
             // #289 (T-48): the completion action, so `tab` is an override like any other chord.
             "complete" => Some(Self::Complete),
             // #289 (T-48): the caret and scrollback actions. These were the last raw-key paths in
@@ -878,6 +911,11 @@ impl Keymap {
                 // The partner kill (`Ctrl-K`, kill-to-line-END) cannot live here: that chord stops
                 // the background sub-agents (#371), so only the line-start half is bound.
                 (Key::CTRL_U, ComposerKey::DeleteToLineStart),
+                // #771: readline's `unix-word-rubout`. Two bindings, one action in the same table
+                // (as `ctrl+down`/`ctrl+up` do for the agent cycle): `ctrl+w` is the readline
+                // chord, `alt+bsp` the one a terminal sends for it on the Esc path.
+                (Key::CTRL_W, ComposerKey::DeleteWordBack),
+                (Key::ALT_BACKSPACE, ComposerKey::DeleteWordBack),
                 // #289 (T-48): plain `Tab` completes the composer from the open dropdown. It was
                 // a raw-key path in the reader, outside this table — so it could not be rebound
                 // and the footer hard-coded its glyph. Default chord unchanged: this row is what
@@ -1458,6 +1496,49 @@ mod tests {
         );
         assert_eq!(Key::parse("ctrl+u"), Some(Key::CTRL_U));
         assert_eq!(Key::CTRL_U.label(), "^U");
+    }
+
+    /// #771: `ctrl+w` and `alt+bsp` are readline's `unix-word-rubout`. Composer-only, parseable as
+    /// a settings override, and the chord pair must stay free of the interrupt/exit family and of
+    /// the `Ctrl-U` line kill beside it.
+    #[test]
+    fn ctrl_w_deletes_the_word_back() {
+        assert_eq!(
+            composer_key(Key::CTRL_W),
+            Some(ComposerKey::DeleteWordBack)
+        );
+        assert_eq!(dialog_key(Key::CTRL_W), None, "a dialog never sees it");
+        // Both default chords resolve to the one action, in table order.
+        let km = Keymap::defaults();
+        assert_eq!(
+            km.composer_bindings(ComposerKey::DeleteWordBack),
+            vec![Key::CTRL_W, Key::ALT_BACKSPACE]
+        );
+        // The neighbours keep their own actions: the kill is a WORD kill, not the line kill.
+        assert_eq!(
+            composer_key(Key::CTRL_U),
+            Some(ComposerKey::DeleteToLineStart)
+        );
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        assert_eq!(composer_key(Key::CTRL_D), Some(ComposerKey::ExitIfEmpty));
+        assert_eq!(composer_key(Key::CTRL_K), Some(ComposerKey::StopAgents));
+        // Plain Backspace is still the single-char delete, and never the word kill.
+        assert_eq!(composer_key(Key::BACKSPACE), Some(ComposerKey::DeleteBack));
+    }
+
+    /// #771: the two chords parse from settings and label distinctly — an `alt+bsp` rendered as a
+    /// bare `bsp` would advertise a chord the hint cannot tell apart from the plain delete.
+    #[test]
+    fn the_word_kill_chords_parse_and_label() {
+        assert_eq!(
+            ComposerKey::parse("delete-word-back"),
+            Some(ComposerKey::DeleteWordBack)
+        );
+        assert_eq!(Key::parse("ctrl+w"), Some(Key::CTRL_W));
+        assert_eq!(Key::parse("alt+bsp"), Some(Key::ALT_BACKSPACE));
+        assert_eq!(Key::CTRL_W.label(), "^W");
+        assert_eq!(Key::ALT_BACKSPACE.label(), "alt+bsp");
+        assert_eq!(Key::BACKSPACE.label(), "bsp", "plain delete keeps its label");
     }
 
     /// #178 site 2: `ctrl+a` is readline's `beginning-of-line` — the chord a herdr-web client
