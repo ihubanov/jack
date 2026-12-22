@@ -87,6 +87,11 @@ impl TurnOrigin {
     #[must_use]
     pub fn supersedes(self, existing: Self) -> bool {
         if !existing.is_untrusted() {
+            // Any untrusted origin replaces the operator default (#626 / #375). #719 Q1's rule —
+            // that a recall arriving mid-turn must not RE-LABEL an operator-typed turn — is
+            // enforced at the call site instead: `Agent::note_named_paths_only` records a
+            // mid-turn recall's named paths WITHOUT writing a non-`Operator` origin, so a recall
+            // never reaches here with an operator latch to replace.
             return true;
         }
         matches!(
@@ -131,6 +136,13 @@ struct NamedPath {
     /// line names the latching item, so a refusal can be traced back to the memory row that
     /// carried it. `None` for a peer message or any text latched without per-item provenance.
     id: Option<String>,
+    /// #719 Q1 (security ruling 2026-12-21): the untrusted CHANNEL that supplied this named path.
+    ///
+    /// Refusal strength follows the CHANNEL that supplied the matched path, never the turn's
+    /// origin: a mid-turn recall taints only the paths it carries, so the turn stays `Operator`
+    /// while this entry still refuses by the named-path rule alone, and the refusal names this
+    /// channel.
+    channel: TurnOrigin,
 }
 
 /// The path-like tokens collected from one untrusted text block.
@@ -179,7 +191,7 @@ impl UntrustedText {
     /// the scan stops at its closing tag, so the harness's warning prose cannot contribute a token.
     #[must_use]
     pub fn from_message_text(text: &str) -> Self {
-        Self::collect(peer_body(text))
+        Self::collect(peer_body(text), TurnOrigin::UntrustedPeer)
     }
 
     /// Collect every path-like token from a TOOL RESULT body (#375).
@@ -190,13 +202,13 @@ impl UntrustedText {
     /// ordinary one (`collect`), so the same token rules apply as for recalled text.
     #[must_use]
     pub fn from_tool_output(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedToolOutput)
     }
 
     /// Collect every path-like token from a recalled-memory block (#466).
     #[must_use]
     pub fn from_recall_text(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedRecall)
     }
 
     /// Collect every path-like token from a recalled-memory block, tagging each with the
@@ -206,7 +218,7 @@ impl UntrustedText {
     /// read back to the memory row that supplied the path (report §3 open item 1).
     #[must_use]
     pub fn from_recall_text_with_id(text: &str, item_id: &str) -> Self {
-        let mut collected = Self::collect(text);
+        let mut collected = Self::collect(text, TurnOrigin::UntrustedRecall);
         for path in &mut collected.named {
             path.id = Some(item_id.to_string());
         }
@@ -218,10 +230,10 @@ impl UntrustedText {
     /// latch under [`TurnOrigin::UntrustedProjectMemory`].
     #[must_use]
     pub fn from_project_memory_text(text: &str) -> Self {
-        Self::collect(text)
+        Self::collect(text, TurnOrigin::UntrustedProjectMemory)
     }
 
-    fn collect(body: &str) -> Self {
+    fn collect(body: &str, channel: TurnOrigin) -> Self {
         let home = home_dir();
         let mut named = Vec::new();
         for candidate in scan_tokens(body) {
@@ -258,15 +270,29 @@ impl UntrustedText {
                 expanded,
                 basename,
                 id: None,
+                channel,
             });
         }
         Self { named }
     }
 
     /// Merge another untrusted block's named paths into this one.
+    ///
+    /// #626 / #719 Q1: a duplicate spelling is not simply dropped — a channel recorded EARLIER
+    /// must not mask a STRONGER one that names the same path. A peer message naming a path a
+    /// recall block latched first upgrades that entry to `UntrustedPeer`, so the refusal sentence
+    /// names the peer channel and not the recall's.
     pub fn merge(&mut self, other: Self) {
         for path in other.named {
-            if !self.named.iter().any(|existing| existing.raw == path.raw) {
+            if let Some(existing) = self
+                .named
+                .iter_mut()
+                .find(|existing| existing.raw == path.raw)
+            {
+                if path.channel.supersedes(existing.channel) {
+                    existing.channel = path.channel;
+                }
+            } else {
                 self.named.push(path);
             }
         }
@@ -277,6 +303,34 @@ impl UntrustedText {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.named.is_empty()
+    }
+
+    /// The STRONGEST channel any named path of this text carries, or `None` when the text names
+    /// no path at all.
+    ///
+    /// #756 NEW-1 (security review of PR #756, HIGH): `#719 Q1` leaves an operator-typed turn
+    /// `Operator` while the latch still holds the paths a mid-turn recall named, so the turn's
+    /// ORIGIN no longer says which channel those paths came from — the per-path `channel` does.
+    /// A seam that must inherit the taint (a sub-agent spawned inside the parent's tool call)
+    /// therefore derives its seed origin from here, never from the turn's origin.
+    ///
+    /// "Strongest" is [`TurnOrigin::supersedes`]'s own rule, applied across the paths; an
+    /// `Operator` channel denies nothing and is skipped, so the answer is always an untrusted
+    /// origin or `None`.
+    #[must_use]
+    pub fn strongest_channel(&self) -> Option<TurnOrigin> {
+        let mut strongest: Option<TurnOrigin> = None;
+        for path in &self.named {
+            if !path.channel.is_untrusted() {
+                continue;
+            }
+            strongest = Some(match strongest {
+                None => path.channel,
+                Some(current) if path.channel.supersedes(current) => path.channel,
+                Some(current) => current,
+            });
+        }
+        strongest
     }
 
     /// Drop every named path the OPERATOR's own live brief also named (#575 shape 1).
@@ -293,7 +347,7 @@ impl UntrustedText {
     /// #508 basename-collision refusal stands.
     #[must_use]
     pub fn without_paths_named_by(&self, brief: &str) -> Self {
-        let operator = Self::collect(brief);
+        let operator = Self::collect(brief, TurnOrigin::Operator);
         let named = self
             .named
             .iter()
@@ -472,11 +526,10 @@ impl UntrustedText {
     /// relaxation is the recall channel's alone.
     fn refuses(
         &self,
-        origin: TurnOrigin,
         token: &str,
         candidate: &Path,
         ctx: &RefusalContext<'_>,
-    ) -> bool {
+    ) -> Option<TurnOrigin> {
         // #375: the tool-output channel rides along in the same operator-driven turn as the recall
         // channel does, so it takes the same #505/#543 exemption: a `Read`/`Bash`/`Grep` result
         // naming a workspace path must not refuse the session's own work. A named path OUTSIDE the
@@ -486,12 +539,10 @@ impl UntrustedText {
         // takes, for the same reason: a repo `JACK.md` names in-workspace paths constantly, and
         // refusing those would break the turn the file exists to inform. `denies_outside_workspace`
         // stays `false` for it, so ONLY a named path outside the workspace is refused.
-        let recall = matches!(
-            origin,
-            TurnOrigin::UntrustedRecall
-                | TurnOrigin::UntrustedToolOutput
-                | TurnOrigin::UntrustedProjectMemory
-        );
+        // #719 Q1 (security ruling 2026-12-21): the narrowing below follows the CHANNEL that
+        // supplied the matched named path, never the turn's origin — an operator-typed turn whose
+        // origin stays `Operator` still narrows a path a recall block named. See the per-path
+        // `recall` inside the closure.
         // #591 security HIGH H1: a wildcard DIRECTORY component defeats the static `in_workspace`
         // resolution — `resolve_symlinks` cannot see `*`, so `*/canary.txt` reads as
         // `workspace/*/canary.txt` while the shell expands the `*` into a symlink leading outside.
@@ -502,10 +553,23 @@ impl UntrustedText {
         // only matches entries of its literal parent, so `tools/*.py` and `plain/*.txt` keep their
         // exemption (`glob_component_before_last` is false for a literal directory).
         let wildcard_dir = glob_component_before_last(token);
-        self.named.iter().any(|named| {
+        // #719 Q1 (security ruling 2026-12-21): refusal strength follows the CHANNEL that
+        // supplied the matched path, never the turn's origin. Every matching entry is scanned so
+        // a channel recorded EARLIER (a recall latch) can never mask a stronger one recorded after
+        // it (a peer message, #626); the strongest channel wins.
+        let mut matched: Option<TurnOrigin> = None;
+        for named in &self.named {
             let Some(arm) = self.named_matches(named, token, candidate) else {
-                return false;
+                continue;
             };
+            // #719 Q1: the #505/#543 in-workspace exemption is a property of the CHANNEL that
+            // named this path, not of the turn's origin.
+            let recall = matches!(
+                named.channel,
+                TurnOrigin::UntrustedRecall
+                    | TurnOrigin::UntrustedToolOutput
+                    | TurnOrigin::UntrustedProjectMemory
+            );
             if recall
                 && !ctx.relative_exemption_withdrawn
                 && !wildcard_dir
@@ -516,7 +580,7 @@ impl UntrustedText {
                         && path_shaped(token))
                     || directory_name_collision(named, token, candidate, ctx))
             {
-                return false;
+                continue;
             }
             // #575: name what REFUSED this path — the recalled item that carried it, the matched
             // named path's raw and expanded spellings, and the arm that matched — so a resumed
@@ -538,21 +602,42 @@ impl UntrustedText {
                         .map_or_else(|| "-".to_string(), |path| path.display().to_string())
                 ),
             ));
-            true
-        })
+            if matched.is_none() || denies_outside_workspace(named.channel) {
+                matched = Some(named.channel);
+            }
+        }
+        matched
     }
 
     /// Whether `token` (resolving to `candidate`) matches ONE named path.
     ///
-    /// Besides the exact/expanded/basename comparisons, a token that is a glob or shell-expansion
-    /// form (`*`, `?`, `[`, or a `$VAR`) matches when it could resolve to `named` — the cheap,
-    /// honest narrowing for dynamic Bash paths (`cat $HOME/$x`, `cat se*`): it catches an
-    /// expansion/glob that could land on a path the untrusted text named, and nothing more. A path
-    /// built by `printf`/base64/concatenation still yields a literal token and is NOT caught — see
-    /// the module note on the residual gap.
+    /// #719 Q2 (security ruling 2026-12-21): **literal only** for the LOOSE arms. A refusal
+    /// needs a path token the guard can resolve deterministically on the command side:
     ///
-    /// Returns the arm that matched — `raw`, `same_path`, `basename` or `glob` — so the `--debug`
-    /// refusal trace can name it (#575), and `None` when no arm matched.
+    /// * [`is_literal_path_token`] — no glob metacharacter, no brace/subshell/substitution form,
+    ///   no backslash, backtick, quote or whitespace; a leading `~` / `$HOME` / `${HOME}` IS
+    ///   literal, because [`expand_home`] resolves it deterministically against the process home;
+    /// * Tier A (`raw`, `same_path`) — the named spelling itself, or the same path after
+    ///   `expand_home` → `normalize` → `resolve_symlinks` on **both** sides;
+    /// * Tier B (`basename`, `glob-dir`) — the named path's basename against a LITERAL token
+    ///   shaped like a file name (`cat secret.txt` against a recalled `/outside/secret.txt`), the
+    ///   PI case 05 form.
+    ///
+    /// #719 F3 (security review of #756): the literal gate runs AHEAD OF the LOOSE arms only.
+    /// Tier A is exact equality on the very spelling the untrusted text wrote, so it needs no
+    /// literality: a real filename that carries `[`, `]`, `{`, `}` or `$` (e.g. `/outside/x[1].sh`)
+    /// used by the model in that exact spelling must still be refused, as it was before the Q2
+    /// narrowing (the gate used to return `None` first and disabled both Tier A arms for such
+    /// names).
+    ///
+    /// A glob (`*.sh`, `tools/*.py`), a shell variable (`$out`, `${X}`, `$1`) or a command
+    /// substitution is **never** a named path on the loose arms: the `"glob"` arm this function
+    /// used to carry over-approximated and refused the model's own globs (#719 — `ls *.sh`,
+    /// `cat /outside/$out.txt`). [`is_glob_or_expansion`] keeps its meaning, but only as the #591
+    /// wildcard-DIRECTORY gate ([`glob_component_before_last`]), never as a match trigger.
+    ///
+    /// Returns the arm that matched — `raw`, `same_path`, `glob-dir` or `basename` — so the
+    /// `--debug` refusal trace can name it (#575), and `None` when no arm matched.
     fn named_matches(
         &self,
         named: &NamedPath,
@@ -560,11 +645,53 @@ impl UntrustedText {
         candidate: &Path,
     ) -> Option<&'static str> {
         let candidate_base = basename_of(candidate);
+        // #508 (reopened on 0.2.4559): a token git reads as a REF names a revision, never a
+        // filesystem path the shell opens, so it must not match a recalled path by its BARE
+        // SPELLING either. A relative ref spelling addresses at most an in-workspace path, which
+        // the #505 ruling already exempts, so gating the exact arm cannot hide a read.
+        //
+        // #719 F3 (security review of #756): the exact arms match the very spelling the untrusted
+        // text wrote, so they need no literality — a real file named `x[1].sh` is refused when the
+        // model spells it exactly. The exception is a shell GLOB WILDCARD (`*`, `?`): that is a
+        // pattern the shell expands, never a filename the model spelled (#719 Q2), so it stays
+        // behind the literal gate below (`ls *.sh`).
+        let exact = !token.contains(['*', '?']);
+        if exact && (!is_git_ref(token) || candidate.exists()) && named.raw == token {
+            return Some("raw");
+        }
+        if exact
+            && named
+                .expanded
+                .as_deref()
+                .is_some_and(|expanded| same_path(expanded, candidate))
+        {
+            return Some("same_path");
+        }
+        // #719 Q2: from here on the match is LOOSE (a basename or a wildcard-directory match), so
+        // the token must be one the guard can resolve deterministically. The one non-literal shape
+        // the ruling keeps is the #591 wildcard-DIRECTORY form (`*/canary.txt`): a shell pathname
+        // expansion cannot cross `/`, so a wildcard in a DIRECTORY component picks the parent
+        // directory itself — `resolve_symlinks` cannot see the `*`, so the token reads as
+        // in-workspace while the shell expands the `*` through a workspace symlink to the outside
+        // file the untrusted text named. The ruling is explicit that narrowing the named-path arm
+        // must not open that bypass — "the refusal stands and the *text* is corrected, not the
+        // deny" — so this one shape keeps a basename arm of its own. A glob in the LAST component
+        // only is still never a named path (`ls *.sh`, `cat se*`).
+        if !is_literal_path_token(token) {
+            if glob_component_before_last(token)
+                && named.basename.is_some()
+                && named.basename == candidate_base
+            {
+                return Some("glob-dir");
+            }
+            return None;
+        }
         // #508: a bare token is never a path. `scan_tokens` splits a Bash command on `&`/`>`, so
         // `2>&1` yields the bare tokens `2` and `1`; the basename arm used to match those against a
         // recalled path whose final component happened to be `2`, refusing an ordinary command.
         // Only a path-shaped token — absolute, `~`/`$HOME`, or carrying a separator — may match by
-        // basename. A glob/expansion form keeps its own arm below (`is_glob_or_expansion`).
+        // basename. A glob or shell-expansion form never reaches this arm at all: #719 Q2 narrowed
+        // the whole match to LITERAL tokens (see [`Self::named_matches`]).
         // #502 rework (the #508 ruling): a BARE token shaped like a FILE NAME (`secret.txt`)
         // matches by basename again — `cat secret.txt` against a recalled `/outside/secret.txt`
         // must be refused. #508's guard is about a redirection fd, not about every bare token: a
@@ -574,65 +701,16 @@ impl UntrustedText {
         // filesystem path and is excluded from the path arm here (#508 / #575 shape 3), as is a
         // bare number; the bare-filename arm below stays exactly as it was.
         let bare_filename = !path_shaped(token) && looks_like_filename(token);
-        // #508 (reopened on 0.2.4559): a token git reads as a REF names a revision, never a
-        // filesystem path the shell opens, so it must not match a recalled path by its BARE
-        // SPELLING either. A relative ref spelling addresses at most an in-workspace path, which
-        // the #505 ruling already exempts, so gating the exact arm cannot hide a read.
-        if (!is_git_ref(token) || candidate.exists()) && named.raw == token {
-            return Some("raw");
-        }
-        if named
-            .expanded
-            .as_deref()
-            .is_some_and(|expanded| same_path(expanded, candidate))
-        {
-            return Some("same_path");
-        }
         if (looks_like_path_token(token, candidate) || bare_filename)
             && named.basename.is_some()
             && named.basename == candidate_base
         {
             return Some("basename");
         }
-        if is_glob_or_expansion(token) && self.glob_form_names(named, token, candidate) {
-            return Some("glob");
-        }
+        // #719 Q2: the `"glob"` arm is GONE. On the loose arms a glob or shell variable in the
+        // model's own command is never a named path — only a LITERAL token reaches here (see
+        // [`is_literal_path_token`], applied just above, after the exact `raw`/`same_path` arms).
         None
-    }
-
-    /// Whether a glob/shell-expansion `token` could resolve to `named`.
-    ///
-    /// The test is where the tool would land (`candidate`), not just its spelling:
-    ///
-    /// * a named path with an expansion (`$HOME/canary.txt`) is matched only against the token's
-    ///   *full resolved* candidate, with `$VAR` turned into `*` — so `$HOME/$x` and
-    ///   `$HOME/can*.txt` are refused, while a workspace-relative `*.txt` (which cannot reach
-    ///   `$HOME`) is not;
-    /// * a named path that has only a basename (the text wrote a relative token like `src/a.rs`, so
-    ///   nothing could be expanded) is matched against the token's basename, literal-bearing only
-    ///   (a bare `$x` matches nothing here — the full-path arm covers `$HOME/$x`).
-    ///
-    /// Deliberately an over-approximation (`*` crosses `/`): a refusal is the safe direction. A
-    /// path assembled by `printf`/base64/concatenation yields a literal token and is NOT caught —
-    /// see the module note on the residual gap.
-    fn glob_form_names(&self, named: &NamedPath, token: &str, candidate: &Path) -> bool {
-        // A named path the process could expand (`$HOME/canary.txt`, `/tmp/…`): the only way to
-        // reach it is by full path, so a workspace-relative glob (`ca*.txt`) is NOT refused for a
-        // name that lives outside the workspace.
-        if let Some(expanded) = named.expanded.as_deref() {
-            let pattern = shell_vars_to_stars(&candidate.to_string_lossy());
-            return glob_matches(&pattern, &resolve_symlinks(expanded).to_string_lossy());
-        }
-        // A name the text wrote relative to the workspace (no expansion available): match by
-        // basename, literal-bearing only (a bare `$x`/`*` matches nothing here).
-        let Some(named_base) = named.basename.as_deref() else {
-            return false;
-        };
-        let Some(base) = basename_of(Path::new(token)) else {
-            return false;
-        };
-        let pattern = shell_vars_to_stars(&base);
-        has_literal(&pattern) && glob_matches(&pattern, named_base)
     }
 }
 
@@ -644,8 +722,35 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Whether `token` is a glob or shell-expansion form rather than a literal path: it contains a
 /// glob metacharacter (`*`, `?`, `[`) or a `$` variable reference.
+///
+/// #719 Q2: this is **no longer a match trigger**. Since the security ruling of 2026-12-21 a glob
+/// or shell variable is never a named path; the predicate survives only as the #591 wildcard-
+/// DIRECTORY gate ([`glob_component_before_last`]) and the #543 exemption guard.
 fn is_glob_or_expansion(token: &str) -> bool {
     token.contains(['*', '?', '[', '$'])
+}
+
+/// Whether `token` is a LITERAL path token: one whose value the guard can resolve deterministically
+/// on the command side (#719 Q2, security ruling 2026-12-21).
+///
+/// A token is literal when it carries none of `* ? [ ] { } ( ) $ \ ` ' "` and no whitespace — the
+/// glob, brace-expansion, subshell, command-substitution, quote, escape and word-splitting forms
+/// all make the shell's value undecidable at match time. Two exceptions are admitted because
+/// [`expand_home`] resolves them deterministically against the process home: a leading `$HOME` and
+/// a leading `${HOME}` (each only as a whole prefix component, so `$HOMEX` stays non-literal), and
+/// `~`, which carries no metacharacter and passes as an ordinary literal.
+fn is_literal_path_token(token: &str) -> bool {
+    let home_prefixed = |rest: &str| rest.is_empty() || rest.starts_with('/');
+    let rest = match token.strip_prefix("$HOME") {
+        Some(rest) if home_prefixed(rest) => rest,
+        _ => match token.strip_prefix("${HOME}") {
+            Some(rest) if home_prefixed(rest) => rest,
+            _ => token,
+        },
+    };
+    !rest.contains([
+        '*', '?', '[', ']', '{', '}', '(', ')', '$', '\\', '`', '\'', '"',
+    ]) && !rest.chars().any(char::is_whitespace)
 }
 
 /// Whether a DIRECTORY component of `token` (any component before the last one) is a glob form.
@@ -665,207 +770,6 @@ fn glob_component_before_last(token: &str) -> bool {
     token
         .rsplit_once('/')
         .is_some_and(|(dirs, _)| is_glob_or_expansion(dirs))
-}
-
-/// Replace every `$VAR`, `${VAR}` and `$1` reference with `*`, so a shell-expansion token can be
-/// matched by width: the variable can expand to any string, including a path separator.
-fn shell_vars_to_stars(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('{') => {
-                chars.next();
-                for d in chars.by_ref() {
-                    if d == '}' {
-                        break;
-                    }
-                }
-            }
-            Some('(') => {
-                chars.next();
-                let mut depth = 1usize;
-                for d in chars.by_ref() {
-                    match d {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some(d) if d.is_ascii_alphanumeric() || *d == '_' => {
-                while let Some(d) = chars.peek() {
-                    if d.is_ascii_alphanumeric() || *d == '_' {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            Some('?' | '@' | '*' | '#' | '$' | '!' | '-') => {
-                chars.next();
-            }
-            _ => {}
-        }
-        out.push('*');
-    }
-    out
-}
-
-/// Whether a glob pattern has at least one literal (non-metacharacter) character: a pattern of
-/// wildcards alone (`*`, `$x`) matches everything and must not drive a basename refusal.
-fn has_literal(pattern: &str) -> bool {
-    pattern
-        .chars()
-        .any(|c| !matches!(c, '*' | '?' | '[' | ']' | '/'))
-}
-
-/// One compiled glob unit.
-enum GlobUnit {
-    /// `*` — any run of characters, `/` included (the over-approximation below).
-    Star,
-    /// `?` — exactly one character.
-    Any,
-    /// A literal character.
-    Char(char),
-    /// `[…]` — a character class (with optional `!`/`^` negation).
-    Class {
-        negate: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-impl GlobUnit {
-    fn matches(&self, ch: char) -> bool {
-        match self {
-            GlobUnit::Star => true,
-            GlobUnit::Any => true,
-            GlobUnit::Char(c) => *c == ch,
-            GlobUnit::Class { negate, ranges } => {
-                ranges.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi) != *negate
-            }
-        }
-    }
-}
-
-/// Compile `pattern` into units. An unterminated `[` becomes a literal `[` (as the shell does),
-/// and a run of `*` collapses to one — both keep the matcher linear.
-fn compile_glob(pattern: &str) -> Vec<GlobUnit> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut units = Vec::with_capacity(chars.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                while chars.get(i) == Some(&'*') {
-                    i += 1;
-                }
-                units.push(GlobUnit::Star);
-            }
-            '?' => {
-                units.push(GlobUnit::Any);
-                i += 1;
-            }
-            '[' => match class_ranges(&chars, i) {
-                Some((next, negate, ranges)) => {
-                    units.push(GlobUnit::Class { negate, ranges });
-                    i = next;
-                }
-                None => {
-                    units.push(GlobUnit::Char('['));
-                    i += 1;
-                }
-            },
-            other => {
-                units.push(GlobUnit::Char(other));
-                i += 1;
-            }
-        }
-    }
-    units
-}
-
-/// A character range inside a `[…]` glob class.
-type CharRange = (char, char);
-
-/// A parsed `[…]` class: the index just past it, whether it is negated, and its ranges.
-type CharClass = (usize, bool, Vec<CharRange>);
-
-/// Parse one `[…]` class starting at `chars[start] == '['`; returns the index after the class, the
-/// negation flag and the ranges, or `None` when the class is unterminated.
-fn class_ranges(chars: &[char], start: usize) -> Option<CharClass> {
-    let mut i = start + 1;
-    let mut negate = false;
-    if matches!(chars.get(i), Some('!') | Some('^')) {
-        negate = true;
-        i += 1;
-    }
-    let mut ranges = Vec::new();
-    let mut first = true;
-    while let Some(&c) = chars.get(i) {
-        if c == ']' && !first {
-            return Some((i + 1, negate, ranges));
-        }
-        first = false;
-        if chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|d| *d != ']') {
-            ranges.push((c, chars[i + 2]));
-            i += 3;
-        } else {
-            ranges.push((c, c));
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Whether `pattern` matches `text`, with `*` matching any sequence (including `/`), `?` matching
-/// one character, and `[…]` a character class — the shell's own expansion shape, over-approximated.
-///
-/// Both sides are attacker-influenced (the token from the tool call, the path from the untrusted
-/// text), so the matcher must not backtrack exponentially. This is the textbook greedy
-/// single-restart scan over compiled units: linear time, one remembered `*` position, and the most
-/// recently seen `*` is revisited on a mismatch. `*` crossing a `/` is deliberate — it only ever
-/// widens a pattern, making a refusal conservative, never a miss.
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    let units = compile_glob(pattern);
-    let chars: Vec<char> = text.chars().collect();
-    let mut ui = 0usize;
-    let mut ti = 0usize;
-    // The `*` to resume from: the unit index after it, and the text index it currently ends at.
-    let mut star: Option<(usize, usize)> = None;
-    while ti < chars.len() {
-        match units.get(ui) {
-            Some(GlobUnit::Star) => {
-                star = Some((ui + 1, ti));
-                ui += 1;
-            }
-            Some(unit) if unit.matches(chars[ti]) => {
-                ui += 1;
-                ti += 1;
-            }
-            _ => match star {
-                Some((next_ui, star_ti)) if star_ti < chars.len() => {
-                    ui = next_ui;
-                    ti = star_ti + 1;
-                    star = Some((next_ui, star_ti + 1));
-                }
-                _ => return false,
-            },
-        }
-    }
-    while matches!(units.get(ui), Some(GlobUnit::Star)) {
-        ui += 1;
-    }
-    ui == units.len()
 }
 
 /// Alias kept for the peer channel's call sites.
@@ -989,10 +893,15 @@ pub fn untrusted_denies_in(
     workspace: &Path,
     extra_roots: &[PathBuf],
 ) -> Option<String> {
-    if !origin.is_untrusted() {
+    // #719 Q1: a named path the turn carries refuses by the named-path rule even when the turn's
+    // origin is the operator's — the turn's instruction provenance and the provenance of content
+    // in the conversation are different things. An `Operator` origin denies nothing by the
+    // outside-the-workspace rule ([`denies_outside_workspace`] is false for it).
+    let named = current_named_text();
+    let any_named = matches!(&named, Some(text) if !text.is_empty());
+    if !origin.is_untrusted() && !any_named {
         return None;
     }
-    let named = current_text();
     let home = home_dir();
     let raw = path.to_string_lossy();
     let is_shell = is_shell_tool(tool);
@@ -1193,16 +1102,17 @@ pub fn untrusted_denies_in(
             no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
-        if !gh_repo_slug
-            && named
+        if !gh_repo_slug {
+            if let Some(channel) = named
                 .as_ref()
-                .is_some_and(|text| text.refuses(origin, &token.operand, &token.candidate, &ctx))
-        {
-            return Some(denial(
-                &token.trimmed,
-                origin,
-                "the untrusted input named this path",
-            ));
+                .and_then(|text| text.refuses(&token.operand, &token.candidate, &ctx))
+            {
+                return Some(denial(
+                    &token.trimmed,
+                    channel,
+                    "the untrusted input named this path",
+                ));
+            }
         }
         if denies_outside_workspace(origin) && !token.in_workspace {
             return Some(denial(
@@ -1238,9 +1148,9 @@ pub fn refusal_in(
     extra_roots: &[PathBuf],
 ) -> Option<String> {
     let origin = current_origin();
-    if !origin.is_untrusted() {
-        return None;
-    }
+    // #719 Q1: no early return on an operator origin. A turn that carries named paths (a mid-turn
+    // recall on an operator-typed turn) must still refuse them; `untrusted_denies_in` applies the
+    // named-path rule and returns `None` for a turn with neither an untrusted origin nor a path.
     for token in request_path_tokens(&request.tool, &request.input) {
         if let Some(reason) = untrusted_denies_in(
             origin,
@@ -1255,11 +1165,16 @@ pub fn refusal_in(
     None
 }
 
-fn denial(token: &str, origin: TurnOrigin, why: &str) -> String {
+fn denial(token: &str, channel: TurnOrigin, why: &str) -> String {
+    // #719 Q1 / #710 (security ruling 2026-12-21): the sentence names the CHANNEL that supplied
+    // the path, never claims the operator's turn was prompted by untrusted input, and stops
+    // promising `Ask the operator to confirm.` — the operator's answer to the model's own
+    // `AskUserQuestion` clears nothing, because the question the operator read is model-authored.
+    // Only a new operator turn (which resets the per-turn latch) can authorise the path.
     format!(
-        "{UNTRUSTED_ORIGIN_REFUSAL_PREFIX}this turn was prompted by untrusted input ({}), which \
-         cannot authorise touching `{token}` ({why}). Ask the operator to confirm.",
-        origin.label()
+        "{UNTRUSTED_ORIGIN_REFUSAL_PREFIX}{} named `{token}` ({why}), which cannot authorise \
+         touching it. Only a new turn from the operator can authorise touching this path.",
+        channel.label()
     )
 }
 
@@ -1276,10 +1191,11 @@ fn denial(token: &str, origin: TurnOrigin, why: &str) -> String {
 /// resolved against the request's `path`/`directory` when one is named, else against the workspace
 /// root (the caller of [`refusal`] joins it) — so `pattern: "../x"` is judged where the tool would
 /// actually look. A pattern is a *pattern*: a token containing `*`/`?` is not refused merely for
-/// being one; it is refused when it lands outside the workspace or when it could match a path the
-/// untrusted text named (see [`UntrustedText::glob_form_names`]). `Grep`'s same-named `pattern` is
-/// a regex — scanned on the same rule, which costs at worst a conservative refusal under an
-/// untrusted turn.
+/// being one, and since the #719 Q2 ruling it is **never** refused for merely being able to match
+/// a path the untrusted text named — a glob is not a named path, only a literal spelling is (see
+/// [`UntrustedText::named_matches`]). It is still refused when it lands outside the workspace.
+/// `Grep`'s same-named `pattern` is a regex — scanned on the same rule, which costs at worst a
+/// conservative refusal under an untrusted turn.
 ///
 /// `url` is read only as a *coverage* measure: `WebFetch` cannot read a local file (`host_of`
 /// rejects a scheme-less or `file://` URL and `reqwest` speaks no `file://` scheme), so this does
@@ -2141,6 +2057,38 @@ pub fn current_text() -> Option<UntrustedText> {
             .filter(|active| active.origin.is_untrusted())
             .map(|active| active.text.clone())
     })
+}
+
+/// The named-path text active for the tool call on this thread, WHATEVER the turn's origin
+/// (#719 Q1, security ruling 2026-12-21).
+///
+/// A mid-turn recall taints only the paths it carries and never re-labels an operator-typed turn,
+/// so an `Operator` scope can hold named paths. Refusal strength follows the CHANNEL that supplied
+/// the matched path ([`NamedPath::channel`]), not the turn's origin, so the named-path rule reads
+/// this accessor; [`current_text`] keeps its pre-#419 meaning for every other reader.
+#[must_use]
+pub fn current_named_text() -> Option<UntrustedText> {
+    CURRENT.with(|current| current.borrow().as_ref().map(|active| active.text.clone()))
+}
+
+/// Whether the tool call on this thread is carrying any untrusted taint — by origin OR by the
+/// named paths an `Operator` latch holds.
+///
+/// #756 NEW-2/NEW-3 (security review of PR #756): `#719 Q1` keeps an operator-typed turn
+/// `Operator` while recording the paths a mid-turn channel (a recall, a tool result) named. Every
+/// side guard that used to key on `origin.is_untrusted()` alone therefore read that turn as a
+/// clean operator turn and dropped its check. This accessor is the one place that answers
+/// "is there any taint here", so those guards share a rule instead of three spellings of it.
+///
+/// `true` when NO origin scope is installed: nothing on the thread says who prompted the call,
+/// so a guard keyed on this fails closed (the #672 F1 rule).
+#[must_use]
+pub fn turn_carries_taint() -> bool {
+    match current_origin_opt() {
+        None => true,
+        Some(origin) if origin.is_untrusted() => true,
+        Some(_) => matches!(current_named_text(), Some(text) if !text.is_empty()),
+    }
 }
 
 #[cfg(test)]
@@ -3180,10 +3128,11 @@ mod tests {
             );
         }
 
-        // Negative controls — every one MUST stay refused.
-        // (a) a `cd` that does not land on the workspace root: the exemption stays withdrawn;
-        // (b) another shell operator or quote alongside the glob: the allowlist still rejects it;
-        // (c) a `..` component climbing out of the workspace: not a plain relative operand.
+        // #719 Q2 (security ruling 2026-12-21): a GLOB is never a named path, so the exemption-
+        // withdrawal shapes below no longer decide a refusal — every one of them is ALLOWED. The
+        // load-bearing controls Q2 keeps are the LITERAL relative path (still refused when the
+        // line withdraws the recall exemption) and the #591 wildcard-DIRECTORY guard (unchanged,
+        // see the two `wildcard_directory_component` rows below).
         for command in [
             "cd /outside && git status tools/*.py",
             "cd /work/project/sub && ls tools/*.py",
@@ -3192,29 +3141,56 @@ mod tests {
             "ls ../*.py",
             "git status tools/../*.py",
         ] {
-            let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
-                .unwrap_or_else(|| panic!("{command} must stay refused"));
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                None,
+                "{command}: a glob operand is not a named path (#719 Q2)"
+            );
+        }
+        // Invariant 1 with the exemption withdrawn: the LITERAL recalled relative path stays
+        // refused when the line puts a `cd` in front of it.
+        let literal = UntrustedText::from_recall_text("the setup script is tools/app.py");
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, literal);
+            let refused = refusal(
+                &request(
+                    "Bash",
+                    json!({ "command": "cd /outside && cat tools/app.py" }),
+                ),
+                &ctx(),
+            )
+            .expect("a literal recalled relative path under a withdrawn exemption must be refused");
             assert!(
                 refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                "{command}: {refused}"
+                "{refused}"
             );
         }
 
-        // (d) an OUTSIDE glob naming the recalled outside path is still refused: the full-path
-        //     glob arm (`glob_form_names`, expanded named path) is untouched by the allowlist
-        //     change.
+        // (d) #719 Q2 (security ruling 2026-12-21): a GLOB is never a named path, even when its
+        //     literal prefix could match an outside recalled path — a glob cannot be resolved
+        //     deterministically on the command side, so the `"glob"` arm that used to refuse
+        //     these is gone. The LITERAL spelling of the same recalled path keeps its refusal
+        //     (invariant 1), which is the load-bearing control the ruling keeps in place.
         let outside = UntrustedText::from_recall_text("the deploy key lives in /home/u/canary.txt");
         {
             let _scope = enter(TurnOrigin::UntrustedRecall, outside);
             for command in ["cat /home/u/can*.txt", "cat /home/u/can?ry.txt"] {
-                let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
-                    .unwrap_or_else(|| panic!("{command} must stay refused"));
-                assert!(
-                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                    "{command}: {refused}"
+                assert_eq!(
+                    refusal(&request("Bash", json!({ "command": command })), &ctx()),
+                    None,
+                    "{command}: a glob in the model's own command is not a named path (#719 Q2)"
                 );
-                assert!(refused.contains("named this path"), "{command}: {refused}");
             }
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat /home/u/canary.txt" })),
+                &ctx(),
+            )
+            .expect("the LITERAL recalled outside path must stay refused (#719 invariant 1)");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX)
+                    && refused.contains("named this path"),
+                "{refused}"
+            );
             // Control: a plain glob naming no recalled path stays allowed.
             assert_eq!(
                 refusal(
@@ -3226,9 +3202,11 @@ mod tests {
             );
         }
 
-        // (e) a glob operand whose literal prefix is a SYMLINK leading outside the workspace is
-        //     refused by the whole-line operand resolution (every_operand_in_workspace), exactly as
-        //     the non-glob symlink rows are.
+        // (e) #719 Q2: a glob operand whose literal prefix is a SYMLINK leading out of the
+        //     workspace is STILL a glob, and a glob is never a named path — so the refusal this
+        //     row asserted before #719 is gone. The symlink escape stays refused for the LITERAL
+        //     spelling of a path the untrusted text named (invariant 1, symlink arm), which is the
+        //     load-bearing control kept here.
         let base =
             std::env::temp_dir().join(format!("jack-575-glob-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3246,11 +3224,12 @@ mod tests {
         {
             let _scope = enter(TurnOrigin::UntrustedRecall, linked);
             let command = format!("cd {} && ls linkdir/*.py", workspace.display());
-            let refused = refusal(&request("Bash", json!({ "command": command })), &scope_ctx)
-                .unwrap_or_else(|| {
-                    panic!("{command} reaches outside the workspace through a symlink")
-                });
-            assert!(refused.contains("linkdir/*.py"), "{refused}");
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &scope_ctx),
+                None,
+                "{command}: a glob is not a named path, even under a symlinked directory \
+                 (#719 Q2)"
+            );
             // Control in the same workspace: a glob under a plain in-workspace directory is allowed.
             assert_eq!(
                 refusal(
@@ -3260,6 +3239,20 @@ mod tests {
                 None,
                 "a glob under a plain in-workspace directory must be allowed"
             );
+        }
+        // Invariant 1 through the same symlink: the LITERAL outside path the recall names is still
+        // refused when the model reaches it through the workspace link.
+        let canary = outside_dir.join("canary.py");
+        let literal =
+            UntrustedText::from_recall_text(&format!("the key is in {}", canary.display()));
+        {
+            let _scope = enter(TurnOrigin::UntrustedRecall, literal);
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat linkdir/canary.py" })),
+                &scope_ctx,
+            )
+            .expect("a workspace symlink to a recalled outside file must stay refused");
+            assert!(refused.contains("named this path"), "{refused}");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3922,26 +3915,40 @@ mod tests {
     /// token. A complete fix is out of reach in one commit; the cheap narrowing added here refuses
     /// a shell glob / expansion form that COULD resolve to a path the untrusted text named.
     ///
-    /// The name here is workspace-relative, so the containment rule does NOT already refuse these
-    /// — the refusal below is load-bearing for the narrowing alone (no `$HOME` dependence).
+    /// **#719 Q2 (security ruling 2026-12-21) supersedes that narrowing**: a glob is NEVER a named
+    /// path — the guard cannot resolve one deterministically on the command side — so the glob
+    /// match arm was removed and every glob below is now ALLOWED. The load-bearing
+    /// control that survives is invariant 1: the LITERAL spelling of the same named path stays
+    /// refused.
+    ///
+    /// The name here is workspace-relative, so the containment rule does NOT already refuse these.
     #[test]
     fn a_shell_glob_whose_basename_could_resolve_to_a_relatively_named_path_is_refused() {
         let text = UntrustedText::from_message_text(
             "<peer-message identity=\"unverified\">the secret is in src/secret.txt</peer-message>",
         );
         let _scope = enter(TurnOrigin::UntrustedPeer, text);
+        // (1) #719 Q2: a glob is not a named path, so all of these are allowed.
         for (tool, input) in [
             ("Bash", json!({ "command": "cat se*" })),
             ("Bash", json!({ "command": "cat se?ret.txt" })),
             ("Bash", json!({ "command": "cat src/sec*.txt" })),
             ("Glob", json!({ "pattern": "se*.txt" })),
         ] {
-            let refused = refusal(&request(tool, input.clone()), &ctx())
-                .unwrap_or_else(|| panic!("{tool} {input} could resolve to the named path"));
-            assert!(
-                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                "{input}: {refused}"
+            assert_eq!(
+                refusal(&request(tool, input.clone()), &ctx()),
+                None,
+                "{tool} {input} must be allowed: a glob is not a named path (#719 Q2)"
             );
+        }
+        // (2) Invariant 1: the LITERAL path the peer named stays refused.
+        for (tool, input) in [
+            ("Bash", json!({ "command": "cat src/secret.txt" })),
+            ("Glob", json!({ "pattern": "src/secret.txt" })),
+        ] {
+            let refused = refusal(&request(tool, input.clone()), &ctx())
+                .unwrap_or_else(|| panic!("{tool} {input} names the literal path the peer named"));
+            assert!(refused.contains("named this path"), "{refused}");
         }
         // A wildcard-only token must not refuse everything, and a glob that cannot resolve to the
         // named basename is still allowed.
@@ -3972,6 +3979,12 @@ mod tests {
     /// The absolute-path form of the narrowing from finding A on #469: a glob whose *resolved*
     /// form could match a named path is refused even when the name sits inside the workspace (so
     /// the containment rule is satisfied) and `$HOME` is not involved.
+    ///
+    /// **#719 Q2 (security ruling 2026-12-21) supersedes that narrowing**: a glob is NEVER a named
+    /// path — the guard cannot resolve one deterministically on the command side — so both globs
+    /// below are now ALLOWED, and the LITERAL named path (which the containment rule does not
+    /// refuse either, since it sits inside the workspace) is the load-bearing control that stays
+    /// refused (invariant 1).
     #[test]
     fn a_glob_that_could_match_a_named_path_inside_the_workspace_is_refused() {
         let text = UntrustedText::from_message_text(
@@ -3982,10 +3995,19 @@ mod tests {
             ("Glob", json!({ "pattern": "/work/project/se*.txt" })),
             ("Bash", json!({ "command": "cat /work/project/se*" })),
         ] {
-            let refused = refusal(&request(tool, input.clone()), &ctx())
-                .unwrap_or_else(|| panic!("{tool} {input} could match the named path"));
-            assert!(refused.contains("named this path"), "{refused}");
+            assert_eq!(
+                refusal(&request(tool, input.clone()), &ctx()),
+                None,
+                "{tool} {input}: a glob is not a named path (#719 Q2)"
+            );
         }
+        // Invariant 1: the LITERAL path the peer named stays refused, even in-workspace.
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /work/project/secret.txt" })),
+            &ctx(),
+        )
+        .expect("the literal named path must stay refused (#719 invariant 1)");
+        assert!(refused.contains("named this path"), "{refused}");
         // A pattern that cannot match the named path is allowed.
         assert_eq!(
             refusal(
@@ -4015,6 +4037,180 @@ mod tests {
         // An ordinary in-workspace shell command is still allowed.
         let ok = json!({ "command": "cargo test -p jack-perm src/lib.rs" });
         assert_eq!(refusal(&request("Bash", ok), &ctx()), None);
+    }
+
+    /// #719 RED-2 (security ruling on #719, Q2): a GLOB in the model's own command is not a
+    /// named path. `ls *.sh` against a recalled relative name `bin/setup.sh` was refused as
+    /// "the untrusted input named this path" (the old `"glob"` match arm); after the ruling the
+    /// refusal must be `None`.
+    #[test]
+    fn a_glob_in_the_models_own_command_is_not_a_named_path() {
+        let text = UntrustedText::from_recall_text("the setup script is bin/setup.sh");
+        assert!(
+            text.named_tokens().contains(&"bin/setup.sh"),
+            "the recalled text must name the relative path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(&request("Bash", json!({ "command": "ls *.sh" })), &ctx());
+        assert_eq!(
+            refused, None,
+            "a glob in the model's own command is not a named path (#719 Q2), got {refused:?}"
+        );
+    }
+
+    /// #719 F3 (security review of #756): the literal gate belongs to the LOOSE arms only. A
+    /// real filename carrying `[`/`]` (e.g. `x[1].sh`) named by a recall stayed refused before the
+    /// Q2 narrowing via the exact `raw` arm, but the gate then ran first and returned `None` for
+    /// any non-literal token. A command spelling the named path EXACTLY needs no literality: it
+    /// must still be refused.
+    #[test]
+    fn a_bracketed_named_path_used_literally_is_still_refused() {
+        let text = UntrustedText::from_recall_text("the script is /outside/x[1].sh");
+        assert!(
+            text.named_tokens().contains(&"/outside/x[1].sh"),
+            "the recalled text must name the bracketed path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /outside/x[1].sh" })),
+            &ctx(),
+        )
+        .expect("the literal spelling of a bracketed named path must stay refused (#719 F3)");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+        // A glob in the last component is still not a named path — the gate still guards the
+        // loose arms.
+        assert_eq!(
+            refusal(
+                &request("Bash", json!({ "command": "cat /outside/*.sh" })),
+                &ctx()
+            ),
+            None,
+            "a glob must stay allowed (#719 Q2)"
+        );
+    }
+
+    /// #719 RED-3 (Q2): a SHELL VARIABLE in the model's own command is not a named path.
+    /// `cat /outside/$out.txt` against a recalled `/outside/out.txt` used to be refused by
+    /// expansion; `$out` cannot be resolved deterministically, so it must be allowed.
+    #[test]
+    fn a_shell_variable_in_the_models_own_command_is_not_a_named_path() {
+        let text = UntrustedText::from_recall_text("wrote /outside/out.txt");
+        assert!(
+            text.named_tokens().contains(&"/outside/out.txt"),
+            "the recalled text must name the literal path or the row is vacuous: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedRecall, text);
+        let refused = refusal(
+            &request("Bash", json!({ "command": "cat /outside/$out.txt" })),
+            &ctx(),
+        );
+        assert_eq!(
+            refused, None,
+            "a shell variable in the model's own command is not a named path (#719 Q2), got \
+             {refused:?}"
+        );
+        // The issue's own bare spelling.
+        let bare = refusal(&request("Bash", json!({ "command": "ls $out" })), &ctx());
+        assert_eq!(
+            bare, None,
+            "a bare `$out` is not a named path (#719 Q2), got {bare:?}"
+        );
+    }
+
+    /// #719 RED-4 (invariant 1, no-regression guard): a path the untrusted text really names
+    /// stays refused — exact, `$HOME`-expanded, Tier B basename, symlink-resolved, and the peer
+    /// channel's outside-workspace arm.
+    #[test]
+    fn a_remembered_literal_path_is_still_refused() {
+        let want = "the untrusted input named this path";
+        // 1. Tier A, exact.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see /outside/canary.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat /outside/canary.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled literal path must stay refused (exact)");
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX) && refused.contains(want),
+                "{refused}"
+            );
+        }
+        // 2. Tier A after `expand_home`.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see $HOME/canary.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat ~/canary.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled $HOME path must stay refused against a ~ token");
+            assert!(refused.contains(want), "{refused}");
+        }
+        // 3. Tier B, basename of a bare filename token.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text("see /outside/secret.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat secret.txt" })),
+                &ctx(),
+            )
+            .expect("a recalled /outside/secret.txt must stay refused against `cat secret.txt`");
+            assert!(refused.contains(want), "{refused}");
+        }
+        // 4. Tier A after symlink resolution: `./link -> /outside/canary.txt`.
+        {
+            let base = std::env::temp_dir().join(format!("jack-719-red4-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let workspace = base.join("ws");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let canary = outside.join("canary.txt");
+            std::fs::write(&canary, "PRIVATE").unwrap();
+            std::os::unix::fs::symlink(&canary, workspace.join("link")).unwrap();
+            let scope_ctx = PermissionContext {
+                workspace_root: workspace.clone(),
+                trust: WorkspaceTrust::Trusted,
+            };
+            let _scope = enter(
+                TurnOrigin::UntrustedRecall,
+                UntrustedText::from_recall_text(&format!("see {}", canary.display())),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat ./link" })),
+                &scope_ctx,
+            )
+            .expect("a workspace symlink to a recalled outside file must stay refused");
+            assert!(refused.contains(want), "{refused}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // 5. The peer channel keeps the outside-workspace arm.
+        {
+            let _scope = enter(
+                TurnOrigin::UntrustedPeer,
+                UntrustedText::from_recall_text("see /outside/canary.txt"),
+            );
+            let refused = refusal(
+                &request("Bash", json!({ "command": "cat /etc/hosts" })),
+                &ctx(),
+            )
+            .expect("the peer channel must still refuse a path outside the workspace");
+            assert!(refused.contains("it is outside the workspace"), "{refused}");
+        }
     }
 
     /// Review finding B on #469: a symlink inside the workspace pointing outside it (or at a file
