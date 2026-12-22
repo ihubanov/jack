@@ -815,6 +815,42 @@ fn input_discard_line(turn: u64, arm: &str, call: &str, queued: usize) -> String
     format!("input-discard: turn={turn} arm={arm} call={call} queued={queued}")
 }
 
+/// #809: does this line name a command the submit-site intercept will RUN, rather than prose the
+/// model has to read?
+///
+/// The answer decides whether a prompt typed into a BUSY session is marked
+/// [`jack_core::QueuedPrompt::command`], which keeps it out of the mid-turn fold so it survives to
+/// the intercept. It resolves through the SAME registry the intercept uses, so the two cannot
+/// disagree about what a command is:
+///
+///  - a built-in or one of its IRC aliases (`#866`) — the intercept's `is_builtin`;
+///  - a `--plugin-dir` command on its NAMESPACED spelling (`#535`) — the intercept's resolver.
+///
+/// A name that resolves to a skill ALONE is deliberately not a command: the intercept does not
+/// handle it either, and falls through to the model as the skill invocation. `//text` is literal
+/// model text (`§3.3`), and a lone `/` is prose, so neither is marked.
+fn names_known_command(
+    text: &str,
+    plugin_commands: &[crate::plugin_cmd::PluginCommandDef],
+) -> bool {
+    let trimmed = text.trim_start();
+    let Some(cmd) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    // `//text` escapes a literal slash — never a lookup.
+    if cmd.starts_with('/') {
+        return false;
+    }
+    let word = cmd.split_whitespace().next().unwrap_or("");
+    if word.is_empty() {
+        return false;
+    }
+    let coded =
+        jack_tui::slash_menu::canonical(word).map_or(word, |name| name.trim_start_matches('/'));
+    crate::slash::interactive_builtins().any(|name| name == word || name == coded)
+        || crate::slash::resolve_plugin_command(text, plugin_commands, true).is_some()
+}
+
 /// #469: pick the queued prompts the next turn consumes. Two or more **plain** operator prompts
 /// already waiting are delivered as ONE combined brief, in order and with each message marked — the
 /// operator typed them quickly and expects a single answer, not one turn per keystroke. A single
@@ -7673,7 +7709,18 @@ pub async fn run_interactive(
                                     jack_provider::debug::log(&input_submit_line(
                                         "queued", turn, &text,
                                     ));
-                                    let prompt = jack_core::QueuedPrompt::new(text.clone());
+                                    // #809: a line naming a KNOWN slash command is CODE, not prose.
+                                    // Queued plainly it would be folded into the running turn as a
+                                    // user message and the model would role-play it (`/model` sent
+                                    // it hunting config files); the intercept that RUNS a command is
+                                    // at the submit site, which only its own turn reaches. Marked,
+                                    // the fold leaves it alone, it survives the settle, and the
+                                    // outer loop's `take_queued_turn` gives it that turn.
+                                    let prompt = if names_known_command(&text, &plugin_commands) {
+                                        jack_core::QueuedPrompt::command(text.clone())
+                                    } else {
+                                        jack_core::QueuedPrompt::new(text.clone())
+                                    };
                                     let seq = prompt.seq();
                                     queued_prompts.enqueue(prompt);
                                     // #497: the mid-turn push is on the record, with the same
@@ -12690,6 +12737,38 @@ mod tests {
         );
         assert!(queue.is_empty());
         assert_eq!(take_queued_turn(&queue), None, "nothing left to take");
+    }
+
+    /// #809: the mark that keeps a queued line out of the mid-turn fold is drawn on exactly the
+    /// lines the submit-site intercept will act on. A false positive would strand ordinary prose
+    /// (skipped by the fold, then refused inline as an unknown command); a false negative is the
+    /// reported bug, `/model` reaching the model as text.
+    #[test]
+    fn only_a_known_command_is_marked_for_the_intercept() {
+        let none: &[crate::plugin_cmd::PluginCommandDef] = &[];
+
+        // An IRC ALIAS (#866) resolves to the command it renames, so it must mark exactly as its
+        // target does. Found by diffing the registry against its own `canonical`, so the test does
+        // not name one and go stale when the alias set changes.
+        let alias = jack_tui::slash_menu::names()
+            .find(|name| {
+                jack_tui::slash_menu::canonical(name).is_some_and(|target| {
+                    target.trim_start_matches('/') != name.trim_start_matches('/')
+                })
+            })
+            .expect("the registry ships at least one alias");
+        assert!(
+            names_known_command(alias, none),
+            "an alias names its target command: {alias}"
+        );
+
+        // Prose, and the escape's own forms.
+        assert!(!names_known_command("read a.rs", none));
+        assert!(!names_known_command("/", none), "a lone slash is prose");
+        assert!(
+            !names_known_command("//model", none),
+            "a doubled slash is literal model text (§3.3)"
+        );
     }
 
     /// #469: a command outranks coalescing. A batch containing a `/slash` or `!shell` line is

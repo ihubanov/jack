@@ -1723,6 +1723,16 @@ pub struct QueuedPrompt {
     /// the burst as one blended string, so the delivered text is not what was queued. The seq is
     /// the identity the row and the delivery agree on; it is never shown or persisted.
     pub seq: u64,
+    /// #809: the text names a **known** slash command, so it must NOT be folded into the running
+    /// turn. A command is code, not prose: sent to the model as a user message the model
+    /// role-plays it (`/model` had it hunting config files instead of switching the model). The
+    /// intercept that RUNS it sits at the submit site, which a mid-turn fold never reaches, so a
+    /// queued command is skipped by the fold, stays queued, and gets its own turn — where the
+    /// intercept handles it exactly as if it had been typed at an idle prompt.
+    ///
+    /// Set by the REPL, which owns the command registry; an UNKNOWN `/word` stays `false` and is
+    /// still sent to the model, as before.
+    pub is_command: bool,
 }
 
 impl QueuedPrompt {
@@ -1734,6 +1744,17 @@ impl QueuedPrompt {
             uuid: None,
             origin: PromptOrigin::Operator,
             seq: next_queued_seq(),
+            is_command: false,
+        }
+    }
+
+    /// #809: this text names a KNOWN slash command, so the mid-turn fold skips it and the line
+    /// reaches the submit-site intercept that runs it (see [`QueuedPrompt::is_command`]).
+    #[must_use]
+    pub fn command(text: impl Into<String>) -> Self {
+        Self {
+            is_command: true,
+            ..Self::new(text)
         }
     }
 
@@ -18817,6 +18838,14 @@ impl Agent {
         let mut buckets: std::collections::BTreeMap<u8, Vec<(String, String, u64)>> =
             std::collections::BTreeMap::new();
         for prompt in queue.peek() {
+            // #809: a queued KNOWN slash command is code, not prose, and the intercept that runs it
+            // is at the submit site — which is only reached when the line is taken as its OWN turn.
+            // Folding it here would hand `/model` to the model as a user message and the settled
+            // turn's `discard_delivered` would then drop the entry, so the command would never run.
+            // Left unfolded it stays queued, and `take_queued_turn` gives it the very next turn.
+            if prompt.is_command {
+                continue;
+            }
             let key = prompt.peek_key();
             if !surfaced.insert(key.clone()) {
                 continue;
@@ -38360,6 +38389,91 @@ mod tests {
             ask.as_deref(),
             Some("actually fix the header first"),
             "the live ask is the operator's own brief, not the inbox text"
+        );
+    }
+
+    /// **#809: a queued KNOWN slash command is never sent to the model.**
+    ///
+    /// The operator typed `/model` while a turn was running. The mid-turn fold took it like any
+    /// other prose, so the model received a user message reading `/model` and went hunting for
+    /// config files; the settled turn then discarded the entry, so the command never ran either.
+    /// A command is code: the intercept that runs it lives at the submit site, which is only
+    /// reached when the line is taken as its OWN turn. It must therefore stay unfolded AND stay
+    /// queued (undelivered) for the outer loop to take.
+    ///
+    /// An UNKNOWN `/word` is still prose by this rule — the CLI does not mark it — so the second
+    /// half of the test pins that a plain `/notacommand` still reaches the model.
+    #[tokio::test]
+    async fn an_809_queued_slash_command_is_not_folded_into_the_running_turn() {
+        let queue = PromptQueue::new();
+        let prompts = vec![
+            QueuedPrompt::command("/model"),
+            QueuedPrompt::new("/notacommand"),
+        ];
+
+        let provider = one_round_script("carrying on");
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(EnqueuesOnFirstTool {
+                queue: queue.clone(),
+                prompts,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let _ = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read a.rs".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn answers");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "one tool round then the ending turn");
+        let second = &requests[1].messages;
+
+        let carries = |needle: &str| second.iter().any(|m| m.user_text().trim() == needle);
+        assert!(
+            !carries("/model"),
+            "a known command must NOT be handed to the model: {second:#?}"
+        );
+        assert!(
+            carries("/notacommand"),
+            "an unknown `/word` is still prose and still reaches the model: {second:#?}"
+        );
+
+        // The command survived the fold, so the turn-end `take_queued_turn` can give it its own
+        // turn and the submit-site intercept runs it. Were it marked delivered, the settled turn's
+        // `discard_delivered` would drop it here and the command would be lost silently.
+        let waiting: Vec<String> = queue
+            .peek()
+            .iter()
+            .filter(|p| p.is_command)
+            .map(|p| p.text.clone())
+            .collect();
+        assert_eq!(
+            waiting,
+            vec!["/model".to_string()],
+            "the queued command is still pending its own turn"
+        );
+        assert!(
+            queue.has_undelivered(),
+            "and it is not marked delivered by this turn"
         );
     }
 
