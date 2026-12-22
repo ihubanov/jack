@@ -27149,14 +27149,14 @@ fn gate735_no_clear_on_keystroke() {
 const GATE788_BODY: &str = "#!/bin/sh\necho \"hello world\"\n";
 
 /// The reply that renders as ONE framed code block: a sentence, then the fence.
-fn gate788_reply() -> String {
+fn copy_block_reply() -> String {
     format!("Here is the script:\n\n```sh\n{GATE788_BODY}```\n")
 }
 
-/// Boot `gate788_reply` and return the session once the framed block is on screen and the turn is
+/// Boot `copy_block_reply` and return the session once the framed block is on screen and the turn is
 /// idle. Returns also the row and column of the block's `[copy]` label, in CELLS.
-fn gate788_boot() -> (Session, u16, u16) {
-    let sess = boot_reply(&gate788_reply());
+fn copy_block_boot() -> (Session, u16, u16) {
+    let sess = boot_reply(&copy_block_reply());
     sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("hello world")),
@@ -27168,7 +27168,7 @@ fn gate788_boot() -> (Session, u16, u16) {
         "the turn never went idle; grid:\n{}",
         sess.grid_text()
     );
-    let (row, col) = gate788_label_cell(&sess);
+    let (row, col) = copy_label_cell(&sess);
     (sess, col, row)
 }
 
@@ -27176,7 +27176,7 @@ fn gate788_boot() -> (Session, u16, u16) {
 ///
 /// A frame row is full of `─`, which is multi-byte, so the column must be counted in chars and not
 /// in `find`'s byte offset.
-fn gate788_label_cell(sess: &Session) -> (u16, u16) {
+fn copy_label_cell(sess: &Session) -> (u16, u16) {
     for (i, row) in sess.grid_rows().iter().enumerate() {
         if let Some(at) = row.find("[copy]") {
             let col = row[..at].chars().count();
@@ -27191,7 +27191,7 @@ fn gate788_label_cell(sess: &Session) -> (u16, u16) {
 
 /// The payload the last copy wrote, waiting for it to arrive. Two copies can land, so this takes the
 /// one that follows `before`.
-fn gate788_await_copy(sess: &Session, before: usize) -> String {
+fn await_copy_text(sess: &Session, before: usize) -> String {
     await_or_block!(
         sess.wait_until(|s| copy_count(s) > before),
         "no OSC 52 copy reached the pty; grid:\n{}",
@@ -27209,14 +27209,14 @@ fn gate788_await_copy(sess: &Session, before: usize) -> String {
 #[test]
 fn gate788_the_copy_label_copies_the_fenced_source_byte_for_byte() {
     let _serial = pty_lock();
-    let (sess, col, row) = gate788_boot();
+    let (sess, col, row) = copy_block_boot();
 
     let before = copy_count(&sess);
     send_mouse(&sess, 0, col, row, true);
     tick(60);
     send_mouse(&sess, 0, col, row, false);
 
-    let copied = gate788_await_copy(&sess, before);
+    let copied = await_copy_text(&sess, before);
     assert_eq!(
         copied, GATE788_BODY,
         "the label copy is not the fenced source byte for byte\n  got: {copied:?}\n want: {GATE788_BODY:?}"
@@ -27234,9 +27234,9 @@ fn gate788_the_copy_label_copies_the_fenced_source_byte_for_byte() {
 /// The chord is `ctrl+shift+c` on the keyboard-enhancement protocol (CSI-u, `99;6`), the only way
 /// crossterm can tell it from the legacy `0x03` Ctrl-C.
 #[test]
-fn gate788_the_chord_then_the_number_copies_the_same_bytes() {
+fn gate789_the_chord_then_the_number_copies_the_same_bytes() {
     let _serial = pty_lock();
-    let (sess, _, _) = gate788_boot();
+    let (sess, _, _) = copy_block_boot();
 
     let before = copy_count(&sess);
     sess.send(b"\x1b[99;6u");
@@ -27247,7 +27247,7 @@ fn gate788_the_chord_then_the_number_copies_the_same_bytes() {
     );
     sess.send(b"1");
 
-    let copied = gate788_await_copy(&sess, before);
+    let copied = await_copy_text(&sess, before);
     assert_eq!(
         copied, GATE788_BODY,
         "the chord copy is not the fenced source byte for byte\n  got: {copied:?}\n want: {GATE788_BODY:?}"
