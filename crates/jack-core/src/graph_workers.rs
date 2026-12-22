@@ -305,12 +305,6 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
     for id in ready {
         let Some(node) = graph.node(id) else { continue };
         match write_set_of(&node.fields) {
-            // #120 part 2: a node that declares no write set is not automatically undetermined —
-            // the typed `SubtaskKind` (#641) the planner stamps on the node is evidence too. A
-            // kind that does not ask for a change (`SubtaskKind::asks_for_change`, the same typed
-            // flag #765 reads) is a reader: it promised no edit, so any number may overlap. A
-            // record carrying neither a set nor a kind is still silence, which still serialises.
-            None if declares_read_only(&node.fields) => readers.push(id.clone()),
             // Silence is not evidence of independence: it runs alone.
             None => undetermined = true,
             Some(files) if files.is_empty() => readers.push(id.clone()),
@@ -455,21 +449,6 @@ fn paths_overlap(left: &str, right: &str) -> bool {
     crate::agents::claim_covers(left, right) || crate::agents::claim_covers(right, left)
 }
 
-/// Whether a subtask is **read-only by its typed kind** (#120 part 2).
-///
-/// Read from the node's typed `SubtaskKind` (#641) — assigned by code, never from prose and never
-/// from a text scan, the same typed source #765 reads. Only the kind whose whole work is obtaining
-/// information [`SubtaskKind::Investigate`] counts: it is the one kind that, by its own definition,
-/// cannot damage anything, so any number of such rows may share a checkout.
-///
-/// `Check` is deliberately NOT read-only even though it asks for no change: a test, build or script
-/// writes build outputs and fixtures, which collide in a shared checkout exactly as two writers do.
-/// `Edit` asks for a change. A record carrying no kind at all is an abstention — absence is not
-/// permission, so it stays undetermined and serialises the round.
-fn declares_read_only(fields: &serde_json::Value) -> bool {
-    jack_graph::SubtaskKind::of_fields(fields) == Some(jack_graph::SubtaskKind::Investigate)
-}
-
 /// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
 ///
 /// Read off the node because that is where a plan's claims live: the pool spawns every subtask with
@@ -480,64 +459,6 @@ fn declares_worktree(fields: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_str)
         .and_then(crate::agents::Isolation::parse)
         .is_some()
-}
-
-/// Whether a subtask's brief **asks for a change**, read off the brief record's typed flag.
-///
-/// #120 F1: the end-of-subtask verdict has to know whether "the child wrote nothing" is a failure
-/// or a normal outcome — a reader legitimately writes nothing, a change-asker that writes nothing
-/// gave up. That is a property of the brief **record**: the `asks_for_change` flag the planner
-/// stamps when it creates the node, falling back to the typed `kind` enum it also stamps
-/// (`SubtaskKind::asks_for_change`, #641). Never a scan of the brief's prose (#702).
-///
-/// A node that carries neither abstains (`false`). Absence is not permission: `SubtaskKind::of_fields`
-/// says `None` for an unkinded record, so such a node is never judged a change-asker.
-fn brief_asks_for_change(fields: &serde_json::Value) -> bool {
-    if let Some(flag) = fields
-        .get("asks_for_change")
-        .and_then(serde_json::Value::as_bool)
-    {
-        return flag;
-    }
-    jack_graph::SubtaskKind::of_fields(fields).is_some_and(jack_graph::SubtaskKind::asks_for_change)
-}
-
-/// The `ToolOutput.outcome` key carrying a child's `Edit`/`Write` call count (#120 F1).
-///
-/// The count rides the spawn result's structured `outcome` — the typed per-tool result object the
-/// harness already keeps separate from the model-facing text (#283) — never a marker in the prose.
-pub const WRITES_OUTCOME_KEY: &str = "writes";
-
-/// The structured spawn outcome carrying how many `Edit`/`Write` calls the child made (#120 F1).
-#[must_use]
-pub fn writes_outcome(writes: usize) -> serde_json::Value {
-    serde_json::json!({ WRITES_OUTCOME_KEY: writes })
-}
-
-/// Read a child's `Edit`/`Write` call count back out of a spawn result's structured outcome.
-///
-/// `None` is an abstention (the executor could not measure it), never a zero.
-#[must_use]
-pub fn writes_from_outcome(outcome: Option<&serde_json::Value>) -> Option<usize> {
-    outcome?
-        .get(WRITES_OUTCOME_KEY)
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-}
-
-/// The reason line for a **silent give-up** (#120 F1): the brief asked for a change, the child made
-/// no `Edit`/`Write` call, and it ended cleanly of its own accord.
-///
-/// Stamped `landed=none` because that is the verdict the lead has to act on: this row is not done
-/// work, it is a request nobody carried out. The line still names the brief, the elapsed time and
-/// the attempt so the re-plan can rewrite the brief rather than re-run it unchanged.
-fn silent_giveup_reason(prompt: &str, wall_ms: u64, attempt: usize) -> String {
-    let brief: String = prompt.trim().chars().take(ATTEMPT_BRIEF_CHARS).collect();
-    format!(
-        "landed=none: the brief asks for a change and the child made no Edit/Write call — it \
-         ended cleanly after {wall_ms} ms on attempt {attempt}, trying: {brief}; the report it \
-         handed back is not a result. Re-plan: do the work yourself, or re-issue the brief."
-    )
 }
 
 /// The files a subtask declares it will write, or `None` when it declares nothing.
@@ -623,17 +544,6 @@ pub struct SubtaskRun {
     pub failure: Option<Failure>,
     /// What it used.
     pub spent: Spent,
-    /// How many `Edit`/`Write` calls the child actually made (#120 F1), or `None` when the
-    /// executor could not measure them.
-    ///
-    /// Typed rather than inferred: the pool weighs this count against the brief's own
-    /// `asks_for_change` flag to decide whether a change-asking subtask that wrote nothing gave up.
-    /// A reader that writes nothing is ordinary; a change-asker that writes nothing is not.
-    ///
-    /// `None` is an **abstention**, not a zero: an executor that cannot measure the count must not
-    /// make every change-asking brief read as a silent give-up, so the verdict is only taken where
-    /// the count is actually known.
-    pub writes: Option<usize>,
 }
 
 impl SubtaskRun {
@@ -650,7 +560,6 @@ impl SubtaskRun {
                 wall_ms,
                 ..Spent::default()
             },
-            writes: None,
         }
     }
 
@@ -670,7 +579,6 @@ impl SubtaskRun {
                 wall_ms,
                 ..Spent::default()
             },
-            writes: None,
         }
     }
 
@@ -685,19 +593,7 @@ impl SubtaskRun {
                 wall_ms,
                 ..Spent::default()
             },
-            writes: None,
         }
-    }
-
-    /// Record how many `Edit`/`Write` calls the child actually made (#120 F1).
-    ///
-    /// A builder rather than a constructor parameter so every existing `SubtaskRun::done` /
-    /// `failed` call site keeps its shape and `0` stays the honest default for an executor that
-    /// cannot measure it.
-    #[must_use]
-    pub fn with_writes(mut self, writes: usize) -> Self {
-        self.writes = Some(writes);
-        self
     }
 }
 
@@ -1177,11 +1073,6 @@ pub(crate) fn run_graph_workers_with_cancel(
                 .node(id)
                 .filter(|node| declares_worktree(&node.fields))
                 .map(|_| crate::agents::Isolation::Worktree);
-            // #120 F1: whether the brief ASKS FOR A CHANGE, read off the node record's typed flag —
-            // never the brief's prose (#702). A change-asking row that wrote nothing is a give-up.
-            let brief_asks_for_change = graph
-                .node(id)
-                .is_some_and(|node| brief_asks_for_change(&node.fields));
             let run = execute(id, &prompt, declared, isolation);
             let wall_ms = run
                 .spent
@@ -1227,21 +1118,6 @@ pub(crate) fn run_graph_workers_with_cancel(
                     .lock()
                     .map(|mut held| held.push((id.to_string(), reason)))
                     .ok();
-                return Err(Failure::Hard);
-            }
-            // #120 F1: a change-asking brief whose child made ZERO `Edit`/`Write` calls and ended
-            // cleanly is a silent give-up, not done work. The verdict reads the node's typed
-            // `asks_for_change` flag and the child's own write count; it never scans prose (#702).
-            // Stamped `landed=none` and handed back as unfinished so the lead can re-plan or do it
-            // itself, instead of the pool retiring the row `Done` on a report that changed nothing.
-            if brief_asks_for_change && run.writes == Some(0) {
-                let attempt = prior_attempts.saturating_add(1);
-                let reason = silent_giveup_reason(&prompt, wall_ms, attempt);
-                reasons
-                    .lock()
-                    .map(|mut held| held.push((id.to_string(), reason.clone())))
-                    .ok();
-                append_observation(journal, id, &reason, wall_ms, attempt);
                 return Err(Failure::Hard);
             }
             // Record what the sub-agent produced as an observation the next subtask can derive from.
@@ -2587,106 +2463,6 @@ mod tests {
         }
     }
 
-    /// #120 F1: a brief that asks for a change and a child that made **zero** `Edit`/`Write`
-    /// calls is not done work, however cleanly it ended.
-    ///
-    /// The child here ends on `EndTurn` with a real report and `is_error: false`, which is exactly
-    /// the silent give-up the census found: 9 of the 14 zero-landing change-asking subtasks looked
-    /// like this. The record says the brief asks for a change (`kind: "edit"`), so the pool must
-    /// stamp the row `landed=none` and hand it back instead of retiring it `Done`.
-    #[test]
-    fn a_change_asking_subtask_that_wrote_nothing_is_stamped_landed_none() {
-        let dir = scratch("silent-giveup");
-        let journal = Journal::new(dir.join("g.ndjson"));
-        journal
-            .append(&GraphEvent::Node {
-                id: "a".into(),
-                kind: NodeKind::Subtask,
-                ts: 1,
-                fields: json!({
-                    "summary": "fix the parser",
-                    "kind": "edit",
-                    "asks_for_change": true,
-                }),
-            })
-            .expect("append");
-
-        let report = run_graph_workers(
-            &journal,
-            dir.join("claims"),
-            |_id, _prompt, _declared, _iso| {
-                SubtaskRun::done("I looked at the parser and it seems fine.", 12).with_writes(0)
-            },
-        )
-        .expect("a silent give-up is not a pool error");
-
-        assert_eq!(
-            report.done, 0,
-            "a change-asking row that made no Edit/Write call is not done"
-        );
-        assert_eq!(
-            report.exhausted, 1,
-            "it leaves the frontier as unfinished work"
-        );
-        let graph = journal.replay().expect("replay");
-        assert_ne!(
-            graph.state("a"),
-            Some(NodeState::Done),
-            "the row must not read as finished"
-        );
-        let why = report
-            .reasons
-            .iter()
-            .find(|(row, _)| row == "a")
-            .map(|(_, why)| why.clone())
-            .expect("the give-up carries a reason");
-        assert!(
-            why.contains("landed=none"),
-            "the reason carries the verdict: {why:?}"
-        );
-        assert!(
-            why.contains("fix the parser"),
-            "and the brief it tried: {why:?}"
-        );
-    }
-
-    /// The other half of the rule: the verdict comes from the brief's **typed** flag, never its
-    /// prose. A read-only brief whose summary reads like a change (`fix the parser`) with a typed
-    /// `kind: "investigate"` is a normal finding, so writing nothing is not a give-up.
-    #[test]
-    fn a_reader_brief_that_wrote_nothing_is_not_a_give_up_however_it_reads() {
-        let dir = scratch("silent-giveup-reader");
-        let journal = Journal::new(dir.join("g.ndjson"));
-        journal
-            .append(&GraphEvent::Node {
-                id: "a".into(),
-                kind: NodeKind::Subtask,
-                ts: 1,
-                fields: json!({
-                    "summary": "fix the parser",
-                    "kind": "investigate",
-                    "asks_for_change": false,
-                }),
-            })
-            .expect("append");
-
-        let report = run_graph_workers(
-            &journal,
-            dir.join("claims"),
-            |_id, _prompt, _declared, _iso| {
-                SubtaskRun::done("the parser takes its input from stdin", 9).with_writes(0)
-            },
-        )
-        .expect("a reader's finding is a normal outcome");
-
-        assert_eq!(report.done, 1, "a reader that wrote nothing still finished");
-        assert_eq!(report.exhausted, 0);
-        assert_eq!(
-            journal.replay().expect("replay").state("a"),
-            Some(NodeState::Done)
-        );
-    }
-
     /// The tree's shape for a subtask that fails, so the two tests below do not rebuild it.
     fn a_row_carrying_a_brief(tag: &str, brief: &str) -> (PathBuf, Journal) {
         let dir = scratch(tag);
@@ -3053,154 +2829,6 @@ mod tests {
             peak.load(Ordering::SeqCst),
             1,
             "no two writers were ever executing at the same instant"
-        );
-    }
-
-    /// #120 RED: **two independent READ-ONLY nodes run one-at-a-time.**
-    ///
-    /// A subtask's read-only-ness is already recorded ON THE NODE: `SubtaskKind` (#641) is assigned
-    /// by code from the subtask's own text, and the planner writes it into the node's `kind` field.
-    /// But [`safe_round`] classifies a row from its `write_set` ALONE, so a subtask that carries
-    /// `kind: "investigate"` and no `write_set` reads as *undetermined* — and the rule that makes
-    /// the pool safe, "unknown means serialise", then collapses the round to one row. The census in
-    /// this branch's WIP checkpoint is the observation that makes this a defect and not a theory:
-    /// none of the serial-run subtask nodes from the operator's session carried `write_set`, so
-    /// every read-only row of a real plan serialised. Readers-many existed in the code and never in
-    /// a real plan.
-    ///
-    /// The RED arm below is that shape at test speed: two independent subtasks that both say
-    /// `kind: "investigate"` and declare no write set at all, so the typed kind is the only evidence
-    /// they are readers. The pool must put both in ONE round and let them overlap. Today it retires
-    /// one and leaves the other `pending` — one-at-a-time.
-    ///
-    /// The SCOPE arm beside it is the constraint a fix must keep: silence is still not permission,
-    /// so two nodes that declare neither a write set nor a kind still serialise. Without that arm a
-    /// fix that simply read a missing `write_set` as empty would pass the RED arm and delete the
-    /// rule that stops two shell-capable writers sharing a checkout.
-    #[test]
-    fn two_independent_read_only_nodes_share_one_round() {
-        let expected = max_width().clamp(1, 2);
-        let dir = scratch("readonly-wide");
-        let journal = Journal::new(dir.join("g.ndjson"));
-        journal
-            .append(&GraphEvent::Node {
-                id: "g".into(),
-                kind: NodeKind::Goal,
-                ts: 1,
-                fields: json!({}),
-            })
-            .expect("goal");
-        for (i, id) in ["a", "b"].iter().enumerate() {
-            journal
-                .append(&GraphEvent::Node {
-                    id: (*id).to_string(),
-                    kind: NodeKind::Subtask,
-                    ts: 2 + i as u64,
-                    // The typed kind is the ONLY evidence of read-only-ness here: there is no
-                    // `write_set` field at all, which is the journal shape the census found.
-                    fields: json!({ "summary": "read the caller of foo", "kind": "investigate" }),
-                })
-                .expect("subtask");
-            journal
-                .append(&GraphEvent::Edge {
-                    from: "g".into(),
-                    to: (*id).to_string(),
-                    kind: EdgeKind::Spawns,
-                })
-                .expect("edge");
-        }
-
-        // Peak in-flight executions, measured INSIDE the executors: "they overlapped" is then an
-        // observation about the pool rather than a claim about what the round was told. `arrived` is
-        // a monotone rendezvous counter (never decremented, as in the sibling test above) so a truly
-        // concurrent round leaves the barrier at once, while a serialised one times out and fails
-        // the assertion below instead of hanging the suite.
-        let (arrived, live, peak) = (
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-        );
-        let execute = |_id: &str,
-                       _prompt: &str,
-                       _declared: Option<Vec<String>>,
-                       _iso: Option<crate::agents::Isolation>| {
-            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            arrived.fetch_add(1, Ordering::SeqCst);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while arrived.load(Ordering::SeqCst) < expected {
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            live.fetch_sub(1, Ordering::SeqCst);
-            SubtaskRun::done("done", 1)
-        };
-        let report =
-            run_graph_workers(&journal, dir.join("claims"), execute).expect("no store fault");
-
-        // THE RED assertion: one round retires both readers. A serialising build retires one and
-        // hands the other back as `pending`, which is the one-at-a-time defect stated as a number.
-        assert_eq!(
-            report.done, 2,
-            "#120: two independent READ-ONLY subtasks (kind=investigate, no write_set) must be \
-             retired by ONE round; they ran one-at-a-time instead: done={} pending={} \
-             max_width_used={}",
-            report.done, report.pending, report.max_width_used
-        );
-        assert_eq!(
-            report.pending, 0,
-            "#120: no read-only row may be left over once the round has run"
-        );
-        assert_eq!(
-            peak.load(Ordering::SeqCst),
-            expected,
-            "#120: read-only rows must actually overlap at the pool (cap allows {expected})"
-        );
-
-        // SCOPE ARM: neither a kind nor a write set — silence. It must still serialise.
-        let dir = scratch("readonly-absent");
-        let narrow_journal = Journal::new(dir.join("g.ndjson"));
-        narrow_journal
-            .append(&GraphEvent::Node {
-                id: "g".into(),
-                kind: NodeKind::Goal,
-                ts: 1,
-                fields: json!({}),
-            })
-            .expect("goal");
-        for (i, id) in ["a", "b"].iter().enumerate() {
-            narrow_journal
-                .append(&GraphEvent::Node {
-                    id: (*id).to_string(),
-                    kind: NodeKind::Subtask,
-                    ts: 2 + i as u64,
-                    fields: json!({ "summary": "tidy the module" }),
-                })
-                .expect("subtask");
-            narrow_journal
-                .append(&GraphEvent::Edge {
-                    from: "g".into(),
-                    to: (*id).to_string(),
-                    kind: EdgeKind::Spawns,
-                })
-                .expect("edge");
-        }
-        let narrow = run_graph_workers(
-            &narrow_journal,
-            dir.join("claims"),
-            |_id, _prompt, _declared, _iso| SubtaskRun::done("done", 1),
-        )
-        .expect("no store fault");
-        assert_eq!(
-            narrow.done, 1,
-            "#120 scope: an untyped row that declares nothing is still undetermined and must \
-             serialise — silence is not permission"
-        );
-        assert_eq!(
-            narrow.pending, 1,
-            "#120 scope: the second undetermined row is left for the next call, not run beside it"
         );
     }
 }

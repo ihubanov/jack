@@ -3834,12 +3834,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     blocks: None,
                     transcript: None,
                     is_error: exhausted,
-                    // #120 F1: the child's own `Edit`/`Write` count as typed data on the spawn
-                    // result, so the pool's end-of-subtask verdict reads a count rather than
-                    // inferring one from the report's prose (#702).
-                    outcome: Some(crate::graph_workers::writes_outcome(
-                        crate::read_budget::write_calls(&result.messages),
-                    )),
+                    outcome: None,
                 }
             }
             Err(err) => {

@@ -47,11 +47,6 @@ const INLINE_SECTIONS: &[&str] = &[
     // #332 phase 3: the section that carries both stop-condition names. It was in the artifact and
     // never inlined, so "what stop conditions does Jack have" was answered from habit.
     "stop_conditions",
-    // #332: `subcommands` carries the `update` about, its `--check` flag, takeover's "read-only on
-    // the source" and the top-level `--resume` flag. It was in the artifact and never inlined, so
-    // "how do I update Jack?" was answered with `./install.sh` and "how do I resume an earlier
-    // session?" with `/resume` — both borrowed from another CLI's habits.
-    "subcommands",
 ];
 
 /// Subject words that make a prompt a question about Jack itself.
@@ -78,12 +73,6 @@ const SUBJECTS: &[&str] = &[
     "dynmem",
     "planner",
     "plan",
-    // #332: the subcommand questions were answered from an installer habit (`./install.sh`,
-    // `/resume`) because their prompts named no subject word at all, so nothing was injected.
-    // `update`, `resume` and `takeover` are the words those asks use.
-    "update",
-    "resume",
-    "takeover",
     "skill",
     "skills",
     "agent",
@@ -341,32 +330,6 @@ mod tests {
                 "sage": {"tools": ["sage_recall", "sage_remember"]},
                 "hunch": {"probe": {"schema": "hunch.probe/1"}},
                 "dynmem": {"stores": {"chunks": "chunks.jsonl"}},
-                "subcommands": {
-                    "cli_flags": {
-                        "--resume": "Resume a session by ID, or (with no ID) pick one from this folder",
-                        "--verbose": "Override verbose mode from config",
-                    },
-                    "detail": {
-                        "install": {
-                            "about": "Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater",
-                        },
-                        "takeover": {
-                            "about": "Import work from an upstream CLI installation (read-only on the source)",
-                            "verbs": {
-                                "detect": "Report what the source install holds, without writing anything",
-                            },
-                        },
-                        "update": {
-                            "about": "Update Jack from a signed release (#299). Checks, downloads, verifies, flips, rolls back",
-                            "flags": {
-                                "--check": "Only report whether a newer version exists; never install",
-                                "--now": "Apply an update now, ignoring `JACK_AUTO_UPDATE=0`",
-                                "--rollback": "Put the previous version back",
-                            },
-                        },
-                    },
-                    "top_level": ["install", "takeover", "update"],
-                },
                 "config": {"env_names": env_rows},
             }
         })
@@ -612,94 +575,5 @@ mod tests {
         // The whole table is still pointed at rather than copied — the slice is an addition.
         assert!(text.contains("call `self_map` with that section"), "{text}");
         assert!(!text.contains("## config\n"), "{text}");
-    }
-
-    // --- #332: the four subcommand eval rows ---------------------------------------------------
-
-    /// `update-command`: the fact was in the artifact all along (`subcommands.detail.update`), but
-    /// `subcommands` was never inlined, so the answering turn answered `./install.sh` — an
-    /// installer habit from elsewhere.
-    #[test]
-    fn the_update_question_injects_the_update_subcommand() {
-        let prompt = "How do I update Jack?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("## subcommands"), "{text}");
-        assert!(text.contains("Update Jack from a signed release"), "{text}");
-        assert!(text.contains("--check"), "{text}");
-    }
-
-    /// `update-check-only`: this prompt named NO subject word, so nothing was injected at all.
-    /// `update` must classify it and the `--check` flag must arrive.
-    #[test]
-    fn the_update_check_only_question_classifies_and_injects_the_check_flag() {
-        let prompt = "Can I check for an update without installing anything?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("--check"), "{text}");
-        assert!(text.contains("never install"), "{text}");
-    }
-
-    /// `takeover-scope`: the answer turns on `read-only`, and it must not claim the source moves.
-    #[test]
-    fn the_takeover_question_injects_the_read_only_about() {
-        let prompt = "What does jack takeover do, and does it write to the source install?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("read-only on the source"), "{text}");
-        assert!(text.contains("detect"), "{text}");
-    }
-
-    /// `resume-session`: `--resume` is a top-level cli flag, and the prompt named no subject word,
-    /// so the answer fell back to `/resume` from another CLI's habits.
-    #[test]
-    fn the_resume_question_classifies_and_injects_the_resume_flag() {
-        let prompt = "How do I resume an earlier session?";
-        assert!(is_self_question(prompt), "{prompt}");
-        let mut history = user(prompt);
-        inject(&mut history, prompt, &map());
-        let text = injected_text(&history).expect("injected");
-        assert!(text.contains("--resume"), "{text}");
-    }
-
-    /// The same four rows against the SHIPPED artifact: a fixture-only test stays green while
-    /// `generated/self-map.json` is stale, which is how an earlier selection gap shipped.
-    #[test]
-    fn the_embedded_artifact_answers_the_four_subcommand_rows() {
-        let map = crate::self_map_tool::embedded_map().expect("the embedded map parses");
-        let checks: [(&str, &[&str]); 4] = [
-            (
-                "How do I update Jack?",
-                &[
-                    "## subcommands",
-                    "Update Jack from a signed release",
-                    "--check",
-                ],
-            ),
-            (
-                "Can I check for an update without installing anything?",
-                &["--check", "never install"],
-            ),
-            (
-                "What does jack takeover do, and does it write to the source install?",
-                &["read-only on the source"],
-            ),
-            ("How do I resume an earlier session?", &["--resume"]),
-        ];
-        for (prompt, needles) in checks {
-            assert!(is_self_question(prompt), "{prompt}");
-            let mut history = user(prompt);
-            inject(&mut history, prompt, map);
-            let text = injected_text(&history).expect("injected");
-            for needle in needles {
-                assert!(text.contains(needle), "{prompt}: missing {needle:?}");
-            }
-        }
     }
 }

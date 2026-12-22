@@ -159,11 +159,7 @@ impl TodoWrite {
                 // directive's kind against it and a model-assigned kind would make that check
                 // circular. `assign` is pure and total, so the field is never left unset.
                 let declared = item.files.as_deref().unwrap_or(&[]);
-                let kind = SubtaskKind::assign(&item.content, declared);
-                fields["kind"] = json!(kind.as_str());
-                // #120 F1: the typed flag the end-of-subtask verdict reads, stamped where the node
-                // is created so the decision path never scans the brief's prose (#702).
-                fields["asks_for_change"] = json!(kind.asks_for_change());
+                fields["kind"] = json!(SubtaskKind::assign(&item.content, declared).as_str());
                 journal.append(&GraphEvent::Node {
                     id: id.clone(),
                     kind: NodeKind::Subtask,

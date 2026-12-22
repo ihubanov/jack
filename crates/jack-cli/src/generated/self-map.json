@@ -2139,7 +2139,7 @@
             "disable": "Disable a plugin: it stays installed, but no later session loads it",
             "enable": "Enable a plugin, so later sessions load it",
             "install": "Install a plugin",
-            "list": "List plugins, both scopes unless `--scope` names one",
+            "list": "List plugins",
             "marketplace": "Manage plugin marketplaces (not supported)",
             "uninstall": "Uninstall a plugin",
             "update": "Update a plugin",
