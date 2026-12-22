@@ -1331,14 +1331,6 @@ enum FoldKind {
     Hard,
 }
 
-impl FoldKind {
-    /// Whether this row is a fold continuation of the row above it at all — the test the gutter
-    /// skip and the "no newline" join both key on.
-    fn is_continuation(self) -> bool {
-        !matches!(self, FoldKind::Line)
-    }
-}
-
 /// The placeholder kept for a wide glyph's continuation cell, so `cells` stays one entry per pane
 /// column and a mouse column maps straight to it. Dropped when the text is copied.
 const CELL_CONTINUATION: char = '\u{0}';
@@ -10676,7 +10668,7 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
         // off nor staircased. The ANCHOR row is left to `a.col`, which is where the operator actually
         // pressed: a drag begun on the text starts at the text, and one begun on the gutter keeps it
         // (pinned by the #295/U8 case below).
-        let mut start = if (row.line, row.wrap) == (a.line, a.wrap) {
+        let start = if (row.line, row.wrap) == (a.line, a.wrap) {
             a.col as usize
         } else {
             leading_chrome(&row.cells)
