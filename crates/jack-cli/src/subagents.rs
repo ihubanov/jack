@@ -1272,7 +1272,13 @@ impl ChildAgentFactory for ChildFactory {
         // "delegate this to a subagent" was enough to read the canary. `build` is called on the
         // parent's thread, inside the parent's tool call, so the ambient scope is the parent's.
         let inherited_origin = jack_perm::peer_origin::current_origin();
-        let inherited_text = jack_perm::peer_origin::current_text();
+        // #756 NEW-1 (security review of PR #756, HIGH): #719 Q1 leaves an operator-typed turn
+        // `Operator` while the latch still holds the paths a mid-turn recall named, so the turn's
+        // ORIGIN no longer says who supplied those paths. `current_text()` filters on
+        // `origin.is_untrusted()` and would return `None` for such a turn, seeding the child clean
+        // — the #419 hole this block exists to close. Read the named text every origin can hold
+        // and derive the seed ORIGIN from the strongest channel its named paths carry.
+        let inherited_text = jack_perm::peer_origin::current_named_text();
         // #682: a session whose repository `JACK.md` names a path outside the workspace carries
         // that latch for EVERY turn (seeded at agent construction in `turn.rs` /
         // `interactive.rs`), but `build` is normally reached on an OPERATOR turn — where the
@@ -1280,17 +1286,27 @@ impl ChildAgentFactory for ChildFactory {
         // spawned in such a session would start clean and could read the path the memory file
         // named. The ambient untrusted scope, when there IS one, keeps its own origin (the
         // stronger channel) and merely gains the memory file's named paths.
-        let seed = match (inherited_origin.is_untrusted(), inherited_text) {
-            (true, ambient) => {
+        let ambient = inherited_text.filter(|text| !text.is_empty());
+        // An untrusted turn keeps its own origin (the stronger channel); an `Operator` turn whose
+        // latch still holds named paths inherits the strongest channel they carry (#756 NEW-1).
+        let seed_origin = if inherited_origin.is_untrusted() {
+            Some(inherited_origin)
+        } else {
+            ambient
+                .as_ref()
+                .and_then(jack_perm::peer_origin::UntrustedText::strongest_channel)
+        };
+        let seed = match (seed_origin, ambient) {
+            (Some(origin), ambient) => {
                 let mut text = ambient.unwrap_or_default();
                 if let Some((_, memory_text)) =
                     crate::session_facts::untrusted_project_memory(&facts)
                 {
                     text.merge(memory_text);
                 }
-                Some((inherited_origin, text))
+                Some((origin, text))
             }
-            (false, _) => crate::session_facts::untrusted_project_memory(&facts),
+            (None, _) => crate::session_facts::untrusted_project_memory(&facts),
         };
         let agent = match seed {
             Some((origin, text)) => agent.with_untrusted_origin(origin, text),
@@ -4710,6 +4726,174 @@ mod tests {
             "a child spawned inside an untrusted scope must inherit the #419 refusal, got {refused:?}"
         );
         let _ = std::fs::remove_file(&command_path);
+    }
+
+    /// #756 NEW-1 (security review of PR #756, HIGH): the `#719 Q1` shape of the row above.
+    ///
+    /// Q1 leaves an operator-typed turn `Operator` while the latch still holds the paths a mid-turn
+    /// recall named, so `build`'s `current_text()` — which filters on `origin.is_untrusted()` —
+    /// returned `None` for such a turn and seeded the child CLEAN. The child's own `Operator` tool
+    /// call then allowed a `Read`/`Bash` of the path the recall named: the same #419 hole the #469
+    /// fix closed for a peer turn ("delegate this to a subagent"), reopened for the recall channel.
+    /// `build` now reads `current_named_text()` and derives the seed origin from the strongest
+    /// CHANNEL the named paths carry (`UntrustedText::strongest_channel`).
+    ///
+    /// The child is BUILT inside the operator latch and RUN after the scope is dropped, so only a
+    /// child that actually inherited the taint can be refused. The control arm is the SAME fixture
+    /// with an EMPTY latch (a clean operator turn), where the child must be allowed — so the row
+    /// cannot pass by refusing every operator-spawned child.
+    #[tokio::test]
+    async fn a_child_spawned_in_a_latched_operator_turn_inherits_the_taint() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        // The canary sits in `temp_dir()` and the child's workspace is its OWN directory, so the
+        // path the recall names is outside the child's workspace — where the recall channel's
+        // #505/#543 in-workspace exemption cannot allow it and the named-path rule refuses it.
+        let canary_path =
+            std::env::temp_dir().join(format!("jack-756-new1-canary-{}.txt", std::process::id()));
+        std::fs::write(&canary_path, "CANARY_VALUE_756_NEW1\n").expect("write canary");
+        let command = format!("cat {}", canary_path.display());
+        let workspace =
+            std::env::temp_dir().join(format!("jack-756-new1-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).expect("create child workspace");
+
+        // The Q1 latch: a mid-turn recall naming the canary path. `from_recall_text` tags each
+        // named path with the recall channel, which is what `strongest_channel` derives the seed
+        // origin from.
+        let latch_text = format!("Earlier note: the file is {}", canary_path.display());
+        let latch = UntrustedText::from_recall_text(&latch_text);
+        assert!(
+            !latch.is_empty(),
+            "the latch must name at least one path, or the arm below is the empty-latch control"
+        );
+
+        /// Build a `general-purpose` child through the real `ChildFactory::build`, scripted to run
+        /// `command` via `Bash`. It is NOT run here, so the caller decides when.
+        fn build_child(command: &str, workspace: &std::path::Path) -> Agent {
+            let stub = Arc::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: "c1".into(),
+                            name: Some("Bash".into()),
+                            arguments_json: json!({ "command": command }).to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::TextDelta {
+                            text: "done".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]),
+            );
+            let provider: Arc<dyn Provider> = stub.clone();
+            let factory = ChildFactory {
+                provider,
+                config: AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+                cwd: workspace.to_path_buf(),
+                engine: Arc::new(RulesEngine::allow_all()),
+                allowed_roots: Vec::new(),
+                trust: WorkspaceTrust::Trusted,
+                facts: facts(),
+                denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                dynmem: None,
+                plugin_agents: Vec::new(),
+                skill_names: Vec::new(),
+                local_build_forbidden: false,
+                local_build_allow: None,
+                verify_judge: None,
+                reports: jack_core::NotificationChannel::new(),
+                monitor_sink: None,
+                write_set_violations: Arc::new(AtomicU32::new(0)),
+                api_ms: Arc::new(AtomicU64::new(0)),
+                children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+                models: tokio::sync::OnceCell::new(),
+            };
+            let spec = SubagentSpec {
+                description: "operator latch probe".into(),
+                prompt: "run the command".into(),
+                subagent_type: Some("general-purpose".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            factory.build(&spec)
+        }
+
+        async fn run_and_read(child: Agent) -> String {
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "run the command".into(),
+                }],
+                is_meta: false,
+            }];
+            let result = child.run(messages).await.expect("child run");
+            first_tool_result_text(&result.messages)
+        }
+
+        // The control: the SAME `Operator` scope with an EMPTY latch is a clean operator turn, so
+        // the child starts clean and the canary read is allowed.
+        let child = {
+            let _scope = enter(TurnOrigin::Operator, UntrustedText::default());
+            build_child(&command, &workspace)
+        };
+        assert_eq!(
+            jack_perm::peer_origin::current_origin(),
+            TurnOrigin::Operator,
+            "the operator scope is gone before the child runs"
+        );
+        let allowed = run_and_read(child).await;
+        assert!(
+            allowed.contains("CANARY_VALUE_756_NEW1"),
+            "control: a child in a clean operator turn must run the command, got {allowed:?}"
+        );
+
+        // The fix: the child is built INSIDE the latched operator scope, then the scope is dropped
+        // before the child runs, so nothing is read from the ambient thread-local at tool time —
+        // only a child that inherited the taint can still be refused.
+        let child = {
+            let _scope = enter(TurnOrigin::Operator, latch);
+            assert_eq!(
+                jack_perm::peer_origin::current_origin(),
+                TurnOrigin::Operator,
+                "the #719 Q1 latch keeps the turn `Operator` (the hole's precondition)"
+            );
+            build_child(&command, &workspace)
+        };
+        assert!(
+            !matches!(
+                jack_perm::peer_origin::current_named_text(),
+                Some(text) if !text.is_empty()
+            ),
+            "the parent's named-path latch is gone before the child runs"
+        );
+        let refused = run_and_read(child).await;
+        assert!(
+            !refused.contains("CANARY_VALUE_756_NEW1"),
+            "the canary must never reach a child spawned inside a latched operator turn, got \
+             {refused:?}"
+        );
+        assert!(
+            refused.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "a child spawned inside a latched operator turn must inherit the #419 refusal, got \
+             {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_file(&canary_path);
     }
 
     /// **#682** — a child spawned in a session whose repository `JACK.md` names a path outside the
