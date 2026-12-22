@@ -305,6 +305,12 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
     for id in ready {
         let Some(node) = graph.node(id) else { continue };
         match write_set_of(&node.fields) {
+            // #120 part 2: a node that declares no write set is not automatically undetermined —
+            // the typed `SubtaskKind` (#641) the planner stamps on the node is evidence too. A
+            // kind that does not ask for a change (`SubtaskKind::asks_for_change`, the same typed
+            // flag #765 reads) is a reader: it promised no edit, so any number may overlap. A
+            // record carrying neither a set nor a kind is still silence, which still serialises.
+            None if declares_read_only(&node.fields) => readers.push(id.clone()),
             // Silence is not evidence of independence: it runs alone.
             None => undetermined = true,
             Some(files) if files.is_empty() => readers.push(id.clone()),
@@ -447,6 +453,21 @@ fn sets_overlap(
 /// — the case a plain string comparison called disjoint and widened a round over.
 fn paths_overlap(left: &str, right: &str) -> bool {
     crate::agents::claim_covers(left, right) || crate::agents::claim_covers(right, left)
+}
+
+/// Whether a subtask is **read-only by its typed kind** (#120 part 2).
+///
+/// Read from the node's typed `SubtaskKind` (#641) — assigned by code, never from prose and never
+/// from a text scan, the same typed source #765 reads. Only the kind whose whole work is obtaining
+/// information [`SubtaskKind::Investigate`] counts: it is the one kind that, by its own definition,
+/// cannot damage anything, so any number of such rows may share a checkout.
+///
+/// `Check` is deliberately NOT read-only even though it asks for no change: a test, build or script
+/// writes build outputs and fixtures, which collide in a shared checkout exactly as two writers do.
+/// `Edit` asks for a change. A record carrying no kind at all is an abstention — absence is not
+/// permission, so it stays undetermined and serialises the round.
+fn declares_read_only(fields: &serde_json::Value) -> bool {
+    jack_graph::SubtaskKind::of_fields(fields) == Some(jack_graph::SubtaskKind::Investigate)
 }
 
 /// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
