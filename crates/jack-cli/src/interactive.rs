@@ -3035,6 +3035,10 @@ pub async fn run_interactive(
             reports_inbox.clone(),
             Some(Arc::new(move || report_wake_for_monitor.notify_one())),
         )
+        // #789: the same registry the driver holds, so the id the tool result prints is an id
+        // `TaskStop` resolves. Registered with `background: false`, so the panel keeps drawing a
+        // watch through the `on_change` rows below rather than twice.
+        .with_tasks(Arc::clone(&tasks))
         .with_on_change(Arc::new(move |watches| {
             // #617: the watches themselves ride the same event as their count, so the
             // background-task panel can list one under the `description` it was armed with and the
@@ -8762,7 +8766,17 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
 fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
     let mut cancelled = 0usize;
     for entry in tasks.snapshot() {
-        if !entry.background && entry.status.is_live() && tasks.cancel(&entry.id) {
+        // #789: a `Monitor` watch is a registry entry now too, and it registers `background: false`
+        // (it holds a supervisor slot, it is not a dispatched child), so the flag alone would sweep
+        // it up here. #431 keeps a watch alive across the keystroke deliberately — and
+        // `kill_live_children` below could not end it even if we cancelled it, because a monitor's
+        // process group is NOT in bash's live-group table. Cancelling without signalling would
+        // leave the row dead while the script kept printing.
+        if !entry.background
+            && !entry.is_monitor()
+            && entry.status.is_live()
+            && tasks.cancel(&entry.id)
+        {
             cancelled += 1;
         }
     }
@@ -8799,7 +8813,10 @@ async fn stop_running_agents(
 ) {
     let mut stopped = 0usize;
     for entry in tasks.snapshot() {
-        if entry.status.is_live() && tasks.cancel(&entry.id) {
+        // #789: a watch is stopped by `stop_all` below, which also clears its registry row. Taking
+        // it here as well would cancel it twice and count it in both figures, so the notice would
+        // claim more than was running.
+        if entry.status.is_live() && !entry.is_monitor() && tasks.cancel(&entry.id) {
             stopped += 1;
         }
     }
