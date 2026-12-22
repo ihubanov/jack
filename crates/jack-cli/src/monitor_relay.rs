@@ -599,6 +599,12 @@ pub struct MonitorRelay {
     /// only the figure takes `watches.len()` — one snapshot, so the figure and the list can never
     /// describe different sets.
     on_change: Option<Arc<dyn Fn(Vec<LiveWatch>) + Send + Sync>>,
+    /// #789: the registry the watch ids are also registered on, so the id the tool result PRINTS is
+    /// an id `TaskStop` can resolve.
+    ///
+    /// `None` is a test or an embedder with no registry; the watch still works, it is just not
+    /// stoppable by id. Every live launch passes one through [`Self::with_tasks`].
+    tasks: Option<Arc<jack_core::TaskRegistry>>,
 }
 
 impl std::fmt::Debug for MonitorRelay {
@@ -667,7 +673,19 @@ impl MonitorRelay {
             // [`Self::with_stall_after`]; tests do, because a test must not depend on ambient env.
             stall_after: stall_after_from_env(),
             on_change: None,
+            tasks: None,
         }
+    }
+
+    /// #789: also register each watch on `tasks` under the id the tool result prints.
+    ///
+    /// The registry is what `TaskStop` resolves through, and the id in the tool result is the only
+    /// handle the model has — so the two must be the same string. Ungated (unlike
+    /// [`Self::with_stall_after`]) because every live launch passes one.
+    #[must_use]
+    pub fn with_tasks(mut self, tasks: Arc<jack_core::TaskRegistry>) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
 
     /// #768: how long one uninterrupted run of repeats may last before the watch is reported as
@@ -709,6 +727,12 @@ impl MonitorRelay {
         };
         let count = entries.len();
         for entry in entries {
+            // #789: close the registry row too, for the same reason `stop_one` does — a session
+            // sweep that left every row live would let the model `TaskStop` a watch the operator
+            // already ended and be told it is still running.
+            if let Some(tasks) = &self.tasks {
+                tasks.finish(&entry.id, jack_core::TaskStatus::Cancelled);
+            }
             if let Some(group) = entry.process_group {
                 jack_tools::stop_shell_group(group);
             }
@@ -757,6 +781,12 @@ impl MonitorRelay {
         // but no exit event need ever arrive for it — the group is signalled, not reported — so the
         // row and the panel entry are cleared here rather than waiting on an event that may not come.
         jack_tools::active_waits::settled(id);
+        // #789: and the same is true of its registry row. Closing it HERE rather than leaving it to
+        // the terminal event is what makes a stop a stop: the model must not be able to `TaskStop`
+        // an id it already stopped and be told it is still running.
+        if let Some(tasks) = &self.tasks {
+            tasks.finish(id, jack_core::TaskStatus::Cancelled);
+        }
         jack_tools::stop_shell_group(group);
         self.notify_change();
         true
@@ -773,6 +803,52 @@ impl MonitorSink for MonitorRelay {
         // job started (with its id and log path). But this IS the moment a watch becomes live, and
         // a driver that would otherwise exit now has something to hold for (#467).
         self.pending.started();
+        // #789: register the watch under the SAME id the tool result is about to print, so the one
+        // handle the model is given is the one `TaskStop` resolves. `register_as` is what makes the
+        // id the registry's own rather than a second, unrelated id of its own minting.
+        //
+        // The stopper is the process-group kill, because the model's `TaskStop` reaches this entry
+        // through `TaskRegistry::cancel`, which fires a stopper or a token — and a monitor is a
+        // detached shell that polls no token. Without it the row would be cancelled while the
+        // script kept printing, which is the reported shape of the defect, not a fix for it.
+        if let (Some(tasks), Some(group)) = (&self.tasks, job.process_group) {
+            let id = job.id.clone();
+            // The stopper does what `stop_one` does, because it IS the same stop arriving by the
+            // other door: `TaskStop` reaches a watch through here, and a kill that left the row
+            // live would let the model stop the same watch twice and be told it is running.
+            let stopper_tasks = Arc::clone(tasks);
+            let stopper_id = id.clone();
+            tasks.set_stopper(
+                id.clone(),
+                Arc::new(move || {
+                    jack_tools::active_waits::settled(&stopper_id);
+                    stopper_tasks.finish(&stopper_id, jack_core::TaskStatus::Cancelled);
+                    jack_tools::stop_shell_group(group);
+                }),
+            );
+        }
+        if let Some(tasks) = &self.tasks {
+            tasks.register_as(
+                job.id.clone(),
+                jack_core::TaskEntry {
+                    id: job.id.clone(),
+                    // The command IS the brief for a watch: it is what would be re-run, and it is
+                    // what `TaskEntry::label` falls back to when no description was given.
+                    brief: job.command.clone(),
+                    description: Some(job.description.clone()),
+                    agent_type: Some(jack_core::tasks::MONITOR_AGENT_TYPE.to_string()),
+                    // Not `background`: the panel already lists a watch through #617's own
+                    // `on_change` rows, and a background flag would draw every watch twice.
+                    background: false,
+                    status: jack_core::TaskStatus::Running,
+                    started_at: None,
+                    last_activity_at: None,
+                    activity: "watching".to_string(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+            );
+        }
         // #471: the same moment is when the live set — what the model is told about and what a
         // duplicate check and a stop read — gains this watch.
         // #91 shape 6: the job is now a wait this session is holding. Recorded where it becomes
@@ -969,6 +1045,17 @@ impl MonitorRelay {
             // converges here (self-exit, `stop_all`, `stop_one`), so the settle belongs here rather
             // than at each caller.
             jack_tools::active_waits::settled(&event.id);
+            // #789: the registry row is closed in the same routine the live entry is dropped in, so a
+            // watch that ended on its own stops being a `TaskStop` handle at the same instant it stops
+            // being a row. `Exited(None)` is the killed-by-signal shape — the `TaskStop`/`stop_all`
+            // ending; anything else is the script reporting its own outcome.
+            if let Some(tasks) = &self.tasks {
+                let status = match event.exit {
+                    Some(jack_tools::MonitorExit::Exited(None)) => jack_core::TaskStatus::Cancelled,
+                    _ => jack_core::TaskStatus::Completed,
+                };
+                tasks.finish(&event.id, status);
+            }
             // #471: the watch is no longer live, whether it exited on its own or was stopped.
             if let Ok(mut live) = self.live.lock() {
                 live.retain(|entry| entry.id != event.id);
@@ -986,6 +1073,10 @@ impl MonitorRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `TaskStopRunner` reaches `run` only through the trait, and `process_group` only through
+    // `CommandExt`; both are feature-gated out of the paths that would otherwise import them.
+    use jack_core::ToolRunner;
+    use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn event(
@@ -2040,5 +2131,107 @@ mod tests {
         let _ = one.kill();
         let _ = two.kill();
         assert!(gone, "both watched process groups were signalled");
+    }
+
+    /// #789: the id Jack SHOWED must be the id `TaskStop` resolves.
+    ///
+    /// The reported defect, verbatim: the model armed a watch, `TaskStop` on the id the tool result
+    /// printed came back "no running task with id … — it is unknown or already finished", and the
+    /// footer went on showing "1 mon" with the script still printing. Nothing bridged the two: a
+    /// monitor was deliberately NOT a `TaskRegistry` row, so `TaskStop` (which only knows the
+    /// registry) could never resolve the one id the model is ever given.
+    ///
+    /// The id the model is told is the one on the `MonitorJob` the tool announces, and it is the
+    /// same id every event of that watch carries — so this test takes the id the way the model
+    /// does, from the arm announcement, and asserts the two things that were false: the registry
+    /// holds it, and `TaskStop` stops it.
+    #[tokio::test]
+    async fn the_displayed_monitor_id_is_the_one_task_stop_resolves() {
+        let tasks = jack_core::TaskRegistry::shared();
+        let reports = NotificationChannel::new();
+        let relay = MonitorRelay::new(&std::env::temp_dir(), "s1", reports.clone(), None)
+            .with_tasks(Arc::clone(&tasks));
+
+        // The watch is announced exactly as the tool announces it; `sleep` gives it a group that
+        // really exists to be signalled, so a stop is observable and not merely a token flip.
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn the watched process");
+        #[cfg(unix)]
+        let job = job("monitor-1", "sleep 30", Some(child.id()));
+        #[cfg(not(unix))]
+        let job = job("monitor-1", "sleep 30", None);
+
+        relay.started(job);
+        let shown = relay
+            .live()
+            .first()
+            .map(|watch| watch.id.clone())
+            .expect("the watch is live under the id it announced");
+
+        // The registry must key on the id the model was shown. Before #789 nothing was registered
+        // at all, so this is the assertion that carries the defect.
+        let registered = tasks.snapshot().into_iter().any(|entry| entry.id == shown);
+        assert!(
+            registered,
+            "the displayed monitor id `{shown}` must be a TaskRegistry entry, or TaskStop has no \
+             way to reach it"
+        );
+
+        // …and it must resolve through the very tool the model calls.
+        let stop = jack_core::TaskStopRunner::new(Arc::clone(&tasks));
+        let out = stop
+            .run("c1", "TaskStop", &serde_json::json!({ "task_id": shown }))
+            .await;
+        assert!(
+            !out.is_error,
+            "TaskStop refused a live monitor id: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains(&shown),
+            "TaskStop must name the task it stopped: {}",
+            out.content
+        );
+
+        // The stop must reach the process group, not only the row: a refusal that leaves the
+        // script running is the reported shape ("the monitor kept printing").
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let gone = loop {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let _ = child.kill();
+            assert!(gone, "TaskStop signalled the watch's process group");
+        }
+
+        // A finished watch is not still a stop handle, and an id nobody registered stays an
+        // explicit refusal — never a silent success.
+        let again = stop
+            .run("c2", "TaskStop", &serde_json::json!({ "task_id": shown }))
+            .await;
+        assert!(again.is_error, "a stopped watch is no longer running");
+        let unknown = stop
+            .run(
+                "c3",
+                "TaskStop",
+                &serde_json::json!({ "task_id": "monitor-nope" }),
+            )
+            .await;
+        assert!(
+            unknown.is_error && unknown.content.contains("no running task"),
+            "an unknown id stays an explicit refusal: {}",
+            unknown.content
+        );
     }
 }
