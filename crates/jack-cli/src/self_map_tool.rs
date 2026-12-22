@@ -113,6 +113,10 @@ const SECTION_SUMMARIES: &[(&str, &str)] = &[
         "the dynmem judge: bundle pin, probe modes, judge defaults, and its switches",
     ),
     (
+        "keybindings",
+        "the default composer chords per action, spelled for `keybindings.composer`",
+    ),
+    (
         "mcp_servers",
         "the MCP-server manifest rows: declared, not proof that a server is up",
     ),
