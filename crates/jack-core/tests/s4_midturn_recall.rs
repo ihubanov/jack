@@ -420,6 +420,7 @@ impl ToolRunner for PerCallRunner {
         *next += 1;
         ToolOutput {
             harness_authored: false,
+            floor_refused: false,
             content: self.outputs[index].clone(),
             blocks: None,
             transcript: None,

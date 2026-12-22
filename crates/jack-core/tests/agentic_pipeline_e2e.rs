@@ -239,6 +239,7 @@ impl ToolRunner for FileRunner {
             .unwrap_or("<no path>");
         ToolOutput {
             harness_authored: false,
+            floor_refused: false,
             content: format!("{tool} applied to {path}"),
             blocks: None,
             transcript: None,

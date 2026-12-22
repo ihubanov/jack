@@ -479,6 +479,7 @@ impl ToolRunner for TeamToolRunner {
             Some(inner) => inner.run(call_id, tool, input).await,
             None => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,
                 transcript: None,
@@ -509,6 +510,7 @@ impl TeamToolRunner {
         match self.store.create(team, description, member) {
             Ok(config) => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: json!({
                     "success": true,
                     "message": format!("Created team {team}"),
@@ -542,6 +544,7 @@ impl TeamToolRunner {
         match self.store.delete(&team, force, live.clone()) {
             Ok(outcome) => ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: json!({
                     "success": true,
                     "message": if outcome.terminated.is_empty() {
@@ -605,6 +608,7 @@ impl TeamToolRunner {
 fn failure(message: &str) -> ToolOutput {
     ToolOutput {
         harness_authored: false,
+        floor_refused: false,
         content: message.to_owned(),
         blocks: None,
         transcript: None,
@@ -937,6 +941,7 @@ mod tests {
             async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
                 ToolOutput {
                     harness_authored: false,
+                    floor_refused: false,
                     content: format!("inner:{tool}"),
                     blocks: None,
                     transcript: None,
