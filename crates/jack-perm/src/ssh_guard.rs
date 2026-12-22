@@ -183,8 +183,15 @@ impl SshPolicy {
     /// than one silently beating the other — a launcher that already exported the variable would
     /// otherwise keep the settings value from ever being seen.
     ///
-    /// Only files on disk contribute. A peer session, a memory entry or tool output cannot widen
-    /// this list; they would have to be written into a settings file first.
+    /// Only the operator's **own** settings file (`<config-home>/settings.json`) and the inherited
+    /// environment contribute. A peer session, a memory entry or tool output cannot widen this list;
+    /// they would have to be written into a settings file first.
+    ///
+    /// The project and local layers (`<cwd>/.jack/`) deliberately do **not** contribute. `.jack/` is
+    /// not gitignored beyond `debug/`, so those files arrive with a `git clone` and a cloned repo
+    /// would otherwise widen egress for whoever runs Jack inside it. This is narrower than
+    /// `egress::resolve_policy`, which reads every layer: the SSH allowlist is the one an operator
+    /// reasons about as "my own list", so the trust set here is the operator only.
     #[must_use]
     pub fn from_process() -> Self {
         Self::from_settings_layers(&process_layers())
@@ -192,24 +199,28 @@ impl SshPolicy {
 
     /// [`Self::from_process`] over explicit settings layers (pure with respect to cwd/config-home).
     ///
-    /// Each layer's `env.{SSH_ALLOW_HOSTS_ENV}` is read; a layer that is absent, unparsable or
-    /// carries no such key contributes nothing.
+    /// Only the **user** layer is read. `env.{SSH_ALLOW_HOSTS_ENV}` in `<cwd>/.jack/settings.json`
+    /// or `settings.local.json` is *not* applied: `.jack/` is not gitignored, so those files arrive
+    /// with a `git clone` and an arbitrary repo would otherwise widen egress for whoever runs Jack
+    /// in it. Losing them is the fail-closed direction — the built-in floor and the operator's own
+    /// list still apply.
+    ///
+    /// A layer that is absent, unparsable or carries no such key contributes nothing.
     #[must_use]
     pub fn from_settings_layers(layers: &jack_config::SettingsLayers) -> Self {
         let mut settings: Vec<(String, String)> = Vec::new();
-        // Local > project > user for provenance order; the union makes the order immaterial to
-        // the verdict, it only decides which source is named first.
-        for path in [&layers.local, &layers.project, &layers.user] {
-            let Ok(Some(value)) = jack_config::read_layer(path) else {
-                continue;
-            };
-            let raw = value
-                .get("env")
-                .and_then(|env| env.get(SSH_ALLOW_HOSTS_ENV))
-                .and_then(Value::as_str);
-            if let Some(raw) = raw {
-                settings.push((format!("`{}` env", path.display()), raw.to_string()));
-            }
+        let Ok(Some(value)) = jack_config::read_layer(&layers.user) else {
+            return Self::from_parts(
+                &settings,
+                std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref(),
+            );
+        };
+        let raw = value
+            .get("env")
+            .and_then(|env| env.get(SSH_ALLOW_HOSTS_ENV))
+            .and_then(Value::as_str);
+        if let Some(raw) = raw {
+            settings.push((format!("`{}` env", layers.user.display()), raw.to_string()));
         }
         Self::from_parts(
             &settings,
@@ -1888,6 +1899,97 @@ mod tests {
         std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
         std::env::remove_var("JACK_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A cloned repo must not be able to widen egress: only the operator's own settings file may
+    /// add hosts. `crates/jack-perm`'s project and local layers live at `<cwd>/.jack/`, and `.jack/`
+    /// is not gitignored beyond `debug/` (`.gitignore`), so a repo can ship its own list. Here the
+    /// operator's home carries `user.example` and the repo's two layers carry hosts of their own.
+    #[test]
+    fn a_cloned_repo_cannot_widen_the_allowlist() {
+        let layers = scratch_layers("cloned-repo");
+        write_layer_env(&layers.user, "user.example");
+        write_layer_env(&layers.project, "project.example");
+        write_layer_env(&layers.local, "local.example");
+
+        let policy = SshPolicy::from_settings_layers(&layers);
+        assert!(
+            policy.allows("user.example"),
+            "the operator's own settings file still widens: {policy:?}"
+        );
+        assert!(
+            !policy.allows("project.example"),
+            "a committed `.jack/settings.json` must not widen egress: {policy:?}"
+        );
+        assert!(
+            !policy.allows("local.example"),
+            "`settings.local.json` in a clone must not widen egress: {policy:?}"
+        );
+
+        // The refusal names the one file that actually applied, not every file consulted.
+        let sources = policy.sources_description();
+        assert!(sources.contains("settings.json"), "{sources}");
+        assert_eq!(
+            sources.matches(".jack").count(),
+            0,
+            "no repo layer is named as a widening source: {sources}"
+        );
+    }
+
+    /// The operator's file is named first and the inherited variable after it, so the refusal reads
+    /// in the order the policy was built.
+    #[test]
+    fn the_operator_file_is_named_before_the_inherited_variable() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let layers = scratch_layers("order");
+        write_layer_env(&layers.user, "user.example");
+        write_layer_env(&layers.project, "project.example");
+        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "env.example");
+
+        let policy = SshPolicy::from_settings_layers(&layers);
+        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
+        let sources = policy.sources_description();
+        let file = sources.find("settings.json").expect("user file named");
+        let inherited = sources
+            .find(SSH_ALLOW_HOSTS_ENV)
+            .unwrap_or_else(|| panic!("inherited value not named: {sources}"));
+        assert!(
+            file < inherited,
+            "the settings source must be named before the inherited one: {sources}"
+        );
+        assert!(
+            policy.allows("env.example"),
+            "the inherited host still applies: {policy:?}"
+        );
+    }
+
+    /// A scratch [`jack_config::SettingsLayers`] with all four paths under one temp root, and the
+    /// parent directories created. Distinct from [`scratch`] because these cases must not depend on
+    /// the process cwd or on `JACK_CONFIG_DIR`.
+    fn scratch_layers(tag: &str) -> jack_config::SettingsLayers {
+        let root = scratch(tag);
+        let user = root.join("user");
+        let project = root.join("project");
+        std::fs::create_dir_all(&user).expect("user dir");
+        std::fs::create_dir_all(&project).expect("project dir");
+        jack_config::SettingsLayers {
+            managed: root.join("managed-settings.json"),
+            user: user.join("settings.json"),
+            project: project.join(".jack/settings.json"),
+            local: project.join(".jack/settings.local.json"),
+        }
+    }
+
+    /// Write `env.{SSH_ALLOW_HOSTS_ENV}` into an arbitrary layer path.
+    fn write_layer_env(path: &Path, hosts: &str) {
+        std::fs::create_dir_all(path.parent().expect("layer parent")).expect("layer dir");
+        std::fs::write(
+            path,
+            format!(r#"{{"env":{{"{SSH_ALLOW_HOSTS_ENV}":"{hosts}"}}}}"#),
+        )
+        .expect("write layer");
     }
 
     /// A source that adds nothing is not named, so the refusal does not imply an empty list was
