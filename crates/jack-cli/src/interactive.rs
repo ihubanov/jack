@@ -3605,6 +3605,12 @@ pub async fn run_interactive(
     // and the transcript screen answers whether a bare `y` may do the same (it never may while
     // the composer is taking text).
     let copy_source_ui = Arc::clone(&ui);
+    // #788: the block-copy picker — the chord opens it, digits choose a block, `esc` closes it, and
+    // the reader asks whether it is open before treating a digit as text.
+    let block_copy_begin_ui = Arc::clone(&ui);
+    let block_copy_digit_ui = Arc::clone(&ui);
+    let block_copy_cancel_ui = Arc::clone(&ui);
+    let block_copy_pending_ui = Arc::clone(&ui);
     let transcript_screen_ui = Arc::clone(&ui);
     let card_pager_query = Arc::clone(&ui);
     // #387: the key reader cycles the agent view, asks whether one is open (to route Esc), and
@@ -3960,6 +3966,12 @@ pub async fn run_interactive(
         // the rendered screen) to the clipboard. `false` means there is no answer yet, so the
         // operator is told rather than left wondering whether the chord fired.
         move || copy_source_ui.copy_last_answer_source(),
+        // #788: `ctrl+shift+c` with a framed block on screen opens the block-number picker; the
+        // digits then choose one and `esc` closes it without copying.
+        move || block_copy_begin_ui.begin_block_copy(),
+        move |digit| block_copy_digit_ui.take_block_digit(digit),
+        move || block_copy_cancel_ui.cancel_block_copy(),
+        move || block_copy_pending_ui.pending_block_copy(),
         // #550: the transcript screen is the one place a bare `y` is not text — the composer is not
         // on screen and not being typed into, so `y` yanks the last answer's source there.
         move || transcript_screen_ui.transcript_screen(),
@@ -10288,6 +10300,10 @@ fn spawn_key_reader<
     W,
     C,
     CS,
+    CB,
+    CD,
+    CC,
+    BP,
     TS,
     X,
     Y,
@@ -10336,6 +10352,15 @@ fn spawn_key_reader<
     // reader cannot reach the renderer's transcript: it forwards the intent, the renderer owns the
     // payload. `false` means there is no answer yet to copy.
     on_copy_source: CS,
+    // #788: the keyboard half of the block copy — `ctrl+shift+c` opens a block-number picker when a
+    // framed block is on screen, digits choose one, `esc` closes it. `begin` answers whether it
+    // opened, which is what decides between a block copy and the #550 whole-answer copy on the very
+    // same chord.
+    on_block_copy_begin: CB,
+    on_block_copy_digit: CD,
+    on_block_copy_cancel: CC,
+    // #788: whether that picker is open, so a digit is read as a block number rather than typed.
+    block_copy_pending: BP,
     // #550: whether the full-screen transcript view is on. A bare `y` is only ever a copy chord
     // there — the composer is off screen, so it cannot be typing, and it is the one surface where
     // a single letter is free to be an action.
@@ -10384,6 +10409,12 @@ fn spawn_key_reader<
     C: Fn() -> bool + Send + 'static,
     // #550: the copy-source callback answers whether there was an answer to copy.
     CS: Fn() -> bool + Send + 'static,
+    // #788: `begin` answers whether a block-number picker opened; the digit/cancel halves act on
+    // the one the renderer holds; `pending` says whether the composer must swallow a digit.
+    CB: Fn() -> bool + Send + 'static,
+    CD: Fn(usize) + Send + 'static,
+    CC: Fn() + Send + 'static,
+    BP: Fn() -> bool + Send + 'static,
     // #550: whether the full-screen transcript view is on, so a bare `y` may copy there.
     TS: Fn() -> bool + Send + 'static,
     X: Fn(isize) + Send + 'static,
@@ -10940,9 +10971,15 @@ fn spawn_key_reader<
                             let _ = tx.send(InputEvent::Interrupt);
                         }
                         Some(ComposerKey::Interrupt) => {
-                            // #213 dismisses the dropdown; §9.5 aborts a streaming turn; T-16 clears
-                            // on a double press. All of that lives in the one helper (above).
-                            handle_esc(&mut composer, &mut last_esc);
+                            // #788: an open block-number picker takes `esc` first — closing it
+                            // copies nothing and must not also interrupt the streaming turn.
+                            if block_copy_pending() {
+                                on_block_copy_cancel();
+                            } else {
+                                // #213 dismisses the dropdown; §9.5 aborts a streaming turn; T-16
+                                // clears on a double press. All of that lives in the one helper.
+                                handle_esc(&mut composer, &mut last_esc);
+                            }
                         }
                         Some(ComposerKey::ExitIfEmpty) => {
                             // §9.5: Ctrl-D exits only an EMPTY composer.
@@ -11084,7 +11121,11 @@ fn spawn_key_reader<
                         // before the first answer, and the operator is told rather than left
                         // wondering whether the chord fired.
                         Some(ComposerKey::CopySource) => {
-                            if !on_copy_source() {
+                            // #788: with a framed block on screen the same chord opens the
+                            // block-number picker instead, and the digits that follow choose one.
+                            // `begin` answering `false` (no block) falls through to the #550
+                            // whole-answer copy, so the chord is never dead while an answer exists.
+                            if !on_block_copy_begin() && !on_copy_source() {
                                 on_notice("no answer to copy yet");
                             }
                         }
@@ -11137,12 +11178,21 @@ fn spawn_key_reader<
                         // to `Interrupt` and only lands here if a user unbinds it, where the arm
                         // above swallows it first.
                         None => {
+                            // #788: while a block-number picker is open the digits choose a block
+                            // instead of being typed — the composer is not the thing being edited
+                            // then, and the number would otherwise land in the operator's draft.
+                            let typed_digit = match key.code {
+                                KeyCode::Char(c) if !ctrl => c.to_digit(10).map(|d| d as usize),
+                                _ => None,
+                            };
                             // #550: a bare `y` is the second copy chord. It is only ever an action
                             // in the full-screen transcript view (ctrl+o) with an EMPTY composer:
                             // that is the one surface with no composer on screen, and an empty
                             // buffer means no typed text is at risk. Everywhere else — and with
                             // text in the composer — `y` stays a letter.
-                            if matches!(key.code, KeyCode::Char('y'))
+                            if let (Some(digit), true) = (typed_digit, block_copy_pending()) {
+                                on_block_copy_digit(digit);
+                            } else if matches!(key.code, KeyCode::Char('y'))
                                 && !ctrl
                                 && !key.modifiers.contains(KeyModifiers::ALT)
                                 && !key.modifiers.contains(KeyModifiers::SHIFT)
