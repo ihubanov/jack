@@ -217,6 +217,13 @@ const OUTPUT_VERBS: &[&str] = &[
     "leaves",
 ];
 
+/// The words a prohibition is built from. A verb in this list's shadow says the run did NOT
+/// produce the thing (#779): "info.txt was not written by this run" is a statement about a path the
+/// run left alone, and the helper's own wording is exactly the case that used to re-enter.
+const NEGATIONS: &[&str] = &[
+    "not", "never", "no", "nothing", "none", "without", "dont", "don't",
+];
+
 /// The phrases that state a directory must be left clean.
 const CLEAN_MARKERS: &[&str] = &[
     "no leftover",
@@ -505,11 +512,26 @@ fn has_output_verb(lower: &str, token: &str) -> bool {
     };
     let (clause_start, clause_end) = clause_bounds(lower.as_bytes(), at, at + token.len());
     let clause = &lower[clause_start..clause_end];
-    OUTPUT_VERBS.iter().any(|verb| {
-        clause
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == *verb)
-    })
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, word)| OUTPUT_VERBS.contains(word) && !is_negated(&words, i))
+}
+
+/// Whether the verb at `at` is negated by a negation just before it (#779).
+///
+/// A negated output verb says the thing was NOT produced — "info.txt was not written by this run",
+/// "Nothing was written to info.txt" — so the path is a thing the run left alone, not a deliverable.
+/// The window is one intervening word, which covers a negation carried in on an auxiliary ("was not
+/// written", "were never written") while leaving "do not forget to write out.txt" as an output: two
+/// words sit between that negation and the verb, and the writing is real.
+fn is_negated(words: &[&str], at: usize) -> bool {
+    let from = at.saturating_sub(2);
+    words[from..at].iter().any(|word| NEGATIONS.contains(word))
 }
 
 /// The clause around `text[from..to]`, as byte bounds into `text`.
@@ -814,6 +836,51 @@ mod tests {
             "`e.g.` is prose, not a deliverable: {:?}",
             task.items
         );
+    }
+
+    /// The `File` paths an extraction yields.
+    fn files_of(items: &[Deliverable]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Deliverable::File { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #779, from the operator's tg-setup helper at 06:29Z: the brief said "do not read the
+    /// project's info.txt (it holds secrets)", and the helper's reply named that file ONLY to
+    /// restate the prohibition — the (A) check then ordered it to "serve and fetch" a secrets file
+    /// the brief had barred, and the run spent extra rounds arguing.
+    ///
+    /// `verify.rs` was fixed for this (#792) but this extractor was not: it has no prohibition
+    /// test, so any wording that carries an output verb near the path makes a secrets file a
+    /// deliverable. The helper's own sentences below are the reproduction.
+    #[test]
+    fn a_path_the_reply_names_only_as_not_touched_is_not_a_deliverable() {
+        for line in [
+            "`info.txt` was not exercised by this run, and it will not be.",
+            "No read of `info.txt` appears anywhere.",
+            "info.txt was not written by this run.",
+            "Nothing was written to info.txt.",
+            "info.txt is untouched.",
+            "The secrets in info.txt were never written out.",
+        ] {
+            let got = files_of(&TaskDeliverables::from_text(line).items);
+            assert!(
+                !got.iter().any(|path| path.contains("info.txt")),
+                "{line:?} names it only as not-touched, got {got:?}"
+            );
+        }
+        // The other direction: a genuine output brokered by the same sentence stays a deliverable,
+        // and a file named twice — once under a prohibition, once as a target — stays one too.
+        let both = TaskDeliverables::from_text("Do not read info.txt, write the report to out.md.");
+        assert_eq!(files_of(&both.items), vec!["out.md".to_string()]);
+        let twice = TaskDeliverables::from_text(
+            "Do not read info.txt (it holds secrets); write the summary to summary.md.",
+        );
+        assert_eq!(files_of(&twice.items), vec!["summary.md".to_string()]);
     }
 
     #[test]
