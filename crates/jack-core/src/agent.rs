@@ -50675,9 +50675,6 @@ mod recall_origin_latch_469 {
             );
         }
     }
-            );
-        }
-    }
 }
 
 /// #170: a **resumed** session's request must be the request a **hot** process would have sent.

@@ -1091,11 +1091,11 @@ mod tests {
             .await;
         drop(scope);
         match decision {
-            Decision::Deny { reason } =&gt; assert!(
+            Decision::Deny { reason } => assert!(
                 reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
                 "the denial names the protected-root rule: {reason}"
             ),
-            other =&gt; panic!(
+            other => panic!(
                 "an `Operator` turn carrying a named-path latch must be Denied a write into the \
                  config home, got {other:?}"
             ),
@@ -1111,11 +1111,11 @@ mod tests {
             .await;
         drop(scope);
         match decision {
-            Decision::Ask { reason } =&gt; assert!(
+            Decision::Ask { reason } => assert!(
                 reason.contains(WRITE_SCOPE_PROTECTED_PREFIX),
                 "the ask names the protected-root rule: {reason}"
             ),
-            other =&gt; panic!(
+            other => panic!(
                 "an empty-latch operator turn must still be ASKed before writing into the config \
                  home, got {other:?}"
             ),
