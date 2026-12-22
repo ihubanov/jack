@@ -10639,6 +10639,22 @@ fn selected_row_span(
     Some((first, last.max(first)))
 }
 
+/// The leading chrome a drawn row carries (#785): `JACK_GUTTER` when the row opens with it, then the
+/// indent run behind that gutter. Both are the RENDERER's, not the author's — the gutter bars an
+/// answer row, and a list's code body is drawn behind an indent ([`CODE_INDENT`]) — so a copy taken
+/// from a row's left edge drops them rather than pasting a ruler and a staircase. A row with no
+/// gutter keeps its indent, which there is the author's own.
+fn leading_chrome(cells: &[char]) -> usize {
+    if !cells.starts_with(&JACK_GUTTER.chars().collect::<Vec<_>>()) {
+        return 0;
+    }
+    let indent = cells[JACK_GUTTER_WIDTH..]
+        .iter()
+        .take_while(|c| **c == ' ')
+        .count();
+    JACK_GUTTER_WIDTH + indent
+}
+
 /// The text a row span covers (#343): the cells between the endpoints, joined as the screen was
 /// written — a soft-wrapped line stays **one** line, and a wrap at whitespace keeps its word
 /// separator. Rows come from the transcript pane (or a re-render of the selected lines), so the
@@ -10654,19 +10670,17 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
     let mut prev_reached_edge = false;
     for (i, r) in (first..=last).enumerate() {
         let row = &rows[r];
+        // #785: a NON-anchor row starts at its own left edge, which is where the renderer put chrome
+        // the author never wrote — the answer's gutter bar, and the indent a list's code body sits
+        // behind (a fold continuation repeats that bar). Drop it, so a pasted block is neither ruled
+        // off nor staircased. The ANCHOR row is left to `a.col`, which is where the operator actually
+        // pressed: a drag begun on the text starts at the text, and one begun on the gutter keeps it
+        // (pinned by the #295/U8 case below).
         let mut start = if (row.line, row.wrap) == (a.line, a.wrap) {
             a.col as usize
         } else {
-            0
+            leading_chrome(&row.cells)
         };
-        // #295/U8/#584: a fold continuation repeats the answer's gutter glyph, which the renderer —
-        // not the author — put there. Only the row that actually CARRIES that prefix (a fold line's
-        // first screen row) may drop it; a pane-width soft wrap inside the same fold line has no
-        // gutter and must not lose its first two characters. Dropped only when the row's own left
-        // edge is selected, so a drag that starts inside the gutter still copies what was pointed at.
-        if row.fold.is_continuation() && row.wrap == 0 && start == 0 {
-            start = JACK_GUTTER_WIDTH;
-        }
         let end = if (row.line, row.wrap) == (b.line, b.wrap) {
             (b.col as usize + 1).min(row.cells.len())
         } else {
@@ -20330,6 +20344,118 @@ mod tests {
             text.lines().any(|l| l.contains("  CODE_ONE_ZZZ")),
             "the code body must be indented (#189):\n{text}"
         );
+    }
+
+    /// #785, a gap left by #580: a mouse drag over an **indented code block inside a numbered list
+    /// item** must copy every selected row. Before the fix the closing `"` of the first line and the
+    /// whole second line were lost, so the pasted command was an unterminated quote. The list indent
+    /// and the pane's pad cells are chrome, not text.
+    ///
+    /// Both drag endings the issue names are covered — one on the last CHARACTER of the block, one
+    /// past it on the trailing pad cells. A drag past the end must not behave differently: the pads
+    /// are trimmed, the text is not.
+    #[tokio::test]
+    async fn a_code_block_inside_a_list_copies_both_lines_and_its_last_char() {
+        const LINE1: &str = concat!(
+            r#"which brew || /bin/bash -c "$(curl -fsSL "#,
+            "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+        );
+        const LINE2: &str = "/opt/homebrew/bin/brew install tailscale";
+        // A numbered item, then a two-line fence indented under it — the issue's exact shape.
+        const SOURCE: &str = concat!(
+            "1. Install it:\n\n    ```\n    ",
+            r#"which brew || /bin/bash -c "$(curl -fsSL "#,
+            "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"\n    ",
+            "/opt/homebrew/bin/brew install tailscale\n    ```\n"
+        );
+
+        /// Copy the block and check it, for one drag ending. `past` aims the release at the row's
+        /// last CELL (a pad) rather than at its last character.
+        async fn assert_both_rows(past: bool) {
+            // Wide enough that no body line soft-wraps inside the pane, so a row is one logical line.
+            let ui = TuiUi::new(TestBackend::new(140, 20));
+            ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: SOURCE.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+            ui.draw();
+            let area = ui
+                .selection_view
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("the transcript pane must be drawn")
+                .area;
+            // The drag the issue describes: from the START OF ROW 1's text to the END OF ROW 2 — so
+            // the start column is the text's own first cell, past the gutter and the list indent.
+            let start = {
+                let view = ui.selection_view.lock().unwrap();
+                let v = view.as_ref().expect("pane");
+                let (i, row) = v
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| {
+                        r.cells
+                            .iter()
+                            .filter(|c| **c != CELL_CONTINUATION)
+                            .collect::<String>()
+                            .contains("which brew")
+                    })
+                    .expect("the first body line was not drawn");
+                let col = row
+                    .cells
+                    .iter()
+                    .position(|c| *c == 'w')
+                    .expect("the body text must be drawn");
+                (area.x + col as u16, area.y + i as u16)
+            };
+            let end = {
+                let view = ui.selection_view.lock().unwrap();
+                let v = view.as_ref().expect("pane");
+                let (i, row) = v
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| {
+                        r.cells
+                            .iter()
+                            .filter(|c| **c != CELL_CONTINUATION)
+                            .collect::<String>()
+                            .contains("tailscale")
+                    })
+                    .expect("the second body line was not drawn");
+                let last_char = row.cells.iter().rposition(|c| *c != ' ').unwrap() as u16;
+                let last = if past { area.width - 1 } else { last_char };
+                (area.x + last, area.y + i as u16)
+            };
+            ui.on_mouse(MouseHint::Down(start.0, start.1));
+            ui.on_mouse(MouseHint::Drag(end.0, end.1));
+            let sel = ui
+                .selection
+                .lock()
+                .unwrap()
+                .expect("the drag must open a selection");
+            let copied = ui.selection_text(sel);
+            let where_ = if past {
+                "past the end"
+            } else {
+                "on the last char"
+            };
+            // Exactly the two lines: the closing quote kept, a newline between them, and neither the
+            // gutter glyph, the list indent nor the pad cells.
+            assert_eq!(
+                copied,
+                format!("{LINE1}\n{LINE2}"),
+                "the copy must be the block's own text for a release {where_}"
+            );
+        }
+
+        assert_both_rows(false).await;
+        assert_both_rows(true).await;
     }
 
     /// **T-30:** a fenced body's keyword and number are coloured from the **active theme** — the
