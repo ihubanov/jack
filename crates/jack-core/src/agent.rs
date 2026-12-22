@@ -9598,20 +9598,20 @@ impl Agent {
                                 crate::tool_failure::is_no_match_exit(command, &out.content)
                             });
                     let call_failed = out.is_error && !no_match_exit;
-                    let failure = if call_failed {
-                        format!(
-                            " failure={}",
-                            stamped
-                                .unwrap_or_else(|| {
-                                    crate::tool_failure::classify_result(
-                                        &out.content,
-                                        out.harness_authored,
-                                    )
-                                })
-                                .tag()
-                        )
-                    } else {
-                        String::new()
+                    // The call's class, computed ONCE and read twice below: the `failure=` debug
+                    // field and the wait-convert decision (#781). A REFUSAL class means the call
+                    // never ran — the seam that knows it typed it (`hook-deny:<name>`, the
+                    // permission engine, a fence). The floor's own denial types as `other`, which
+                    // is exactly the case that still converts: the floor judged the COMMAND and
+                    // ended the wait for it.
+                    let failure_class = call_failed.then(|| {
+                        stamped.unwrap_or_else(|| {
+                            crate::tool_failure::classify_result(&out.content, out.harness_authored)
+                        })
+                    });
+                    let failure = match &failure_class {
+                        Some(class) => format!(" failure={}", class.tag()),
+                        None => String::new(),
                     };
                     // #695: settle any recovery steer this call answers. Asked per call, once the
                     // call's own outcome is known, because the rule is about what FOLLOWS a steer:
@@ -10046,7 +10046,18 @@ impl Agent {
                     // note still fires: a repeat the parses cannot place (a nap not at an edge)
                     // must not be silently dropped.
                     let mut convert_failed = false;
-                    if convert_waits && to_convert && name == "Bash" {
+                    // #781: a call that a GUARD refused never ran, so there is nothing to wait
+                    // for and converting it ends the turn around a command that did nothing.
+                    // Only the refusal classes count: the floor's own denial (`floor_refused`,
+                    // which types `other`) still converts, because there the floor judged the
+                    // COMMAND and decided the wait belongs to a watcher. A hook deny, the
+                    // permission engine and a fence all answer "this never started", so the turn
+                    // stays alive and the model reacts to the refusal.
+                    let refused_before_running = !floor_refused
+                        && failure_class
+                            .as_ref()
+                            .is_some_and(|class| crate::reasoning::is_refusal_tag(&class.tag()));
+                    if convert_waits && to_convert && name == "Bash" && !refused_before_running {
                         let conversion = input
                             .get("command")
                             .and_then(Value::as_str)
@@ -49318,6 +49329,85 @@ mod tests {
             .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
             .count();
         assert_eq!(calls, 1);
+    }
+
+    /// #781: a `PreToolUse` guard that refuses the call. The call never runs, so nothing ran to
+    /// wait for — the class it stamps is a refusal, which is what the loop keys on.
+    struct DenyingGate(&'static str);
+
+    impl TurnObserver for DenyingGate {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn pre_tool_decision(
+            &self,
+            _call_id: &str,
+            _name: &str,
+            _input: &Value,
+        ) -> crate::hooks::PreToolGate {
+            crate::hooks::PreToolGate {
+                deny: Some(self.0.to_string()),
+                deny_hook: Some("sleep-guard".into()),
+                notices: Vec::new(),
+            }
+        }
+    }
+
+    /// #781: the transcript shape from the issue. The guard refuses the `sleep` loop before it
+    /// runs, so there is no watcher to wait on: the turn must stay ALIVE so the model can react to
+    /// the refusal, and no watch may be armed.
+    #[tokio::test]
+    async fn wait_convert_does_not_end_the_turn_on_a_guard_refusal() {
+        let armer = Arc::new(RecordingArmer::default());
+        // Round 1 speaks the loop and is refused; round 2 is the model reacting to the refusal,
+        // which is only reachable if the turn did not end.
+        let (agent, _provider) = conversion_agent(
+            armer.clone(),
+            vec![
+                bash_round(&[CI_LOOP]),
+                vec![
+                    Event::TextDelta {
+                        text: "Reacting to the refusal.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ],
+            ],
+        );
+
+        let gate = DenyingGate("nothing to wait for");
+        let run = agent
+            .run_with(wait_task(), Some(&gate))
+            .await
+            .expect("a refusal is not a failure");
+
+        assert!(
+            armer.armed().is_empty(),
+            "nothing ran, so no watcher is armed — got {:?}",
+            armer.armed()
+        );
+        assert!(
+            !matches!(run.outcome, TurnOutcome::Waiting { .. }),
+            "the turn continues instead of ending Waiting, got {:?}",
+            run.outcome
+        );
+        assert!(
+            texts(&run).contains("nothing to wait for"),
+            "the guard's own reason is what the model reacts to"
+        );
+        assert!(
+            texts(&run).contains("Reacting to the refusal."),
+            "the next round really ran"
+        );
     }
 
     /// The same wait twice in one run arms ONE watcher: the second reports the first's id.
