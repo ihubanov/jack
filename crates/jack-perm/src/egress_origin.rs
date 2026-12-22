@@ -160,7 +160,12 @@ pub fn egress_gate_question(request: &PermissionRequest) -> Option<String> {
     // behaviour. A turn with NO origin scope installed is not an operator turn: nothing on
     // this thread says who prompted the call, so the gate fails closed to an ask rather than
     // read "no latch" as "the operator asked for this".
-    if matches!(peer_origin::current_origin_opt(), Some(o) if !o.is_untrusted()) {
+    //
+    // #756 NEW-2 (security review of PR #756): an `Operator` turn whose latch still holds the
+    // paths a mid-turn channel named is NOT a clean operator turn — #719 Q1 keeps the origin
+    // `Operator` and records the taint per path — so the ask must stand. Reading the origin
+    // alone lost the #379 ask for any egress call on such a turn.
+    if !peer_origin::turn_carries_taint() {
         return None;
     }
     let egress = egress_of(request)?;

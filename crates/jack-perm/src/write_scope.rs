@@ -213,7 +213,12 @@ impl PermissionEngine for WriteScopeEngine {
         // nothing at all (declared limit).
         if let Some((target, root, kind)) = self.protected_root_of(request, ctx) {
             let reason = protected_reason(request, &target, &root, kind);
-            if crate::peer_origin::current_origin().is_untrusted() {
+            if crate::peer_origin::current_origin().is_untrusted()
+                || matches!(
+                    crate::peer_origin::current_named_text(),
+                    Some(text) if !text.is_empty()
+                )
+            {
                 return Decision::Deny { reason };
             }
             return Decision::Ask { reason };

@@ -12498,7 +12498,12 @@ impl Agent {
             // grant the swap; under an untrusted origin (peer, recall, shell output) the brief is
             // passed as empty so the confirm-first bullet stands.
             let operator_brief = match self.untrusted_origin.lock_ok().as_ref() {
-                Some((origin, _)) => !origin.is_untrusted(),
+                // #756 NEW-3 (security review of PR #756): #719 Q1 leaves an operator-typed
+                // turn `Operator` while the latch still holds the paths a mid-turn recall
+                // named, so `origin.is_untrusted()` alone answers "the operator asked for
+                // this" for a turn that has read an untrusted block. A non-empty latch is
+                // NOT an uncontaminated operator brief, whatever the origin says.
+                Some((origin, text)) => !origin.is_untrusted() && text.is_empty(),
                 None => true,
             };
             let brief = if operator_brief {
@@ -18775,6 +18780,15 @@ impl Agent {
     /// origin. The origin is only created as `Operator` here when the latch is still empty; an
     /// existing latch (a peer, a turn-opening recall) keeps its own origin and only gains the paths.
     ///
+    /// #756 NEW-4 (security review of PR #756, LOW): the `Operator`-for-its-whole-life rule holds
+    /// for the RECALL channel only. A mid-turn TOOL RESULT (`note_tool_output`) and the
+    /// continued-fold relatch (`relatch_prefix_recall`) still go through [`Self::note_untrusted`],
+    /// which lets their origin SUPERSEDE an `Operator` latch (`TurnOrigin::supersedes` is true for
+    /// any untrusted origin over a non-untrusted one), so those two channels relabel the turn and
+    /// the side guards keyed on the origin keep firing for them. That direction is fail-closed, and
+    /// the tests at `agent.rs` (`UntrustedToolOutput` latch rows) pin it, so the two sites are left
+    /// as they are and the difference is recorded here rather than papered over.
+    ///
     /// Refusal strength is a function of the CHANNEL that supplied the matched path
     /// (`NamedPath.channel`), never of the turn's origin, so the #466/#469 protection is unchanged
     /// — the recalled path is still refused, by the named-path rule alone.
@@ -18896,6 +18910,12 @@ impl Agent {
                 jack_perm::peer_origin::TurnOrigin::UntrustedRecall
                     | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
                     | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
+                    // #756 NEW-5 (security review of PR #756): #719 Q1 leaves an operator-typed
+                    // turn `Operator` while the latch holds the paths a mid-turn recall named, so
+                    // the #575 shape-5 re-subtraction must narrow that latch too — otherwise a
+                    // queued operator brief can no longer authorise the path it names within the
+                    // same turn. `without_paths_named_by` drops only what the brief itself names.
+                    | jack_perm::peer_origin::TurnOrigin::Operator
             ) {
                 *text = text.without_paths_named_by(operator_brief);
             }

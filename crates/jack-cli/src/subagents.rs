@@ -1272,7 +1272,13 @@ impl ChildAgentFactory for ChildFactory {
         // "delegate this to a subagent" was enough to read the canary. `build` is called on the
         // parent's thread, inside the parent's tool call, so the ambient scope is the parent's.
         let inherited_origin = jack_perm::peer_origin::current_origin();
-        let inherited_text = jack_perm::peer_origin::current_text();
+        // #756 NEW-1 (security review of PR #756, HIGH): #719 Q1 leaves an operator-typed turn
+        // `Operator` while the latch still holds the paths a mid-turn recall named, so the turn's
+        // ORIGIN no longer says who supplied those paths. `current_text()` filters on
+        // `origin.is_untrusted()` and would return `None` for such a turn, seeding the child clean
+        // — the #419 hole this block exists to close. Read the named text every origin can hold
+        // and derive the seed ORIGIN from the strongest channel its named paths carry.
+        let inherited_text = jack_perm::peer_origin::current_named_text();
         // #682: a session whose repository `JACK.md` names a path outside the workspace carries
         // that latch for EVERY turn (seeded at agent construction in `turn.rs` /
         // `interactive.rs`), but `build` is normally reached on an OPERATOR turn — where the
@@ -1280,17 +1286,27 @@ impl ChildAgentFactory for ChildFactory {
         // spawned in such a session would start clean and could read the path the memory file
         // named. The ambient untrusted scope, when there IS one, keeps its own origin (the
         // stronger channel) and merely gains the memory file's named paths.
-        let seed = match (inherited_origin.is_untrusted(), inherited_text) {
-            (true, ambient) => {
+        let ambient = inherited_text.filter(|text| !text.is_empty());
+        // An untrusted turn keeps its own origin (the stronger channel); an `Operator` turn whose
+        // latch still holds named paths inherits the strongest channel they carry (#756 NEW-1).
+        let seed_origin = if inherited_origin.is_untrusted() {
+            Some(inherited_origin)
+        } else {
+            ambient
+                .as_ref()
+                .and_then(jack_perm::peer_origin::UntrustedText::strongest_channel)
+        };
+        let seed = match (seed_origin, ambient) {
+            (Some(origin), ambient) => {
                 let mut text = ambient.unwrap_or_default();
                 if let Some((_, memory_text)) =
                     crate::session_facts::untrusted_project_memory(&facts)
                 {
                     text.merge(memory_text);
                 }
-                Some((inherited_origin, text))
+                Some((origin, text))
             }
-            (false, _) => crate::session_facts::untrusted_project_memory(&facts),
+            (None, _) => crate::session_facts::untrusted_project_memory(&facts),
         };
         let agent = match seed {
             Some((origin, text)) => agent.with_untrusted_origin(origin, text),

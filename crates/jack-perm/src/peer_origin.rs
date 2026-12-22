@@ -305,6 +305,34 @@ impl UntrustedText {
         self.named.is_empty()
     }
 
+    /// The STRONGEST channel any named path of this text carries, or `None` when the text names
+    /// no path at all.
+    ///
+    /// #756 NEW-1 (security review of PR #756, HIGH): `#719 Q1` leaves an operator-typed turn
+    /// `Operator` while the latch still holds the paths a mid-turn recall named, so the turn's
+    /// ORIGIN no longer says which channel those paths came from — the per-path `channel` does.
+    /// A seam that must inherit the taint (a sub-agent spawned inside the parent's tool call)
+    /// therefore derives its seed origin from here, never from the turn's origin.
+    ///
+    /// "Strongest" is [`TurnOrigin::supersedes`]'s own rule, applied across the paths; an
+    /// `Operator` channel denies nothing and is skipped, so the answer is always an untrusted
+    /// origin or `None`.
+    #[must_use]
+    pub fn strongest_channel(&self) -> Option<TurnOrigin> {
+        let mut strongest: Option<TurnOrigin> = None;
+        for path in &self.named {
+            if !path.channel.is_untrusted() {
+                continue;
+            }
+            strongest = Some(match strongest {
+                None => path.channel,
+                Some(current) if path.channel.supersedes(current) => path.channel,
+                Some(current) => current,
+            });
+        }
+        strongest
+    }
+
     /// Drop every named path the OPERATOR's own live brief also named (#575 shape 1).
     ///
     /// A recalled block that merely ECHOES the operator's brief is not untrusted input: the brief
@@ -2041,6 +2069,26 @@ pub fn current_text() -> Option<UntrustedText> {
 #[must_use]
 pub fn current_named_text() -> Option<UntrustedText> {
     CURRENT.with(|current| current.borrow().as_ref().map(|active| active.text.clone()))
+}
+
+/// Whether the tool call on this thread is carrying any untrusted taint — by origin OR by the
+/// named paths an `Operator` latch holds.
+///
+/// #756 NEW-2/NEW-3 (security review of PR #756): `#719 Q1` keeps an operator-typed turn
+/// `Operator` while recording the paths a mid-turn channel (a recall, a tool result) named. Every
+/// side guard that used to key on `origin.is_untrusted()` alone therefore read that turn as a
+/// clean operator turn and dropped its check. This accessor is the one place that answers
+/// "is there any taint here", so those guards share a rule instead of three spellings of it.
+///
+/// `true` when NO origin scope is installed: nothing on the thread says who prompted the call,
+/// so a guard keyed on this fails closed (the #672 F1 rule).
+#[must_use]
+pub fn turn_carries_taint() -> bool {
+    match current_origin_opt() {
+        None => true,
+        Some(origin) if origin.is_untrusted() => true,
+        Some(_) => matches!(current_named_text(), Some(text) if !text.is_empty()),
+    }
 }
 
 #[cfg(test)]
