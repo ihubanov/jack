@@ -14363,7 +14363,7 @@ impl Agent {
             // #699 stage 1: the admission path — prefetched or synchronous, whichever the slot
             // allows. With the switch off this is `mid_turn_recall` and nothing else, so the
             // request is byte-identical to the pre-#699 path.
-            self.mid_turn_recall_with_prefetch(messages, &cue);
+            self.mid_turn_recall(messages, &cue);
             // #575 shape 5: re-subtract the operator's own words from a latch that is ALREADY set.
             // `note_untrusted_recall` subtracts at LATCH time and `note_untrusted` only ever merges,
             // so a path latched earlier in the turn survived the operator's own later brief. The
@@ -16565,6 +16565,35 @@ impl Agent {
     /// every later request in the same turn, but each item is cued only ONCE per turn: the append
     /// is filtered by a per-turn `injected` set, cleared at the turn boundary (#324). See
     /// [`Self::append_memory_blocks`].
+    ///
+    /// #9: with the prefetch armed this **never waits on a store query**. The request is answered
+    /// from what is already known — an answer that has landed, or the memo an earlier request
+    /// installed — and a cold cue only *kicks* the produce, whose rows land for the next request in
+    /// this turn.
+    ///
+    /// #699 stage 1: this is the **admission point** — a landed answer if there is an admissible
+    /// one, otherwise (#9) what is already known, while the produce runs on a thread; a `Miss` is
+    /// the defer arm, not an inline recall.
+    ///
+    /// Called from [`Self::append_memory_blocks`] because the memo it fills **is** that function's
+    /// input: the admitted items then ride the same `prefix_ids` delta and the same per-turn
+    /// `injected` dedupe a synchronous result would, which is the whole quality claim (same
+    /// function, same cue, same anchors, same options, same filters). Nothing downstream changes.
+    ///
+    /// One slot read, the lock held only for a clone. The key is **recomputed here** from the live
+    /// messages — the producer's key is never trusted — so the admitted answer is checked against
+    /// what this request actually asks.
+    ///
+    /// #9: a miss no longer falls through to the synchronous call. Recalled rows are context, not a
+    /// precondition, so the request is served from the memo an earlier request installed and the
+    /// in-flight produce's answer is left to land for a **later** request in the same turn. The
+    /// `last_cue` latch is deliberately **not** set on that arm: leaving the cue "changed" is what
+    /// lets the next request take the landed answer instead of skipping it as already-recalled, and
+    /// the `in_flight` guard (not the latch) is what keeps a burst of requests from spawning N
+    /// workers.
+    ///
+    /// With the prefetch not armed this is the pre-#699 synchronous path verbatim, witness and all
+    /// (none): "with it off, nothing changes" has to hold for the log too.
     fn mid_turn_recall(&self, messages: &[Message], base_cue: &str) {
         let Some(thread) = self.main_thread() else {
             return;
@@ -16572,45 +16601,21 @@ impl Agent {
         if self.recall.is_none() {
             return;
         }
-        let Some((cue, change_key)) = Self::mid_turn_inputs(messages, base_cue) else {
-            self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
-            return;
-        };
-        if self.mid_turn_cue_unchanged(&change_key) {
-            return;
-        }
-        // #699 stage 2: a cue the turn's warm set already covers is answered from it instead of
-        // paying the distinct search. This sits BEFORE the recall, which is the whole saving.
-        if self.admit_hot_set(&thread, &cue, change_key.clone()) {
-            return;
-        }
-        let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
-        self.record_mid_turn_memo(&thread, &cue, change_key, items);
-    }
-
-    /// #699 stage 1: the **admission point** — a prefetched answer, if there is an admissible one,
-    /// otherwise exactly today's recall.
-    ///
-    /// Called from [`Self::append_memory_blocks`] because the memo it fills **is** that function's
-    /// input: the prefetched items then ride the same `prefix_ids` delta and the same per-turn
-    /// `injected` dedupe a synchronous result would, which is the whole quality claim (same
-    /// function, same cue, same anchors, same options, same filters). Nothing downstream changes.
-    ///
-    /// One slot read, the lock held only for a clone. The key is **recomputed here** from the live
-    /// messages — the producer's key is never trusted — so the admitted answer is checked against
-    /// what this request actually asks. A miss, an answer for another cue, or one older than
-    /// [`COMPANION_STALE_MS`] falls through to [`Self::mid_turn_recall`] unchanged.
-    fn mid_turn_recall_with_prefetch(&self, messages: &[Message], base_cue: &str) {
-        let Some(thread) = self.main_thread() else {
-            return;
-        };
-        if self.recall.is_none() {
-            return;
-        }
-        // When the prefetch is not armed this is the pre-#699 path verbatim, and it emits no
-        // witness at all: "with it off, nothing changes" has to hold for the log too.
         if !self.companion_armed() {
-            self.mid_turn_recall(messages, base_cue);
+            let Some((cue, change_key)) = Self::mid_turn_inputs(messages, base_cue) else {
+                self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
+                return;
+            };
+            if self.mid_turn_cue_unchanged(&change_key) {
+                return;
+            }
+            // #699 stage 2: a cue the turn's warm set already covers is answered from it instead of
+            // paying the distinct search. This sits BEFORE the recall, which is the whole saving.
+            if self.admit_hot_set(&thread, &cue, change_key.clone()) {
+                return;
+            }
+            let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
+            self.record_mid_turn_memo(&thread, &cue, change_key, items);
             return;
         }
         let Some((cue, key)) = Self::mid_turn_inputs(messages, base_cue) else {
@@ -16618,9 +16623,8 @@ impl Agent {
             self.companion_witness(&thread, "skip", "cue-too-short", None, 0);
             return;
         };
-        // No memo is needed for a cue this turn already recalled, so there is nothing to prefetch
-        // and nothing to admit. Sync would return here too, and this keeps the two in step: a
-        // prefetch must never do work the synchronous path would not.
+        // No memo is needed for a cue this turn has already recalled: it is either in the memo or
+        // was already said, and the latch is what says so.
         if self.mid_turn_cue_unchanged(&key) {
             self.companion_witness(&thread, "skip", "cue-unchanged", None, 0);
             return;
@@ -16632,21 +16636,22 @@ impl Agent {
         }
         let t2 = Instant::now();
         match self.companion_take(&key) {
+            CompanionTake::Miss(why) => {
+                // #9: no inline recall. The request is served from the memo an earlier request
+                // installed and the cue is left un-latched, so the next request can take the
+                // landed answer.
+                self.companion_defer(&thread, &cue, key, why, t2);
+            }
             CompanionTake::Hit {
                 items,
                 launched_at,
                 finished_at,
             } => {
                 // Same prefix filter the sync path applies: an item the cached prefix already
-                // carries must not be re-injected just because it arrived on a thread.
+                // carries must not be re-injected just because it arrived on a thread. A wholly
+                // redundant answer is still a hit — the items are in the request already (in the
+                // prefix) — so it latches and nothing further is bought.
                 let items = self.drop_prefix_ids(items);
-                let items = if items.is_empty() {
-                    // Admissible but wholly redundant: this is a miss for injection purposes, so
-                    // take today's path rather than rendering nothing.
-                    self.drop_prefix_ids(self.mid_turn_recall_sync(&cue))
-                } else {
-                    items
-                };
                 let mut stamps = PrefetchStamps {
                     base: launched_at,
                     t0: Some(launched_at),
@@ -16658,20 +16663,6 @@ impl Agent {
                 self.record_mid_turn_memo(&thread, &cue, key, items);
                 stamps.t3 = Some(Instant::now());
                 self.companion_witness(&thread, "hit", "-", Some(stamps), n);
-            }
-            CompanionTake::Miss(why) => {
-                let mut stamps = PrefetchStamps {
-                    base: t2,
-                    t0: None,
-                    t1: None,
-                    t2: Some(t2),
-                    t3: None,
-                };
-                let items = self.drop_prefix_ids(self.mid_turn_recall_sync(&cue));
-                let n = items.len();
-                self.record_mid_turn_memo(&thread, &cue, key, items);
-                stamps.t3 = Some(Instant::now());
-                self.companion_witness(&thread, "fallback", why, Some(stamps), n);
             }
         }
     }
@@ -16935,9 +16926,6 @@ impl Agent {
         if !self.companion_armed() {
             return;
         }
-        let Some(recall) = self.recall.as_ref() else {
-            return;
-        };
         // The round boundary always has tool results, so the mid-turn cue is the right input; a
         // round with none has nothing new to key on and the next request decides.
         let Some(cue) = mid_turn_cue(messages) else {
@@ -16951,6 +16939,20 @@ impl Agent {
         if self.mid_turn_cue_unchanged(&key) {
             return;
         }
+        self.companion_produce(&cue, key);
+    }
+
+    /// The produce itself, shared by the round-boundary launch and the #9 defer arm.
+    ///
+    /// Coalescing lives here so **both** callers get it: a cue already in flight is not produced
+    /// twice, and a different cue in flight means this call is skipped rather than queued — one
+    /// worker at a time, because two would just contend for the same store. The handle is dropped,
+    /// never awaited: the answer is collected through [`CompanionState`], and a worker that overruns
+    /// is abandoned (the reader ages it out), so the turn path can never block on this.
+    fn companion_produce(&self, cue: &str, key: String) {
+        let Some(recall) = self.recall.as_ref() else {
+            return;
+        };
         let launched_at = Instant::now();
         {
             let mut st = self.companion.lock_ok();
@@ -16970,6 +16972,7 @@ impl Agent {
             st.in_flight = Some(key.clone());
             st.in_flight_at = Some(launched_at);
         }
+        let cue = cue.to_string();
         let recall = Arc::clone(recall);
         let companion = Arc::clone(&self.companion);
         let anchors = self.mid_turn_anchors();
@@ -17050,6 +17053,56 @@ impl Agent {
         }
     }
 
+    /// #9: the **defer arm** — the request does not wait for the recall.
+    ///
+    /// What the request is served from instead is the memo an earlier request in the same turn
+    /// installed; it stays untouched here on purpose. `last_cue` is deliberately **not** latched, so
+    /// the next request still sees the cue as changed and can admit the answer once it lands.
+    ///
+    /// A kick is attempted on every miss: [`Self::companion_produce`] is a no-op while one is in
+    /// flight for any cue, so a burst of requests cannot spawn N workers. A miss with an answer
+    /// already in flight (`no-answer` while `in_flight` is set) and a miss with nothing armed are
+    /// the same shape from here. The witness carries the miss reason so the arm stays visible.
+    ///
+    /// Outcome by miss kind, said plainly (the PR records this too):
+    /// * `no-answer` with nothing in flight — the cue is **cold**; the produce is kicked and its
+    ///   rows land for the next request in this turn.
+    /// * `no-answer` with one in flight — a produce is already running for this cue; the kick is a
+    ///   no-op and the answer lands for the next request.
+    /// * `other-cue` — the in-flight (or ready-but-other) answer is not about this request; it is
+    ///   left alone rather than dropped, and this cue is kicked only if nothing is in flight.
+    /// * `stale` — a landed answer aged past [`COMPANION_STALE_MS`]; it is dropped by the take and
+    ///   the cue is kicked afresh.
+    ///
+    /// A produce that lands **later** is still consumed if it is for this cue, and is dropped on
+    /// the same staleness rule if it outlives the bound; another cue's rows are never served.
+    fn companion_defer(
+        &self,
+        thread: &jack_dynmem::ThreadKey,
+        cue: &str,
+        key: String,
+        why: &'static str,
+        t2: Instant,
+    ) {
+        self.companion_produce(cue, key);
+        let stamps = PrefetchStamps {
+            base: t2,
+            t0: None,
+            t1: None,
+            t2: Some(t2),
+            t3: None,
+        };
+        // What the request actually carries, so the witness does not read as an empty recall: the
+        // memo an earlier request installed (0 when this is the turn's first, cold cue).
+        let items = self
+            .mid_turn
+            .lock_ok()
+            .memo
+            .as_ref()
+            .map_or(0, |items| items.len());
+        self.companion_witness(thread, "deferred", why, Some(stamps), items);
+    }
+
     /// #699 stage 1: the **activation witness** — one line per recall event, on **every** path
     /// including the hit and before any early return.
     ///
@@ -17057,7 +17110,8 @@ impl Agent {
     /// working prefetch was byte-identical on the log to a dead one. This line is emitted from the
     /// single admission point, so a hit cannot be silent: `result=hit` with `t0`/`t1` filled is the
     /// evidence the produce ran off the assembly path, and `result=fallback` with them `-` says it
-    /// did not and the synchronous call carried the request.
+    /// did not and the synchronous call carried the request. `result=deferred` (#9) with them `-`
+    /// says the produce was started and the request was served from the memo instead of waiting.
     fn companion_witness(
         &self,
         thread: &jack_dynmem::ThreadKey,
@@ -47747,7 +47801,7 @@ mod tests {
             });
         }
 
-        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+        agent.mid_turn_recall(&history, "the fallback ask");
 
         assert!(
             queries.lock_ok().is_empty(),
@@ -47765,45 +47819,300 @@ mod tests {
         assert_eq!(memo[0].id, "recall:offpath");
     }
 
-    /// **Fallback.** With the arm on but nothing admissible in the slot, the request takes exactly
-    /// today's synchronous recall and the memo is still built — an empty prefetch must be a
-    /// no-op, never a hole in the turn's context.
+    /// **Deferred (#9).** With the arm on but nothing admissible in the slot, the request spends
+    /// **no** synchronous recall: it is served from what is already known (nothing, on a cold cue)
+    /// and the answer is produced on a thread for the next request. A slow stub is used so the
+    /// produce is still in flight when the assertions run. This is the #9 behaviour — an empty slot
+    /// is a defer, not an inline wait.
     #[tokio::test]
-    async fn an_empty_slot_falls_back_to_the_sync_recall() {
+    async fn an_empty_slot_defers_instead_of_recalling_inline() {
+        let (agent, _queries) = sleepy_agent("sess-699-fallback", Duration::from_millis(300));
+
+        let history = tool_round_history("NEWFILE src/foo.rs is the report that changed");
+        agent.mid_turn_recall(&history, "the fallback ask");
+
+        assert!(
+            agent.mid_turn.lock_ok().last_cue.is_none(),
+            "the cue is left un-latched, so the landed answer is taken next request"
+        );
+        assert!(
+            agent.mid_turn.lock_ok().memo.is_none(),
+            "a cold first request has no rows to serve yet — the produce is in flight"
+        );
+
+        // The produce was kicked: it is on a thread and answers for the cue.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while agent.companion.lock_ok().ready.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the kicked produce never published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settled = agent.companion_take(&cue_change_key(
+            &mid_turn_cue(&history).expect("a tool round has a cue"),
+        ));
+        match settled {
+            CompanionTake::Hit { items, .. } => {
+                assert_eq!(
+                    items.len(),
+                    2,
+                    "the kicked answer is the real recall result"
+                )
+            }
+            CompanionTake::Miss(why) => panic!("the kicked produce must be admissible: {why}"),
+        }
+    }
+
+    /// A recall dep that **sleeps** before answering, so a caller's wall time says whether it
+    /// waited. `items` are returned numbered, and the cue log is kept for the frequency claims.
+    struct SleepyRecall {
+        delay: Duration,
+        queries: Arc<Mutex<Vec<String>>>,
+        items: usize,
+    }
+
+    impl jack_dynmem::RecallDeps for SleepyRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            self.queries.lock_ok().push(query_text.to_string());
+            std::thread::sleep(self.delay);
+            (0..self.items)
+                .map(|i| jack_dynmem::RecalledItem {
+                    id: format!("s:{i}"),
+                    text: format!("SLEPT-{i}"),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                })
+                .collect()
+        }
+
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    /// A prefetch-armed agent whose recall sleeps `delay` on every query. `memory_prefetch` is set
+    /// directly (it resolves from the environment at construction).
+    fn sleepy_agent(session: &str, delay: Duration) -> (Agent, Arc<Mutex<Vec<String>>>) {
         let queries = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(Mutex::new(0));
         let mut agent = Agent::new(
             Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
             AgentConfig {
                 model: "stub-model".into(),
-                session_id: Some("sess-699-fallback".into()),
+                session_id: Some(session.into()),
                 context_window: Some(32_000),
                 ..Default::default()
             },
         )
-        .with_dynmem(Box::new(NumberedRecall {
+        .with_dynmem(Box::new(SleepyRecall {
+            delay,
             queries: queries.clone(),
-            calls: calls.clone(),
             items: 2,
         }))
         .with_memory_prefetch();
         agent.memory_prefetch = true;
+        (agent, queries)
+    }
 
-        let history = tool_round_history("NEWFILE src/foo.rs is the report that changed");
-        agent.mid_turn_recall_with_prefetch(&history, "the fallback ask");
+    /// **#9 RED.** The completion path must not wait on a slow recall. A recall that sleeps far
+    /// longer than the assertion budget must leave the request returning almost immediately — the
+    /// elapsed time is the whole claim, and before this change the `Miss` arm called the synchronous
+    /// recall inline and the request took the full sleep.
+    #[tokio::test]
+    async fn a_slow_recall_does_not_hold_the_completion_request_path() {
+        const SLEEP_MS: u64 = 1_500;
+        let (agent, _queries) =
+            sleepy_agent("sess-9-slow-completion", Duration::from_millis(SLEEP_MS));
+        let history = tool_round_history("NEWFILE src/slow.rs is the report that changed");
 
-        assert_eq!(
-            *calls.lock_ok(),
-            1,
-            "with nothing admissible the synchronous recall carries the request exactly once"
+        let started = Instant::now();
+        agent.mid_turn_recall(&history, "the fallback ask");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(SLEEP_MS / 2),
+            "the request must not wait on the recall: took {elapsed:?} against a {SLEEP_MS} ms \
+             recall (a serialised path would take the whole sleep)"
         );
+    }
+
+    /// **#9 RED, opening path.** `mid_turn_recall` — the plain entry point — must not wait on a
+    /// cold recall either, with the prefetch armed. Same elapsed-time claim as above.
+    #[tokio::test]
+    async fn a_slow_recall_does_not_hold_the_opening_request_path() {
+        const SLEEP_MS: u64 = 1_500;
+        let (agent, _queries) =
+            sleepy_agent("sess-9-slow-opening", Duration::from_millis(SLEEP_MS));
+        let history = tool_round_history("NEWFILE src/slowopen.rs is the report that changed");
+
+        let started = Instant::now();
+        agent.mid_turn_recall(&history, "the fallback ask");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(SLEEP_MS / 2),
+            "the opening path must not wait on the recall: took {elapsed:?} against a \
+             {SLEEP_MS} ms recall"
+        );
+    }
+
+    /// **#9, frequency is not cut.** A deferred produce still answers the same cue with the same
+    /// options, and its rows are served on the **next** request of the turn — the request that
+    /// kicked it services from the memo, the one after it takes the landed answer.
+    #[tokio::test]
+    async fn a_deferred_answer_lands_for_the_next_request_and_latches() {
+        let (agent, queries) = sleepy_agent("sess-9-lands", Duration::from_millis(60));
+        let history = tool_round_history("NEWFILE src/lands.rs is the report that changed");
+
+        agent.mid_turn_recall(&history, "the fallback ask");
+        assert!(
+            agent.mid_turn.lock_ok().memo.is_none(),
+            "the kicking request is served from nothing — the produce has not landed yet"
+        );
+
+        // Wait for the produce to publish, then the next request admits it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while agent.companion.lock_ok().ready.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the deferred produce never landed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        agent.mid_turn_recall(&history, "the fallback ask");
         let memo = agent
             .mid_turn
             .lock_ok()
             .memo
             .clone()
-            .expect("the fallback still builds the memo");
-        assert_eq!(memo.len(), 2, "the sync answer is intact, not truncated");
+            .expect("the landed answer is admitted and stored on the next request");
+        assert_eq!(memo.len(), 2, "the produced rows are served whole");
+        assert!(
+            agent.mid_turn.lock_ok().last_cue.is_some(),
+            "an admission latches the cue, so it is not re-bought"
+        );
+
+        // Frequency: exactly one store query for the cue (the kick), none on the admission.
+        assert_eq!(
+            queries
+                .lock_ok()
+                .iter()
+                .filter(|q| q.contains("NEWFILE src/lands.rs"))
+                .count(),
+            1,
+            "the cue is recalled exactly once; the admission is free"
+        );
+    }
+
+    /// **#9, coalescing.** A burst of requests for one cold cue must not spawn a worker each: the
+    /// in-flight guard admits one produce, so the store is asked exactly once.
+    #[tokio::test]
+    async fn a_burst_of_requests_spawns_one_producer_for_one_cue() {
+        let (agent, queries) = sleepy_agent("sess-9-burst", Duration::from_millis(200));
+        let history = tool_round_history("NEWFILE src/burst.rs is the report that changed");
+
+        for _ in 0..5 {
+            agent.mid_turn_recall(&history, "the fallback ask");
+        }
+
+        // Wait for the one legitimately-spawned worker to reach the store, so the count below is
+        // not read before it has run.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queries.lock_ok().is_empty() {
+            assert!(Instant::now() < deadline, "no produce ran at all");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            agent.mid_turn.lock_ok().last_cue.is_none(),
+            "no request latched: all five were served from the (empty) memo while one produce ran"
+        );
+        assert_eq!(
+            queries
+                .lock_ok()
+                .iter()
+                .filter(|q| q.contains("NEWFILE src/burst.rs"))
+                .count(),
+            1,
+            "five requests against one cold cue ask the store exactly once"
+        );
+    }
+
+    /// **#9, never another cue's rows.** A deferred request is served the memo an earlier cue
+    /// installed only when the cue is unchanged; a changed cue is served from nothing and kicked
+    /// afresh, never from the previous cue's rows.
+    #[tokio::test]
+    async fn a_deferred_request_never_serves_another_cues_rows() {
+        let (agent, _queries) = sleepy_agent("sess-9-other", Duration::from_millis(40));
+
+        // Turn one cue runs to completion so a memo of ITS rows exists.
+        let first = tool_round_history("NEWFILE src/first.rs is the first subject");
+        let key = cue_change_key(&mid_turn_cue(&first).expect("a cue"));
+        {
+            let mut st = agent.companion.lock_ok();
+            let now = Instant::now();
+            st.ready = Some(CompanionPrefetch {
+                key: key.clone(),
+                launched_at: now,
+                at: now,
+                items: vec![prefetch_item("recall:first")],
+            });
+        }
+        agent.mid_turn_recall(&first, "the ask");
+        assert_eq!(
+            agent.mid_turn.lock_ok().memo.as_ref().map_or(0, Vec::len),
+            1
+        );
+
+        // A changed cue: the kick happens, the memo is the previous cue's and is *stale* rows the
+        // next admission replaces — but the request is not blocked and not latched.
+        let second = tool_round_history("SECONDBATCH src/second.rs is a different subject");
+        agent.mid_turn_recall(&second, "the ask");
+        assert!(
+            !agent
+                .mid_turn
+                .lock_ok()
+                .last_cue
+                .as_deref()
+                .unwrap()
+                .contains("SECONDBATCH"),
+            "the changed cue is not latched by a defer"
+        );
+
+        // The landed second-cue answer is admitted on the next request and replaces the memo.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while agent.companion.lock_ok().ready.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the second-cue produce never landed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        agent.mid_turn_recall(&second, "the ask");
+        let memo = agent
+            .mid_turn
+            .lock_ok()
+            .memo
+            .clone()
+            .expect("the second answer");
+        assert_eq!(memo.len(), 2, "the second cue's own rows are served");
+        assert!(
+            memo.iter().all(|item| item.id.starts_with("s:")),
+            "never the first cue's `recall:first` row: {:?}",
+            memo.iter().map(|i| &i.id).collect::<Vec<_>>()
+        );
     }
 
     // --- #768: the task identity a wake cannot move ----------------------------------------------
