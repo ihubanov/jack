@@ -2281,11 +2281,18 @@ impl SageSurface {
         // fall-open (the envelope's `filter_note` carries the reason).
         // #270: `in <N> ms` on the same line as the outcome, so recall latency is readable per
         // call and comparable across builds without a proxy measurement.
-        jack_provider::debug::log(&sage_recall_line(
-            outcome.status(),
-            outcome.envelope().recall_mode.as_str(),
+        // #764: the line now names a node REFUSAL plainly ("refused via … — recall refused: 422
+        // too broad") instead of the misleading `empty via keyword_only` the #345 degrade envelope
+        // used to produce; a transport failure keeps the old wording. The lane token stays
+        // machine-readable, so tests keying on `via <lane>` keep working.
+        jack_provider::debug::log(&sage_recall_log_line(
+            &outcome,
             started.elapsed().as_millis(),
         ));
+        // #764: record the outcome in the bounded ring the new `recall-not-refused` vitals row
+        // reads, at the ONE choke point every real recall passes (see `recall_health`). `recall`
+        // is the mid-turn read path the incident was about — every turn's memory read lands here.
+        crate::vitals::record_real_recall_query_failed(outcome.envelope().query_failed);
         // #603: that line is invisible without `--debug`, so a degraded recall — the managed node
         // died, the embedder is still alive, and the query degraded to an empty answer — reached
         // the operator on no channel at all. The session-notice channel this file already uses for
@@ -2348,6 +2355,9 @@ impl SageSurface {
         }
         match attempted {
             Ok(mut outcome) => {
+                // #764: the second real recall path (the model-facing tool) records into the same
+                // ring, so the new vitals row sees every real recall and never the canary.
+                crate::vitals::record_real_recall_query_failed(outcome.envelope().query_failed);
                 // #708 layer 3: the model-facing recall is a SECOND path onto the same node state,
                 // and it never went through `recall()` — so before this line a session whose only
                 // recalls were `sage_recall` calls could read a degraded answer in silence. The
@@ -2731,6 +2741,64 @@ pub(crate) fn sage_recall_line(status: RecallStatus, lane: &str, ms: u128) -> St
         "jack-sage-recall: {} via {lane} in {ms} ms",
         status_word(status)
     )
+}
+
+/// #764: the `--debug` line for a recall the NODE REFUSED, instead of the misleading
+/// `empty via keyword_only` the #345 degrade envelope used to produce.
+///
+/// The degrade arm wraps a failed query (`wire.rs`'s `sage_recall` `Err` branch) into an `Ok`
+/// envelope carrying `query_failed`, `recall_mode = keyword_only`, and the error's own `Display`
+/// in `filter_note`. On a node that answers HTTP 422 `"Too many candidates require
+/// authorization; …"` because `domain_tag` was `""`, every real recall landed in that arm — and
+/// the line said the store was **empty** on the keyword lane, which is a lane property, not the
+/// refusal it actually was. The machine vocabulary is kept: the status token says `refused` and
+/// `via {lane}` still names the lane the envelope reported, so a grep for the lane token keeps
+/// working; the prose after the em dash names the refusal plainly.
+pub(crate) fn sage_recall_refused_line(lane: &str, refusal: &str, ms: u128) -> String {
+    format!("jack-sage-recall: refused via {lane} in {ms} ms — recall refused: {refusal}")
+}
+
+/// #764: derive the refusal phrase from a #345 degrade note, or `None` when the note does not
+/// carry an HTTP status (a transport failure — the node never answered — keeps the old wording,
+/// and #697's FAIL keys on that).
+///
+/// The note is `recall query failed ({err}); returning a degraded, empty result`, where `err` is
+/// `SageError::Rejected`'s `Display`: `POST /v1/memory/hybrid: HTTP 422: {…node body…}`. The
+/// phrase is read from the node's OWN body text ("too many candidates" → "too broad"), not a
+/// hardcoded guess, so a different status or body cannot be reported as a too-broad query.
+pub(crate) fn refusal_from_note(note: &str) -> Option<String> {
+    let at = note.find("HTTP ")?;
+    let rest = &note[at + "HTTP ".len()..];
+    let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if code.is_empty() {
+        return None;
+    }
+    let lower = note.to_ascii_lowercase();
+    let why = if lower.contains("too many candidates") || lower.contains("too broad") {
+        Some("too broad")
+    } else if code.starts_with('5') {
+        Some("server error")
+    } else if code == "401" || code == "403" {
+        Some("not authorized")
+    } else {
+        None
+    };
+    Some(match why {
+        Some(phrase) => format!("{code} {phrase}"),
+        None => code,
+    })
+}
+
+/// #764: the line for one recall outcome, choosing the refusal wording when the degrade arm's
+/// cause was a node REFUSAL (an HTTP answer) rather than a transport failure.
+pub(crate) fn sage_recall_log_line(outcome: &RecallOutcome, ms: u128) -> String {
+    let envelope = outcome.envelope();
+    if envelope.query_failed {
+        if let Some(refusal) = envelope.filter_note.as_deref().and_then(refusal_from_note) {
+            return sage_recall_refused_line(envelope.recall_mode.as_str(), &refusal, ms);
+        }
+    }
+    sage_recall_line(outcome.status(), envelope.recall_mode.as_str(), ms)
 }
 
 /// #201: the cross-session **decisions tier** of the read side — a [`jack_dynmem::RecallDeps`]
@@ -6349,6 +6417,87 @@ mod tests {
         }
     }
 
+    /// #764: a recall the NODE REFUSED must be logged as that refusal, not as `empty via
+    /// keyword_only` (a lane property), and the phrase must come from the node's own body text.
+    ///
+    /// The live shape (2026-12-22): the node answers HTTP 422 `"Too many candidates require
+    /// authorization; …"` to a `domain_tag: ""` recall; the #345 degrade arm wraps that into an `Ok`
+    /// envelope carrying `query_failed`, `recall_mode = keyword_only` and the error's `Display` in
+    /// `filter_note`. The line used to read `jack-sage-recall: empty via keyword_only in N ms` —
+    /// the misleading line operators chased for two days.
+    #[test]
+    fn a_refused_recall_line_names_the_refusal_and_keeps_the_lane_token() {
+        let note = "recall query failed (POST /v1/memory/hybrid: HTTP 422: {\"detail\":\"Too many \
+                    candidates require authorization; choose a domain, provider, tag, or tighter \
+                    status filter.\"}); returning a degraded, empty result";
+        let mut env = envelope(true);
+        env.recall_mode = jack_sage::RECALL_MODE_KEYWORD.to_string();
+        env.semantic_degraded = true;
+        env.filter_note = Some(note.to_string());
+        let outcome = RecallOutcome::from_envelope(env);
+
+        let line = sage_recall_log_line(&outcome, 12);
+        assert_eq!(
+            line,
+            "jack-sage-recall: refused via keyword_only in 12 ms — recall refused: 422 too broad"
+        );
+        assert!(
+            !line.contains("empty via"),
+            "a refusal must never read as an empty lane: {line}"
+        );
+        // Machine vocabulary kept: the status token says `refused` and `via {lane}` still names
+        // the lane the envelope reported, so a grep on the token keeps working.
+        assert!(
+            line.starts_with("jack-sage-recall: refused via keyword_only"),
+            "{line}"
+        );
+    }
+
+    /// #764: the refusal phrase is derived from the node's body text, never hardcoded: a 422 that
+    /// does NOT say "too many candidates" reports just the code, and a transport failure (no HTTP
+    /// status at all) keeps the old wording — what #697's FAIL keys on.
+    #[test]
+    fn a_refusal_phrase_is_read_from_the_node_body_not_guessed() {
+        assert_eq!(
+            refusal_from_note("recall query failed (POST /v1/memory/hybrid: HTTP 422: too broad)"),
+            Some("422 too broad".to_string())
+        );
+        assert_eq!(
+            refusal_from_note("recall query failed (POST /v1/memory/hybrid: HTTP 422: {})"),
+            Some("422".to_string()),
+            "a 422 that names no cause must not be reported as `too broad`"
+        );
+        assert_eq!(
+            refusal_from_note("recall query failed (POST /v1/memory/hybrid: HTTP 403: nope)"),
+            Some("403 not authorized".to_string())
+        );
+        assert_eq!(
+            refusal_from_note("recall query failed (SAGE transport error: connection refused)"),
+            None,
+            "a dead node is a transport failure, not a refusal"
+        );
+        // And with no HTTP status the line keeps the pre-#764 wording, so #697 is untouched.
+        let mut env = envelope(true);
+        env.recall_mode = jack_sage::RECALL_MODE_KEYWORD.to_string();
+        env.filter_note = Some("recall query failed (SAGE transport error: refused)".to_string());
+        let outcome = RecallOutcome::from_envelope(env);
+        let line = sage_recall_log_line(&outcome, 5);
+        assert_eq!(line, "jack-sage-recall: empty via keyword_only in 5 ms");
+    }
+
+    /// #764: a healthy recall's line is byte-for-byte what it was before — the refusal wording
+    /// only takes over when `query_failed` is set.
+    #[test]
+    fn a_healthy_recall_line_is_unchanged_by_the_refusal_wording() {
+        let mut env = envelope(false);
+        env.recall_mode = "hybrid".to_string();
+        let outcome = RecallOutcome::from_envelope(env);
+        assert_eq!(
+            sage_recall_log_line(&outcome, 9),
+            "jack-sage-recall: empty via hybrid in 9 ms"
+        );
+    }
+
     /// #909: the session warning is ONE line, `warning: ` prefixed, naming the refused domain and
     /// both remedies, and saying it is permanent for the session. Nothing else belongs in it: the
     /// operator reads it once, in a transcript, and has to act on it.
@@ -9681,25 +9830,22 @@ mod tests {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&hits);
         std::thread::spawn(move || {
-            // Serve the embed/query pair for the FIRST refresh, then keep accepting so a second
-            // refresh would be visible as a deeper count.
-            for pair in 0..2 {
+            // Answer every request by path: the first refresh is ONE embed plus ONE scoped query
+            // per domain (#764 fans the recall out over `recall_domains`), and any request beyond
+            // that is a repeated cue buying the answer a second time. Bounded so the thread ends
+            // with the test rather than blocking forever on `accept`.
+            for _ in 0..64 {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
-                read_full_request(&mut sock);
-                if pair == 0 {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                }
-                let _ = sock.write_all(embed.as_bytes());
-                let _ = sock.flush();
-                drop(sock);
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                read_full_request(&mut sock);
+                let request = read_full_request(&mut sock);
                 counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let _ = sock.write_all(query.as_bytes());
+                let body = if request.contains("/embed") {
+                    &embed
+                } else {
+                    &query
+                };
+                let _ = sock.write_all(body.as_bytes());
                 let _ = sock.flush();
             }
         });
@@ -9734,9 +9880,12 @@ mod tests {
         let filled = wait_for_decisions(&tier, "a durable fact", 4);
         assert_eq!(filled.len(), 1, "the first refresh must land: {filled:?}");
         let after_fill = hits.load(std::sync::atomic::Ordering::Acquire);
+        // One embed + one scoped query per domain (#764): the fan-out is the price of never
+        // sending an empty `domain_tag`, and the slot must stop every repeat after this.
+        let per_refresh = 1 + jack_sage::recall_domains().len();
         assert_eq!(
-            after_fill, 2,
-            "the first refresh spends one embed + one query"
+            after_fill, per_refresh,
+            "the first refresh spends one embed + one scoped query per domain"
         );
 
         // Every repeat is identical and must be answered from the slot: give a would-be second

@@ -95,7 +95,9 @@ impl<T: SageTransport> HookedSage<T> {
     ///
     /// [`SageError`] iff the node is unreachable/malformed.
     pub fn session_start(&self, query: &str) -> Result<String, SageError> {
-        let outcome = self.recall_request(&RecallRequest::new(query))?;
+        // #764: same shared constructor as `mid_turn_recall` — the prefetch recall never ships an
+        // empty `domain_tag` either.
+        let outcome = self.recall_request(&crate::recall_request(query))?;
         Ok(self.render_warm(&outcome))
     }
 
@@ -125,7 +127,17 @@ impl<T: SageTransport> HookedSage<T> {
     ///
     /// [`SageError`] iff the node is unreachable or the embedding step fails.
     pub fn mid_turn_recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        self.recall_request(&RecallRequest::new(query))
+        // #764: the real recall body is built by the SAME public constructor `jack vitals`'s
+        // canary calls (`jack_sage::recall_request`), so the probe and the real path cannot drift
+        // apart again — #643 was exactly that (the canary scoped itself by hand while the real
+        // path sent `domain_tag: ""`, and the node refused it with HTTP 422 for two days).
+        let mut request = crate::recall_request(query);
+        // #537: a session role (`with_domain`) is an explicit request-domain FILTER and still wins
+        // over the default home domain the constructor names.
+        if let Some(role) = &self.domain {
+            request.domain = Some(role.clone());
+        }
+        self.recall_request(&request)
     }
 
     /// Recall for an explicit [`RecallRequest`] (the model-facing `sage_recall` tool, #322).
