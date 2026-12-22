@@ -109,6 +109,7 @@ impl ToolRunner for FlaggedRunner {
     async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
             harness_authored: self.harness_authored,
+            floor_refused: false,
             content: self.content.clone(),
             blocks: None,
             transcript: None,
