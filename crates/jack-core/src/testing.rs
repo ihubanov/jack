@@ -197,6 +197,7 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,
@@ -212,6 +213,7 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,
@@ -227,6 +229,7 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: content.into(),
                 blocks: Some(blocks),
                 transcript: None,
@@ -242,6 +245,7 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: content.into(),
                 blocks: None,
                 transcript: Some(transcript),
@@ -260,6 +264,7 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: content.into(),
                 blocks: None,
                 transcript: None,

@@ -6973,6 +6973,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             let (blocks, transcript) = route_read_payload(data);
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content,
                 blocks,
                 transcript,
@@ -6990,17 +6991,29 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             is_error: true,
             outcome: None,
             harness_authored,
+            floor_refused: false,
         },
         // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
         // harness-authored. The reason may NAME a path, and may never re-latch it.
-        jack_tools::Outcome::Denied { reason } => ToolOutput {
-            content: reason,
-            blocks: None,
-            transcript: None,
-            is_error: true,
-            outcome: None,
-            harness_authored: true,
-        },
+        //
+        // #702 row 7: whether this denial came from the BUILT-IN REDIRECT floor is decided HERE,
+        // where the permission layer's own sentence is still in hand, and carried to the loop as a
+        // typed flag — never re-derived there from the result text.
+        jack_tools::Outcome::Denied { reason } => {
+            // `reason` here IS the permission layer's own sentence (the `Deny(DECISION)` arm of
+            // `ToolRuntime::invoke`), so recognising this floor at the producer is not the text
+            // guess #702 row 7 removed — the loop never re-derives it from a tool result.
+            let floor_refused = reason.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
+            ToolOutput {
+                content: reason,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+                harness_authored: true,
+                floor_refused,
+            }
+        }
     }
 }
 
@@ -7113,6 +7126,7 @@ impl ToolRunner for DenyRunner {
                 // #375 security review: a refusal JACK wrote about the call is harness-authored
                 // bytes — it names no external content, so it must not taint the turn.
                 harness_authored: true,
+                floor_refused: false,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -7206,6 +7220,7 @@ impl ToolRunner for EgressInterceptRunner {
                         // harness-authored bytes naming no external content, so it must not taint
                         // the turn that reads it (the same rule as `DenyRunner`'s refusal).
                         harness_authored: true,
+                        floor_refused: false,
                         content: reason,
                         blocks: None,
                         transcript: None,
@@ -7269,6 +7284,7 @@ impl ToolRunner for McpRunner {
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
                         harness_authored: false,
+                        floor_refused: false,
                         content: message,
                         blocks: None,
                         transcript: None,
@@ -9873,6 +9889,7 @@ mod deny_tests {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -10025,6 +10042,7 @@ mod egress_intercept_tests {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
                 harness_authored: false,
+                floor_refused: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
