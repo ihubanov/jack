@@ -93,6 +93,25 @@ pub enum TranscriptEvent {
         /// The description of the watch the elided window belonged to.
         description: String,
     },
+    /// **#702 row 8**: a text block the **harness** rendered as a recall frame — the
+    /// `<recalled-memory>` / `<mid-turn-recall>` / `<memory>` block `attachment_with_context`
+    /// writes, and the standalone frame `corrections_message` writes.
+    ///
+    /// The frame text still rides the same message — the model has to see it — but the record is
+    /// the **producer's claim** that this block is a frame jack rendered, so a consumer answers
+    /// "does this block carry a recall frame?" from the type and never from the block's own bytes.
+    /// Recalled item text is model-authored and derived from external content, so a block that
+    /// merely SPELLS an opening tag line and the disclaimer is ordinary message text: it carries
+    /// no record, wins no frame privilege, and no corrections section is ever spliced inside it.
+    /// Transcripts written before this record existed carry no claim either, and fail to the safe
+    /// side (no frame, so the corrections section renders ahead of the block, escaped).
+    RecallFrame {
+        /// The frame's own opening tag name, without angle brackets — `recalled-memory`,
+        /// `mid-turn-recall` or `memory`. It is the tag the producer wrote the head with
+        /// (`<{tag}>\n` followed by the recall disclaimer), so the head's length is the
+        /// producer's own, not a `<…>` line read back out of the text.
+        tag: String,
+    },
 }
 
 /// #375: the opening delimiter of the provenance frame a **tool result** is rendered in.
