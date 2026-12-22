@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use std::io;
 
@@ -434,12 +433,9 @@ impl PeerInbox {
             for frame in deliver_rx {
                 on_message(frame);
             }
-            reader_side.join().unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "the peer read thread panicked",
-                ))
-            })
+            reader_side
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("the peer read thread panicked")))
         })
     }
 

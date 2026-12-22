@@ -1,0 +1,21 @@
+Relates to #775: release the sender's EOF as soon as it half-closes
+
+#778 waited a fixed 200 ms grace for the sender's half-close before running the
+delivery callback. Measured on the real sender (0.2.5022, official envelope,
+arrival recorded on a private replyTo socket): the receipt is NOT the loss — it
+comes back in 0.3 ms idle and <= 6.1 ms against a busy session, and all 12/12
+messages arrived. The loss is the RELEASE: EOF lands 0.6 ms after the receipt
+when idle but 17-31 ms when the session is mid-turn, where the callback blocks
+on the turn's locks. A sender that closes later than the grace therefore still
+waits out a whole turn. No grace value fixes that — it is a guess about another
+process's schedule.
+
+Move the read side to its own scoped thread; delivery stays on the caller's
+thread over one FIFO mpsc channel, so order is preserved, on_message gains no
+Sync bound and still finishes before serve returns. The loop is always parked in
+read_line, so it sees the FIN the moment it arrives and writes the EOF
+unconditionally. sender_closed, readable_within and CLOSE_GRACE become dead.
+
+Test: a_sender_that_half_closes_later_than_the_grace_is_still_released_promptly
+holds 600 ms (past any grace) then half-closes while the callback blocks, and
+requires EOF within 700/300 ms. It fails on the 200 ms #778 shape.
