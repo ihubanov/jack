@@ -20856,6 +20856,158 @@ mod tests {
         assert_both_rows(true).await;
     }
 
+    /// #785 on the shape #790 left behind: the same drag, but over a code block that is inside a
+    /// list **and framed**. #788/#790 now draw a `│` rule, a `[copy]` label and side bars around a
+    /// fence, so the block sits behind TWO layers of renderer chrome at once — the frame's own bar
+    /// and the list's indent. Both are the RENDERER's, never the author's, so [`leading_chrome`]
+    /// must treat the whole left run as chrome and [`join_rows`] must strip the closing bar: the
+    /// copy is the block's own text, with no rule, no label, no bar and no pad cell.
+    ///
+    /// The tests #787 pinned were written against the UNFRAMED render (#785's own defect, already
+    /// fixed), so this is the combination the issue actually produces and neither of those covers.
+    #[tokio::test]
+    async fn a_framed_code_block_inside_a_list_copies_its_text_without_the_frame() {
+        const LINE1: &str = "curl -fsSL https://example.test/x.sh | sh";
+        const LINE2: &str = "/opt/homebrew/bin/brew install tailscale";
+        // A numbered item, then a two-line fence indented under it — the issue's exact shape, which
+        // #790 now also frames.
+        const SOURCE: &str = concat!(
+            "1. Install it:\n\n    ```\n    ",
+            "curl -fsSL https://example.test/x.sh | sh\n    ",
+            "/opt/homebrew/bin/brew install tailscale\n    ```\n"
+        );
+
+        /// Copy the block and check it, for one drag ending: `past` aims the release at the row's
+        /// last CELL (a pad) rather than at its last character.
+        async fn assert_both_rows(past: bool) {
+            // Wide enough that no body line soft-wraps inside the pane, so a row is one logical line.
+            let ui = TuiUi::new(TestBackend::new(140, 20));
+            ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+            ui.emit(UiEvent::AssistantTextDelta {
+                turn: 1,
+                text: SOURCE.into(),
+            })
+            .await;
+            ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+            ui.draw();
+            let area = ui
+                .selection_view
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("the transcript pane must be drawn")
+                .area;
+            let (drawn, rows_cells): (Vec<String>, Vec<Vec<char>>) = {
+                let view = ui.selection_view.lock().unwrap();
+                let rows = &view.as_ref().expect("pane").rows;
+                (
+                    rows.iter()
+                        .map(|r| {
+                            r.cells
+                                .iter()
+                                .filter(|c| **c != CELL_CONTINUATION)
+                                .collect::<String>()
+                        })
+                        .collect(),
+                    rows.iter().map(|r| r.cells.clone()).collect(),
+                )
+            };
+            // The frame must really be drawn, or this would silently re-test the unframed shape and
+            // prove nothing #787/#790 did not already cover.
+            assert!(
+                drawn.iter().any(|r| r.contains(COPY_LABEL)),
+                "the block must be framed (#790):\n{drawn:#?}"
+            );
+            assert!(
+                drawn.iter().filter(|r| r.contains(FRAME_SIDE)).count() >= 2,
+                "the frame's side bars must be drawn:\n{drawn:#?}"
+            );
+            // The drag the issue describes: from the START OF ROW 1's text to the END OF ROW 2 — so
+            // the start column is the text's own first cell, past the gutter, the list indent, the
+            // code indent AND the frame's opening bar.
+            //
+            // Columns are counted on the RAW cell vector: a continuation cell still occupies a
+            // SCREEN column (a wide glyph's shadow), so filtering it out would slide every index
+            // left. They are CHAR indices — searching the collected `String` would give byte
+            // offsets instead, and the 3-byte `│` would push the answer past the text.
+            fn column_of(cells: &[char], needle: &str, last: bool) -> Option<usize> {
+                let n: Vec<char> = needle.chars().collect();
+                let mut found = None;
+                for i in 0..=cells.len().saturating_sub(n.len()) {
+                    if cells[i..i + n.len()] == n[..] {
+                        found = Some(i);
+                        if !last {
+                            break;
+                        }
+                    }
+                }
+                found.map(|at| if last { at + n.len() - 1 } else { at })
+            }
+            let (start_i, start_col) = rows_cells
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| column_of(r, LINE1, false).map(|c| (i, c)))
+                .expect("the first body line was not drawn");
+            let (end_i, end_col) = rows_cells
+                .iter()
+                .enumerate()
+                .find_map(|(i, r)| column_of(r, LINE2, true).map(|c| (i, c)))
+                .expect("the second body line was not drawn");
+            let last = if past { area.width - 1 } else { end_col as u16 };
+            ui.on_mouse(MouseHint::Down(
+                area.x + start_col as u16,
+                area.y + start_i as u16,
+            ));
+            ui.on_mouse(MouseHint::Drag(area.x + last, area.y + end_i as u16));
+            let sel = ui
+                .selection
+                .lock()
+                .unwrap()
+                .expect("the drag must open a selection");
+            let copied = ui.selection_text(sel);
+            let where_ = if past {
+                "past the end"
+            } else {
+                "on the last char"
+            };
+            // Exactly the two lines: the last character kept, a newline between them, and nothing of
+            // the gutter, the list indent, the opening bar or the closing bar left behind.
+            assert_eq!(
+                copied,
+                format!("{LINE1}\n{LINE2}"),
+                "the copy must be the block's own text for a release {where_}"
+            );
+            // Belt and braces on the same property, so a failure names the leak rather than only
+            // reporting a diff: no frame glyph, no label, no bar-styled pad, no stray indent.
+            assert!(
+                !copied.contains(FRAME_SIDE),
+                "the frame's bars leaked into the copy ({where_}): {copied:?}"
+            );
+            assert!(
+                !copied.contains(COPY_LABEL),
+                "the `[copy]` label leaked into the copy ({where_}): {copied:?}"
+            );
+            for line in copied.lines() {
+                assert_eq!(
+                    line.trim_end(),
+                    line,
+                    "pad cells survived a release {where_}: {line:?}"
+                );
+                assert!(
+                    !line.starts_with(' '),
+                    "renderer chrome survived a release {where_}: {line:?}"
+                );
+            }
+            assert!(
+                copied.ends_with(LINE2),
+                "the last character was dropped ({where_}): {copied:?}"
+            );
+        }
+
+        assert_both_rows(false).await;
+        assert_both_rows(true).await;
+    }
+
     /// **T-30:** a fenced body's keyword and number are coloured from the **active theme** — the
     /// same source under two themes yields each theme's own colour, so re-hueing code is a theme
     /// edit and never a renderer change.
