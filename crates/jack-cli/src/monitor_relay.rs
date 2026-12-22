@@ -1311,8 +1311,14 @@ mod tests {
             1,
             "the first window is delivered and wakes"
         );
+        // Drain the first delivery, or it sits in the channel and `is_empty()` below cannot hold.
+        assert_eq!(reports.drain().len(), 1, "the first window is deposited");
         for clock in ["09:55:16", "09:56:06", "09:56:47", "09:57:37"] {
-            relay.event(event("watch sarah-mac", &format!("{clock} offline\n"), None));
+            relay.event(event(
+                "watch sarah-mac",
+                &format!("{clock} offline\n"),
+                None,
+            ));
         }
         assert_eq!(
             wakes.load(Ordering::SeqCst),
@@ -1354,7 +1360,11 @@ mod tests {
         relay.event(event("watch sarah-mac", "09:57:37 up, tx 468\n", None));
         assert_eq!(reports.drain().len(), 1, "the first window is delivered");
         for head in ["09:57:52", "09:58:07", "09:58:22"] {
-            relay.event(event("watch sarah-mac", &format!("{head} up, tx 936\n"), None));
+            relay.event(event(
+                "watch sarah-mac",
+                &format!("{head} up, tx 936\n"),
+                None,
+            ));
         }
         assert!(
             reports.is_empty(),
@@ -1362,7 +1372,11 @@ mod tests {
             reports.drain()
         );
         // A different PORT is a different state, and the port is spelled right beside the counter.
-        relay.event(event("watch sarah-mac", "09:58:37 up, port 22, tx 1404\n", None));
+        relay.event(event(
+            "watch sarah-mac",
+            "09:58:37 up, port 22, tx 1404\n",
+            None,
+        ));
         let delivered = reports.drain();
         assert_eq!(delivered.len(), 1, "the changed subject is delivered");
         assert!(
