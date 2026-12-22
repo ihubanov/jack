@@ -441,7 +441,7 @@ pub trait TurnObserver: Send + Sync {
     /// Defaulted to a no-op so existing observers (and `-p`, which does not journal per round)
     /// compile and behave unchanged.
     fn tool_round_complete(&self, _messages: &[Message]) {}
-    /// #796: **drain** hook-supplied `additionalContext` (§8.2) waiting to reach the model.
+    /// #878: **drain** hook-supplied `additionalContext` (§8.2) waiting to reach the model.
     ///
     /// The loop calls this between rounds and, for every line returned, appends ONE meta
     /// `hook-context` message AFTER that round's `tool_result`. It is deliberately not returned on
@@ -10301,7 +10301,7 @@ impl Agent {
                 // already saw.
                 if let Some(obs) = observer {
                     obs.tool_round_complete(&messages);
-                    // #796: hook-supplied `additionalContext` (§8.2) arrives as its OWN message,
+                    // #878: hook-supplied `additionalContext` (§8.2) arrives as its OWN message,
                     // never appended to the `tool_result` above — the observed reference left the
                     // result byte-identical and the model saw a separate hook-context message.
                     for text in obs.take_hook_context() {
@@ -13634,39 +13634,18 @@ impl Agent {
         if decomposition.nodes.is_empty() {
             return decomposition.steer;
         }
-        // The goal the nodes hang off, and the reason the plan is no longer DROPPED when there is
-        // one missing. Without an anchor there is nothing to spawn against — `Graph::apply` would
-        // refuse the spawn edge — so this used to fall back to reporting the plan as a steer. That
-        // is what made the split unreachable without a `TodoWrite` list: it is the one component
-        // that anchors its rows to a goal, so an agent that never wrote one never had an anchor,
-        // spent its inference, and dropped the plan (#796). `goal_anchor` now mints the anchor and
-        // hands back the record that created it; that record rides the batch beside the plan, so it
-        // is validated all-or-nothing with it, and `apply_batch` lays its node down in the first
-        // pass so the spawn edges below have their `from` end.
-        //
-        // Deliberately here and not only at the arrival: the arrival is not the only way an
-        // inference is reached. The measured log line was `inference trigger=stagnation ready=0`,
-        // so a stagnation evaluation on an anchorless graph lands in this function too.
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
-        let ask = decomposition.nodes.first().map_or_else(
-            || "the task in flight".to_string(),
-            |node| node.summary.clone(),
-        );
-        let Some((goal, minted)) = self.goal_anchor(graph, ts, &ask) else {
-            return decomposition.steer;
-        };
-        let Some(journal) = self.graph_journal.as_ref() else {
-            return decomposition.steer;
-        };
-        {
-            let mut events = decomposition.to_events(graph, &goal, ts);
-            // First, so the batch carries the anchor it is about to point at.
-            if let Some(event) = minted {
-                events.insert(0, event);
-            }
+        // The goal the nodes hang off. Without one there is nothing to spawn against — `Graph::apply`
+        // would refuse the spawn edge — so the plan is reported as a steer and not journaled.
+        let goal = graph
+            .nodes()
+            .find(|node| node.kind == jack_graph::NodeKind::Goal)
+            .map(|node| node.id.clone());
+        if let (Some(journal), Some(goal)) = (self.graph_journal.as_ref(), goal) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            let events = decomposition.to_events(graph, &goal, ts);
             if events.is_empty() {
                 // Every node is already on the graph: nothing new to say, so decline rather than
                 // push a steer that repeats the plan the worker already has.
@@ -13741,117 +13720,6 @@ impl Agent {
             text.push_str(&format!("{}. {}{claim}\n", index + 1, node.summary));
         }
         Some(text)
-    }
-
-    /// Mint the `Goal` node the arriving brief needs, when the graph holds no unsatisfied one (#796).
-    ///
-    /// ## The defect this closes
-    ///
-    /// Every route into a decomposition runs through a **goal**: [`crate::planner::Frontier::of`]
-    /// keys `ready_by_goal` on goal nodes, so a subtask that hangs off nothing is counted by
-    /// neither `ready_total()` nor `stalled()`; and `spend_decomposition` refuses to journal a plan
-    /// at all when `find(|n| n.kind == Goal)` is empty, because `Graph::apply` would refuse the
-    /// spawn edge. Nothing in the turn loop ever wrote a goal. `TodoWrite` needs one already
-    /// (`jack_tools::todo` states the same refusal), and the operator-facing graph commands assume
-    /// an armed graph. So graph mode was reachable only by an agent that happened to write a todo
-    /// list: measured over 0.2.5022, three lanes and 3h20m produced **zero** graph subtasks and the
-    /// only planner line in the log was `inference trigger=stagnation ready=0`. #877 made the
-    /// arrival trigger fire on a fresh brief, but the plan it bought was dropped a frame later for
-    /// want of a goal to spawn against — `ready=0` was not a quiet frontier, it was an anchorless
-    /// one.
-    ///
-    /// ## Why at the arrival and not in the decomposition
-    ///
-    /// The brief IS the goal: the operator's ask is what the subtasks are for. Writing it here
-    /// means the graph carries the anchor from the first turn, so the arrival trigger has a goal to
-    /// plan against, the pool has one to write `running` rows under, and a restart replays the same
-    /// shape. Minting it lazily inside `spend_decomposition` instead would leave `Frontier::of`
-    /// blind for the turn that actually decides.
-    ///
-    /// Only when NO unsatisfied goal exists: a follow-up mid-plan belongs to the goal already
-    /// there, and a second anchor would split its subtasks across two goals and halve every ready
-    /// count. Best-effort like the quarantine beside it — a failed append must not cost the turn.
-    fn mint_arrival_goal(&self, messages: &[Message]) {
-        let Some(journal) = self.graph_journal.as_ref() else {
-            return;
-        };
-        let Ok(graph) = journal.replay() else {
-            return;
-        };
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
-        let ask = latest_user_task(messages);
-        // A `None` record means an unsatisfied goal was already there — nothing to write.
-        let Some((_id, Some(event))) = self.goal_anchor(&graph, ts, &ask) else {
-            return;
-        };
-        // A failed append is not propagated: the next arrival tries again, and the run continues as
-        // the anchorless run it would have been.
-        if journal.append(&event).is_err() {
-            return;
-        }
-        jack_provider::debug::log(
-            "jack-planner: arrival goal minted (graph held no unsatisfied goal)",
-        );
-    }
-
-    /// The goal a decomposition must hang off, plus the record that mints one when the graph holds
-    /// no unsatisfied goal (#796). Pure: the caller journals what comes back.
-    ///
-    /// `None` only when the agent has no journal at all — there is nowhere to write an anchor.
-    ///
-    /// ## Why an anchor has to exist at all
-    ///
-    /// [`crate::planner::Frontier::of`] keys `ready_by_goal` on goal nodes, and
-    /// [`Self::spend_decomposition`] used to DECLINE a plan outright when `find(|n| n.kind == Goal)`
-    /// was empty, because `Graph::apply` refuses a spawn edge with no `from` end. Nothing in the
-    /// turn loop wrote a goal, and `TodoWrite` is the one component that anchors its rows to one:
-    /// that is why graph mode was reachable only by an agent that happened to write a todo list, and
-    /// why 0.2.5022 spent `inference trigger=stagnation ready=0` three times in 3h20m and minted
-    /// zero subtasks.
-    ///
-    /// ## Why an UNSATISFIED goal, and a new one rather than reusing a `Done` one
-    ///
-    /// `nodes()` iterates a hash map, so on a graph that has carried more than one brief the first
-    /// `Goal` found is arbitrary and may be `Done`; rows spawned under it are skipped by
-    /// `Frontier::of`, so the live plan would be invisible to every later decision. An absent state
-    /// reads as open, so "not `Done`" is the right test and matches `is_done`'s inversion.
-    fn goal_anchor(
-        &self,
-        graph: &jack_graph::Graph,
-        ts: u64,
-        ask: &str,
-    ) -> Option<(String, Option<jack_graph::GraphEvent>)> {
-        // The brief this work belongs to already anchors it. A follow-up mid-plan resolves to the
-        // same goal: a second anchor would split one brief's subtasks across two goals and halve
-        // every future ready count.
-        if let Some(open) = graph.nodes().find(|node| {
-            node.kind == jack_graph::NodeKind::Goal
-                && !matches!(graph.state(&node.id), Some(jack_graph::NodeState::Done))
-        }) {
-            return Some((open.id.clone(), None));
-        }
-        self.graph_journal.as_ref()?;
-        // Ids must differ per brief: a second arrival in the same millisecond would otherwise
-        // collide and `Graph::apply` refuses a duplicate. The ask text is folded in for that reason,
-        // so the id is a function of the brief and not of the clock alone.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in ask.bytes().chain(ts.to_le_bytes()) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let id = format!("goal-{hash:016x}");
-        let event = jack_graph::GraphEvent::Node {
-            id: id.clone(),
-            kind: jack_graph::NodeKind::Goal,
-            // The ask is both what the goal IS and what would satisfy it: the operator's words are
-            // the only acceptance criterion a brief carries.
-            fields: serde_json::json!({ "summary": ask, "acceptance": ask }),
-            ts,
-        };
-        Some((id, Some(event)))
     }
 
     /// #276: a NEW brief arrived. Journal it, and take the rows it superseded out of the frontier.
@@ -13999,12 +13867,6 @@ impl Agent {
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
             self.quarantine_superseded(observer, turns);
-            // #796: the brief IS the goal, and it is written here — before the gate is ever asked,
-            // so the plan the arrival trigger buys has an anchor to spawn against. Without it the
-            // inference is spent and dropped: `spend_decomposition` finds no goal, cannot write the
-            // spawn edge, and reports the plan as prose only. That was the measured shape
-            // (`inference trigger=stagnation ready=0`, zero graph subtasks in 3h20m).
-            self.mint_arrival_goal(messages);
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
@@ -23673,69 +23535,6 @@ mod tests {
         }
     }
 
-    /// The same recorder, but it DECOMPOSES — two declared, independent, read-only rows.
-    ///
-    /// A witness for #796 has to see rows land, not just a call: [`crate::planner::PlannerSplit`]'s
-    /// `decompose` is defaulted to `None` precisely so every existing implementor compiles unchanged,
-    /// so a fake that only implements `plan` would prove the inference was spent and say nothing
-    /// about the split being reachable.
-    ///
-    /// Two empty write sets is the shape that PAYS [`crate::graph_workers::pays_to_decompose`]: both
-    /// rows are readers, so `safe_round` admits them in one round. A single row would decline as a
-    /// serial chain of length one, which is a different rule and would mask the one under test.
-    struct RecordingDecomposer {
-        calls: std::sync::atomic::AtomicUsize,
-        nodes: usize,
-    }
-
-    impl RecordingDecomposer {
-        fn new(nodes: usize) -> Arc<Self> {
-            Arc::new(Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                nodes,
-            })
-        }
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::Relaxed)
-        }
-    }
-
-    impl crate::planner::PlannerSplit for RecordingDecomposer {
-        fn plan(
-            &self,
-            _graph: &jack_graph::Graph,
-            _frontier: &crate::planner::Frontier,
-        ) -> Option<String> {
-            None
-        }
-        /// NOT optional: `planner_steer` asks exactly one of the two and reads this flag to choose
-        /// (`if planner.decomposes() { spend_decomposition } else { plan }`). Left at its `false`
-        /// default, the loop would call the `plan` above, get `None`, and never reach `decompose` —
-        /// so the test would see the inference spent and zero rows, which is precisely the broken
-        /// shape it is meant to catch.
-        fn decomposes(&self) -> bool {
-            true
-        }
-        fn decompose(
-            &self,
-            _graph: &jack_graph::Graph,
-            _frontier: &crate::planner::Frontier,
-        ) -> Option<crate::planner::Decomposition> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(crate::planner::Decomposition {
-                nodes: (0..self.nodes)
-                    .map(|index| crate::planner::PlannedNode {
-                        // Empty, not absent: a declared read-only row is what lets the round widen.
-                        files: Some(Vec::new()),
-                        summary: format!("step {}", index + 1),
-                    })
-                    .collect(),
-                steer: None,
-            })
-        }
-    }
-
     /// A tool round: the model acts, so the loop completes a turn and advances past `turns == 0`
     /// (where `apply_planner_split` refuses, by design).
     fn probe_tool_round() -> Vec<Event> {
@@ -24010,178 +23809,6 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "the decomposition must be folded into the turn as a steer"
             );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #796 THE WITNESS: a fresh brief on a graph holding **no goal at all** still reaches the
-    /// planner, and the goal it is planned against is written to the journal.
-    ///
-    /// This is the shape the #877 fix left reachable. `journal_with_ready(0, …)` writes a goal, so
-    /// `a_fresh_brief_is_decomposed_on_arrival` above passes whether or not anything mints one. On a
-    /// real armed run NOTHING did: graph mode was entered only by an agent that happened to write a
-    /// `TodoWrite` list, because `TodoWrite` is the one component that anchors its rows to a goal.
-    /// Without an anchor the arrival inference was spent and then dropped in `spend_decomposition`
-    /// (`Graph::apply` cannot write a spawn edge to nothing), which is the measured
-    /// `inference trigger=stagnation ready=0` / zero subtasks in 3h20m.
-    ///
-    /// Both assertions read ground truth: the split's own call count, and the journal replayed
-    /// afterwards. Delete `mint_arrival_goal` and the replayed goal set is empty.
-    ///
-    /// The third assertion is the one the operator's report is actually about — SUBTASKS ON THE
-    /// GRAPH. Without an anchor the inference was spent and the plan dropped, so a test that stopped
-    /// at "the planner was called" would pass on the broken build. The two rows must also be
-    /// CONNECTED to the goal: a row that hangs off nothing is counted by neither `ready_total()` nor
-    /// `stalled()`, which is the same blindness in a different place.
-    #[tokio::test]
-    async fn a_fresh_brief_mints_the_goal_it_is_planned_against() {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-796-goal-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        // A journal with the arrival and NOTHING else: no goal, no subtask.
-        let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
-        let probe = journal.clone();
-
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(probe_tool_round())
-                .with_script(end_turn_script("second worker turn")),
-        );
-        let split = RecordingDecomposer::new(2);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
-        .with_graph_journal(Some(journal))
-        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
-        .with_planner_split(Some(split.clone()));
-
-        let ask = "add the fixture, then run the script";
-        let run = agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text { text: ask.into() }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn completes");
-        assert_eq!(run.outcome, TurnOutcome::EndTurn);
-        assert_eq!(
-            split.calls(),
-            1,
-            "an anchorless graph must still reach the planner once"
-        );
-        let graph = probe.replay().expect("replay");
-        let goals: Vec<&str> = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Goal)
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(
-            goals.len(),
-            1,
-            "the brief must be anchored to exactly one goal, got {goals:?}"
-        );
-        assert_eq!(
-            graph
-                .node(goals[0])
-                .and_then(|node| node.fields.get("summary"))
-                .and_then(|value| value.as_str()),
-            Some(ask),
-            "the goal carries the operator's ask, so it is the anchor and not a placeholder"
-        );
-        // The plan itself: it landed, and it landed UNDER the anchor.
-        let subtasks: Vec<&str> = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(
-            subtasks.len(),
-            2,
-            "the decomposition must land on the graph, got {subtasks:?}"
-        );
-        for id in &subtasks {
-            assert!(
-                graph
-                    .edges()
-                    .iter()
-                    .any(|edge| edge.from == goals[0] && edge.to == *id),
-                "{id} must be spawned by the anchor, or the frontier cannot see it"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A second arrival does NOT mint a second goal while the first is still open: two anchors
-    /// would split one brief's subtasks across two goals and halve every future ready count.
-    #[tokio::test]
-    async fn a_follow_up_reuses_the_open_goal() {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-796-reuse-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("scratch");
-        // One goal, already there and open, with no subtasks: exactly the state a live plan leaves
-        // between rounds.
-        let journal = journal_with_ready(0, &dir);
-        let probe = journal.clone();
-
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(probe_tool_round())
-                .with_script(end_turn_script("second worker turn")),
-        );
-        let split = RecordingDecomposer::new(2);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
-        .with_graph_journal(Some(journal))
-        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
-        .with_planner_split(Some(split.clone()));
-
-        agent
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "and then the second thing".into(),
-                    }],
-                    is_meta: false,
-                }],
-                None,
-            )
-            .await
-            .expect("the turn completes");
-        let graph = probe.replay().expect("replay");
-        let goals = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Goal)
-            .count();
-        assert_eq!(goals, 1, "the open goal was already the anchor");
-        assert_eq!(
-            graph
-                .nodes()
-                .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-                .count(),
-            2,
-            "and the plan still lands under that one goal"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
