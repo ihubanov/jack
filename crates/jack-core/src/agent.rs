@@ -12028,7 +12028,10 @@ impl Agent {
             text: &text,
             machine_delivered,
             is_worker: self.config.agent_id.is_some(),
-            workers: self.tasks.running(),
+            // #789: `running_tasks`, not `running` — a live `Monitor` watch is a registry row now,
+            // and it must not be counted as a worker: the cap would otherwise refuse a helper
+            // because the session happens to be watching something.
+            workers: self.tasks.running_tasks(),
         };
         let decision = dispatch::decide(settings, &turn, self.dispatch_judge.as_deref());
         if decision.dispatch {
