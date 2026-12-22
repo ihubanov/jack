@@ -236,13 +236,6 @@ pub const TASK_OUTPUT_TOOL_NAME: &str = "TaskOutput";
 /// The model-facing name of the targeted background-task stop (#431).
 pub const TASK_STOP_TOOL_NAME: &str = "TaskStop";
 
-/// The `agent_type` a `Monitor` watch registers under (#789).
-///
-/// A watch is registered on [`TaskRegistry`] so the id the tool result SHOWED is an id `TaskStop`
-/// can resolve; the type is what marks the entry as a watch rather than a child or a shell, so the
-/// drivers' bound rules can tell the kinds apart ([`TaskEntry::is_monitor`]).
-pub const MONITOR_AGENT_TYPE: &str = "monitor";
-
 /// The captured default for `TaskOutput.timeout`, in milliseconds.
 pub const TASK_OUTPUT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -704,20 +697,6 @@ impl TaskEntry {
             .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("bash"))
     }
 
-    /// Whether this entry is a live `Monitor` watch (#789).
-    ///
-    /// A monitor is registered so `TaskStop` can resolve the id the model was SHOWN — before this
-    /// the sink registered nothing and the printed id was unknown to every registry reader. It is
-    /// deliberately not a `bash` entry (see [`Self::is_shell`]): a watch is bounded by its own
-    /// `timeoutSeconds`, so it must not be judged by the first-byte shell clock, and the drivers
-    /// keep their own bound rules for it — see [`TaskRegistry::running_tasks`].
-    #[must_use]
-    pub fn is_monitor(&self) -> bool {
-        self.agent_type
-            .as_deref()
-            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case(MONITOR_AGENT_TYPE))
-    }
-
     /// The label the hold heartbeat may print: the model-supplied `description`, **never the brief**.
     ///
     /// This is deliberately NOT [`Self::label`]. The brief is the task prompt or, for a shell, the
@@ -976,35 +955,6 @@ impl TaskRegistry {
         id
     }
 
-    /// Register an entry under an id the CALLER already minted, and return it (#789).
-    ///
-    /// [`Self::register`] keys on whatever `entry.id` already holds, so a caller that has to show
-    /// the id before it registers — a monitor prints it in its tool result — can mint it, show it,
-    /// and still have the registry hold that exact id. Without this the caller either announced an
-    /// id `TaskStop` could not resolve, or had to register first and rewrite the id in the text the
-    /// model had already been given.
-    ///
-    /// Ordering is the witness's: the cancels and clocks side tables are filled before the entry is
-    /// pushed, so a stop arriving the instant this returns always finds both.
-    pub fn register_as(&self, id: impl Into<String>, mut entry: TaskEntry) -> String {
-        let id = id.into();
-        let now = Instant::now();
-        if entry.started_at.is_none() {
-            entry.started_at = Some(now);
-        }
-        if entry.last_activity_at.is_none() {
-            entry.last_activity_at = Some(now);
-        }
-        entry.id = id.clone();
-        self.cancels
-            .lock_ok()
-            .insert(id.clone(), CancelToken::new());
-        self.clocks.lock_ok().insert(id.clone(), Arc::default());
-        self.entries.lock_ok().push(entry);
-        self.wake();
-        id
-    }
-
     /// Move a still-live child to a terminal state; an outcome already recorded is never
     /// overwritten. This is the exit witness's write ([`TaskExitGuard`], #462): a child whose
     /// executor ended without reporting — a panic, an abort, a dropped future — is closed at the
@@ -1179,14 +1129,6 @@ impl TaskRegistry {
                 .get(&entry.id)
                 .is_some_and(CancelToken::is_cancelled)
             {
-                continue;
-            }
-            // #789: a `Monitor` watch is a registry row now, but neither stall clock describes it.
-            // It makes no model call, so it has no dispatch and will never emit a delta — left in,
-            // the first-byte budget would flag a healthy idle poller AND name it `no-first-chunk`,
-            // the model-call vocabulary. A watch is bounded by its own `timeoutSeconds` instead, and
-            // the drivers that time one subtract it through `running_tasks`.
-            if entry.is_monitor() {
                 continue;
             }
             let clock = clocks.get(&entry.id);
@@ -1410,22 +1352,6 @@ impl TaskRegistry {
             .lock_ok()
             .iter()
             .filter(|entry| entry.status.is_live())
-            .count()
-    }
-
-    /// How many live entries are TASKS rather than `Monitor` watches (#789).
-    ///
-    /// A watch is now a registry row so `TaskStop` can resolve its id, but it is not a task: it is
-    /// bounded by its own `timeoutSeconds`, and the `-p` driver already holds for one on its own
-    /// predicate. Driving the settle bounds off [`Self::running`] would therefore cap a watch at the
-    /// 300 s settle default instead of its own — up to an hour — so the drivers that time something
-    /// ask this instead. A caller that only wants "is any work live" keeps [`Self::running`].
-    #[must_use]
-    pub fn running_tasks(&self) -> usize {
-        self.entries
-            .lock_ok()
-            .iter()
-            .filter(|entry| entry.status.is_live() && !entry.is_monitor())
             .count()
     }
 

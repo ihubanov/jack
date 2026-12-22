@@ -1683,16 +1683,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     }
                     Err(err) => eprintln!("error: team inbox: {err}"),
                 }
-                // #467: a live monitor also holds this loop open. The sink used to register nothing
-                // that `running()` could see, so `monitors.count()` was the only witness; #789
-                // registers the watch as a registry row as well (so `TaskStop` can resolve the id it
-                // printed), which is why this reads `running_tasks` — a watch must not also satisfy
-                // the task half and cap itself at the settle bound. Without `monitors.count()` the
-                // run was declared over the instant its turn settled and the process exited,
+                // #467: a live monitor also holds this loop open. `tasks.running()` cannot see one
+                // — the sink deliberately registers nothing there — so without `monitors.count()`
+                // the run was declared over the instant its turn settled and the process exited,
                 // killing the script AND the "you will be woken when it exits" promise the tool
                 // result had just made. Bounded by the monitor's own `timeoutSeconds`.
                 if prep.reports.is_empty()
-                    && prep.tasks.running_tasks() == 0
+                    && prep.tasks.running() == 0
                     && prep.prompts.is_empty()
                     && prep.monitors.count() == 0
                 {
@@ -1737,7 +1734,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     let settle_at = settle_clock + settle_wait;
                     // Armed only while a background TASK holds this park: a monitor carries its own
                     // `timeoutSeconds` (#467) and must keep the behaviour it already had.
-                    let deadline_armed = prep.tasks.running_tasks() > 0;
+                    let deadline_armed = prep.tasks.running() > 0;
                     let park_since = std::time::Instant::now();
                     // #661: an ABSOLUTE next-tick instant, not a fresh `sleep(HOLD_HEARTBEAT)` per
                     // iteration — the #699 poll below re-enters this loop every `SETTLE_POLL`, which
@@ -2203,10 +2200,7 @@ async fn relay_background(
                 }
             }
         }
-        // #789: `running_tasks`, not `running` — a live `Monitor` watch is a registry row now, so
-        // `running` would arm the settle bound for a watch and cap it at the 300 s settle default
-        // instead of its own `timeoutSeconds` (up to an hour).
-        if prep.tasks.running_tasks() > 0 {
+        if prep.tasks.running() > 0 {
             // #699: a background shell the stall watcher has already flagged `shell-silent` is
             // never going to report, but `running()` counts a stalled entry as live, so the settle
             // waited for it with no bound (a TB4 trial sat here 5.5 h). Act on that flag through the
@@ -4267,28 +4261,19 @@ async fn prepare(
     // makes. The waker is the same `relay_wake` the loop waits on, so a deposit interrupts that
     // wait instead of being noticed only after it.
     let monitors = crate::monitor_relay::PendingMonitors::new();
-    // #789: the spawn record is created HERE rather than at its own wiring below, because the
-    // monitor sink needs it: a watch must be registered under the id its tool result prints, or
-    // `TaskStop` on that id misses. The `on_change` arming stays below with the rest of the wiring.
-    //
-    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
-    // runner (which registers every child it starts).
-    let tasks = jack_core::TaskRegistry::shared();
     let monitor_wake = Arc::clone(&relay_wake);
     // #491: bound rather than inline so the SAME sink is handed to the `Agent` runner below. A
     // spawned child's `Monitor` must deposit on this session's report channel and fire this
     // session's `relay_wake`, exactly as a background child report does; otherwise the child's
     // watch would be accepted but nobody could ever be woken by it.
-    let monitor_sink: Arc<dyn jack_tools::MonitorSink> = Arc::new(
-        crate::monitor_relay::MonitorRelay::new_counting(
+    let monitor_sink: Arc<dyn jack_tools::MonitorSink> =
+        Arc::new(crate::monitor_relay::MonitorRelay::new_counting(
             &config_home,
             &plan.id,
             channel.clone(),
             Some(Arc::new(move || monitor_wake.notify_one())),
             monitors.clone(),
-        )
-        .with_tasks(Arc::clone(&tasks)),
-    );
+        ));
     set.register(Arc::new(jack_tools::MonitorTool::new(monitor_sink.clone())));
     // #764: `WatchOutput` — watch a log, a job, or a command and be woken when the judge says
     // something matters. The judge does NOT exist yet (it comes off the session's Hunch transport,
@@ -4632,10 +4617,7 @@ async fn prepare(
     // #420: one registry shared by the `SendMessage` runner (which continues a named child) and
     // the `Agent` runner (which records one). Without it, `SendMessage {to: name}` reached only a
     // file inbox no child reads while the captured description promised a resumed agent.
-    // #797: a continuation that outlives its budget is detached, and its late reply lands on the
-    // same session channel a background child reports through, so the lead gets it back as an
-    // ordinary teammate notification instead of holding its turn for the child's whole run.
-    let spawned = Arc::new(SpawnedAgents::new().with_reports(channel.clone()));
+    let spawned = Arc::new(SpawnedAgents::new());
     let runner = SendMessageRunner::new(bus)
         .with_spawned(Arc::clone(&spawned))
         .with_inner(Box::new(inner));
@@ -4776,9 +4758,9 @@ async fn prepare(
     //
     // #467: `relay_wake` is created earlier (next to the monitor sink) because that sink fires it
     // too; this only ARMS the registry to fire the same one.
-    // #789: the registry itself is created up there too, because the monitor sink registers each
-    // watch on it under the id its tool result prints — the sink and the driver must hold the SAME
-    // registry or `TaskStop` would resolve an id nothing else can see.
+    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
+    // runner (which registers every child it starts).
+    let tasks = jack_core::TaskRegistry::shared();
     {
         let wake = Arc::clone(&relay_wake);
         tasks.on_change(move || wake.notify_one());

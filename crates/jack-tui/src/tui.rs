@@ -366,8 +366,6 @@ struct RenderedBlock {
     source: String,
     /// The fence's info word, or empty for a bare fence.
     lang: String,
-    /// The transcript-wide number drawn in this block's `[copy]` label and typed after the chord.
-    number: usize,
 }
 
 /// A registered code block (#788): where its rows are in the transcript and what it copies.
@@ -3449,12 +3447,6 @@ impl<B: Backend> TuiUi<B> {
         for note in self.notice_blocks.lock().unwrap().iter_mut() {
             note.start = shift(note.start);
         }
-        // #788: a registered block's `start` addresses the TRANSCRIPT, so it carries the same
-        // rotation. Without this a later rewrite's `retain(start < from)` would keep or drop the
-        // wrong blocks and scrollback would stop resolving.
-        for block in self.code_blocks.lock().unwrap().iter_mut() {
-            block.start = shift(block.start);
-        }
         // A pending queued prompt's row is keyed by a row index too; it cannot be pending across
         // a resume in practice, and dropping the key only loses an in-place rewrite.
         self.queued_rows.lock().unwrap().clear();
@@ -3501,10 +3493,6 @@ impl<B: Backend> TuiUi<B> {
         *self.thinking_start.lock().unwrap() += n;
         for note in self.notice_blocks.lock().unwrap().iter_mut() {
             note.start += n;
-        }
-        // #788: the rows went in above, so a registered block moves down with them.
-        for block in self.code_blocks.lock().unwrap().iter_mut() {
-            block.start += n;
         }
         *self.notice_group.lock().unwrap() = None;
         // #413: a live queued prompt's rows move down with everything else; keeping the binding
@@ -3786,28 +3774,18 @@ impl<B: Backend> TuiUi<B> {
     /// #788: open or close the block-number picker on the copy chord. `true` when it opened, which
     /// is what tells the caller to keep the digit for the picker and not treat the chord as the
     /// whole-answer copy (#550). Nothing to pick — no block on screen — leaves it closed.
-    ///
-    /// The pending value is the HIGHEST number, not the block count: numbers are transcript-wide
-    /// now, so the two differ as soon as an early block is dropped, and [`Self::take_block_digit`]
-    /// compares against it to decide whether a digit can still be a prefix.
     pub fn begin_block_copy(&self) -> bool {
-        let Some(max) = self
-            .code_blocks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|b| b.number)
-            .max()
-        else {
+        let count = self.code_blocks.lock().unwrap().len();
+        if count == 0 {
             return false;
-        };
-        *self.pending_block_copy.lock().unwrap() = Some(max);
+        }
+        *self.pending_block_copy.lock().unwrap() = Some(count);
         *self.block_typed.lock().unwrap() = 0;
         // The prompt is the only feedback the keyboard path has — the label is one cell away, but a
         // terminal without a mouse may never have shown it. It names the range so the operator does
         // not have to guess how many blocks there are.
         *self.copy_hint.lock().unwrap() = Some((
-            format!("copy which code block? 1-{max} (esc cancels)"),
+            format!("copy which code block? 1-{count} (esc cancels)"),
             Instant::now(),
         ));
         self.draw();
@@ -6121,23 +6099,9 @@ impl<B: Backend> TuiUi<B> {
         } else {
             self.answer_layout_width()
         };
-        // #788: block numbers are TRANSCRIPT-wide, not per-message. The frame labels a block with
-        // the very number the chord takes, and a numbering that restarted at 1 in every answer left
-        // two blocks sharing `[1]`. The registry resolves a copy BY NUMBER, so the press on the
-        // newest block's label found the OLDEST block with that number and copied the wrong text —
-        // scrollback was unreachable except for the oldest answer. The base is the blocks already
-        // registered above this message's start, which is stable for as long as the message streams
-        // (a rewrite at `start` cannot touch them), so a re-rendered delta keeps its numbers.
-        let base = self
-            .code_blocks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|b| b.start < start)
-            .count();
         let (lines, blocks) = {
             let mut cache = self.markdown_cache.lock().unwrap();
-            render_markdown_blocks(message, &theme, available, &mut cache, base)
+            render_markdown_blocks(message, &theme, available, &mut cache)
         };
         if lines.is_empty() {
             return;
@@ -6296,12 +6260,12 @@ impl<B: Backend> TuiUi<B> {
         {
             let mut reg = self.code_blocks.lock().unwrap();
             reg.retain(|b| b.start < from);
-            for block in blocks.iter() {
+            for (n, block) in blocks.iter().enumerate() {
                 reg.push(CodeBlock {
                     start: from + block.top,
                     len: block.rows,
                     source: block.source.clone(),
-                    number: block.number,
+                    number: n + 1,
                 });
             }
         }
@@ -11898,7 +11862,7 @@ fn render_markdown_cached(
     available: usize,
     cache: &mut MarkdownCache,
 ) -> Vec<Line<'static>> {
-    render_markdown_blocks(text, theme, available, cache, 0).0
+    render_markdown_blocks(text, theme, available, cache).0
 }
 
 /// [`render_markdown_cached`], plus the code blocks it framed (#788).
@@ -11913,7 +11877,6 @@ fn render_markdown_blocks(
     theme: &Theme,
     available: usize,
     cache: &mut MarkdownCache,
-    base: usize,
 ) -> (Vec<Line<'static>>, Vec<RenderedBlock>) {
     // #788: the blocks framed below, reported to the caller by the index of their TOP RULE so it
     // can register them against transcript rows.
@@ -11966,7 +11929,7 @@ fn render_markdown_blocks(
             // cache unit (T-29). The width is in the key because the top rule fits to it, so a
             // resize re-frames instead of replaying a rule built for the old pane.
             let body = lines[body_start..i].join("\n");
-            let number = base + blocks.len() + 1;
+            let number = blocks.len() + 1;
             let key = format!("frame\u{1f}{available}\u{1f}{number}\u{1f}{lang}\u{1f}{body}");
             let top = out.len();
             let framed = cache.get_or_render(key, || {
@@ -11986,7 +11949,6 @@ fn render_markdown_blocks(
                     format!("{body}\n")
                 },
                 lang: lang.clone(),
-                number,
             });
             i += 1; // the closing fence, or one past EOF when unterminated
             continue;
@@ -14449,125 +14411,6 @@ mod tests {
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-    }
-
-    /// #788 gap: block numbers are TRANSCRIPT-wide, so a block in SCROLLBACK stays reachable.
-    ///
-    /// The numbers used to restart at 1 in every answer, and `copy_code_block` resolves by number,
-    /// so with two answers the second block's `[1]` resolved to the FIRST block: the click copied
-    /// the wrong text and the older block was the only one ever reachable. Two answers, each with
-    /// one block, must number 1 and 2 and copy their own bytes.
-    #[tokio::test]
-    async fn a_second_answers_block_gets_its_own_number_and_copies_its_own_source_788() {
-        let ui = TuiUi::new(TestBackend::new(60, 24));
-        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::AssistantTextDelta {
-            turn: 1,
-            text: "first:\n\n```sh\nFIRST_ZZZ\n```\n".into(),
-        })
-        .await;
-        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
-        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
-        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
-        ui.emit(UiEvent::AssistantTextDelta {
-            turn: 2,
-            text: "second:\n\n```sh\nSECOND_QQQ\n```\n".into(),
-        })
-        .await;
-        ui.emit(UiEvent::AssistantTextDone { turn: 2 }).await;
-        let _ = frame(&ui);
-
-        let numbers: Vec<usize> = ui.copyable_blocks().iter().map(|(n, _)| *n).collect();
-        assert_eq!(
-            numbers,
-            vec![1, 2],
-            "both blocks must be registered under DISTINCT transcript-wide numbers"
-        );
-
-        // The scrollback block (number 1) must still resolve to ITS OWN source, not the newest text.
-        assert!(ui.copy_code_block(1), "block 1 must be copyable");
-        let copied = ui.copy_hint.lock().unwrap().clone().unwrap().0;
-        assert!(
-            copied.contains("block 1"),
-            "block 1 must be the block that copied, not silently block 2: {copied:?}"
-        );
-        assert!(
-            ui.code_blocks.lock().unwrap().iter().any(|b| b.number == 2),
-            "block 2 must still be registered while block 1 is a scrollback row"
-        );
-    }
-
-    /// #788 gap: an OSC 52 payload must survive a block whose own text contains a raw ESC or BEL.
-    ///
-    /// The wrapper is `ESC ] 52 ; c ; <b64> BEL`. A body carrying those bytes is base64'd, so they
-    /// cannot break out of the sequence — but that only holds if the encoding is over the BYTES and
-    /// the terminator is the only `BEL` in the sequence.
-    #[test]
-    fn an_esc_or_bel_in_the_block_cannot_break_out_of_the_osc52_wrapper_788() {
-        let source = "printf '\\033]0;hi\\007'\n";
-        let seq = osc52(source);
-        assert_eq!(
-            &seq[..7],
-            b"\x1b]52;c;",
-            "the payload must open with the OSC 52 clipboard prefix"
-        );
-        assert_eq!(
-            *seq.last().unwrap(),
-            0x07,
-            "BEL must terminate the sequence"
-        );
-        // The body bytes are all standard Base64 — in particular the block's own ESC (0x1b) and
-        // BEL (0x07) are gone from the interior, so exactly one of each can appear in the whole
-        // sequence: the wrapper's own prefix ESC and terminator BEL.
-        let interior = &seq[7..seq.len() - 1];
-        assert!(
-            interior
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
-            "the payload interior must be Base64 only, got {:?}",
-            String::from_utf8_lossy(interior)
-        );
-        assert!(
-            !interior.contains(&0x1b) && !interior.contains(&0x07),
-            "no raw ESC/BEL may survive inside the OSC 52 payload"
-        );
-        assert_eq!(
-            seq.iter().filter(|b| **b == 0x1b).count(),
-            1,
-            "exactly one ESC — the wrapper's own — may be in the sequence"
-        );
-        assert_eq!(
-            seq.iter().filter(|b| **b == 0x07).count(),
-            1,
-            "exactly one BEL — the wrapper's terminator — may be in the sequence"
-        );
-        // The bytes are preserved: decoding the interior gives the source back.
-        assert_eq!(
-            base64_decode(std::str::from_utf8(interior).unwrap()).as_deref(),
-            Some(source),
-            "the payload must decode to the block's own text, ESC and BEL intact"
-        );
-    }
-
-    /// Standard-alphabet Base64 decode, enough to read an OSC 52 payload back (#788).
-    fn base64_decode(text: &str) -> Option<String> {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = Vec::new();
-        let mut acc = 0u32;
-        let mut bits = 0u32;
-        for byte in text.bytes() {
-            if byte == b'=' {
-                break;
-            }
-            acc = (acc << 6) | TABLE.iter().position(|c| *c == byte)? as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((acc >> bits) as u8);
-            }
-        }
-        String::from_utf8(out).ok()
     }
 
     /// #343/#351: a screen-wrapped line is copied as ONE line, a wrap at whitespace keeps its word

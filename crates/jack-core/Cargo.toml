@@ -49,11 +49,6 @@ serde_json.workspace = true
 # Session ids are UUIDs (spec §6 requires UUID validation); v4 generation without a runtime.
 # Version is pinned in the workspace root to the 1.87-safe upper bound (#80).
 uuid.workspace = true
-# #797: the one thing in the lib that must run OFF the lead's turn. A detached continuation hands
-# its suspended run to `tokio::spawn`, so `rt` (not the macros, not a runtime type) is a real
-# dependency. Only the elapse branch of `SpawnedAgents::continue_named` calls it, and only ever
-# from inside the CLI's runtime, so the crate stays usable by a caller that never detaches.
-tokio = { version = "1", features = ["rt"] }
 
 # #465: team files are shared across several Jack processes, so a read-modify-write must hold a
 # CROSS-PROCESS lock. `flock(2)` has no std wrapper at the declared 1.86 floor, and `libc` is
@@ -75,5 +70,4 @@ live-transport = ["jack-dynmem/live-transport"]
 # worker thread; the default current-thread runtime would deadlock on the blocked stopper.
 # #918: `sync` is for the two headless test rows, which serialise on an async mutex because
 # the continuation line they both assert on is process-wide and carries no run id.
-# `time` is for the detached-continuation test (#797), which must not sleep out the real budget.
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
