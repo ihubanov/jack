@@ -10885,14 +10885,6 @@ fn spawn_key_reader<
                             composer.kill_to_line_start();
                             echo(&composer);
                         }
-                        // #771: `ctrl+w`/`alt+bsp` kill the word before the caret — readline's
-                        // `unix-word-rubout`, the word-sized sibling of the `ctrl+u` line kill
-                        // above. Line-confined for the same reason: the kill stops at the caret's
-                        // own line start instead of eating the `\n` and joining two lines.
-                        Some(ComposerKey::DeleteWordBack) => {
-                            composer.kill_word_back();
-                            echo(&composer);
-                        }
                         // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.
