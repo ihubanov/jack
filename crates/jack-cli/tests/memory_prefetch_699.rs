@@ -380,8 +380,17 @@ fn mid_turn_block(body: &[u8]) -> Option<String> {
 ///
 /// 1. **Quality is unchanged.** The request that follows a tool round carries the same
 ///    `<mid-turn-recall>` block whichever way the recall was produced. So the two runs are compared
-///    request by request, and every request that carries a block in the OFF arm must carry the
-///    identical bytes in the ON arm.
+///    request by request, and every request from the SECOND on that carries a block in the OFF arm
+///    must carry the identical bytes in the ON arm.
+///
+///    #9 RELAXED exactly one of those requests, and only the first. Stage 1 could promise "every
+///    request identical" because a miss still recalled synchronously inline, so both arms had bought
+///    the opening request's answer before it was sent. #9 removed that inline fallback: the opening
+///    request now DEFERS, so it carries no block in the ON arm and the answer arrives on the next
+///    request instead. The claim these assertions pin is therefore "one request later", not "never":
+///    request 0 is asserted to be the differ (OFF carries it, ON has not bought it yet) and every
+///    request after it must still be byte-identical — which is what forbids a silently dropped
+///    answer from passing as a deferral.
 /// 2. **The produce left the assembly path.** With the switch on, the debug log must show a
 ///    `result=hit`: an answer produced on the worker and admitted at the slot, with `t0`/`t1`
 ///    filled (the produce's own timestamps) and `t2` after them (the reader's). With the switch off
@@ -447,28 +456,94 @@ fn the_prefetch_arms_the_binary_and_the_request_is_unchanged() {
     );
     let mut compared_blocks = 0usize;
     let mut example: Option<String> = None;
-    for (i, (off_body, on_body)) in off_requests
-        .iter()
-        .zip(on_requests.iter())
-        .take(compare)
-        .enumerate()
-    {
-        let off = mid_turn_block(off_body);
-        let on = mid_turn_block(on_body);
+    // #9: request 0 is the one request allowed to differ, and only in the direction of the lag —
+    // the OFF arm bought it, the ON arm deferred it. Asserted by name so a silently dropped recall
+    // (both absent, or the ON arm carrying a stale block) still fails here rather than being waved
+    // through as "that is just the opening request".
+    let opening_off = mid_turn_block(&off_requests[0]);
+    let opening_on = mid_turn_block(&on_requests[0]);
+    assert!(
+        opening_off.is_some() && opening_on.is_none(),
+        "the opening request must show the #9 lag exactly: OFF bought the recall and ON deferred it. \
+         Got OFF {opening_off:?} and ON {opening_on:?} — both absent means the seed stopped reaching \
+         the recall, an ON block means the inline fallback came back."
+    );
+    // The lag is ONE request, not a permanent loss: the next request must carry what request 0
+    // deferred. Without this a deferred-and-forgotten recall would still pass the loop below.
+    if let Some(next_on) = on_requests.get(1).and_then(|b| mid_turn_block(b)) {
         assert_eq!(
-            off, on,
-            "request {i} differs between the arms: the prefetch changed WHAT the model is told, and \
-             stage 1 is latency-only. OFF carried {off:?} and ON carried {on:?}.\n\nOFF body:\n{}\n\nON body:\n{}",
-            String::from_utf8_lossy(off_body),
-            String::from_utf8_lossy(on_body)
+            opening_off.as_deref(),
+            Some(next_on.as_str()),
+            "the deferred answer never arrived intact: request 1 in the ON arm carried {next_on:?}, \
+             not the block request 0 deferred"
         );
-        if let Some(block) = off {
-            compared_blocks += 1;
-            example.get_or_insert(block);
+    }
+
+    // #9: the lag shifts WHERE a block lands, and the per-turn `injected` dedupe then stops it
+    // recurring, so the two arms put the same content at different indices. Per-index equality is
+    // therefore the wrong shape and would fail on the index rather than on the quality claim. What
+    // must hold is that claim itself: the same recalled content, in the same order, injected
+    // exactly once per arm, and the ON arm never AHEAD of the OFF arm. That forbids a dropped
+    // recall, a duplicated one, and a reordered one — everything "the request is unchanged" meant.
+    let blocks_in = |bodies: &[Vec<u8>]| -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for body in bodies {
+            if let Some(block) = mid_turn_block(body) {
+                if !seen.contains(&block) {
+                    seen.push(block);
+                }
+            }
         }
+        seen
+    };
+    let count_of = |bodies: &[Vec<u8>], want: &str| -> usize {
+        bodies
+            .iter()
+            .filter(|b| mid_turn_block(b).as_deref() == Some(want))
+            .count()
+    };
+    let off_blocks = blocks_in(&off_requests);
+    let on_blocks = blocks_in(&on_requests);
+    assert_eq!(
+        off_blocks, on_blocks,
+        "the arms delivered different recalled content, or in a different order: OFF \
+         {off_blocks:?}, ON {on_blocks:?}"
+    );
+    for block in &off_blocks {
+        let off_seen = count_of(&off_requests, block);
+        let on_seen = count_of(&on_requests, block);
+        assert_eq!(
+            off_seen, 1,
+            "the OFF arm injected a block {off_seen} times: {block:?}"
+        );
+        assert_eq!(
+            on_seen, 1,
+            "the ON arm injected a block {on_seen} times, so the lag duplicated it: {block:?}"
+        );
+        // The lag may only DELAY a block, never bring it forward. How MANY requests it moves by is
+        // a race — the worker has to publish before the next take asks, and a take for a different
+        // cue cannot serve it, so it is not stable at one. Content-and-order equality above is what
+        // pins the shape; the position is only asserted to be no earlier.
+        let off_at = off_requests
+            .iter()
+            .position(|b| mid_turn_block(b).as_deref() == Some(block.as_str()))
+            .expect("just counted");
+        let on_at = on_requests
+            .iter()
+            .position(|b| mid_turn_block(b).as_deref() == Some(block.as_str()))
+            .expect("just counted");
+        assert!(
+            on_at >= off_at,
+            "a block arrived EARLIER in the ON arm (OFF at {off_at}, ON at {on_at}), so the arms \
+             are recalling different cues"
+        );
+        compared_blocks += 1;
+        example.get_or_insert(block.clone());
     }
     // The comparison above is worth nothing if neither arm ever carried a block: two `None`s are
-    // equal. The seed + the shared token exist precisely so this cannot happen.
+    // equal. The seed + the shared token exist precisely so this cannot happen. #9 excluded request
+    // 0 from the loop, so this counts only the requests after it — a transcript that stopped at
+    // request 1 would leave it at zero and be caught here.
     assert!(
         compared_blocks > 0,
         "NEITHER arm carried a <mid-turn-recall> block in any of the {compare} compared requests, so \

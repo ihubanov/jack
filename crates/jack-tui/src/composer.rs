@@ -255,6 +255,38 @@ impl Composer {
         self.caret -= col;
     }
 
+    /// Delete from the caret back to the start of the previous **word** (`Ctrl-W`, readline's
+    /// `unix-word-rubout`, #771). Whitespace before the caret goes first, then the run of
+    /// non-whitespace — so `^W` on `"foo bar  |"` leaves `"foo "`, exactly as bash does.
+    ///
+    /// Like [`Composer::kill_to_line_start`] the kill is **line-confined**: the backward walk stops
+    /// at the caret's own line start instead of crossing a `\n` and joining lines. That is the
+    /// option the issue allows, and it matches what `ctrl+u` already does, so the two kills agree
+    /// about where a line ends. At column 0 it is a no-op.
+    pub fn kill_word_back(&mut self) {
+        let (_, col) = self.line_col();
+        if col == 0 {
+            return;
+        }
+        // Both walks stop at the line start, which is `col` chars back of the caret.
+        let line_start = self.caret - col;
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.caret;
+        while i > line_start && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > line_start && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == self.caret {
+            return;
+        }
+        let lo = self.byte_at(i);
+        let hi = self.byte_at(self.caret);
+        self.text.replace_range(lo..hi, "");
+        self.caret = i;
+    }
+
     /// Move the caret to the start of the line.
     pub fn home(&mut self) {
         self.caret = 0;
@@ -412,6 +444,61 @@ mod tests {
         );
         assert_eq!(m.line_col(), (1, 0), "the caret is at the start of line 1");
         assert_eq!(m.caret(), 4, "line 1 start is offset 4, NOT offset 0");
+    }
+
+    /// #771: `ctrl+w` is readline's `unix-word-rubout` — whitespace first, then the word.
+    #[test]
+    fn kill_word_back_removes_the_word_and_the_space_before_it() {
+        let mut c = Composer::new();
+        c.set("foo bar  ");
+        c.end();
+        c.kill_word_back();
+        assert_eq!(c.text(), "foo ", "the trailing spaces and `bar` both go");
+        assert_eq!(c.caret(), 4, "the caret lands where the word began");
+
+        c.kill_word_back();
+        assert_eq!(c.text(), "", "the next press takes `foo` and its space");
+
+        // At the buffer start there is nothing left: a no-op, never an underflow.
+        c.kill_word_back();
+        assert_eq!(c.text(), "");
+        assert_eq!(c.caret(), 0);
+    }
+
+    /// The trap the issue names: the kill must stop at the caret's own line start, not join lines.
+    #[test]
+    fn kill_word_back_stops_at_the_line_start() {
+        let mut m = Composer::new();
+        m.set("one\ntwo");
+        m.end();
+        assert_eq!(m.line_col(), (1, 3));
+        m.kill_word_back();
+        assert_eq!(m.text(), "one\n", "`two` goes, the `\\n` stays");
+        assert_eq!(
+            m.line_col(),
+            (1, 0),
+            "and the caret sits at that line start"
+        );
+
+        // Column 0 is a no-op: the previous line is not eaten.
+        m.kill_word_back();
+        assert_eq!(m.text(), "one\n", "line 0 survives");
+    }
+
+    /// A caret mid-line kills back to the word boundary on ITS line, never past it.
+    #[test]
+    fn kill_word_back_from_a_caret_inside_a_line_is_confined_to_the_line() {
+        let mut m = Composer::new();
+        m.set("alpha beta\ngamma delta");
+        m.home();
+        for _ in 0..13 {
+            m.move_right(); // line 1 starts at offset 11, so 13 is column 2 — inside "gamma"
+        }
+        assert_eq!(m.line_col(), (1, 2));
+        m.kill_word_back();
+        // "ga" goes: the kill is confined to line 1 and never crosses the `\n` into "beta".
+        assert_eq!(m.text(), "alpha beta\nmma delta", "line 0 untouched");
+        assert_eq!(m.line_col(), (1, 0));
     }
 
     #[test]

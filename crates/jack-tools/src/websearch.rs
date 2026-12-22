@@ -1348,6 +1348,15 @@ pub struct SquireHost {
     /// host rather than on every engine. A refusal is deliberately not cached: it returns early.
     #[cfg(feature = "webfetch")]
     headless_checked: std::sync::OnceLock<bool>,
+    /// The one browser this host attaches to (#777), or `None` until the first search.
+    ///
+    /// Held for the life of the host for the reason `bundled` is: it is the durable object under a
+    /// stateless server. A session cannot be, because a stateless Squire's session map is
+    /// per-request — so every call must attach to something that outlives it, and the browser is
+    /// that something. Jack launches it once on the private display and kills it on idle or on
+    /// drop; a browser Jack did not launch is attached and left alone.
+    #[cfg(feature = "webfetch")]
+    browser: Arc<Mutex<Option<Arc<Mutex<crate::websearch_browser::Browser>>>>>,
     /// The endpoint actually dialled, once one has been resolved.
     ///
     /// Needed because with no [`SETTING`] the bundled browser picks a free port at start, so the
@@ -1407,7 +1416,7 @@ const CHROME_ENV: &str = "JACK_CHROME";
 
 /// The Chrome binary the operator pinned via [`CHROME_ENV`], if any.
 #[cfg(feature = "webfetch")]
-fn chrome_override() -> Option<String> {
+pub(crate) fn chrome_override() -> Option<String> {
     chrome_override_from(std::env::var(CHROME_ENV).ok())
 }
 
@@ -1616,6 +1625,8 @@ impl SquireHost {
             #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
             #[cfg(feature = "webfetch")]
+            browser: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
         }
     }
@@ -1634,6 +1645,8 @@ impl SquireHost {
             mcp: tokio::sync::Mutex::new(McpHandshake::Uninitialized),
             #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
         }
@@ -2177,11 +2190,35 @@ impl SquireHost {
                 )
             })?;
         }
+        // **The browser, not the session, is the durable object (#777).** The local Squire is
+        // stateless, so no session survives between two searches and each call has to create one.
+        // A created session *launches* a browser onto the profile; an attached one takes no lock.
+        // What has to survive is therefore the browser: converged on one per profile, launched once
+        // and closed by Jack, with every call attaching by `cdpEndpoint`.
+        //
+        // Only when Jack runs the browser itself. With an endpoint set the browser is someone
+        // else's — Squire cannot attach *its own* host from inside, and their sessions are already
+        // theirs to close.
+        let attach = if self.endpoint.is_none() {
+            match profile.as_deref() {
+                // `attach_endpoint` covers touch, liveness and replacement under one lock, so two
+                // searches cannot both converge after seeing the same dead port.
+                Some(profile) => Some(
+                    self.browser_at(profile)?
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .attach_endpoint(profile)?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         let text = self
             .call_tool(
                 client,
                 TOOL_CREATE_SESSION,
-                Self::create_session_args(url, profile.as_deref()),
+                Self::create_session_args(url, profile.as_deref(), attach.as_deref()),
             )
             .await?;
         // The reply names the binary it actually launched (Squire 1.34.12+). **Asserted, not merely
@@ -2224,9 +2261,26 @@ impl SquireHost {
     /// #555 ruling is that WebSearch works on any machine with no setup; requiring Chrome everywhere
     /// would break that. The caller logs which binary the session reply named, so an unpinned host
     /// that silently fell back is visible in the result rather than invisible.
+    ///
+    /// `attach` is the `cdpEndpoint` of the browser Jack already runs (#777). It replaces a launch:
+    /// an attaching session takes **no profile lock**, so any number of stateless calls share one
+    /// browser. It is also why `userDataDir` is not sent alongside it — Squire documents the field as
+    /// the profile for a *launched* browser and "not used when attached to the user's"
+    /// (`create-session.ts:93`), so sending both would describe a launch that is not happening.
+    ///
+    /// `url` is still sent on the attach path, deliberately: the DataDome check keys off the initial
+    /// url (`create-session.ts:690`) and not off the launch, so an attached session reaches the same
+    /// typed `datadome_hard_block`. What attach *does* cost is Squire's one-shot engine switch — the
+    /// patchright retry is guarded on `!attachedToUserBrowser` (`create-session.ts:1009`) — so a hard
+    /// block is reported rather than retried. That is a finding, not a regression: it is still
+    /// detected, still typed, and still raised only on a real block.
     #[must_use]
-    fn create_session_args(url: Option<&str>, profile: Option<&Path>) -> serde_json::Value {
-        Self::create_session_args_for(chrome_override().as_deref(), url, profile)
+    fn create_session_args(
+        url: Option<&str>,
+        profile: Option<&Path>,
+        attach: Option<&str>,
+    ) -> serde_json::Value {
+        Self::create_session_args_for(chrome_override().as_deref(), url, profile, attach)
     }
 
     /// [`SquireHost::create_session_args`] with the binary injected.
@@ -2247,6 +2301,7 @@ impl SquireHost {
         chrome: Option<&str>,
         url: Option<&str>,
         profile: Option<&Path>,
+        attach: Option<&str>,
     ) -> serde_json::Value {
         let mut args = json!({ "platform": "web", "headless": false });
         if let Some(chrome) = chrome {
@@ -2255,10 +2310,108 @@ impl SquireHost {
         if let Some(url) = url {
             args["url"] = Value::String(url.to_owned());
         }
-        if let Some(profile) = profile {
+        // Attach first, profile only when not attaching. A `userDataDir` alongside a `cdpEndpoint`
+        // describes a launch that is not happening, and Squire ignores it there anyway.
+        if let Some(attach) = attach {
+            args["cdpEndpoint"] = Value::String(attach.to_owned());
+        } else if let Some(profile) = profile {
             args["userDataDir"] = Value::String(profile.to_string_lossy().into_owned());
         }
         args
+    }
+
+    /// The host's browser for `profile`, converging on one on first use.
+    ///
+    /// Held across calls because a stateless Squire has no session to hold it: the page a search
+    /// opened has to outlive the call that opened it, which is what lets `solve` still see the
+    /// captcha it is asked to clear.
+    #[cfg(feature = "webfetch")]
+    fn browser_at(
+        &self,
+        profile: &Path,
+    ) -> Result<Arc<Mutex<crate::websearch_browser::Browser>>, String> {
+        let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let fresh = Arc::new(Mutex::new(crate::websearch_browser::Browser::new(
+            crate::websearch_browser::Browser::converge(profile)?,
+        )));
+        *slot = Some(Arc::clone(&fresh));
+        drop(slot);
+        Self::sweep_idle(
+            profile.to_path_buf(),
+            Arc::downgrade(&fresh),
+            &self.browser,
+            Arc::clone(&self.session),
+        );
+        Ok(fresh)
+    }
+
+    /// Close an owned browser once it has sat unused past [`Browser::idle_window`].
+    ///
+    /// A thread rather than a timer per search: nothing may hold the search up, and the browser has
+    /// to be closed even when no further search ever comes — that is exactly the operator's case, a
+    /// session that searched once and went quiet. The slot is cleared **first** so a concurrent
+    /// search converges on a fresh browser instead of attaching to the one being killed; the handle
+    /// is dropped last, which is what actually stops the process.
+    ///
+    /// Only an owned browser is swept. One Jack merely attached to is the operator's, and closing it
+    /// would look like a crash behind their back.
+    #[cfg(feature = "webfetch")]
+    fn sweep_idle(
+        profile: std::path::PathBuf,
+        weak: std::sync::Weak<Mutex<crate::websearch_browser::Browser>>,
+        slot: &Arc<Mutex<Option<Arc<Mutex<crate::websearch_browser::Browser>>>>>,
+        session: Arc<Mutex<Option<String>>>,
+    ) {
+        let slot = Arc::clone(slot);
+        let window = crate::websearch_browser::Browser::idle_window();
+        // A coarse tick: the window is measured in minutes, so 5s of latency is nothing next to a
+        // browser left running by mistake.
+        let tick = Duration::from_secs(5)
+            .min(window / 4)
+            .max(Duration::from_millis(50));
+        let spawned = std::thread::Builder::new()
+            .name("websearch-idle".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(tick);
+                let Some(browser) = weak.upgrade() else {
+                    // The host dropped; its own `Drop` has already stopped the browser.
+                    return;
+                };
+                if !browser.lock().unwrap_or_else(|e| e.into_inner()).expired() {
+                    continue;
+                }
+                let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+                // Stale pair: a later `browser_at` already replaced this one.
+                match held.as_ref() {
+                    Some(current) if Arc::ptr_eq(current, &browser) => {}
+                    _ => return,
+                }
+                *held = None;
+                drop(held);
+                // A session belongs to the browser it was created in, so it cannot outlive it: left
+                // set, the next search would address the dead one instead of creating a session.
+                *session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                jack_provider::debug::log(&format!(
+                    "websearch: closing the browser for {} after {}s idle (it is Jack's own; a \
+                     browser Jack did not launch is never closed)",
+                    profile.display(),
+                    window.as_secs()
+                ));
+                // Dropping the last handle runs `Browser`'s teardown, which kills the child and its
+                // private display.
+                drop(browser);
+                return;
+            });
+        if let Err(e) = spawned {
+            // Not fatal: the browser still works, it just lives until the host goes.
+            jack_provider::debug::log(&format!(
+                "websearch: could not start the idle sweep ({e}); the browser will be closed only \
+                 when Jack exits"
+            ));
+        }
     }
 
     /// The session to act in, creating one only when there is none, and reporting whether the
@@ -4406,7 +4559,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn the_browser_session_is_created_headed_and_never_headless() {
-        let args = SquireHost::create_session_args(None, None);
+        let args = SquireHost::create_session_args(None, None, None);
         assert_eq!(args["platform"], "web", "the web platform is required");
         assert_eq!(
             args["headless"], false,
@@ -4424,12 +4577,13 @@ mod tests {
             None,
             Some("https://example.test/search?q=x"),
             None,
+            None,
         );
         assert_eq!(
             args["url"], "https://example.test/search?q=x",
             "the initial url is what lets a DataDome block be detected"
         );
-        let none = SquireHost::create_session_args_for(None, None, None);
+        let none = SquireHost::create_session_args_for(None, None, None, None);
         assert!(
             none.get("url").is_none(),
             "no url means no url field, rather than an empty one"
@@ -4444,8 +4598,12 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn a_pinned_chrome_is_sent_as_an_explicit_executable_path() {
-        let args =
-            SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None, None);
+        let args = SquireHost::create_session_args_for(
+            Some("/usr/bin/google-chrome-stable"),
+            None,
+            None,
+            None,
+        );
         assert_eq!(
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
@@ -4463,7 +4621,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn an_absent_chrome_pins_nothing() {
-        let args = SquireHost::create_session_args_for(None, None, None);
+        let args = SquireHost::create_session_args_for(None, None, None, None);
         assert!(
             args.get("executablePath").is_none(),
             "with no override nothing is pinned: WebSearch must work on a host with no Chrome"
@@ -4503,19 +4661,70 @@ mod tests {
     #[test]
     fn the_persistent_profile_is_passed_as_a_user_data_dir() {
         let profile = std::path::Path::new("/home/u/.jack/browser-profile");
-        let args = SquireHost::create_session_args_for(None, None, Some(profile));
+        let args = SquireHost::create_session_args_for(None, None, Some(profile), None);
         assert_eq!(
             args["userDataDir"], "/home/u/.jack/browser-profile",
             "the profile must travel as `userDataDir`, the name Squire's schema declares"
         );
-        let none = SquireHost::create_session_args_for(None, None, None);
+        let none = SquireHost::create_session_args_for(None, None, None, None);
         assert!(
             none.get("userDataDir").is_none(),
             "no profile means no key, rather than an empty path Squire would treat as one"
         );
     }
 
-    // The privacy half, which is the load-bearing one: a profile under the operator's own Chrome
+    // **The #777 regression:** an attach must travel as `cdpEndpoint`, and it must be the ONLY way
+    // the browser is reached — a `cdpEndpoint` next to a `userDataDir` is a launch that is not
+    // happening, so Squire would take the profile lock again and the second search would die on
+    // `ProcessSingleton`. The pair is asserted together because either half alone still collides.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn an_attach_is_sent_as_a_cdp_endpoint_and_replaces_the_launch() {
+        let profile = std::path::Path::new("/home/u/.jack/browser-profile");
+        let args = SquireHost::create_session_args_for(
+            None,
+            Some("https://example.test/s?q=x"),
+            Some(profile),
+            Some("http://127.0.0.1:9222"),
+        );
+        assert_eq!(
+            args["cdpEndpoint"], "http://127.0.0.1:9222",
+            "every call after the first must ATTACH: a launch takes the profile lock and the \
+             second stateless search dies on ProcessSingleton (#777)"
+        );
+        assert!(
+            args.get("userDataDir").is_none(),
+            "attaching must not also send userDataDir: the launch that owns the profile already \
+             named it, and Squire ignores it on the attach path"
+        );
+        assert_eq!(
+            args["url"], "https://example.test/s?q=x",
+            "the url still travels on the attach path — it is what makes Squire's DataDome check \
+             run (create-session.js:690 is inside `if (initialUrl)`), so a block still registers"
+        );
+        assert_eq!(
+            args["headless"], false,
+            "#555: attaching must not disturb headedness"
+        );
+    }
+
+    // Without an attach the launch arguments are unchanged, so a first search still creates the
+    // browser rather than silently sending an empty endpoint Squire could not dial.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_first_search_still_launches_when_there_is_nothing_to_attach_to() {
+        let profile = std::path::Path::new("/home/u/.jack/browser-profile");
+        let args = SquireHost::create_session_args_for(None, None, Some(profile), None);
+        assert!(
+            args.get("cdpEndpoint").is_none(),
+            "with no browser yet there is nothing to attach to, so no endpoint is sent"
+        );
+        assert_eq!(
+            args["userDataDir"], "/home/u/.jack/browser-profile",
+            "the launch still names the profile, which is what the attach then shares"
+        );
+    }
+
     // directory would mix Jack's cookies and history into their real browsing. This asserts the
     // resolved path, not merely that some path came back — a "persistent profile" pointed at the
     // wrong home is worse than none, because it looks like it worked.
