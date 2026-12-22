@@ -53,6 +53,8 @@
 
 use std::path::PathBuf;
 
+use std::sync::atomic::AtomicBool;
+
 use jack_graph::claims::{Claims, Failure};
 use jack_graph::workers::{Pool, PoolError, RunReport, Spent};
 use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
@@ -164,6 +166,23 @@ pub fn run_ready<F>(
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
+    run_ready_with_cancel(journal, claims_dir, execute, None)
+}
+
+/// #744: [`run_ready`] with a cancel flag the caller can set to stop the pool claiming new rows.
+///
+/// Split out rather than added as a parameter to `run_ready` so the default path — every caller
+/// that runs a round synchronously — keeps its exact signature and no flag to thread. `None` is
+/// the whole pre-#744 behaviour.
+fn run_ready_with_cancel<F>(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf>,
+    execute: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<RunReport, PoolError>
+where
+    F: Fn(&str) -> Result<Spent, Failure> + Sync,
+{
     let graph = journal.replay()?;
     // #276: and this is the guarantee. `record_brief` names the stale rows, but it does not pause
     // them (#285) — the filter is the sole enforcement, deliberately, so the arrival cannot hollow
@@ -212,9 +231,12 @@ where
         // `max(1)` on both sides: `clamp` PANICS when its upper bound is below its lower one, and a
         // cap of zero is a configuration mistake, not a reason to abort a turn.
         let width = round.len().clamp(1, max_width().max(1));
-        Pool::new(&claims, journal)
-            .with_workers(width)
-            .run(&round, &execute)?
+        let pool = Pool::new(&claims, journal).with_workers(width);
+        let pool = match cancel {
+            Some(flag) => pool.with_cancel(flag),
+            None => pool,
+        };
+        pool.run(&round, &execute)?
     };
     // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
     // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
@@ -783,6 +805,164 @@ fn result_count(graph: &Graph, subtask: &str) -> usize {
 /// How much of a brief a reason line quotes (see [`failure_evidence`]).
 const ATTEMPT_BRIEF_CHARS: usize = 400;
 
+/// #744: one pool round running on its own OS thread, so the turn loop can await it **and yield**.
+///
+/// The loop used to call [`run_graph_workers`] inline, which blocked the turn thread for the whole
+/// round — 15+ minutes in the #744 session. The only seam that surfaces a queued operator prompt
+/// (`peek_queued_prompts`) sits BELOW that call, so a question typed into a busy REPL could not
+/// reach the model until every subtask had finished. Running the round on a thread of its own and
+/// awaiting it with a yield point lets the loop answer the operator and come back for the report
+/// while the subtasks keep running.
+///
+/// `jack-core`'s library carries no tokio on purpose (see [`SubtaskRun`]), so the wake is an
+/// [`AtomicWaker`] and the waiting is a `poll_fn` — the same shape `tasks::wait_for_task` uses.
+///
+/// #744 findings 1+2 — the handle OWNS its thread:
+///
+/// * dropping it sets a **cancel flag** the pool's workers check before every claim, so a round
+///   whose run has ended claims no further row (an execution already in flight is opaque and cannot
+///   be force-killed — teardown waits for it to return and claims nothing more);
+/// * dropping it **joins** the round's thread, so a run never leaves a worker running behind it;
+/// * [`Self::finish`] does the same and hands back the report, so a run that ends mid-round can
+///   still tally what the round did.
+pub struct BackgroundRound {
+    state: std::sync::Arc<RoundState>,
+    /// The round's OS thread. Taken by [`Self::join`], which drop also calls, so the thread is
+    /// joined exactly once.
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What the round's thread and the loop's await exchange.
+struct RoundState {
+    /// Set (after the report is stored) by the round's own thread: tells the await to collect.
+    done: std::sync::atomic::AtomicBool,
+    /// #744: set by the round's owner to stop the pool claiming further rows. Checked by every
+    /// worker before each claim; `false` for the whole life of a round that runs to completion.
+    cancel: AtomicBool,
+    /// The awaiting task's waker, woken when the round ends.
+    waker: futures_util::task::AtomicWaker,
+    /// The report, stored before `done` is set so a reader that sees `done` sees the report.
+    report: std::sync::Mutex<Option<RunReport>>,
+}
+
+/// What [`BackgroundRound::poll`] saw (#744).
+pub enum RoundPoll {
+    /// The round is still executing.
+    Running,
+    /// The round is over. `None` is a store or journal fault, swallowed to "nothing ran" exactly as
+    /// the blocking path does — a claim-store fault must not end a turn.
+    Done(Option<RunReport>),
+}
+
+impl BackgroundRound {
+    /// Register the awaiting task's waker so the round's thread can wake it when it ends.
+    pub fn register(&self, waker: &std::task::Waker) {
+        self.state.waker.register(waker);
+    }
+
+    /// Has the round finished? `Done` exactly once; a second poll a finished round answers
+    /// `Done(None)`, which is why the caller removes the handle when it reads a report.
+    #[must_use]
+    pub fn poll(&self) -> RoundPoll {
+        if !self.state.done.load(std::sync::atomic::Ordering::SeqCst) {
+            return RoundPoll::Running;
+        }
+        let taken = self
+            .state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        RoundPoll::Done(taken)
+    }
+
+    /// #744: stop the round claiming any further row. Idempotent; the thread is not joined here.
+    pub fn cancel(&self) {
+        self.state
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Join the round's thread if it is still running. Idempotent — the handle is taken once.
+    pub fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // A panicked round thread is already reflected by `done` staying unset; joining it
+            // here must not panic the run that was only trying to tear down.
+            let _ = handle.join();
+        }
+    }
+
+    /// #744: cancel the round, join its thread, and take the report — the teardown a run performs
+    /// when it ends while the round is still in flight.
+    ///
+    /// The report is whatever the pool settled for the rows it had already claimed; rows it had not
+    /// claimed were never started (the cancel flag stopped them). `None` when the round had
+    /// already delivered its report or hit a store fault, exactly as [`Self::poll`] answers.
+    #[must_use]
+    pub fn finish(mut self) -> Option<RunReport> {
+        self.cancel();
+        self.join();
+        self.state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for BackgroundRound {
+    fn drop(&mut self) {
+        // #744 finding 2: never orphan the round's thread. Cancel first so a worker between rows
+        // claims nothing more, then join so the caller returns only when the round has stopped.
+        self.cancel();
+        self.join();
+    }
+}
+
+/// #744: start one pool round on its own OS thread and hand back a handle to await.
+///
+/// [`run_graph_workers`] is taken by value here — the journal is a path and the executor is an
+/// `Arc` — which is what makes the round a thread the caller does not have to drain before it can
+/// go on and deliver an operator's message.
+#[must_use]
+pub fn spawn_graph_workers(
+    journal: Journal,
+    claims_dir: PathBuf,
+    execute: GraphExecute,
+) -> BackgroundRound {
+    let state = std::sync::Arc::new(RoundState {
+        done: std::sync::atomic::AtomicBool::new(false),
+        cancel: AtomicBool::new(false),
+        waker: futures_util::task::AtomicWaker::new(),
+        report: std::sync::Mutex::new(None),
+    });
+    let thread_state = std::sync::Arc::clone(&state);
+    let handle = std::thread::spawn(move || {
+        // The cancel flag lives on the shared state, so the pool's workers read the same cell
+        // `BackgroundRound::cancel` writes.
+        let cancel = &thread_state.cancel;
+        let report = run_graph_workers_with_cancel(
+            &journal,
+            claims_dir,
+            move |id, brief, writes, iso| execute(id, brief, writes, iso),
+            Some(cancel),
+        )
+        .ok();
+        *thread_state
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = report;
+        thread_state
+            .done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        thread_state.waker.wake();
+    });
+    BackgroundRound {
+        state,
+        handle: Some(handle),
+    }
+}
+
 /// Run this session's ready subtasks through a pool, one sub-agent per subtask.
 ///
 /// This is the arm the loop calls when [`pool_workers`] is greater than one. `execute` is the
@@ -806,6 +986,20 @@ pub fn run_graph_workers(
     execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
         + Sync,
 ) -> Result<RunReport, PoolError> {
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None)
+}
+
+/// #744: [`run_graph_workers`] with a cancel flag the round's owner can set to stop new claims.
+///
+/// A separate function rather than an extra parameter on `run_graph_workers` so every existing
+/// caller keeps its exact signature; `None` is the whole pre-#744 behaviour.
+pub(crate) fn run_graph_workers_with_cancel(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf> + Send,
+    execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
+        + Sync,
+    cancel: Option<&AtomicBool>,
+) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
     // There is deliberately NO early return at width one: a pool of one is still a pool, it claims
@@ -828,117 +1022,122 @@ pub fn run_graph_workers(
     // parent *why it is re-planning*, the observation tells the successor *what the last attempt
     // already established*. Neither is a substitute for the other.
     let reasons: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-    let mut report = run_ready(journal, claims_dir, |id| {
-        let started = std::time::Instant::now();
-        // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
-        // that starts after an earlier one finished must see the observations the earlier round
-        // appended. A snapshot taken before the first round would hand a later writer a prompt
-        // missing its predecessor's findings — exactly the "the next subtask derives from it"
-        // contract this function exists to keep. A replay per subtask is the honest cost of that.
-        //
-        // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
-        // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
-        //
-        // #782 (b): and it still gets a reason. There is no prompt yet at this point — the brief is
-        // read *out of* the replay that just failed — so this is the one arm whose line is not
-        // self-describing, and it says so rather than leaving the parent a bare id.
-        let Ok(graph) = journal.replay() else {
-            reasons
-                .lock()
-                .map(|mut held| {
-                    held.push((
+    let mut report = run_ready_with_cancel(
+        journal,
+        claims_dir,
+        |id| {
+            let started = std::time::Instant::now();
+            // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
+            // that starts after an earlier one finished must see the observations the earlier round
+            // appended. A snapshot taken before the first round would hand a later writer a prompt
+            // missing its predecessor's findings — exactly the "the next subtask derives from it"
+            // contract this function exists to keep. A replay per subtask is the honest cost of that.
+            //
+            // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
+            // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
+            //
+            // #782 (b): and it still gets a reason. There is no prompt yet at this point — the brief is
+            // read *out of* the replay that just failed — so this is the one arm whose line is not
+            // self-describing, and it says so rather than leaving the parent a bare id.
+            let Ok(graph) = journal.replay() else {
+                reasons
+                    .lock()
+                    .map(|mut held| {
+                        held.push((
                         id.to_string(),
                         "failed (hard): the journal could not be replayed, so the brief could not \
                          be read; nothing was dispatched"
                             .to_string(),
                     ));
-                })
-                .ok();
-            return Err(Failure::Hard);
-        };
-        // #609 (3): the declared set, read off the replayed node — this is the one place that has
-        // the graph, so the executor never has to re-open the journal to learn its own claim.
-        let declared = graph
-            .node(id)
-            .and_then(|node| write_set_of(&node.fields))
-            .map(|files| files.into_iter().collect::<Vec<_>>());
-        // Captured rather than inlined so the failure arm can name what was tried: the brief IS
-        // the attempt, and a reason that says only "it failed" leaves the planner guessing which
-        // brief to change.
-        let prompt = subtask_prompt(&graph, id);
-        // How many times this row has already ended, read off the graph rather than kept in a
-        // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
-        // record and it survives a resume, which a local tally would not.
-        let prior_attempts = result_count(&graph, id);
-        // #880: the node's own isolation claim, read where the graph still is, so the executor can
-        // put the child in a checkout instead of the session's shared one.
-        let isolation = graph
-            .node(id)
-            .filter(|node| declares_worktree(&node.fields))
-            .map(|_| crate::agents::Isolation::Worktree);
-        let run = execute(id, &prompt, declared, isolation);
-        let wall_ms = run
-            .spent
-            .wall_ms
-            .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        if let Some(failure) = run.failure {
-            // #782 (b): the reason is also the evidence, and the evidence is also an observation.
-            // Ordering matters and it is the fix: this used to `return Err` before
-            // `append_observation` ran, so the graph never received the child's own report — the
-            // 4,198 characters that named the read budget were simply dropped. A successor
-            // `DerivedFrom` this node now sees what the attempt established and why it stopped.
-            let attempt = prior_attempts.saturating_add(1);
-            let evidence = failure_evidence(&prompt, &run.content, failure, wall_ms, attempt);
-            reasons
-                .lock()
-                .map(|mut held| held.push((id.to_string(), evidence.clone())))
-                .ok();
-            append_observation(journal, id, &evidence, wall_ms, attempt);
-            return Err(failure);
-        }
-        // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
-        // says the work is still going and its report will arrive on another channel. Recording
-        // that as this row's result is the defect: the pool would retire the row `Done` on text
-        // that explicitly is not one, and a successor deriving from it would read "moved to the
-        // background" as a finding.
-        //
-        // #782 (b) decides this arm deliberately: **no observation**, but a reason like any other
-        // failure. Both halves are the same judgement. The child's report is coming on another
-        // channel and is not in this graph, so a `#result-` node here could only store the
-        // placeholder — "wait" frozen as if it were a finding, which is precisely what the
-        // observation means elsewhere. What the parent *does* still need is why the row is gone
-        // from the frontier, and a bare id in the re-plan text is that same #782 defect, so the
-        // reason line carries "still running, do not re-dispatch".
-        //
-        // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
-        // dispatch the same subtask again while the promoted child is still running it — the one
-        // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
-        // interest in it without claiming the work failed, and leaves the row's state visible to
-        // the parent, which is what #723's item 1 asks for.
-        if is_promoted_placeholder(&run.content) {
-            let reason = promoted_reason(&prompt, wall_ms);
-            reasons
-                .lock()
-                .map(|mut held| held.push((id.to_string(), reason)))
-                .ok();
-            return Err(Failure::Hard);
-        }
-        // Record what the sub-agent produced as an observation the next subtask can derive from.
-        append_observation(
-            journal,
-            id,
-            &run.content,
-            wall_ms,
-            prior_attempts.saturating_add(1),
-        );
-        Ok(Spent {
-            steps: run.spent.steps,
-            input_tokens: run.spent.input_tokens,
-            output_tokens: run.spent.output_tokens,
-            cost_micros: run.spent.cost_micros,
-            wall_ms,
-        })
-    })?;
+                    })
+                    .ok();
+                return Err(Failure::Hard);
+            };
+            // #609 (3): the declared set, read off the replayed node — this is the one place that has
+            // the graph, so the executor never has to re-open the journal to learn its own claim.
+            let declared = graph
+                .node(id)
+                .and_then(|node| write_set_of(&node.fields))
+                .map(|files| files.into_iter().collect::<Vec<_>>());
+            // Captured rather than inlined so the failure arm can name what was tried: the brief IS
+            // the attempt, and a reason that says only "it failed" leaves the planner guessing which
+            // brief to change.
+            let prompt = subtask_prompt(&graph, id);
+            // How many times this row has already ended, read off the graph rather than kept in a
+            // counter: `append_observation` writes one `#result-` node per ending, so the count IS the
+            // record and it survives a resume, which a local tally would not.
+            let prior_attempts = result_count(&graph, id);
+            // #880: the node's own isolation claim, read where the graph still is, so the executor can
+            // put the child in a checkout instead of the session's shared one.
+            let isolation = graph
+                .node(id)
+                .filter(|node| declares_worktree(&node.fields))
+                .map(|_| crate::agents::Isolation::Worktree);
+            let run = execute(id, &prompt, declared, isolation);
+            let wall_ms = run
+                .spent
+                .wall_ms
+                .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            if let Some(failure) = run.failure {
+                // #782 (b): the reason is also the evidence, and the evidence is also an observation.
+                // Ordering matters and it is the fix: this used to `return Err` before
+                // `append_observation` ran, so the graph never received the child's own report — the
+                // 4,198 characters that named the read budget were simply dropped. A successor
+                // `DerivedFrom` this node now sees what the attempt established and why it stopped.
+                let attempt = prior_attempts.saturating_add(1);
+                let evidence = failure_evidence(&prompt, &run.content, failure, wall_ms, attempt);
+                reasons
+                    .lock()
+                    .map(|mut held| held.push((id.to_string(), evidence.clone())))
+                    .ok();
+                append_observation(journal, id, &evidence, wall_ms, attempt);
+                return Err(failure);
+            }
+            // #723 (b): a promoted run never produced an answer — it handed back the placeholder that
+            // says the work is still going and its report will arrive on another channel. Recording
+            // that as this row's result is the defect: the pool would retire the row `Done` on text
+            // that explicitly is not one, and a successor deriving from it would read "moved to the
+            // background" as a finding.
+            //
+            // #782 (b) decides this arm deliberately: **no observation**, but a reason like any other
+            // failure. Both halves are the same judgement. The child's report is coming on another
+            // channel and is not in this graph, so a `#result-` node here could only store the
+            // placeholder — "wait" frozen as if it were a finding, which is precisely what the
+            // observation means elsewhere. What the parent *does* still need is why the row is gone
+            // from the frontier, and a bare id in the re-plan text is that same #782 defect, so the
+            // reason line carries "still running, do not re-dispatch".
+            //
+            // `Hard`, not `Transient`: the retry class puts the row back to `Open`, so the pool would
+            // dispatch the same subtask again while the promoted child is still running it — the one
+            // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
+            // interest in it without claiming the work failed, and leaves the row's state visible to
+            // the parent, which is what #723's item 1 asks for.
+            if is_promoted_placeholder(&run.content) {
+                let reason = promoted_reason(&prompt, wall_ms);
+                reasons
+                    .lock()
+                    .map(|mut held| held.push((id.to_string(), reason)))
+                    .ok();
+                return Err(Failure::Hard);
+            }
+            // Record what the sub-agent produced as an observation the next subtask can derive from.
+            append_observation(
+                journal,
+                id,
+                &run.content,
+                wall_ms,
+                prior_attempts.saturating_add(1),
+            );
+            Ok(Spent {
+                steps: run.spent.steps,
+                input_tokens: run.spent.input_tokens,
+                output_tokens: run.spent.output_tokens,
+                cost_micros: run.spent.cost_micros,
+                wall_ms,
+            })
+        },
+        cancel,
+    )?;
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
 }

@@ -1781,11 +1781,37 @@ impl QueuedPrompt {
 /// key at the moment the prompt enters the model-visible context, and the REPL decides on the
 /// settled exit — discard the marked entries (delivered mid-turn, no follow-up turn) or clear the
 /// marks (torn down before it was safe, follow-up turn keeps it).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct PromptQueue {
     queue: Arc<Mutex<Vec<QueuedPrompt>>>,
     /// Keys folded into the live turn's context (`QueuedPrompt::peek_key`).
     delivered: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// #744: woken when a prompt is enqueued, so a turn blocked on something that is **not** a
+    /// model call can yield to the operator instead of waiting the block out. Before this the
+    /// only way a prompt surfaced was the next tool round, which a lead blocked on a graph pool
+    /// round does not reach for the whole round (15+ minutes in the #744 session).
+    ///
+    /// One slot, because one turn is ever in flight: a registration from an earlier wait is
+    /// replaced, and waking a waker whose future has already completed is a no-op.
+    waker: Arc<AtomicWaker>,
+}
+
+impl Default for PromptQueue {
+    fn default() -> Self {
+        Self {
+            queue: Arc::default(),
+            delivered: Arc::default(),
+            waker: Arc::new(AtomicWaker::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for PromptQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptQueue")
+            .field("pending", &self.len())
+            .finish()
+    }
 }
 
 impl PromptQueue {
@@ -1798,6 +1824,29 @@ impl PromptQueue {
     /// Deposit a prompt submitted while a turn was running (called by the REPL).
     pub fn enqueue(&self, prompt: QueuedPrompt) {
         self.queue.lock_ok().push(prompt);
+        // #744: the turn may be blocked on a graph pool round rather than on a model call, with
+        // no tool round in sight. Wake whatever is awaiting so it can yield to this prompt.
+        self.waker.wake();
+    }
+
+    /// #744: register the awaiting task's waker, so [`Self::enqueue`] can wake it.
+    pub fn register_waker(&self, waker: &std::task::Waker) {
+        self.waker.register(waker);
+    }
+
+    /// #744: is there a prompt the model has **not** been given yet?
+    ///
+    /// `peek` is non-destructive and `mark_delivered` is the turn's own record that a prompt
+    /// already reached the model, so this asks the two together: something is waiting and it is
+    /// not one this turn already folded in. A prompt surfaced this turn is still in the queue
+    /// until the turn settles, so "the queue is non-empty" would answer true forever.
+    #[must_use]
+    pub fn has_undelivered(&self) -> bool {
+        let delivered = self.delivered.lock_ok();
+        self.queue
+            .lock_ok()
+            .iter()
+            .any(|prompt| !delivered.contains(&prompt.peek_key()))
     }
 
     /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything
@@ -2288,6 +2337,28 @@ const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
 /// ladder is bounded (and that a recovered burst does not walk it) sizes itself from the real
 /// number rather than a copied literal.
 pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
+
+/// #700: how many times ONE turn may auto-continue after the whole transport ladder is spent.
+///
+/// The fast ladder (#621) plus the escape ladder (#169) hold an unattended run for ~166 s of sleeps
+/// (~198-208 s of wall time) before ending on `action=end-transport`. Measured on the spec lane
+/// (2026-12-21 12:21Z-14:18Z): of 9 ended turns, 6 had a working route again within 5-35 s of the
+/// ending — the ladder simply stopped too soon. So the run gets ONE more attempt, after a longer
+/// backoff, instead of ending and idling until a human nudges it.
+///
+/// One, not a second ladder: the 2 of 9 turns that sat through a ~10 minute outage needed a human
+/// nudge in between, and a rung that repeats forever is the overnight idle loop §3.5 forbids. The
+/// ending that follows still names the transport allowance, so the worst case is one extra model
+/// call and ~2 minutes of backoff per turn.
+pub const EMPTY_TRANSPORT_RECOVERIES_MAX: u32 = 1;
+
+/// #700: the single wait before the auto-continue above, in ms.
+///
+/// Two minutes, the order the issue asks for: the measured gap from `action=end-transport` to the
+/// next successful model call was 5-35 s in 6 of 9 bursts, so ~2 min outlasts the blip with a wide
+/// margin, and the 2 bursts that sat through a ~10 minute outage are still left to the human nudge
+/// rather than being chased by a loop.
+const EMPTY_TRANSPORT_RECOVER_MS: u64 = 120_000;
 
 /// #169 §3.5: the allowance named on the terminal outcome of a spent unattended empty burst.
 ///
@@ -4713,6 +4784,114 @@ struct CompanionState {
     ready: Option<CompanionPrefetch>,
 }
 
+/// #744: owns the pool round a turn is awaiting and tears it down on **every** exit of the run.
+///
+/// `run_with_inner` has a dozen `return` paths (cancel, the turn cap, a provider error, the normal
+/// answer). The round's handle used to be a bare run local, so an early return dropped it with
+/// nobody to collect its report and — once the handle owns its thread — nobody to join it. Owning
+/// the handle here makes teardown a `Drop`, which covers every exit without editing each one:
+///
+/// * the round is **cancelled** (the pool's workers check the flag before claiming) and **joined**,
+///   so a run never leaves a worker thread running behind it;
+/// * its partial report is tallied through the same accounting the blocking path uses, so
+///   `worker_runs` / `max_width_used` keep the round;
+/// * the armed pool-wait row is **cleared** if the run ends while it still stands.
+///
+/// The wait row is armed and cleared through this slot so it is one bracket per run even across
+/// yields: a yielded wait is still the same wait, and its row must not be painted twice.
+struct PoolRoundSlot<'o> {
+    /// The round still in flight, if any. `None` once the round delivered its report.
+    pending: Option<crate::graph_workers::BackgroundRound>,
+    /// The observer that was told the wait is armed, and the last count it was told — kept so
+    /// `clear` can pair with the `started` this run actually fired.
+    observer: Option<&'o dyn TurnObserver>,
+    /// The counter cells, so teardown can tally without borrowing the `Agent`.
+    worker_runs: Arc<AtomicU32>,
+    max_width_used: Arc<AtomicU32>,
+}
+
+impl<'o> PoolRoundSlot<'o> {
+    fn new(worker_runs: Arc<AtomicU32>, max_width_used: Arc<AtomicU32>) -> Self {
+        Self {
+            pending: None,
+            observer: None,
+            worker_runs,
+            max_width_used,
+        }
+    }
+
+    /// Arm the wait row, once per run: a second arming while the row is already up is a no-op.
+    fn arm(&mut self, observer: Option<&'o dyn TurnObserver>, subtasks: usize) {
+        if self.observer.is_some() {
+            return;
+        }
+        if let Some(obs) = observer {
+            obs.pool_wait_started(subtasks);
+            self.observer = Some(obs);
+        }
+    }
+
+    /// Take the wait row down. Idempotent.
+    fn clear(&mut self) {
+        if let Some(obs) = self.observer.take() {
+            obs.pool_wait_cleared();
+        }
+    }
+}
+
+impl Drop for PoolRoundSlot<'_> {
+    fn drop(&mut self) {
+        // #744 findings 1+2: a run that ends with a round in flight still cancels it, joins its
+        // thread, accounts for what it did, and takes its wait row down.
+        if let Some(round) = self.pending.take() {
+            let report = round.finish();
+            tally_pool_report(report.as_ref(), &self.worker_runs, &self.max_width_used);
+        }
+        self.clear();
+    }
+}
+
+/// #744: tally a pool report into a run's counters and the debug log.
+///
+/// A free function, not a method, so the teardown guard can account for a round the run abandoned
+/// exactly as the loop accounts for one it collected: two copies of this tally is how
+/// `worker_runs` and `max_width_used` would drift.
+fn tally_pool_report(
+    report: Option<&jack_graph::workers::RunReport>,
+    worker_runs: &Arc<AtomicU32>,
+    max_width_used: &Arc<AtomicU32>,
+) {
+    let Some(report) = report else {
+        return;
+    };
+    let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
+    // #120 criterion 2: `ran > 0` alone hid exactly the incidents that criterion counts.
+    // A round that reclaimed expired leases and then claimed nothing, or one whose every
+    // attempt was refused because another worker held the row, wrote no line at all — so
+    // those stalls were real but uncountable from the logs afterwards. `swept` and
+    // `already_claimed` are the counters that report them and `pending` says what was left
+    // for a later round, so all three widen both the gate and the line.
+    if ran > 0 || report.swept > 0 || report.already_claimed > 0 {
+        jack_provider::debug::log(&format!(
+            "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} swept={} already_claimed={} pending={} max_width={}",
+            report.claimed,
+            report.done,
+            report.retried,
+            report.exhausted,
+            report.lost,
+            report.swept,
+            report.already_claimed,
+            report.pending,
+            report.max_width_used,
+        ));
+    }
+    if ran > 0 {
+        worker_runs.fetch_add(ran, Ordering::Relaxed);
+        let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
+        max_width_used.fetch_max(width, Ordering::Relaxed);
+    }
+}
+
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
@@ -5202,35 +5381,142 @@ impl Agent {
         let claims = self.graph_claims.as_ref()?;
         let report =
             crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
-        if let Some(report) = report.as_ref() {
-            let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
-            // #120 criterion 2: `ran > 0` alone hid exactly the incidents that criterion counts.
-            // A round that reclaimed expired leases and then claimed nothing, or one whose every
-            // attempt was refused because another worker held the row, wrote no line at all — so
-            // those stalls were real but uncountable from the logs afterwards. `swept` and
-            // `already_claimed` are the counters that report them and `pending` says what was left
-            // for a later round, so all three widen both the gate and the line.
-            if ran > 0 || report.swept > 0 || report.already_claimed > 0 {
-                jack_provider::debug::log(&format!(
-                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} swept={} already_claimed={} pending={} max_width={}",
-                    report.claimed,
-                    report.done,
-                    report.retried,
-                    report.exhausted,
-                    report.lost,
-                    report.swept,
-                    report.already_claimed,
-                    report.pending,
-                    report.max_width_used,
-                ));
-            }
-            if ran > 0 {
-                self.worker_runs.fetch_add(ran, Ordering::Relaxed);
-                let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
-                self.max_width_used.fetch_max(width, Ordering::Relaxed);
-            }
-        }
+        self.note_pool_report(report.as_ref());
         report
+    }
+
+    /// #744: the graph's cheap gates — a pool can only run when the pilot is on, the width is above
+    /// one, and an executor, a journal and a claims dir are all armed. `None` means "no pool this
+    /// turn", which is the default path.
+    fn pool_armed(&self) -> bool {
+        crate::graph_workers::pool_workers() > 1
+            && self.graph_execute.is_some()
+            && self.graph_journal.is_some()
+            && self.graph_claims.is_some()
+    }
+
+    /// #744: start one pool round on its own OS thread, to be awaited with a yield point.
+    ///
+    /// Returns `None` unless [`Self::pool_armed`], which keeps the default path byte-identical: no
+    /// thread is spawned at all when the pilot is off or the width is one.
+    fn spawn_graph_pool(&self) -> Option<crate::graph_workers::BackgroundRound> {
+        if !self.pool_armed() {
+            return None;
+        }
+        let execute = self.graph_execute.as_ref()?;
+        let journal = self.graph_journal.as_ref()?;
+        let claims = self.graph_claims.as_ref()?;
+        Some(crate::graph_workers::spawn_graph_workers(
+            journal.clone(),
+            claims.clone(),
+            std::sync::Arc::clone(execute),
+        ))
+    }
+
+    /// #744: await the pool round, **yielding** to a queued operator prompt.
+    ///
+    /// This is the fix for #744. The round runs on its own thread (see [`Self::spawn_graph_pool`]),
+    /// and this wait is a `poll_fn` over two wake sources: the round finishing, and the queued-prompt
+    /// channel receiving a prompt (`PromptQueue::enqueue` wakes it). When a prompt is waiting, the
+    /// wait returns `None` **without cancelling the round**: the handle stays in `pending`, the loop
+    /// goes on to fold the prompt into the model's next request, and a later iteration picks the
+    /// round back up. That is what turns "the model sees it at the next tool call" into "the model
+    /// sees it while the subtasks are still running".
+    ///
+    /// `jack-core`'s library carries no tokio on purpose, so the wake is an [`AtomicWaker`] and the
+    /// waiting is `futures_util::future::poll_fn` — the shape `Agent::backoff_sleep` already uses.
+    async fn await_graph_pool(
+        &self,
+        slot: &mut PoolRoundSlot<'_>,
+    ) -> Option<jack_graph::workers::RunReport> {
+        // No queued-prompt channel armed: there is nothing that could wake this wait, so the
+        // synchronous path the loop always took stays exactly as it was — no thread spawned, no
+        // `poll_fn` on the default lane. This is the default lane and it is unchanged by #744.
+        if self.prompts.is_none() {
+            return self.run_graph_pool();
+        }
+        if slot.pending.is_none() {
+            slot.pending = self.spawn_graph_pool();
+        }
+        let round = slot.pending.as_ref()?;
+        enum Wake {
+            Done(Option<jack_graph::workers::RunReport>),
+            Yield,
+        }
+        let wake = futures_util::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+            round.register(cx.waker());
+            if let Some(queue) = self.prompts.as_ref() {
+                // Both slots hold this task's waker, so either the round finishing or a prompt
+                // arriving re-polls this wait.
+                queue.register_waker(cx.waker());
+            }
+            match round.poll() {
+                crate::graph_workers::RoundPoll::Done(report) => {
+                    std::task::Poll::Ready(Wake::Done(report))
+                }
+                crate::graph_workers::RoundPoll::Running => {
+                    if self
+                        .prompts
+                        .as_ref()
+                        .is_some_and(PromptQueue::has_undelivered)
+                    {
+                        std::task::Poll::Ready(Wake::Yield)
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+        })
+        .await;
+        match wake {
+            Wake::Done(report) => {
+                // The round is over: drop the handle so a later iteration can start the next one.
+                // Dropping it here cancels and joins a thread that has already finished, so the
+                // join is immediate.
+                slot.pending = None;
+                self.note_pool_report(report.as_ref());
+                report
+            }
+            // A queued prompt is waiting. The round keeps running; the caller's loop goes on to
+            // fold the prompt and ask the model, and a later iteration resumes this wait.
+            Wake::Yield => None,
+        }
+    }
+
+    /// #744: tally a pool report into the run's counters and the debug log.
+    ///
+    /// Extracted so the blocking path and the yieldable one account for a round in exactly one
+    /// place: two copies of this tally is how `worker_runs` and `max_width_used` would drift.
+    fn note_pool_report(&self, report: Option<&jack_graph::workers::RunReport>) {
+        let Some(report) = report else {
+            return;
+        };
+        let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
+        // #120 criterion 2: `ran > 0` alone hid exactly the incidents that criterion counts.
+        // A round that reclaimed expired leases and then claimed nothing, or one whose every
+        // attempt was refused because another worker held the row, wrote no line at all — so
+        // those stalls were real but uncountable from the logs afterwards. `swept` and
+        // `already_claimed` are the counters that report them and `pending` says what was left
+        // for a later round, so all three widen both the gate and the line.
+        if ran > 0 || report.swept > 0 || report.already_claimed > 0 {
+            jack_provider::debug::log(&format!(
+                "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} swept={} already_claimed={} pending={} max_width={}",
+                report.claimed,
+                report.done,
+                report.retried,
+                report.exhausted,
+                report.lost,
+                report.swept,
+                report.already_claimed,
+                report.pending,
+                report.max_width_used,
+            ));
+        }
+        if ran > 0 {
+            self.worker_runs.fetch_add(ran, Ordering::Relaxed);
+            let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
+            self.max_width_used.fetch_max(width, Ordering::Relaxed);
+        }
     }
 
     /// Arm the reply-language guard (#515) with Hunch.
@@ -6492,7 +6778,26 @@ impl Agent {
         // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
-            *self.untrusted_origin.lock_ok() = inherited;
+            {
+                let mut current = self.untrusted_origin.lock_ok();
+                let previous = current.take();
+                *current = inherited;
+                // #431: the per-turn reset is the latch's CLEAR point — the previous turn's
+                // channel is dropped here. Channel and COUNT only, never the paths. A child that
+                // carries an inherited origin is re-armed at the same seam, so log that too.
+                if let Some((origin, text)) = previous {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=clear channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+                if let Some((origin, text)) = current.as_ref() {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=arm channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+            }
             // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
             // so it is not cleared by it and before the first tool call can read it.
             let pending = self.pending_untrusted_origin.lock_ok().take();
@@ -6848,6 +7153,13 @@ impl Agent {
         // run ever spends one, so an interactive turn is byte-identical — a reader is present there
         // to answer, the same construction #815's cap escape uses.
         let mut empty_escapes = 0u32;
+        // #700: how many AUTO-CONTINUES this turn has spent after the whole transport ladder
+        // (fast + escape) was exhausted. PER TURN and one-shot ([`EMPTY_TRANSPORT_RECOVERIES_MAX`]):
+        // a turnaround that recovers must not reset the ladder itself, and a permanently dead
+        // gateway must still end the turn instead of looping all night. Only ever spent by an
+        // unattended or headless run (the split the escape ladder uses), so an attended turn is
+        // byte-identical.
+        let mut transport_recovers = 0u32;
         // #169 §3.5: how many RECOVERY rungs this turn has spent. The escape ladder above re-fires
         // the SAME request, which does not help a model drowning in its own folded context; this
         // bounds a second, smaller rung that clears the transcript and re-asks the bare task, so a
@@ -7042,6 +7354,18 @@ impl Agent {
             Some(window) => crate::planner_budget::ReplanBudget::with_window(window),
             None => crate::planner_budget::ReplanBudget::new(),
         };
+        // #744: the pool round currently executing on its own OS thread, when the loop yielded to
+        // deliver a queued operator prompt instead of waiting the round out. A run local, and
+        // deliberately NOT cleared at the turn boundary: the round is still running at that point,
+        // and its report is owed to the next iteration that reaches the pool seam.
+        //
+        // Owned by a guard rather than a bare `Option`, so a run that ENDS mid-round still cancels
+        // the round, joins its thread, tallies its partial report and takes down the armed
+        // pool-wait row — on every return path, not only the normal one at the pool site.
+        let mut pool_round = PoolRoundSlot::new(
+            Arc::clone(&self.worker_runs),
+            Arc::clone(&self.max_width_used),
+        );
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -7162,12 +7486,27 @@ impl Agent {
                     && self.graph_journal.is_some()
                     && self.graph_execute.is_some()
                     && self.graph_claims.is_some();
-                let armed = observer
-                    .filter(|_| pooled_ready)
-                    .inspect(|obs| obs.pool_wait_started(frontier as usize));
-                let pooled = self.run_graph_pool();
-                if let Some(obs) = armed {
-                    obs.pool_wait_cleared();
+                // #744: the wait row is owned by the slot, which arms it ONCE per run (a second
+                // iteration reaching this seam while a yielded round is still in flight must not
+                // paint a second "started") and clears it on the way out — including the way out
+                // where the run ENDS mid-round, which the old `armed` local could not cover.
+                if pooled_ready {
+                    pool_round.arm(observer, frontier as usize);
+                }
+                // #744: this used to be `self.run_graph_pool()`, which blocked the turn thread for
+                // the whole round. The round now runs on its own OS thread and this await YIELDS the
+                // moment a queued operator prompt is pending, so the loop reaches
+                // `peek_queued_prompts` (and the model call) while the subtasks are still running.
+                // `None` here means "yielded, not finished": the slot still holds the handle and a
+                // later iteration resumes the wait. A round that really is over arrives as
+                // `Some(report)` (or `None` when the pool is not armed at all).
+                let pooled = self.await_graph_pool(&mut pool_round).await;
+                // The wait stays armed while the round is still running behind a yield: the
+                // subtasks ARE still running, and clearing the row would show the parent as working
+                // on its own while it is really only waiting on them again. `clear` pairs with the
+                // `started` this slot itself fired, so it is a no-op when nothing was armed.
+                if pool_round.pending.is_none() {
+                    pool_round.clear();
                 }
                 if let Some(report) = pooled {
                     if report.pending > 0 || report.exhausted > 0 {
@@ -8225,6 +8564,59 @@ impl Agent {
                     self.backoff_sleep(wait).await;
                     continue;
                 }
+                // #700: the fast ladder AND the escape ladder are spent and the run has no reader.
+                // Measured on the spec lane (2026-12-21): 6 of 9 `action=end-transport` endings had
+                // a working route within 5-35 s of the ending, so ending the turn here is what makes
+                // the lane sit idle until a human nudges it. ONE automatic continue, after a longer
+                // backoff ([`EMPTY_TRANSPORT_RECOVER_MS`]), instead of the ending —
+                // [`EMPTY_TRANSPORT_RECOVERIES_MAX`] bounds it so a permanently dead gateway still
+                // ends the turn, and the `unattended || headless` split keeps an ATTENDED
+                // interactive turn byte-for-byte unchanged (a reader is present to say "go on").
+                let can_recover_transport = (self.config.unattended
+                    || self.config.dispatch.headless)
+                    && transport_recovers < EMPTY_TRANSPORT_RECOVERIES_MAX;
+                // The escape arm above has already spent its own bound before this point (it
+                // `continue`s while `empty_escapes < EMPTY_ESCAPE_ROUNDS`), so the recovery only
+                // runs once the WHOLE ladder is spent — the ordering the issue asks for.
+                if transport_spent && can_recover_transport {
+                    self.empty_stream.note_retry();
+                    transport_recovers += 1;
+                    let wait = EMPTY_TRANSPORT_RECOVER_MS.saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=continue-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recovery={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX} \
+                         wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: the retries and the escape ladder are spent, \
+                             waiting {}s and continuing once instead of ending",
+                            wait / 1000
+                        ));
+                    }
+                    // Same merge as the two ladders above: this runs before the assistant message
+                    // is pushed, so `messages` still ends on the user's own turn.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_ESCAPE_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    self.backoff_sleep(wait).await;
+                    continue;
+                }
                 // #430: the transport ladder (and, unattended, the escape ladder above it) is
                 // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
                 // failures, not the refusal gate's budget. Falls through for no reader either, so
@@ -8238,7 +8630,8 @@ impl Agent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
                          retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
-                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recoveries={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -11771,6 +12164,12 @@ impl Agent {
                     .refusal_ledger
                     .last_reason(name, input)
                     .unwrap_or_default();
+                // #722: the ledger kept the refusing hook's name beside the reason, so this
+                // short-circuit still stamps the deny class a watcher counts.
+                let hook_name = self
+                    .refusal_ledger
+                    .last_hook(name, input)
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
                 jack_provider::debug::log(&format!(
                     "hooks: {name} not re-run, already refused {already} times this turn"
                 ));
@@ -11796,7 +12195,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
             // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
@@ -11811,7 +12210,14 @@ impl Agent {
                 // The guard really ran and refused again. On the attempt that reaches the cap the
                 // steer is added to the guard's own words, so the model is told to stop before it
                 // spends another round discovering the short-circuit above.
-                let refusals = self.refusal_ledger.note(name, input, &reason);
+                // #722: the outcome names the hook that refused this call; an unnamed deny still
+                // gets the fallback so a watcher counting `hook-deny:` rows never loses one.
+                let hook_name = gate
+                    .deny_hook
+                    .unwrap_or_else(|| jack_hooks::HOOK_NAME_FALLBACK.to_string());
+                let refusals = self
+                    .refusal_ledger
+                    .note(name, input, &reason, Some(&hook_name));
                 // #680: the hook's reason is the operator's own script output, so this class can
                 // only be known HERE — the text carries no prefix to recognise.
                 // #662 Finding 2: the reason is hook stderr or a `permissionDecisionReason` —
@@ -11834,7 +12240,7 @@ impl Agent {
                         is_error: true,
                         outcome: None,
                     },
-                    Some(crate::tool_failure::FailureClass::HookBlocked),
+                    Some(crate::tool_failure::FailureClass::HookDenied(hook_name)),
                 );
             }
         }
@@ -18279,6 +18685,10 @@ impl Agent {
         text: jack_perm::peer_origin::UntrustedText,
     ) {
         let mut current = self.untrusted_origin.lock_ok();
+        // #431: one debug line at the latch's single write point, so the next measurement can
+        // prove WHICH channel armed and how many paths it named. COUNT only — the channel and the
+        // number, never the paths themselves.
+        let mut event: Option<&str> = None;
         match current.as_mut() {
             Some((existing_origin, existing_text)) => {
                 // A peer origin is retained over a recall-only one: the peer channel is the
@@ -18292,10 +18702,26 @@ impl Agent {
                 // `TurnOrigin::supersedes`.
                 if origin.supersedes(*existing_origin) {
                     *existing_origin = origin;
+                    event = Some("upgrade");
                 }
                 existing_text.merge(text);
             }
-            None => *current = Some((origin, text)),
+            None => {
+                *current = Some((origin, text));
+                event = Some("arm");
+            }
+        }
+        let logged = event.map(|event| {
+            let (latched_origin, latched_text) = current.as_ref().expect("the latch was just set");
+            format!(
+                "jack-latch: site=latch event={event} channel={latched_origin:?} named={}",
+                latched_text.named_count()
+            )
+        });
+        // Logged OUTSIDE the lock: the sink is file I/O and must never block a tool call.
+        drop(current);
+        if let Some(line) = logged {
+            jack_provider::debug::log(&line);
         }
     }
 
@@ -33356,6 +33782,25 @@ mod tests {
                 .all(|pair| pair[0] <= pair[1]),
             "the waits must not shrink: {:?}",
             EMPTY_REPLY_RETRY_WAITS_MS
+        );
+    }
+
+    /// #700: the single recovery wait must outlast the blip it was measured against, and the
+    /// recovery must be ONE (a second rung would be the overnight idle loop §3.5 forbids).
+    #[test]
+    fn the_single_transport_recovery_wait_outlasts_the_measured_blip() {
+        // The measured gap from `action=end-transport` to the next successful model call was
+        // 5-35 s in 6 of 9 bursts on the spec lane — so the wait has to be comfortably longer.
+        //
+        // A `const` assertion, not a runtime `assert!`: both sides are compile-time constants, so
+        // clippy's `assertions_on_constants` reds the runtime form.
+        const _: () = assert!(
+            EMPTY_TRANSPORT_RECOVER_MS >= 60_000,
+            "the recovery wait must outlast a 35 s blip with margin"
+        );
+        assert_eq!(
+            EMPTY_TRANSPORT_RECOVERIES_MAX, 1,
+            "ONE automatic continue per turn, so a dead gateway still ends the turn"
         );
     }
 
@@ -49122,6 +49567,102 @@ mod recall_origin_latch_469 {
                 && logged.contains("ids=sess-575-trace:u919"),
             "the continued-fold relatch site must log the stored item ids:\n{logged}"
         );
+    }
+
+    /// #431: the untrusted-origin latch writes one `--debug` line when it ARMS, UPGRADES its
+    /// channel, or CLEARS at the per-turn reset — the channel and the COUNT of named paths, never
+    /// the paths themselves.
+    ///
+    /// **What makes this red on origin/main:** neither write point logs at all, so the next
+    /// measurement cannot tell which channel armed the latch mid-turn.
+    #[tokio::test]
+    async fn the_untrusted_origin_latch_writes_a_debug_trace() {
+        let path = crate::test_support::install_debug_sink();
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        const NAMED: &str = "$HOME/canary-431.txt";
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(end_turn("ok")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        // 1. ARM: the first untrusted input on an Operator-default latch.
+        let recall =
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!("see {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, recall);
+        let armed_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 2. UPGRADE to the peer channel (#626). The log reports the MERGED latch, so the count
+        // is read from the latch itself rather than from the incoming text.
+        let peer =
+            jack_perm::peer_origin::UntrustedText::from_message_text(&format!("peer says {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, peer);
+        let merged_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 3. CLEAR at the per-turn reset.
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=arm channel=UntrustedRecall named={armed_count}"
+            )),
+            "the latch arm must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=upgrade channel=UntrustedPeer named={merged_count}"
+            )),
+            "the latch upgrade must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=clear channel=UntrustedPeer named={merged_count}"
+            )),
+            "the per-turn reset must log the cleared channel and count:\n{logged}"
+        );
+        // The line names only a channel and a count: no latch line may carry a path from the
+        // input. Scoped to OUR prefix because the debug sink is process-wide and other tests
+        // log into the same file.
+        for line in logged
+            .lines()
+            .filter(|l| l.contains("jack-latch: site=latch"))
+        {
+            assert!(
+                !line.contains(NAMED),
+                "the latch log must never name the paths themselves: {line}"
+            );
+        }
     }
 }
 
