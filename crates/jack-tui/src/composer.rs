@@ -474,7 +474,11 @@ mod tests {
         assert_eq!(m.line_col(), (1, 3));
         m.kill_word_back();
         assert_eq!(m.text(), "one\n", "`two` goes, the `\\n` stays");
-        assert_eq!(m.line_col(), (1, 0), "and the caret sits at that line start");
+        assert_eq!(
+            m.line_col(),
+            (1, 0),
+            "and the caret sits at that line start"
+        );
 
         // Column 0 is a no-op: the previous line is not eaten.
         m.kill_word_back();

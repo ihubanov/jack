@@ -1627,10 +1627,7 @@ mod tests {
     /// the `Ctrl-U` line kill beside it.
     #[test]
     fn ctrl_w_deletes_the_word_back() {
-        assert_eq!(
-            composer_key(Key::CTRL_W),
-            Some(ComposerKey::DeleteWordBack)
-        );
+        assert_eq!(composer_key(Key::CTRL_W), Some(ComposerKey::DeleteWordBack));
         assert_eq!(dialog_key(Key::CTRL_W), None, "a dialog never sees it");
         // Both default chords resolve to the one action, in table order.
         let km = Keymap::defaults();
@@ -1662,7 +1659,11 @@ mod tests {
         assert_eq!(Key::parse("alt+bsp"), Some(Key::ALT_BACKSPACE));
         assert_eq!(Key::CTRL_W.label(), "^W");
         assert_eq!(Key::ALT_BACKSPACE.label(), "alt+bsp");
-        assert_eq!(Key::BACKSPACE.label(), "bsp", "plain delete keeps its label");
+        assert_eq!(
+            Key::BACKSPACE.label(),
+            "bsp",
+            "plain delete keeps its label"
+        );
     }
 
     /// #178 site 2: `ctrl+a` is readline's `beginning-of-line` — the chord a herdr-web client
@@ -2206,12 +2207,22 @@ mod tests {
                 "name `{}` does not parse back to its own action",
                 action.name()
             );
-            assert!(!seen.contains(action), "`{}` is listed twice", action.name());
+            assert!(
+                !seen.contains(action),
+                "`{}` is listed twice",
+                action.name()
+            );
             seen.push(*action);
         }
         // `parse` also accepts the underscored spelling; the map only ever emits the dashed one,
         // so a row is valid settings text either way.
-        assert_eq!(ComposerKey::parse("delete_word_back"), Some(ComposerKey::DeleteWordBack));
-        assert_eq!(ComposerKey::parse("delete-word-back"), Some(ComposerKey::DeleteWordBack));
+        assert_eq!(
+            ComposerKey::parse("delete_word_back"),
+            Some(ComposerKey::DeleteWordBack)
+        );
+        assert_eq!(
+            ComposerKey::parse("delete-word-back"),
+            Some(ComposerKey::DeleteWordBack)
+        );
     }
 }
