@@ -70,6 +70,24 @@ description: The full work loop for a claimed issue — implement in Rust from t
    Both take `-R ihubanov/jack`; without it you get jack-internal's billing-red Actions.
 8. When CI is green and review is approved, the **Architect** merges and closes the issue.
 
+## Benchmark-driven fixes must be general (#820)
+
+A benchmark run is evidence, not a specification. It exercises one harness with its own prompts,
+verifier formats, `/app` layout and harbor conventions, and none of that is Jack. Before a
+benchmark failure cause earns a fix:
+
+- **It must be general Jack behaviour**, and it must appear in a **lane run or a real operator
+  session's debug log**. Quote at least one **non-benchmark** log line in the issue or the PR — a
+  benchmark transcript alone does not qualify. No such line, no fix.
+- **A cause that only exists under the benchmark is listed, not fixed.** Say so in the issue in
+  those words: `benchmark-specific: not fixed`. Do not carry it into the code to be tidy.
+- **The fix names none of the harness.** No task ids, no benchmark prompts, no verifier formats, no
+  `/app` paths, no harbor conventions, and no bench-only feature flag. If the code has to ask
+  "is this the benchmark?", the fix is not general enough.
+- **A benchmark gain alone never justifies a feature that costs real sessions** (#779, #822). An
+  extra round of model turns, or a rounder number on one task, is not a reason to slow down or
+  enlarge every ordinary session; the operator's own runs have to want it too.
+
 ## When a merge conflicts on the self-map (#123)
 
 `crates/jack-cli/src/generated/self-map.json` is generated but `include_str!`-embedded, so it
