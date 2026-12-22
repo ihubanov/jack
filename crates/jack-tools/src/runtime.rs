@@ -559,11 +559,11 @@ mod tests {
     /// next command. Under the old frozen-at-construction policy the second call still refused.
     #[tokio::test]
     async fn a_runtime_without_a_stated_policy_re_resolves_the_allowlist_per_call() {
-        // The env is process-global; this is the only test in the module that reads it.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The env is process-global; this is the only test in the module that reads it. A tokio
+        // lock, not a std one: the guard is held across the invokes' `.await`, and a
+        // `std::sync::MutexGuard` held across an await is `clippy::await_holding_lock`.
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
 
         let runs = Arc::new(AtomicUsize::new(0));
         let mut set = ToolSet::new();
