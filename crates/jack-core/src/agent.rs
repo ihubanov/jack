@@ -2338,6 +2338,28 @@ const EMPTY_ESCAPE_BASE_MS: u64 = 8_000;
 /// number rather than a copied literal.
 pub const EMPTY_ESCAPE_ROUNDS: u32 = 3;
 
+/// #700: how many times ONE turn may auto-continue after the whole transport ladder is spent.
+///
+/// The fast ladder (#621) plus the escape ladder (#169) hold an unattended run for ~166 s of sleeps
+/// (~198-208 s of wall time) before ending on `action=end-transport`. Measured on the spec lane
+/// (2026-12-21 12:21Z-14:18Z): of 9 ended turns, 6 had a working route again within 5-35 s of the
+/// ending — the ladder simply stopped too soon. So the run gets ONE more attempt, after a longer
+/// backoff, instead of ending and idling until a human nudges it.
+///
+/// One, not a second ladder: the 2 of 9 turns that sat through a ~10 minute outage needed a human
+/// nudge in between, and a rung that repeats forever is the overnight idle loop §3.5 forbids. The
+/// ending that follows still names the transport allowance, so the worst case is one extra model
+/// call and ~2 minutes of backoff per turn.
+pub const EMPTY_TRANSPORT_RECOVERIES_MAX: u32 = 1;
+
+/// #700: the single wait before the auto-continue above, in ms.
+///
+/// Two minutes, the order the issue asks for: the measured gap from `action=end-transport` to the
+/// next successful model call was 5-35 s in 6 of 9 bursts, so ~2 min outlasts the blip with a wide
+/// margin, and the 2 bursts that sat through a ~10 minute outage are still left to the human nudge
+/// rather than being chased by a loop.
+const EMPTY_TRANSPORT_RECOVER_MS: u64 = 120_000;
+
 /// #169 §3.5: the allowance named on the terminal outcome of a spent unattended empty burst.
 ///
 /// A burst that walked the whole escape ladder and still got nothing is NOT a clean finish: every
@@ -6756,7 +6778,26 @@ impl Agent {
         // every turn of a child spawned inside an untrusted scope keeps the parent's origin.
         {
             let inherited = self.inherited_untrusted_origin.lock_ok().clone();
-            *self.untrusted_origin.lock_ok() = inherited;
+            {
+                let mut current = self.untrusted_origin.lock_ok();
+                let previous = current.take();
+                *current = inherited;
+                // #431: the per-turn reset is the latch's CLEAR point — the previous turn's
+                // channel is dropped here. Channel and COUNT only, never the paths. A child that
+                // carries an inherited origin is re-armed at the same seam, so log that too.
+                if let Some((origin, text)) = previous {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=clear channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+                if let Some((origin, text)) = current.as_ref() {
+                    jack_provider::debug::log(&format!(
+                        "jack-latch: site=latch event=arm channel={origin:?} named={}",
+                        text.named_count()
+                    ));
+                }
+            }
             // #486 part 2: consume a driver-latched origin for THIS turn only, after the reset
             // so it is not cleared by it and before the first tool call can read it.
             let pending = self.pending_untrusted_origin.lock_ok().take();
@@ -7112,6 +7153,13 @@ impl Agent {
         // run ever spends one, so an interactive turn is byte-identical — a reader is present there
         // to answer, the same construction #815's cap escape uses.
         let mut empty_escapes = 0u32;
+        // #700: how many AUTO-CONTINUES this turn has spent after the whole transport ladder
+        // (fast + escape) was exhausted. PER TURN and one-shot ([`EMPTY_TRANSPORT_RECOVERIES_MAX`]):
+        // a turnaround that recovers must not reset the ladder itself, and a permanently dead
+        // gateway must still end the turn instead of looping all night. Only ever spent by an
+        // unattended or headless run (the split the escape ladder uses), so an attended turn is
+        // byte-identical.
+        let mut transport_recovers = 0u32;
         // #169 §3.5: how many RECOVERY rungs this turn has spent. The escape ladder above re-fires
         // the SAME request, which does not help a model drowning in its own folded context; this
         // bounds a second, smaller rung that clears the transcript and re-asks the bare task, so a
@@ -8516,6 +8564,59 @@ impl Agent {
                     self.backoff_sleep(wait).await;
                     continue;
                 }
+                // #700: the fast ladder AND the escape ladder are spent and the run has no reader.
+                // Measured on the spec lane (2026-12-21): 6 of 9 `action=end-transport` endings had
+                // a working route within 5-35 s of the ending, so ending the turn here is what makes
+                // the lane sit idle until a human nudges it. ONE automatic continue, after a longer
+                // backoff ([`EMPTY_TRANSPORT_RECOVER_MS`]), instead of the ending —
+                // [`EMPTY_TRANSPORT_RECOVERIES_MAX`] bounds it so a permanently dead gateway still
+                // ends the turn, and the `unattended || headless` split keeps an ATTENDED
+                // interactive turn byte-for-byte unchanged (a reader is present to say "go on").
+                let can_recover_transport = (self.config.unattended
+                    || self.config.dispatch.headless)
+                    && transport_recovers < EMPTY_TRANSPORT_RECOVERIES_MAX;
+                // The escape arm above has already spent its own bound before this point (it
+                // `continue`s while `empty_escapes < EMPTY_ESCAPE_ROUNDS`), so the recovery only
+                // runs once the WHOLE ladder is spent — the ordering the issue asks for.
+                if transport_spent && can_recover_transport {
+                    self.empty_stream.note_retry();
+                    transport_recovers += 1;
+                    let wait = EMPTY_TRANSPORT_RECOVER_MS.saturating_add(jitter_ms());
+                    jack_provider::debug::log(&format!(
+                        "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                         reasoning_tokens={} cause={cause} action=continue-transport \
+                         retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recovery={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX} \
+                         wait={wait}ms",
+                        last_turn.stop_word(),
+                        last_turn.thinking_chars,
+                        last_turn.reasoning_tokens,
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{cause} — unattended run: the retries and the escape ladder are spent, \
+                             waiting {}s and continuing once instead of ending",
+                            wait / 1000
+                        ));
+                    }
+                    // Same merge as the two ladders above: this runs before the assistant message
+                    // is pushed, so `messages` still ends on the user's own turn.
+                    let instruction = ContentBlock::Text {
+                        text: EMPTY_ESCAPE_RETRY.to_string(),
+                    };
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    self.backoff_sleep(wait).await;
+                    continue;
+                }
                 // #430: the transport ladder (and, unattended, the escape ladder above it) is
                 // spent. End with the allowance that ACTUALLY stopped the run — the gateway's
                 // failures, not the refusal gate's budget. Falls through for no reader either, so
@@ -8529,7 +8630,8 @@ impl Agent {
                     jack_provider::debug::log(&format!(
                         "empty-turn round={turns} stop_reason={} cause={} action=end-transport \
                          retries={empty_retries}/{EMPTY_REPLY_RETRY_MAX} \
-                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS}",
+                         escapes={empty_escapes}/{EMPTY_ESCAPE_ROUNDS} \
+                         recoveries={transport_recovers}/{EMPTY_TRANSPORT_RECOVERIES_MAX}",
                         last_turn.stop_word(),
                         last_turn.empty_cause(),
                     ));
@@ -18515,6 +18617,10 @@ impl Agent {
         text: jack_perm::peer_origin::UntrustedText,
     ) {
         let mut current = self.untrusted_origin.lock_ok();
+        // #431: one debug line at the latch's single write point, so the next measurement can
+        // prove WHICH channel armed and how many paths it named. COUNT only — the channel and the
+        // number, never the paths themselves.
+        let mut event: Option<&str> = None;
         match current.as_mut() {
             Some((existing_origin, existing_text)) => {
                 // A peer origin is retained over a recall-only one: the peer channel is the
@@ -18528,10 +18634,26 @@ impl Agent {
                 // `TurnOrigin::supersedes`.
                 if origin.supersedes(*existing_origin) {
                     *existing_origin = origin;
+                    event = Some("upgrade");
                 }
                 existing_text.merge(text);
             }
-            None => *current = Some((origin, text)),
+            None => {
+                *current = Some((origin, text));
+                event = Some("arm");
+            }
+        }
+        let logged = event.map(|event| {
+            let (latched_origin, latched_text) = current.as_ref().expect("the latch was just set");
+            format!(
+                "jack-latch: site=latch event={event} channel={latched_origin:?} named={}",
+                latched_text.named_count()
+            )
+        });
+        // Logged OUTSIDE the lock: the sink is file I/O and must never block a tool call.
+        drop(current);
+        if let Some(line) = logged {
+            jack_provider::debug::log(&line);
         }
     }
 
@@ -33592,6 +33714,25 @@ mod tests {
                 .all(|pair| pair[0] <= pair[1]),
             "the waits must not shrink: {:?}",
             EMPTY_REPLY_RETRY_WAITS_MS
+        );
+    }
+
+    /// #700: the single recovery wait must outlast the blip it was measured against, and the
+    /// recovery must be ONE (a second rung would be the overnight idle loop §3.5 forbids).
+    #[test]
+    fn the_single_transport_recovery_wait_outlasts_the_measured_blip() {
+        // The measured gap from `action=end-transport` to the next successful model call was
+        // 5-35 s in 6 of 9 bursts on the spec lane — so the wait has to be comfortably longer.
+        //
+        // A `const` assertion, not a runtime `assert!`: both sides are compile-time constants, so
+        // clippy's `assertions_on_constants` reds the runtime form.
+        const _: () = assert!(
+            EMPTY_TRANSPORT_RECOVER_MS >= 60_000,
+            "the recovery wait must outlast a 35 s blip with margin"
+        );
+        assert_eq!(
+            EMPTY_TRANSPORT_RECOVERIES_MAX, 1,
+            "ONE automatic continue per turn, so a dead gateway still ends the turn"
         );
     }
 
@@ -49358,6 +49499,102 @@ mod recall_origin_latch_469 {
                 && logged.contains("ids=sess-575-trace:u919"),
             "the continued-fold relatch site must log the stored item ids:\n{logged}"
         );
+    }
+
+    /// #431: the untrusted-origin latch writes one `--debug` line when it ARMS, UPGRADES its
+    /// channel, or CLEARS at the per-turn reset — the channel and the COUNT of named paths, never
+    /// the paths themselves.
+    ///
+    /// **What makes this red on origin/main:** neither write point logs at all, so the next
+    /// measurement cannot tell which channel armed the latch mid-turn.
+    #[tokio::test]
+    async fn the_untrusted_origin_latch_writes_a_debug_trace() {
+        let path = crate::test_support::install_debug_sink();
+        let before = std::fs::read_to_string(&path).map_or(0, |s| s.len());
+        const NAMED: &str = "$HOME/canary-431.txt";
+        let end_turn = |text: &str| -> Vec<Event> {
+            vec![
+                Event::TextDelta { text: text.into() },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(end_turn("ok")));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        // 1. ARM: the first untrusted input on an Operator-default latch.
+        let recall =
+            jack_perm::peer_origin::UntrustedText::from_recall_text(&format!("see {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, recall);
+        let armed_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 2. UPGRADE to the peer channel (#626). The log reports the MERGED latch, so the count
+        // is read from the latch itself rather than from the incoming text.
+        let peer =
+            jack_perm::peer_origin::UntrustedText::from_message_text(&format!("peer says {NAMED}"));
+        agent.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, peer);
+        let merged_count = agent
+            .untrusted_origin
+            .lock_ok()
+            .as_ref()
+            .map_or(0, |(_, text)| text.named_count());
+        // 3. CLEAR at the per-turn reset.
+        agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "hello".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let whole = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        let logged = &whole[before.min(whole.len())..];
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=arm channel=UntrustedRecall named={armed_count}"
+            )),
+            "the latch arm must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=upgrade channel=UntrustedPeer named={merged_count}"
+            )),
+            "the latch upgrade must log its channel and named-path count:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!(
+                "jack-latch: site=latch event=clear channel=UntrustedPeer named={merged_count}"
+            )),
+            "the per-turn reset must log the cleared channel and count:\n{logged}"
+        );
+        // The line names only a channel and a count: no latch line may carry a path from the
+        // input. Scoped to OUR prefix because the debug sink is process-wide and other tests
+        // log into the same file.
+        for line in logged
+            .lines()
+            .filter(|l| l.contains("jack-latch: site=latch"))
+        {
+            assert!(
+                !line.contains(NAMED),
+                "the latch log must never name the paths themselves: {line}"
+            );
+        }
     }
 }
 
