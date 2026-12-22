@@ -217,6 +217,18 @@ impl SubtaskKind {
         Self::Investigate
     }
 
+    /// Whether this subtask's kind **asks for a change** — the typed flag #120's end-of-subtask
+    /// verdict reads instead of scanning the brief's prose (#702).
+    ///
+    /// [`Self::Edit`] is the closed list's one changing member: a brief that asks to deliver,
+    /// repair or reconfigure. [`Self::Check`] is deliberately NOT a change even though proving a
+    /// criterion may involve writing a script — the acceptance-script arm of `assign` is a check on
+    /// existing work, and gating it would turn every verifier into a "gave up" verdict.
+    #[must_use]
+    pub fn asks_for_change(self) -> bool {
+        matches!(self, Self::Edit)
+    }
+
     /// The kind carried by a subtask's `fields` map, or `None` when the map does not say.
     ///
     /// `None` is the reader's "unkinded", and it is **load-bearing** rather than lenient: #641 makes
@@ -352,6 +364,40 @@ mod tests {
     fn an_unmatched_subtask_falls_to_investigate() {
         assert_eq!(kind("tidy the module"), SubtaskKind::Investigate);
         assert_eq!(kind(""), SubtaskKind::Investigate);
+    }
+
+    /// #120: the typed flag the end-of-subtask verdict reads — `Edit` asks for a change, and
+    /// nothing else does. `Check` is deliberately not a change.
+    #[test]
+    fn asks_for_change_is_edit_only() {
+        assert!(SubtaskKind::Edit.asks_for_change());
+        for kind in [
+            SubtaskKind::Investigate,
+            SubtaskKind::Check,
+            SubtaskKind::Delegate,
+            SubtaskKind::Ask,
+            SubtaskKind::DeclareDone,
+        ] {
+            assert!(!kind.asks_for_change(), "{kind:?}");
+        }
+    }
+
+    /// The flag is read off the record's `fields`, and an unkinded record is an abstention —
+    /// never a change. The prose in the record is never consulted.
+    #[test]
+    fn the_change_flag_comes_from_the_record_not_the_prose() {
+        let edit = serde_json::json!({ "kind": "edit" });
+        assert!(SubtaskKind::of_fields(&edit).is_some_and(SubtaskKind::asks_for_change));
+        // Prose that reads like a change, with a non-change typed kind, is not a change.
+        let prose = serde_json::json!({
+            "kind": "investigate",
+            "summary": "fix the parser",
+            "content": "edit the resolver",
+        });
+        assert!(!SubtaskKind::of_fields(&prose).is_some_and(SubtaskKind::asks_for_change));
+        // Unkinded is an abstention (#641), never a change.
+        assert!(!SubtaskKind::of_fields(&serde_json::json!({}))
+            .is_some_and(SubtaskKind::asks_for_change));
     }
 
     /// The field reader recovers what the writer stored, and says `None` for an unkinded record.
