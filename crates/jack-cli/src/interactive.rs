@@ -4496,7 +4496,10 @@ pub async fn run_interactive(
     // named-spawn registry the runner shares with the `Agent` tool. One registry for both, exactly
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
     // continues, and nothing is recorded unless something can continue it.
-    let spawned = Arc::new(jack_core::SpawnedAgents::new());
+    // #797: a continuation that outlives its budget is detached, and its late reply lands on the
+    // same session inbox a background child reports through — so the lead gets it back as an
+    // ordinary teammate notification instead of holding its turn for the child's whole run.
+    let spawned = Arc::new(jack_core::SpawnedAgents::new().with_reports(reports_inbox.clone()));
     // #609 (3): ONE cell for this session's write-set violations, shared by the lead and every
     // graph subtask's guard, so a refusal inside a child is counted where the frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));

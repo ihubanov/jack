@@ -161,6 +161,23 @@ pub fn promoted_text(spawn_id: &str, description: &str, promote: Duration) -> St
     )
 }
 
+/// #797: the tool result a **continuation** that outlived its budget returns.
+///
+/// The same contract as [`promoted_text`] — the work continues without the lead, the reply arrives
+/// on the report channel, and the lead must not re-send what it already sent — but this one is a
+/// `SendMessage` to a name, so the way to reach the child again is by name rather than by a spawn
+/// id.
+#[must_use]
+pub fn detached_continuation_text(name: &str, budget: Duration) -> String {
+    format!(
+        "{PROMOTED_MARKER} The sub-agent \"{name}\" is still working on the message after {}s, so the \
+         continuation has been moved to the background. It keeps running without you and its reply \
+         will arrive as a teammate notification attributed to this continuation. Do not send the \
+         message again — wait for the reply.",
+        budget.as_secs()
+    )
+}
+
 /// Which side of a [`race`] finished first.
 pub enum Race<F: Future> {
     /// The work finished inside the budget.

@@ -2850,6 +2850,15 @@ fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
         .sum()
 }
 
+/// #797: a process-local counter for detached-continuation report ids.
+///
+/// The report log dedupes a deposit by spawn id, so two continuations must never share one — a
+/// pid alone collides across continuations inside the same process.
+fn next_continuation_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The named spawns this session can continue (#420).
 ///
 /// The captured `Agent` description promises two separate behaviours a lead must not confuse:
@@ -2864,7 +2873,17 @@ fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
 /// kept, together with the conversation it ended on; `SendMessage {to: name}` runs that same child
 /// again with the new message appended, so it resumes with its context instead of starting over.
 pub struct SpawnedAgents {
-    entries: std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
+    /// Shared (`Arc`) rather than plainly owned: a continuation that outlives its budget is handed
+    /// to a detached task that must put the child back when it finally ends (#797).
+    entries: Arc<std::sync::Mutex<Vec<(String, SpawnedAgent)>>>,
+    /// #797: where a **detached** continuation's late report is deposited. `None` leaves the
+    /// budget's expiry with no way to deliver, so the wait is left unbounded.
+    channel: Option<NotificationChannel>,
+    /// #797: how long one foreground continuation may hold the lead's turn before it is handed
+    /// back. Same rule as the spawn budget ([`crate::promotion::PROMOTE_SECS`], #576): expiry
+    /// means *detached*, never failed. `None` awaits exactly as before, for an embedder that has
+    /// no way to collect a detached reply.
+    continue_budget: Option<std::time::Duration>,
 }
 
 /// One continuable spawn: idle (holding its child and history) or mid-continuation.
@@ -2888,10 +2907,35 @@ impl Default for SpawnedAgents {
 
 impl SpawnedAgents {
     /// An empty registry.
+    ///
+    /// #797: the continuation budget defaults to the SAME live threshold the spawn path promotes
+    /// on ([`crate::promotion::thresholds`]), read here so one operator `JACK_PROMOTE_SECS`
+    /// override moves both. An `Agent` run is legitimately slower than a shell command, but it is
+    /// the same kind of run, so it answers to the same knob rather than adding a second number.
     pub fn new() -> Self {
         Self {
-            entries: std::sync::Mutex::new(Vec::new()),
+            entries: Arc::new(std::sync::Mutex::new(Vec::new())),
+            channel: None,
+            continue_budget: Some(crate::promotion::thresholds().promote),
         }
+    }
+
+    /// #797: where a continuation that outlives its budget reports. The session's own channel, so a
+    /// detached reply arrives as the same teammate notification a background child sends.
+    #[must_use]
+    pub fn with_reports(mut self, channel: NotificationChannel) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    /// #797: bound a foreground continuation, or `None` to await it to the end.
+    ///
+    /// The same setter shape as [`crate::SubagentRunner::with_promote_thresholds`], for a test that
+    /// must not wait out the shipping budget.
+    #[must_use]
+    pub fn with_continue_budget(mut self, budget: Option<std::time::Duration>) -> Self {
+        self.continue_budget = budget;
+        self
     }
 
     /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
@@ -2967,7 +3011,100 @@ impl SpawnedAgents {
             }],
             is_meta: false,
         });
-        let output = match child.run_with(messages.clone(), None).await {
+        // #797: bound the wait. A continuation is a FOREGROUND `Agent` await like any spawn, and
+        // §11.3 already says such an await must not hold the lead's turn indefinitely — the spawn
+        // path has done that since #576, but this one did not, so `SendMessage {to: name}` to a
+        // long child blocked the lead's thread for as long as that child ran (2 h 23 min in the
+        // incident). With no budget, or no channel to deliver a detached reply on, await exactly
+        // as before.
+        let budget = match (&self.channel, self.continue_budget) {
+            (Some(_), Some(budget)) => budget,
+            _ => {
+                let outcome = child.run_with(messages.clone(), None).await;
+                return Some(self.continuation_output(name, child, messages, outcome));
+            }
+        };
+        // The raced future must OWN the child, not borrow it: on elapse it is moved into a spawned
+        // task, which needs `'static`.
+        let running_child = Arc::clone(&child);
+        let running_messages = messages.clone();
+        let work = async move { running_child.run_with(running_messages, None).await };
+        match crate::promotion::race(work, budget).await {
+            // Finished inside the budget: nothing changed for the lead.
+            crate::promotion::Race::Finished(outcome) => {
+                Some(self.continuation_output(name, child, messages, outcome))
+            }
+            // The budget expired with the run still suspended. Hand the run ITSELF to a detached
+            // task — never a fresh `SendMessage`, which would redo the work it already did.
+            crate::promotion::Race::Elapsed(suspended) => {
+                let entries = Arc::clone(&self.entries);
+                let channel = self
+                    .channel
+                    .clone()
+                    .expect("a channel is why this branch was taken");
+                let owned_name = name.to_owned();
+                // Unique per continuation: the report log dedupes a deposit by spawn id, so two
+                // continuations of one name must not share one.
+                let handle = SpawnHandle::new(
+                    format!("continuation-{name}-{}", next_continuation_seq()),
+                    text.to_owned(),
+                );
+                let child_again = Arc::clone(&child);
+                let history = messages.clone();
+                tokio::spawn(async move {
+                    let deposited = match suspended.await {
+                        Ok(result) => {
+                            let reply = append_bound_note(
+                                final_report(&result),
+                                &result,
+                                &crate::ChildPartial::ThisResult,
+                            );
+                            Self::restore_in(
+                                &entries,
+                                &owned_name,
+                                child_again,
+                                result.messages.clone(),
+                            );
+                            (reply, false)
+                        }
+                        Err(err) => {
+                            // Same rule as the inline path: the child is not lost, so a failed
+                            // continuation can be retried by name.
+                            Self::restore_in(&entries, &owned_name, child_again, history);
+                            (subagent_error(&err), true)
+                        }
+                    };
+                    channel.notify(crate::agent::CompletionNotification {
+                        handle,
+                        report: deposited.0,
+                        bound_note: None,
+                        brief: None,
+                        is_error: deposited.1,
+                        terminal: true,
+                    });
+                });
+                Some(ToolOutput {
+                    harness_authored: false,
+                    floor_refused: false,
+                    content: crate::promotion::detached_continuation_text(name, budget),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                })
+            }
+        }
+    }
+
+    /// The lead-facing result of a continuation that ended inside its budget (or with no budget).
+    fn continuation_output(
+        &self,
+        name: &str,
+        child: Arc<Agent>,
+        messages: Vec<Message>,
+        outcome: Result<RunResult, ProviderError>,
+    ) -> ToolOutput {
+        match outcome {
             Ok(result) => {
                 // #441: a continuation that hits the bound answers PARTIAL, in the same shape a
                 // fresh spawn does — its findings ride the same report, and losing the tag here
@@ -3002,13 +3139,23 @@ impl SpawnedAgents {
                     outcome: None,
                 }
             }
-        };
-        Some(output)
+        }
     }
 
     /// Put a child back to idle after a continuation (a no-op if a newer spawn took the name).
     fn restore(&self, name: &str, child: Arc<Agent>, messages: Vec<Message>) {
-        let mut entries = self.entries.lock_ok();
+        Self::restore_in(&self.entries, name, child, messages);
+    }
+
+    /// [`Self::restore`] over a borrowed `Arc` cell, for the detached task that no longer has
+    /// `&self` (#797).
+    fn restore_in(
+        entries: &std::sync::Mutex<Vec<(String, SpawnedAgent)>>,
+        name: &str,
+        child: Arc<Agent>,
+        messages: Vec<Message>,
+    ) {
+        let mut entries = entries.lock_ok();
         if let Some((_, slot)) = entries.iter_mut().find(|(existing, _)| existing == name) {
             *slot = SpawnedAgent::Idle { child, messages };
         }
@@ -7648,6 +7795,121 @@ mod tests {
             tasks.running(),
             0,
             "the entry closed at the join, not when the lead's turn returned"
+        );
+    }
+
+    /// #797 — a **continuation** is a foreground `Agent` await too, and it had no budget at all.
+    ///
+    /// `SendMessage {to: name}` to a long child held the lead's thread for the child's whole run
+    /// (2 h 23 min in the incident). The spawn path was bounded by #576; this one must be too, by
+    /// the same rule: expiry means *detached*, never failed. The child keeps running, it is put
+    /// back continuable by name when it ends, and the reply arrives on the report channel.
+    #[tokio::test]
+    async fn a_long_foreground_continuation_is_detached_and_still_reports() {
+        let gate = Gate::closed();
+        let channel = NotificationChannel::new();
+        let spawned = SpawnedAgents::new()
+            .with_reports(channel.clone())
+            .with_continue_budget(Some(std::time::Duration::from_millis(120)));
+
+        // Recorded straight into the registry: the spawn is not what this test is about, so the
+        // only run is the continuation — and the gate then blocks exactly that.
+        let child = Agent::new(
+            Box::new(GatedProvider {
+                gate: Arc::clone(&gate),
+                text: "child report: fixed line 12".into(),
+            }),
+            crate::AgentConfig::default(),
+        );
+        spawned.record(
+            "scout",
+            child,
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "find the lexer".into(),
+                }],
+                is_meta: false,
+            }],
+        );
+
+        // THE RED: on unmodified `main` this await never returns while the child runs, so the
+        // lead's turn is held for the child's whole life.
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            spawned.continue_named("scout", "now fix it"),
+        )
+        .await
+        .expect("the foreground continuation outlived its budget and never handed the turn back")
+        .expect("a recorded name is continuable");
+
+        assert!(
+            !out.is_error,
+            "a detached continuation is not an error: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains(crate::promotion::PROMOTED_MARKER),
+            "the lead must be told the run moved to the background: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("scout"),
+            "the notice names the child it detached: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("child report"),
+            "the report cannot be in hand yet: {}",
+            out.content
+        );
+        assert!(
+            channel.is_empty(),
+            "no report until the detached continuation actually finishes"
+        );
+
+        // The child was handed off, not restarted and not lost: releasing it produces the reply.
+        gate.open();
+        let notifications = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let drained = channel.drain();
+                if !drained.is_empty() {
+                    break drained;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released continuation reports on the channel");
+
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        assert!(notifications[0].terminal);
+        assert!(
+            notifications[0]
+                .handle
+                .id
+                .starts_with("continuation-scout-"),
+            "the report is attributed to this continuation: {}",
+            notifications[0].handle.id
+        );
+        assert!(
+            notifications[0].report.contains("child report"),
+            "report: {}",
+            notifications[0].report
+        );
+
+        // And the child is continuable again — a detached run must not leave the name `Busy`.
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            spawned.continue_named("scout", "and the parser"),
+        )
+        .await
+        .expect("a second continuation is accepted, not blocked on a stale Busy slot")
+        .expect("the child is still recorded");
+        assert!(
+            !again.content.contains("already continuing"),
+            "the detached run put the child back: {}",
+            again.content
         );
     }
 
