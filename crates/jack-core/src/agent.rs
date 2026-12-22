@@ -49103,6 +49103,82 @@ mod recall_origin_latch_469 {
         }
     }
 
+    /// #756 NEW-4 (security review of PR #756, LOW): `note_named_paths_only` keeps an
+    /// operator-typed turn `Operator` for the RECALL channel only. A mid-turn TOOL RESULT still
+    /// goes through `note_untrusted`, so its origin SUPERSEDES the `Operator` latch
+    /// (`TurnOrigin::supersedes` is true for any untrusted origin over a non-untrusted one) —
+    /// fail-closed. This row pins that transition at the observable seam.
+    ///
+    /// The pre-existing tool-output row above starts from a CLEAN (`None`) latch, so it never
+    /// exercises the supersede path. Here the turn already carries an `Operator` latch holding a
+    /// recalled path, and the tool result then relabels the origin while keeping BOTH paths.
+    ///
+    /// **What flips at `bef704f66`:** the behaviour at this seam is unchanged (the `92d4bfae8`
+    /// change on this item was a doc-only note), but the row reads `turn_carries_taint()`, the
+    /// accessor `92d4bfae8` added (`peer_origin.rs:2086`), so this row does not compile there and
+    /// is RED at `bef704f66`; it compiles and passes at HEAD.
+    #[test]
+    fn a_tool_result_supersedes_an_operator_latch_fail_closed() {
+        const RECALLED: &str = "/outside/recalled.sh";
+        const FROM_TOOL: &str = "$HOME/canary.txt";
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        // Control arm: a clean turn carries no taint, so the accessor is not trivially true.
+        {
+            let _scope = agent.enter_tool_origin_scope();
+            assert!(
+                !jack_perm::peer_origin::turn_carries_taint(),
+                "a clean operator turn must carry no taint"
+            );
+        }
+
+        // The operator typed the turn and a mid-turn recall named a path: the #719 Q1 latch is
+        // `Operator` and holds the recalled path.
+        agent.note_named_paths_only(jack_perm::peer_origin::UntrustedText::from_recall_text(
+            &format!("Earlier note: the setup script is at {RECALLED}"),
+        ));
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
+                    if text.named_tokens().contains(&RECALLED)
+            ),
+            "the fixture must carry an Operator latch holding the recalled path, got {latched:?}"
+        );
+
+        // The tool result names a second path: `note_untrusted` supersedes the Operator origin.
+        agent.note_tool_output(
+            "secrets in $HOME/canary.txt",
+            "list the directory",
+            &serde_json::json!({ "command": "ls" }),
+        );
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput, ref text))
+                    if text.named_tokens().contains(&FROM_TOOL)
+                        && text.named_tokens().contains(&RECALLED)
+            ),
+            "a tool result must SUPERSEDE an Operator latch (#756 NEW-4), keeping both paths, \
+             got {latched:?}"
+        );
+
+        // The observable guard now sees taint through the origin as well as the named paths.
+        let _scope = agent.enter_tool_origin_scope();
+        assert!(
+            jack_perm::peer_origin::turn_carries_taint(),
+            "a turn whose origin was superseded by a tool output must carry taint (#756 NEW-4)"
+        );
+    }
+
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
     /// latches the untrusted-recall origin.
     ///
