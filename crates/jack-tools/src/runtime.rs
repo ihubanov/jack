@@ -29,9 +29,9 @@
 //! The guard lives here, not in a front-end's engine, so the verdict is reached by the lead, the
 //! interactive TUI, and every sub-agent alike, and it is not bypassed by a permission mode: an
 //! engine that allows everything (including `bypassPermissions`) still gets this refusal. The
-//! allowlist is resolved once, at [`ToolRuntime::new`], from the built-in fleet defaults and
-//! `JACK_SSH_ALLOW_HOSTS` — see `jack_perm::ssh_guard`; [`ToolRuntime::with_ssh_policy`] lets a
-//! caller state the policy directly (tests, embedders).
+//! allowlist is re-resolved on **every** call (#782) from the operator's own settings `env`
+//! layers and `JACK_SSH_ALLOW_HOSTS` — see `jack_perm::ssh_guard`; [`ToolRuntime::with_ssh_policy`]
+//! lets a caller state the policy directly instead (tests, embedders).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,8 +56,9 @@ pub struct ToolRuntime {
     engine: Arc<dyn PermissionEngine>,
     workspace_root: PathBuf,
     trust: WorkspaceTrust,
-    /// #426: the SSH egress/config allowlist, resolved once per runtime.
-    ssh_policy: SshPolicy,
+    /// #782: `None` means "resolve on every call" (see [`SshPolicy::from_process`]); `Some` is an
+    /// explicitly stated policy that must not be re-resolved (tests, embedders).
+    ssh_policy: Option<SshPolicy>,
     /// #502: the explicit `--add-dir` roots — the session's workspace for the untrusted-origin
     /// guard, alongside `workspace_root`. This is deliberately NOT `ToolContext::allowed_roots`:
     /// that cell is the READ scope and also carries `worktree_family` sibling checkouts and
@@ -78,9 +79,9 @@ impl ToolRuntime {
             engine,
             workspace_root: workspace_root.into(),
             trust,
-            // #426: resolved once, like `Bash`'s confinement setting, so a turn cannot rewrite
-            // the allowlist mid-session.
-            ssh_policy: SshPolicy::from_process(),
+            // #782: NOT resolved here — `None` re-resolves on every call, so a settings edit
+            // applies to the next command instead of needing a restart.
+            ssh_policy: None,
             workspace_roots: Vec::new(),
         }
     }
@@ -95,13 +96,20 @@ impl ToolRuntime {
 
     /// Override the SSH-guard policy for this runtime (#426).
     ///
-    /// Production resolves it from the process environment in [`Self::new`]; tests and
-    /// embedders state it directly so they never race on process-global state. It can only
-    /// narrow or widen the *allowlist* — it is not a switch that disables the guard.
+    /// Production leaves it unset so [`SshPolicy::from_process`] re-runs on every call (#782);
+    /// tests and embedders state it directly so they never race on process-global state. It can
+    /// only narrow or widen the *allowlist* — it is not a switch that disables the guard.
     #[must_use]
     pub fn with_ssh_policy(mut self, policy: SshPolicy) -> Self {
-        self.ssh_policy = policy;
+        self.ssh_policy = Some(policy);
         self
+    }
+
+    /// The policy for THIS call: the stated one, or a fresh resolution (#782).
+    fn ssh_policy(&self) -> SshPolicy {
+        self.ssh_policy
+            .clone()
+            .unwrap_or_else(SshPolicy::from_process)
     }
 
     /// The registry this runtime dispatches to. A guard, not a borrow: the set can be replaced
@@ -131,7 +139,8 @@ impl ToolRuntime {
             engine,
             workspace_root: workspace_root.into(),
             trust,
-            ssh_policy: SshPolicy::from_process(),
+            // #782: re-resolved per call, see `ToolRuntime::new`.
+            ssh_policy: None,
             workspace_roots: Vec::new(),
         }
     }
@@ -153,7 +162,8 @@ impl ToolRuntime {
 
         // #426: the hard guard is consulted BEFORE policy. A `bypassPermissions` engine
         // (allow-all) must not turn egress to an unnamed host into a granted action.
-        if let Err(refusal) = self.ssh_policy.check_request(name, &input) {
+        // #782: resolved per call, so a settings edit applies to the very next command.
+        if let Err(refusal) = self.ssh_policy().check_request(name, &input) {
             return Outcome::Denied {
                 reason: refusal.reason().to_string(),
             };
@@ -542,6 +552,68 @@ mod tests {
             .await;
         assert!(matches!(out, Outcome::Denied { .. }), "got {out:?}");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// #782 part 1 at the runtime seam: a runtime built WITHOUT a stated policy re-resolves the
+    /// allowlist on every call, so a value that appears after construction is honoured by the very
+    /// next command. Under the old frozen-at-construction policy the second call still refused.
+    #[tokio::test]
+    async fn a_runtime_without_a_stated_policy_re_resolves_the_allowlist_per_call() {
+        // The env is process-global; this is the only test in the module that reads it.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(StubShell {
+            name: "Bash",
+            runs: runs.clone(),
+        }));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Fixed(Decision::Allow)),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+
+        std::env::set_var("JACK_SSH_ALLOW_HOSTS", "live-one.example");
+        assert_eq!(
+            rt.invoke(
+                "Bash",
+                json!({"command": "ssh live-one.example true"}),
+                &ctx()
+            )
+            .await,
+            Outcome::ok("stub-shell-ran"),
+            "the host exported before the first call is honoured"
+        );
+
+        // The operator edits the value (a settings/launcher edit) — no restart, same runtime.
+        std::env::set_var("JACK_SSH_ALLOW_HOSTS", "live-two.example");
+        let refused = rt
+            .invoke(
+                "Bash",
+                json!({"command": "ssh live-one.example true"}),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Outcome::Denied { .. }),
+            "the replaced host must be judged by the NEW list, got {refused:?}"
+        );
+        assert_eq!(
+            rt.invoke(
+                "Bash",
+                json!({"command": "ssh live-two.example true"}),
+                &ctx()
+            )
+            .await,
+            Outcome::ok("stub-shell-ran"),
+            "the newly exported host applies to the next command"
+        );
+        std::env::remove_var("JACK_SSH_ALLOW_HOSTS");
     }
 
     /// #426: reading an SSH config file is refused through the real `Read` tool path, and the
