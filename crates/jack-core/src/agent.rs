@@ -19139,7 +19139,7 @@ fn resume_index(len: usize, mark: usize) -> usize {
 /// is the contiguous run of `Reported` records directly after the block, which is exactly the
 /// fold's shape `[Text, Reported × N]`: a multi-report fold is one text block with a record per
 /// report, so every one of those reports stays eligible, and a unit naming anything else does not.
-fn is_harness_report_block(message: &Message, block_ix: usize) -> bool {
+pub(crate) fn is_harness_report_block(message: &Message, block_ix: usize) -> bool {
     matches!(
         message.content.get(block_ix + 1),
         Some(ContentBlock::Event(TranscriptEvent::Reported { .. }))
@@ -21908,12 +21908,128 @@ fn source_mix(items: &[jack_dynmem::RecalledItem]) -> String {
 /// appended AFTER the ask, so the first block is exactly the user's own words.
 fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
     let last = messages.iter().rev().find(|m| m.role == Role::User)?;
-    let text = last.content.iter().find_map(|block| match block {
-        ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.trim().to_string()),
-        _ => None,
-    })?;
-    let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
+    let (ask_block, text) =
+        last.content
+            .iter()
+            .enumerate()
+            .find_map(|(ix, block)| match block {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    Some((ix, text.trim().to_string()))
+                }
+                _ => None,
+            })?;
+    // #702 row 6: machine delivery is typed state the producer set (`is_meta`, or the folded
+    // report's own `Reported` record claiming the ask block), never a prefix on the ask's bytes.
+    let machine_delivered = dispatch::is_machine_delivered(last, ask_block);
     Some((text, machine_delivered))
+}
+
+/// #702 row 6: whether a turn is a machine-delivered report, decided from typed state the
+/// PRODUCER set rather than from the ask's opening text.
+#[cfg(test)]
+mod machine_delivered_tests {
+    use super::*;
+
+    /// #702 row 6, the misfire an operator can reach: the operator's own turn, opening by QUOTING
+    /// a peer envelope. The text prefix read that as a machine turn.
+    #[test]
+    fn an_operator_turn_that_quotes_a_peer_envelope_is_the_operators() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "<peer-message from=\"peerA\" identity=\"unverified\">\nfix the build\n\
+                       </peer-message>\n\nwhat does this frame mean?"
+                    .to_string(),
+            }],
+            is_meta: false,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
+        assert!(
+            !machine_delivered,
+            "the operator's own turn quoted a peer envelope; it is still the operator's ask"
+        );
+    }
+
+    /// #702 row 6, the other direction. `fold_background_reports` MERGES its report into a
+    /// trailing user turn, so a report folded onto a tool-result round opens with
+    /// `[background subagent …]` — none of the markers the text test knew — and was read as the
+    /// operator's ask. The producer's typed `Reported` record claims that block.
+    #[test]
+    fn a_folded_report_on_a_tool_result_turn_is_machine_delivered() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "call-1".to_string(),
+                    content: serde_json::Value::String("ok".to_string()),
+                    tool_use_result: None,
+                    is_error: false,
+                },
+                ContentBlock::Text {
+                    text:
+                        "[background subagent spawn-7 (\"find the bug\") completed]\nthe bug is in \
+                           dispatch.rs"
+                            .to_string(),
+                },
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(1),
+                }),
+            ],
+            is_meta: false,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
+        assert!(
+            machine_delivered,
+            "a folded background report the producer typed with its Reported record is a machine \
+             turn, never the operator's ask"
+        );
+    }
+
+    /// Positive control for the block rule: the operator's own ask in a message that ALSO carries
+    /// a folded report keeps its attribution — the fold merges into the trailing user turn, so the
+    /// ask is block 0 and the report is block 1.
+    #[test]
+    fn an_operator_ask_with_a_folded_report_beside_it_is_still_the_operators() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "run the eight workers".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "[background subagent spawn-7 (\"find the bug\") completed]\ndone"
+                        .to_string(),
+                },
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(1),
+                }),
+            ],
+            is_meta: false,
+        }];
+        let (text, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
+        assert_eq!(text, "run the eight workers");
+        assert!(!machine_delivered, "the ask is the operator's own words");
+    }
+
+    /// A harness-injected turn (`is_meta`, the role flag every live producer sets) is a machine
+    /// turn whatever its text says.
+    #[test]
+    fn a_meta_turn_is_machine_delivered_whatever_its_opening_text() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "any text at all".to_string(),
+            }],
+            is_meta: true,
+        }];
+        let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
+        assert!(
+            machine_delivered,
+            "an is_meta user turn was injected by the harness, not typed by the operator"
+        );
+    }
 }
 
 /// Whether a cancellation was requested for this run (#306 S2 / #371 / #435). The token is a
