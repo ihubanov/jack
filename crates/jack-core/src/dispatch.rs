@@ -831,24 +831,27 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_ascii_lowercase)
 }
 
-/// Whether a user turn was delivered by a machine rather than typed by the user (spec :430).
+/// Whether the turn whose ask is `message.content[ask_block]` was delivered by a machine rather
+/// than typed by the operator (spec :430).
 ///
-/// Machine frames are recognised by their opening tag. This is intentionally a **prefix** test:
-/// the dangerous case is a worker report delivered as a fresh user turn, and every such record
-/// starts with its envelope.
+/// **#702 row 6: the answer is typed state the producer set, never the ask's opening bytes.**
+/// It used to be a prefix test over the ask's text (`<peer-message`, `<cross-session-message`,
+/// `<task-notification`, `<teammate-message`, `<agent-report`, `<background-report`), which let
+/// untrusted text decide its own provenance both ways: an operator turn opening by quoting one of
+/// those envelopes was read as a machine turn (no auto-dispatch arming, the route arm
+/// early-returned), and a folded background report whose text opens with none of them was read as
+/// the operator's ask. The producers answer for it instead:
+///
+/// * `fold_peer_inbox` and the peer wake push their turn with `Message::is_meta`, the role flag
+///   every harness-injected turn carries; and
+/// * `fold_background_reports` writes the report text and then one `TranscriptEvent::Reported`
+///   record per report it folded, so the block directly followed by
+///   such a record is the harness's (`crate::agent::is_harness_report_block`, the same boundary
+///   #702 row 3 reads). The claim is **positional**: it covers the block the record follows, so an
+///   operator ask in a message that also carries a folded report beside it stays the operator's.
 #[must_use]
-pub fn is_machine_delivered(text: &str) -> bool {
-    let head = text.trim_start();
-    [
-        "<peer-message",
-        "<cross-session-message",
-        "<task-notification",
-        "<teammate-message",
-        "<agent-report",
-        "<background-report",
-    ]
-    .iter()
-    .any(|marker| head.starts_with(marker))
+pub fn is_machine_delivered(message: &jack_provider::Message, ask_block: usize) -> bool {
+    message.is_meta || crate::agent::is_harness_report_block(message, ask_block)
 }
 
 /// The directive injected into the armed turn's system prompt (spec :426).
@@ -1857,14 +1860,63 @@ mod tests {
     }
 
     #[test]
-    fn machine_frames_are_recognised_by_envelope() {
-        assert!(is_machine_delivered(
-            "<peer-message from=\"x\" identity=\"unverified\">\nfix the build\n</peer-message>"
-        ));
-        assert!(is_machine_delivered(
-            "<task-notification>done</task-notification>"
-        ));
-        assert!(!is_machine_delivered("fix the build, it is failing"));
+    fn machine_delivery_is_typed_not_read_from_the_text() {
+        use jack_provider::{ContentBlock, Message, Role, TranscriptEvent};
+
+        let user_turn = |blocks: Vec<ContentBlock>, is_meta: bool| Message {
+            role: Role::User,
+            content: blocks,
+            is_meta,
+        };
+        let text = |s: &str| ContentBlock::Text {
+            text: s.to_string(),
+        };
+
+        // #702 row 6: an operator turn whose first block QUOTES a peer envelope is still the
+        // operator's own ask — the text prefix used to read it as a machine turn.
+        let quoted = user_turn(
+            vec![text(
+                "<peer-message from=\"x\" identity=\"unverified\">\nfix the build\n</peer-message>",
+            )],
+            false,
+        );
+        assert!(!is_machine_delivered(&quoted, 0));
+
+        // #702 row 6: a folded background report carries no marker any prefix test knew, and its
+        // `Reported` record is what claims it — the fold's own `[Text, Reported × N]` shape.
+        let folded = user_turn(
+            vec![
+                text("[background subagent spawn-7 (\"find the bug\") completed]\ndone"),
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(0),
+                }),
+            ],
+            false,
+        );
+        assert!(is_machine_delivered(&folded, 0));
+
+        // The claim is positional: the operator's ask beside a folded report stays the operator's.
+        let ask_beside = user_turn(
+            vec![
+                text("run the eight workers"),
+                text("[background subagent spawn-7 (\"find the bug\") completed]\ndone"),
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: "spawn-7".to_string(),
+                    block_index: Some(1),
+                }),
+            ],
+            false,
+        );
+        assert!(!is_machine_delivered(&ask_beside, 0));
+
+        // `is_meta` is the role flag every harness-injected turn carries, whatever its text says.
+        let meta = user_turn(vec![text("fix the build, it is failing")], true);
+        assert!(is_machine_delivered(&meta, 0));
+
+        // Positive control: ordinary operator prose is an operator ask.
+        let ordinary = user_turn(vec![text("fix the build, it is failing")], false);
+        assert!(!is_machine_delivered(&ordinary, 0));
     }
 
     #[test]
