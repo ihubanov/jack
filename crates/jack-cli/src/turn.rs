@@ -4617,7 +4617,10 @@ async fn prepare(
     // #420: one registry shared by the `SendMessage` runner (which continues a named child) and
     // the `Agent` runner (which records one). Without it, `SendMessage {to: name}` reached only a
     // file inbox no child reads while the captured description promised a resumed agent.
-    let spawned = Arc::new(SpawnedAgents::new());
+    // #797: a continuation that outlives its budget is detached, and its late reply lands on the
+    // same session channel a background child reports through, so the lead gets it back as an
+    // ordinary teammate notification instead of holding its turn for the child's whole run.
+    let spawned = Arc::new(SpawnedAgents::new().with_reports(channel.clone()));
     let runner = SendMessageRunner::new(bus)
         .with_spawned(Arc::clone(&spawned))
         .with_inner(Box::new(inner));
