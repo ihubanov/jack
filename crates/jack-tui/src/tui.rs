@@ -1302,10 +1302,6 @@ struct NoticeGroup {
     retry: bool,
     /// The exact row text last written — the staleness check.
     shown: String,
-    /// #841: the folded summary this row was built from, when the notice carried a body. A repeat
-    /// re-renders from here, so the row keeps the attribution and the `full output:` log instead of
-    /// degrading to a bare count that drops the only way to the folded bytes.
-    summary: Option<String>,
     /// How many notices this row stands for.
     count: usize,
 }
@@ -2003,12 +1999,6 @@ pub struct TuiUi<B: Backend> {
     thinking_collapsed: Mutex<bool>,
     /// #685: the notice row a run of repeats is currently rewriting.
     notice_group: Mutex<Option<NoticeGroup>>,
-    /// #841: the same, for a FOLDED report (a monitor window, a background shell update).
-    ///
-    /// A separate slot because the two must not evict each other: unrelated notices land between a
-    /// window and its ending (the `N background tasks still running` count above all), and a shared
-    /// slot would leave the ending with no group to join and put the window back on two rows.
-    folded_group: Mutex<Option<NoticeGroup>>,
     /// #891: `seq` -> (row, the text this pane wrote there) for every still-PENDING queued
     /// prompt. Held so the row can be rewritten in place when the model receives it, or marked
     /// when the queue is dropped. The stored text is the guard: a block collapse can shift a row,
@@ -2350,7 +2340,6 @@ impl<B: Backend> TuiUi<B> {
             thinking_blocks: Mutex::new(Vec::new()),
             thinking_collapsed: Mutex::new(true),
             notice_group: Mutex::new(None),
-            folded_group: Mutex::new(None),
             queued_rows: Mutex::new(std::collections::BTreeMap::new()),
             notice_blocks: Mutex::new(Vec::new()),
             code_blocks: Mutex::new(Vec::new()),
@@ -3470,10 +3459,6 @@ impl<B: Backend> TuiUi<B> {
         // a resume in practice, and dropping the key only loses an in-place rewrite.
         self.queued_rows.lock().unwrap().clear();
         *self.notice_group.lock().unwrap() = None;
-        // #841: this site re-keys the whole transcript, so a folded row index is stale here. (The
-        // pure row SHIFT further down does not clear it — the text-based relocation in
-        // `push_notice` finds the row again, and clearing would break a window→ending join.)
-        *self.folded_group.lock().unwrap() = None;
         *self.selection.lock().unwrap() = None;
         if let Some(o) = *self.scroll_offset.lock().unwrap() {
             *self.scroll_offset.lock().unwrap() = Some(o.saturating_add(added_rows));
@@ -5043,68 +5028,25 @@ impl<B: Backend> TuiUi<B> {
         // #738: the `irc` theme draws a notice as `-!- text`, the classic client's server-message
         // shape, so a background report is not mistaken for either a nick line or a tool call.
         let irc = theme.is_irc();
-        // #841: a report that carries a BODY (a monitor window, a background shell update) folds to
-        // one summary row — the body lives in the `full output:` log the row names, and in the
-        // full-detail view. Unfolded, a 200-line window is 200 transcript rows under the answer.
-        // A one-line notice has nothing to fold and keeps its own text.
-        let folded = crate::notice::fold_summary(message);
-        let short = match &folded {
-            Some(summary) => summary.clone(),
-            None => crate::notice::shorten(message),
-        };
+        let short = crate::notice::shorten(message);
         // #771: on a two-line bar the newest notice ALSO rides the context line, so a background
         // report is readable without scrolling the transcript to it. Recorded before the grouping
         // below, so a notice that collapses onto an existing row still refreshes the bar.
         self.record_bar_notice(&short);
-        // #841: a folded report keys by its job, so its window and its ending are ONE row — see
-        // [`crate::notice::fold_key`]. Everything else keeps the #685 key.
-        let key = crate::notice::fold_key(message).or_else(|| crate::notice::source_key(message));
+        let key = crate::notice::source_key(message);
         // A model-call retry is a progress indicator, not a fact: attempt k REPLACES attempt k-1
         // in place. Every other notice is a distinct thing that happened.
         let retry = crate::notice::is_retry(message);
-        // #841: a folded report and an ordinary notice keep SEPARATE group slots (see the field
-        // docs). Lock both in a fixed order so the two can never deadlock.
-        let mut folded_slot = self.folded_group.lock().unwrap();
-        let mut plain_slot = self.notice_group.lock().unwrap();
-        // Which slot this notice belongs to. A folded report goes to the folded slot; its ENDING
-        // arrives as a one-line notice with no body to fold, so routing on `folded` alone would
-        // hand the ending to the plain slot where no group carries its key — and the window would
-        // never learn it ended. A key that a live folded group already holds therefore wins.
-        let to_folded = match (&*folded_slot, &key) {
-            (Some(g), Some(want)) if g.key.as_ref() == Some(want) => true,
-            _ => folded.is_some(),
-        };
-        let group: &mut Option<NoticeGroup> = if to_folded {
-            &mut folded_slot
-        } else {
-            &mut plain_slot
-        };
+        let mut group = self.notice_group.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
         // A stored group is live only while its row is still the LAST row AND still carries the
         // text we wrote. `splice_block` shifts rows when a tool card or reasoning block collapses,
         // so the stored index alone is not evidence the row is still ours — and rewriting a
         // stranger's row would be worse than the duplication this fixes.
-        // #841: a folded notice groups by its JOB, and unrelated notices land between a window and
-        // its ending (the background-task count, a child starting). So before the staleness check,
-        // relocate the group row by the exact text we wrote — from the tail, and only under the key
-        // both notices share, so a stranger's row can never be claimed.
-        if let (Some(g), Some(want)) = (group.as_mut(), key.as_ref()) {
-            if g.key.as_ref() == Some(want) && g.summary.is_some() {
-                if let Some(found) = t.iter().rposition(|row| {
-                    row.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                        == g.shown
-                }) {
-                    g.row = found;
-                }
-            }
-        }
         let live = match group.as_ref() {
             Some(g) => {
-                (t.len() == g.row + 1 || g.summary.is_some())
+                t.len() == g.row + 1
                     && t.get(g.row).is_some_and(|row| {
                         row.spans
                             .iter()
@@ -5127,58 +5069,24 @@ impl<B: Backend> TuiUi<B> {
             _ => false,
         };
         if joins {
-            // Scoped so the `group` borrow into its slot ends before the guards are released.
-            let (row, folded_row) = {
-                let g = group.as_mut().expect("a joining group");
-                let shown = if retry {
-                    note_text(irc, &short)
-                } else {
-                    g.count += 1;
-                    // #841: a folded report re-renders from its summary, so the row keeps the job's
-                    // attribution and the `full output:` log — the path is the only way to the bytes
-                    // now that the body is not on screen. A job's ENDING carries no bytes of its own,
-                    // so it inherits the window's size rather than blanking it at the last moment.
-                    let summary = match (&g.summary, &folded) {
-                        (Some(was), Some(next)) => crate::notice::carry_size(was, next),
-                        (None, Some(next)) => next.clone(),
-                        (Some(was), None) => was.clone(),
-                        (None, None) => String::new(),
-                    };
-                    g.summary = if summary.is_empty() {
-                        None
-                    } else {
-                        Some(summary)
-                    };
-                    match &g.summary {
-                        Some(summary) => {
-                            note_text(irc, &crate::notice::grouped_summary(summary, g.count))
-                        }
-                        None => crate::notice::grouped_line(
-                            g.key.as_deref().unwrap_or_default(),
-                            g.count,
-                        ),
-                    }
-                };
-                t[g.row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
-                g.shown = shown;
-                g.retry = retry;
-                (g.row, g.summary.is_some())
+            let g = group.as_mut().unwrap();
+            let shown = if retry {
+                note_text(irc, &short)
+            } else {
+                g.count += 1;
+                crate::notice::grouped_line(g.key.as_deref().unwrap_or_default(), g.count)
             };
+            t[g.row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
+            g.shown = shown;
+            g.retry = retry;
+            let row = g.row;
             drop(fr);
             drop(t);
-            drop(folded_slot);
-            drop(plain_slot);
+            drop(group);
             // An in-place rewrite adds and removes no rows, so the heights BEFORE this row still
             // hold and only the suffix from it must re-wrap.
             self.bump_transcript_from(row);
-            // #841: a folded row's detail is the BODY it no longer draws. An ending carries no
-            // bytes, so replacing would leave the unfold view with one line after the job already
-            // spent hundreds — append instead, and the window's own lines stay reachable.
-            if folded_row {
-                self.append_notice_detail(row, message);
-            } else {
-                self.record_notice_detail(row, 1, message);
-            }
+            self.record_notice_detail(row, 1, message);
             return;
         }
         let row = t.len();
@@ -5194,13 +5102,11 @@ impl<B: Backend> TuiUi<B> {
             key,
             retry,
             shown,
-            summary: folded,
             count: 1,
         });
         drop(fr);
         drop(t);
-        drop(folded_slot);
-        drop(plain_slot);
+        drop(group);
         self.record_notice_detail(row, 1, message);
         self.bump_transcript_append();
     }
@@ -5219,30 +5125,6 @@ impl<B: Backend> TuiUi<B> {
             len,
             full: message.to_string(),
         });
-    }
-
-    /// #841: EXTEND a folded row's stored detail with a later report from the same job.
-    ///
-    /// A window's detail is the body the fold took off screen; its ending then arrives with no
-    /// bytes of its own. Replacing would leave the unfold view with that one pointer line after the
-    /// job spent hundreds, so the bodies stack in arrival order instead.
-    fn append_notice_detail(&self, row: usize, message: &str) {
-        let mut notes = self.notice_blocks.lock().unwrap();
-        let block = match notes.iter_mut().find(|b| b.start == row) {
-            Some(block) => block,
-            None => {
-                notes.push(NoticeBlock {
-                    start: row,
-                    len: 1,
-                    full: String::new(),
-                });
-                notes.last_mut().expect("just pushed")
-            }
-        };
-        if !block.full.is_empty() {
-            block.full.push('\n');
-        }
-        block.full.push_str(message);
     }
 
     /// #757: append a BLOCK notice -- one row per source line, indentation preserved, no grouping.

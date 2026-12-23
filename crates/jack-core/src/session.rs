@@ -1102,6 +1102,41 @@ pub fn resolve_session(
     })
 }
 
+/// #850: the whole session's image budget for the RECORD, in decoded bytes. 32 MiB is roughly two
+/// dozen full-size screenshots — past that the jsonl is a liability rather than a record. The live
+/// request is untouched by this; it is only the on-disk copy that is bounded.
+pub const IMAGE_RECORD_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// #850: how many images a single session record keeps, as a hard count cap beside the byte
+/// budget — a flood of tiny images must not get through just because it is small.
+pub const IMAGE_RECORD_MAX_COUNT: usize = 64;
+
+/// #850: one image's hard cap IN THE RECORD, in decoded bytes. Larger than this and the payload is
+/// not written even into an empty budget: a single 10 MB paste must not blow the file on its own.
+pub const IMAGE_RECORD_MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// #850: the DECODED size of a base64 payload, without decoding it. Every 4 characters carry 3
+/// bytes, less the `=` padding (one byte per `=`, of which base64 has at most two).
+#[must_use]
+fn decoded_len(data: &str) -> usize {
+    let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
+    (data.len() / 4).saturating_mul(3).saturating_sub(padding)
+}
+
+/// #850: a byte count as a person reads it, for the omission note in the transcript.
+#[must_use]
+fn human_size(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    let n = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if n < KIB * KIB {
+        format!("{:.1} KiB", n / KIB)
+    } else {
+        format!("{:.1} MiB", n / (KIB * KIB))
+    }
+}
+
 /// An open transcript: the append handle plus the chain state a resumed turn continues.
 pub struct Session {
     store: SessionStore,
@@ -1137,6 +1172,15 @@ pub struct Session {
     /// transcript alone (the record previously carried only `content`/`model`/`role`). `None`
     /// leaves the row without a `stop_reason`, which is byte-identical to the pre-#722 shape.
     turn_stop_reason: Option<String>,
+    /// #850: bytes of image payload this transcript has already recorded, across the whole
+    /// session. The record was unbounded: one image is up to ~13.3 MB of base64 and nothing
+    /// counted them, so a long session grew a transcript that `--resume` re-reads and re-sends.
+    /// Once the budget is spent an image is written as its label plus
+    /// `image omitted from record (<size>)` — the LIVE request still carries the picture, so only
+    /// the replay loses it.
+    image_bytes_recorded: usize,
+    /// #850: attachments past this count never enter the record, whatever the byte budget says.
+    images_recorded: usize,
     /// #753: this session's exclusive open lock, held for as long as this handle lives.
     ///
     /// Shared with [`Session::peer_writer`] clones by `Arc`: the peer writer is the SAME process
@@ -1235,6 +1279,8 @@ impl Session {
             prompt_id: new_session_id(),
             effective_model: None,
             turn_stop_reason: None,
+            image_bytes_recorded: 0,
+            images_recorded: 0,
             lock,
         })
     }
@@ -1329,6 +1375,25 @@ impl Session {
         text: &str,
         images: &[ContentBlock],
     ) -> io::Result<()> {
+        self.record_prompt_with_images_meta(text, images, false)
+    }
+
+    /// #850 (LOW 5): as [`Session::record_prompt_with_images`], but the row carries `is_meta`.
+    ///
+    /// The writer hard-coded `is_meta: false`, so a meta prompt (a team-inbox drain or a due
+    /// schedule) was recorded as the operator's own ask. On `--resume` it then replays as a
+    /// `UserTurn` under the operator's attribution — quoting words they never typed — and
+    /// `live_ask_index`, which skips meta rows, could resolve to it.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_prompt_with_images_meta(
+        &mut self,
+        text: &str,
+        images: &[ContentBlock],
+        is_meta: bool,
+    ) -> io::Result<()> {
         let now = now_rfc3339_millis();
         self.write_line(&json!({
             "type": "queue-operation",
@@ -1348,17 +1413,80 @@ impl Session {
         let mut content = vec![ContentBlock::Text {
             text: text.to_string(),
         }];
-        content.extend(images.iter().cloned());
+        // #850 (MEDIUM): every attachment is checked against the per-image cap, the session's
+        // image count and its byte budget BEFORE it reaches the file. An image that does not make
+        // it is not silently dropped: its label is already in `text`, so the omission is recorded
+        // beside it and the transcript shows the picture was sent live and merely not filed. The
+        // live request is built from the same blocks and is untouched by any of this.
+        let mut counted = 0usize;
+        for block in images {
+            let ContentBlock::Image { data, media_type } = block else {
+                continue;
+            };
+            match self.admit_image(data, media_type, counted) {
+                Ok(()) => {
+                    content.push(block.clone());
+                    counted += 1;
+                }
+                Err(why) => content.push(ContentBlock::Text {
+                    text: format!("[image omitted from record ({why})]"),
+                }),
+            }
+        }
         let message = Message {
             role: Role::User,
             content,
-            is_meta: false,
+            is_meta,
         };
         let mut record = self.envelope("user", &message);
         record["permissionMode"] = json!(self.permission_mode);
         record["promptId"] = json!(self.prompt_id);
         record["uuid"] = json!(uuid);
         self.link_and_write(&record)?;
+        Ok(())
+    }
+
+    /// #850: admit ONE image to the record, or say in words why not. On admission the session's
+    /// counters move; on refusal nothing does, so a refusal never spends budget.
+    ///
+    /// The payload is re-validated here rather than trusted (LOW 4): these blocks have been through
+    /// a composer, a queue and the wire-block conversion, and a truncation or a wrong type in any
+    /// of them would otherwise be filed as a pristine image and only fail much later, at
+    /// `--resume`, where the cause is no longer visible.
+    fn admit_image(&mut self, data: &str, media_type: &str, _counted: usize) -> Result<(), String> {
+        if data.is_empty() {
+            return Err("empty payload".to_string());
+        }
+        // Base64 alphabet only, and 4 characters per 3 bytes means a length not divisible by 4 is
+        // truncated. `=` padding only ever trails, so the alphabet check covers it.
+        if data.len() % 4 != 0
+            || !data
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        {
+            return Err("payload is not valid base64".to_string());
+        }
+        if !matches!(
+            media_type,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            return Err(format!("unsupported media type {media_type}"));
+        }
+        let size = decoded_len(data);
+        // The hard per-image cap. A ~10 MB paste is attachable to the LIVE request, which is why
+        // the downscaler may legitimately leave one that size (clipboard.rs) — it just must not be
+        // written into every transcript that mentions it.
+        if size > IMAGE_RECORD_MAX_IMAGE_BYTES {
+            return Err(human_size(size));
+        }
+        if self.images_recorded >= IMAGE_RECORD_MAX_COUNT {
+            return Err(human_size(size));
+        }
+        if self.image_bytes_recorded.saturating_add(size) > IMAGE_RECORD_BUDGET_BYTES {
+            return Err(human_size(size));
+        }
+        self.images_recorded += 1;
+        self.image_bytes_recorded = self.image_bytes_recorded.saturating_add(size);
         Ok(())
     }
 
@@ -1511,6 +1639,10 @@ impl Session {
             // #753: the peer writer is this SAME process on this SAME transcript, so it shares
             // the one lock rather than taking a second (which would deadlock against ourselves).
             lock: self.lock.clone(),
+            // #850: likewise the image counters — both writers append to the one transcript, so a
+            // budget they did not share would let each side spend the whole allowance.
+            images_recorded: self.images_recorded,
+            image_bytes_recorded: self.image_bytes_recorded,
         })
     }
 

@@ -40,57 +40,6 @@ use std::time::Instant;
 /// The Squire npm package, matching `jack-cli`'s built-in server.
 pub const SQUIRE_PACKAGE: &str = "@sniffski/squire";
 
-/// `ETXTBSY` — the errno `exec` returns when a path's inode is open for writing (#849).
-const ETXTBSY: i32 = 26;
-
-/// How many times a spawn is retried on `ETXTBSY`, and the gap between tries.
-///
-/// `exec` refuses a path while ANY process holds a writable fd to that inode, and under a parallel
-/// test run that holder is another thread's `fork` that has not execed yet. Writing the stub to a
-/// temp name and `rename`ing it into place does *not* close the window: the fork inherits the fd to
-/// the TEMP inode and `rename` moves that SAME inode to the final path, so `exec` still meets a
-/// live writer. Measured on the build host, with the fd deliberately held: rename alone failed
-/// 1256-1277 of 1280 execs, and 20 of 20 parallel runs hit it. So retry, which is what Go and cargo
-/// do. 100 x 2 ms covers a fork that is merely scheduled late, and the window is a few ms wide.
-const EXEC_BUSY_ATTEMPTS: u32 = 100;
-const EXEC_BUSY_BACKOFF: Duration = Duration::from_millis(2);
-
-/// Is this error the exec-vs-writer race?
-#[cfg(feature = "webfetch")]
-fn is_exec_busy(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(ETXTBSY)
-}
-
-/// [`Command::output`], retrying while the stub's inode is still open for writing (#849).
-#[cfg(feature = "webfetch")]
-fn output_retrying(command: &mut Command) -> std::io::Result<std::process::Output> {
-    let mut attempt = 1;
-    loop {
-        match command.output() {
-            Err(err) if is_exec_busy(&err) && attempt < EXEC_BUSY_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(EXEC_BUSY_BACKOFF);
-            }
-            other => return other,
-        }
-    }
-}
-
-/// [`Command::spawn`], retrying while the stub's inode is still open for writing (#849).
-#[cfg(feature = "webfetch")]
-fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
-    let mut attempt = 1;
-    loop {
-        match command.spawn() {
-            Err(err) if is_exec_busy(&err) && attempt < EXEC_BUSY_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(EXEC_BUSY_BACKOFF);
-            }
-            other => return other,
-        }
-    }
-}
-
 /// The lowest Squire that carries the solver, the default-on captcha tools, and a typed
 /// DataDome hard block (#555).
 ///
@@ -380,7 +329,7 @@ fn session_path_with(shell: &str) -> Option<String> {
     crate::child_env::apply_child_env_scrub(&mut command);
     #[cfg(unix)]
     crate::bash::apply_own_session(&mut command);
-    let output = output_retrying(&mut command).ok()?;
+    let output = command.output().ok()?;
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!path.is_empty()).then_some(path)
 }
@@ -401,7 +350,7 @@ fn node_version_on(path: Option<&str>) -> Option<String> {
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let output = output_retrying(&mut command).ok()?;
+    let output = command.output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -743,7 +692,7 @@ impl Drop for VerifyDir {
 #[cfg(feature = "webfetch")]
 fn resolve_release(version: Option<&str>, path: Option<&str>) -> Result<SquireRelease, String> {
     let spec = launch_spec(version);
-    let mut command = npm_command(
+    let output = npm_command(
         path,
         &[
             "view",
@@ -753,8 +702,9 @@ fn resolve_release(version: Option<&str>, path: Option<&str>) -> Result<SquireRe
             "dist.tarball",
             "--json",
         ],
-    );
-    let output = output_retrying(&mut command).map_err(|e| {
+    )
+    .output()
+    .map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             missing_npm_error()
         } else {
@@ -820,15 +770,16 @@ fn pack_release(
     path: Option<&str>,
 ) -> Result<PathBuf, String> {
     let spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
-    let mut command = npm_command(path, &["pack", spec.as_str(), "--pack-destination"]);
-    command.arg(dest);
-    let output = output_retrying(&mut command).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            missing_npm_error()
-        } else {
-            format!("WebSearch could not run `npm pack` for {spec}: {e}")
-        }
-    })?;
+    let output = npm_command(path, &["pack", spec.as_str(), "--pack-destination"])
+        .arg(dest)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                missing_npm_error()
+            } else {
+                format!("WebSearch could not run `npm pack` for {spec}: {e}")
+            }
+        })?;
     if !output.status.success() {
         return Err(npm_pack_failed_error(
             &spec,
@@ -879,11 +830,12 @@ fn verify_release(release: &SquireRelease, path: Option<&str>) -> Result<(), Str
     }
     // On a match, hand the VERIFIED tarball to the cache so the launch installs those exact bytes.
     let spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
-    let mut command = npm_command(path, &["cache", "add"]);
-    command.arg(&tarball);
-    let output = output_retrying(&mut command).map_err(|e| {
-        format!("WebSearch could not add the verified Squire tarball to the npm cache: {e}")
-    })?;
+    let output = npm_command(path, &["cache", "add"])
+        .arg(&tarball)
+        .output()
+        .map_err(|e| {
+            format!("WebSearch could not add the verified Squire tarball to the npm cache: {e}")
+        })?;
     if !output.status.success() {
         return Err(format!(
             "WebSearch verified Squire {spec} but `npm cache add` failed ({}). Refusing to launch \
@@ -1000,14 +952,15 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     if let Some(display) = &display {
         command.env("DISPLAY", display.display());
     }
-    let child = spawn_retrying(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // Piped, not null (#907): a child that dies has a reason, and the reason is on stderr.
-            .stderr(Stdio::piped()),
-    )
-    .map_err(|e| format!("WebSearch could not start its bundled browser server (`npx`): {e}"))?;
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        // Piped, not null (#907): a child that dies has a reason, and the reason is on stderr.
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!("WebSearch could not start its bundled browser server (`npx`): {e}")
+        })?;
     let mut server = BundledSquire {
         child: Some(child),
         endpoint,
@@ -1159,94 +1112,6 @@ async fn await_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #849: write an EXECUTABLE stub so it can be exec'd at once, while other test threads fork.
-    ///
-    /// `exec` of a path fails `ETXTBSY` ("Text file busy") while ANY process still holds a
-    /// WRITABLE fd to that inode — under a parallel suite that holder is another thread's fork
-    /// that has not execed yet. `fs::write` + `chmod` done on the FINAL path leaves exactly that
-    /// window open, which is what failed `feature-gates` on an unrelated PR with
-    /// "the refusal must use the named wording: … Text file busy (os error 26)".
-    ///
-    /// So the stub is written to a temp sibling, chmod'd there, and renamed into place. That is
-    /// still the right shape — it keeps a partial write from ever being exec'd — but it does NOT
-    /// close the ETXTBSY window on its own: the fork inherits the fd to the TEMP inode and the
-    /// rename puts that same inode at the final path. **The exec retry is what closes it**; this
-    /// helper only makes sure the bytes are complete and executable before the name appears.
-    #[cfg(unix)]
-    fn write_stub(path: &std::path::Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, body).expect("stub is writable");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .expect("stub is executable");
-        std::fs::rename(&tmp, path).expect("stub is visible atomically");
-    }
-
-    /// #849: a writer holding the stub's inode must not fail the exec, made DETERMINISTIC.
-    ///
-    /// **The premise was corrected once, and the correction is the point.** An earlier version of
-    /// this test held the OLD stub's inode and concluded `rename` fixed the race. It does not:
-    /// `write_stub` renames the TEMP inode into place, and a fork that happens while the temp is
-    /// open inherits a writable fd to *that* inode — so the exec still meets a live writer. The
-    /// temp fd is held here for exactly that reason.
-    ///
-    /// Measured on the build host with this held: rename alone failed 1256-1277 of 1280 execs, and
-    /// 20 of 20 parallel runs hit ETXTBSY; with the retry, 0 of 20 and 0 events. Hence the fix is
-    /// the retry, and both halves are pinned here:
-    ///
-    /// - one exec with no retry fails `Text file busy` — the RED; and
-    /// - [`output_retrying`] wins once the holder goes away — the GREEN.
-    #[cfg(all(unix, feature = "webfetch"))]
-    #[test]
-    fn exec_survives_a_writer_holding_the_stub_inode() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::scratch::ScratchDir::scratch("jack-849-etxtbsy");
-        let path = dir.path().join("stub");
-        let body = "#!/bin/sh\nexit 0\n";
-
-        // write_stub's own steps, unwound so the temp fd can be held across the rename. The
-        // holder stands in for a fork that has not execed yet.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, body).expect("the temp stub is writable");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .expect("the temp stub is executable");
-        let holder = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .expect("the temp stub opens for writing");
-        std::fs::rename(&tmp, &path).expect("the stub is visible atomically");
-        // Released shortly, so the retry has something to win against and the test stays bounded.
-        let released = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            drop(holder);
-        });
-
-        // RED: one exec, no retry, while the inode is still writable.
-        let pre = std::process::Command::new(&path).output();
-        let pre_msg = match &pre {
-            Ok(out) => format!("{out:?}"),
-            Err(err) => err.to_string(),
-        };
-        assert!(
-            pre.is_err(),
-            "an un-retried exec must still meet the writer, or this test proves nothing: {pre_msg}"
-        );
-        assert!(
-            pre_msg.contains("Text file busy"),
-            "and it must fail with ETXTBSY specifically: {pre_msg}"
-        );
-
-        // GREEN: the retry outlasts the holder.
-        let mut command = std::process::Command::new(&path);
-        let post = output_retrying(&mut command);
-        assert!(
-            post.is_ok(),
-            "a retried exec must survive the held writer: {:?}",
-            post.err().map(|e| e.to_string())
-        );
-        released.join().expect("the holder thread finishes");
-    }
 
     #[test]
     fn the_solver_floor_is_1_34_13_and_it_is_checked_not_assumed() {
@@ -1551,6 +1416,7 @@ mod tests {
             return;
         }
 
+        use std::os::unix::fs::PermissionsExt;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1566,14 +1432,15 @@ mod tests {
         // too — the reported rc is slow (nvm init), which is why the operator's session sat in the
         // background long enough for the next tty read to be stopped.
         let shell = base.join("fake-profile-shell");
-        // #849: via write_stub, because this shell is exec'd by the child below while other test
-        // threads fork.
-        write_stub(
+        std::fs::write(
             &shell,
-            &format!(
+            format!(
                 "#!/bin/bash\nexec /bin/bash -lic 'printf %s \"{JACK493_FAKE_PATH}\"; sleep 0.2'\n"
             ),
-        );
+        )
+        .expect("the fake shell is writable");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755))
+            .expect("the fake shell is executable");
 
         let exe = std::env::current_exe().expect("the test binary path");
 
@@ -2001,21 +1868,24 @@ mod tests {
     #[cfg(all(feature = "webfetch", unix))]
     #[test]
     fn a_tampered_release_never_spawns_npx_or_node() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = crate::scratch::ScratchDir::scratch("jack-389-tamper");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("stub bin dir");
         let log_path = dir.path().join("spawn.log");
         let log = log_path.display().to_string();
 
-        let stub = |name: &str, body: &str| {
+        let write_stub = |name: &str, body: &str| {
             let path = bin.join(name);
-            write_stub(&path, body);
+            std::fs::write(&path, body).expect("stub is writable");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("stub is executable");
             path
         };
         // `npm view` returns the real-shaped fixture, but with an integrity that does NOT match the
         // tarball `npm pack` will produce. `npm pack` writes a fixed content `.tgz`; `npm cache add`
         // must never be reached.
-        stub(
+        write_stub(
             "npm",
             &format!(
                 "#!/bin/sh\n\
@@ -2030,7 +1900,7 @@ mod tests {
         );
         // The stubs whose CANNOT-RUN is the assertion: a launch would write their argv evidence.
         for tool in ["npx", "node"] {
-            stub(
+            write_stub(
                 tool,
                 &format!("#!/bin/sh\necho \"{tool} $*\" >> '{log}'\nexit 0\n"),
             );
@@ -2076,6 +1946,7 @@ mod tests {
     #[cfg(all(feature = "webfetch", unix))]
     #[test]
     fn a_matching_tarball_reaches_the_cache_add() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = crate::scratch::ScratchDir::scratch("jack-389-match");
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("stub bin dir");
@@ -2087,10 +1958,9 @@ mod tests {
         let integrity = sha512_integrity(payload.as_bytes());
 
         let path = bin.join("npm");
-        // #849: via write_stub, because this stub is exec'd at once while other threads fork.
-        write_stub(
+        std::fs::write(
             &path,
-            &format!(
+            format!(
                 "#!/bin/sh\n\
                  echo \"npm $*\" >> '{log}'\n\
                  case \"$1\" in\n\
@@ -2099,7 +1969,10 @@ mod tests {
                  esac\n\
                  exit 0\n"
             ),
-        );
+        )
+        .expect("stub is writable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("stub is executable");
 
         let release = SquireRelease {
             version: "1.34.19".to_string(),

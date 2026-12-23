@@ -298,11 +298,7 @@ impl HeadlessUi {
                 writeln!(out, "[tool result] {summary}")?;
             }
             UiEvent::Notice { message, .. } => {
-                // #841: a report carrying a body folds to ONE summary line, the same row the
-                // interactive pane draws; its bytes stay in the job log the row names. A one-line
-                // notice has nothing to fold and is written as-is.
-                let shown = crate::notice::fold_summary(message).unwrap_or_else(|| message.clone());
-                writeln!(out, "[note] {shown}")?;
+                writeln!(out, "[note] {message}")?;
             }
             // #413: the queued acknowledgement is an ordinary notice to a plain-text sink — the
             // same `[note]` row it drew while this travelled as `UiEvent::Notice`, so a `-p`
