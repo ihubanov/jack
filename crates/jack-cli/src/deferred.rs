@@ -1319,6 +1319,7 @@ pub(crate) mod tests {
                 return ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: format!("no such tool: {tool}"),
                     blocks: None,
                     transcript: None,
@@ -1330,6 +1331,7 @@ pub(crate) mod tests {
                 Outcome::Ok { content, .. } => ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content,
                     blocks: None,
                     transcript: None,
@@ -1339,6 +1341,7 @@ pub(crate) mod tests {
                 Outcome::Error { message, .. } => ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: message,
                     blocks: None,
                     transcript: None,
@@ -1348,6 +1351,7 @@ pub(crate) mod tests {
                 other => ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: format!("{other:?}"),
                     blocks: None,
                     transcript: None,

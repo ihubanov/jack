@@ -3486,7 +3486,7 @@ async fn invoke_tool(
                 unwrap_tool_use_error(&message)
             ))),
         ),
-        Outcome::Denied { reason } => (
+        Outcome::Denied { reason, .. } => (
             "denied",
             reason.clone(),
             Some(Value::String(format!(
@@ -3644,7 +3644,7 @@ async fn invoke_tool_script(
                     unwrap_tool_use_error(&message)
                 ))),
             ),
-            Outcome::Denied { reason } => (
+            Outcome::Denied { reason, .. } => (
                 "denied",
                 reason.clone(),
                 Some(Value::String(format!(

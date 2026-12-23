@@ -2034,6 +2034,7 @@ pub fn recall_shed_tool_output(
         return crate::ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: format!(
                 "InputValidationError: `{RECALL_SHED_TOOL_NAME}` needs a string `id` — the recall \
                  id printed in the shed stub."
@@ -2049,6 +2050,7 @@ pub fn recall_shed_tool_output(
         return crate::ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: jack_dynmem::malformed_id_message(id),
             blocks: None,
             transcript: None,
@@ -2060,6 +2062,7 @@ pub fn recall_shed_tool_output(
         Ok(redeemed) => crate::ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: jack_dynmem::render_redeemed(&redeemed),
             blocks: None,
             transcript: None,
@@ -2069,6 +2072,7 @@ pub fn recall_shed_tool_output(
         Err(error) => crate::ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: format!("{RECALL_SHED_TOOL_NAME}: {error}"),
             blocks: None,
             transcript: None,

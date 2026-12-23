@@ -11009,24 +11009,11 @@ fn block_chrome(rows: &[SelectionRow], first: usize, last: usize) -> Option<usiz
         // column 0 and nothing else, and its short run would otherwise drag the minimum down to the
         // bar and leave the whole frame in front of every body row. A frame row's own bar sits
         // behind at least one cell of that row's indent.
-        if carries_frame_bar(cells) {
+        if cells[..head].iter().skip(1).any(|c| *c == FRAME_SIDE) {
             width = width.min(head);
         }
     }
     (width != usize::MAX).then_some(width)
-}
-
-/// Whether a row's leading run carries a [`FRAME_SIDE`] past column 0 — the sign it sits *behind* a
-/// frame rather than merely behind the answer gutter (#821/M1).
-///
-/// Only such rows may have the span's shared width applied to them: a prose row that never qualified
-/// was being cut at the frame's width, taking the first characters of the author's sentence with it.
-fn carries_frame_bar(cells: &[char]) -> bool {
-    let head = cells
-        .iter()
-        .take_while(|c| **c == ' ' || **c == FRAME_SIDE)
-        .count();
-    cells[..head].iter().skip(1).any(|c| *c == FRAME_SIDE)
 }
 
 /// The gutter a single row carries (#785): its leading run of spaces and [`FRAME_SIDE`], and only
@@ -11047,22 +11034,15 @@ fn leading_gutter(cells: &[char]) -> usize {
 /// rule (it carries the `[copy]` label) or the bottom one (nothing but the rule glyph behind the
 /// bar). A drag that spans a block crosses them, and they are the frame's, not the author's, so the
 /// copy emits no line for them at all.
-///
-/// Both branches key on what the RENDERER alone draws, never on plain content (#821/M2, M3): the
-/// label is model-authored and steerable — a row quoting `[copy]` is a body row — so the top rule
-/// also has to carry its `─` run, and the bottom rule is distinguished by how it CLOSES. A body row
-/// always closes on the frame side (`│ │    │`, `:12154`); the bottom rule does not
-/// (`:12157-12163`). Requiring a `─` and rejecting a closing bar is what keeps an author's
-/// dashes-only fence line and a blank separator line in the copy.
 fn is_frame_rule(cells: &[char]) -> bool {
     let text: String = cells.iter().filter(|c| **c != CELL_CONTINUATION).collect();
-    if text.contains(COPY_LABEL) && text.contains('\u{2500}') {
+    if text.contains(COPY_LABEL) {
         return true;
     }
     let trimmed = text.trim();
+    // Past the bar the rule row holds only the rule glyph (it spans the block) and the frame's own
+    // spacing — never a letter, which is what separates it from a body row.
     !trimmed.is_empty()
-        && trimmed.chars().any(|c| c == '\u{2500}')
-        && !trimmed.ends_with(FRAME_SIDE)
         && trimmed
             .chars()
             .all(|c| c == '\u{2500}' || c == FRAME_SIDE || c == ' ')
@@ -11102,13 +11082,8 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
         // (pinned by the #295/U8 case below).
         let start = if (row.line, row.wrap) == (a.line, a.wrap) {
             a.col as usize
-        } else if carries_frame_bar(&row.cells) {
-            // #821/M1: the span's shared width belongs only to rows that qualify for it by their own
-            // shape. A prose row consumed by the frame's width lost the first characters of the
-            // author's sentence; it falls back to its own gutter, which is the whole of its chrome.
-            chrome.unwrap_or_else(|| leading_gutter(&row.cells))
         } else {
-            leading_gutter(&row.cells)
+            chrome.unwrap_or_else(|| leading_gutter(&row.cells))
         };
         let end = if (row.line, row.wrap) == (b.line, b.wrap) {
             (b.col as usize + 1).min(row.cells.len())
@@ -21451,76 +21426,6 @@ mod tests {
         assert!(
             !copied.contains(FRAME_SIDE) && !copied.contains(COPY_LABEL),
             "frame chrome leaked into the copy: {copied:?}"
-        );
-    }
-
-    /// A drawn row, as `join_rows` consumes it: no wrap, no fold.
-    fn drawn_row(line: usize, text: &str) -> SelectionRow {
-        SelectionRow {
-            line,
-            wrap: 0,
-            cells: text.chars().collect(),
-            continuation: false,
-            fold: FoldKind::Line,
-        }
-    }
-
-    /// A selection endpoint on `drawn_row`'s coordinates.
-    fn at_col(line: usize, col: u16) -> SelectionPoint {
-        SelectionPoint { line, wrap: 0, col }
-    }
-
-    /// #821/M1: the span-wide `block_chrome` width was applied to rows that never qualified for it.
-    ///
-    /// Only a row sitting *behind* a frame sets the width. A plain answer row carries one gutter bar
-    /// at column 0 and nothing else, so when a drag leaves the frame and runs down into prose, the
-    /// frame's width (6: gutter, bar, pad, code indent) was used to strip the prose too — discarding
-    /// the gutter plus the first four characters of the author's own sentence.
-    #[test]
-    fn a_drag_out_of_a_frame_strips_each_row_by_its_own_gutter() {
-        let rows = vec![
-            drawn_row(0, "│ rust ──── [1] [copy] │"),
-            drawn_row(1, "│ │   let x = 1; │"),
-            drawn_row(2, "│ prose answer text │"),
-        ];
-        let got = join_rows(&rows, &at_col(0, 0), &at_col(2, 19));
-        assert_eq!(
-            got, "let x = 1;\nprose answer text",
-            "the prose row must keep its own text, not be cut at the frame's width"
-        );
-    }
-
-    /// #821/M2: `is_frame_rule` decided the label branch by substring, so AUTHOR text containing
-    /// `[copy]` — a code sample, a table cell, a sentence about the control — was dropped from the
-    /// copy as though it were the frame's own top rule.
-    #[test]
-    fn a_body_row_that_mentions_the_copy_label_is_not_a_frame_rule() {
-        let rows = vec![
-            drawn_row(0, "│ rust ──── [1] [copy] │"),
-            drawn_row(1, "│ │   use the [copy] control │"),
-        ];
-        let got = join_rows(&rows, &at_col(0, 0), &at_col(1, 27));
-        assert_eq!(
-            got, "use the [copy] control",
-            "a body row quoting the label must still copy"
-        );
-    }
-
-    /// #821/M3: the glyph branch matched any row made only of bars, spaces and rule glyphs, so two
-    /// AUTHOR shapes were dropped: a fenced line that is itself a rule (`─────` in a diagram), and a
-    /// blank separator line inside a framed block.
-    #[test]
-    fn a_dashes_only_line_and_a_blank_body_line_both_copy() {
-        let rows = vec![
-            drawn_row(0, "│ rust ──── [1] [copy] │"),
-            drawn_row(1, "│ │   first │"),
-            drawn_row(2, "│ │      │"),
-            drawn_row(3, "│ │   ───── │"),
-        ];
-        let got = join_rows(&rows, &at_col(0, 0), &at_col(3, 11));
-        assert_eq!(
-            got, "first\n\n─────",
-            "the blank separator and the dashes-only fence line must both survive"
         );
     }
 

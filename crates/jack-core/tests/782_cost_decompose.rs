@@ -78,6 +78,7 @@ impl ToolRunner for AnythingRunner {
         ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: format!("{tool} ok"),
             blocks: None,
             transcript: None,

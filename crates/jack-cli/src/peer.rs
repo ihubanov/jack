@@ -278,6 +278,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
                 None => jack_core::ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -304,6 +305,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
             Ok(content) => jack_core::ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content,
                 blocks: None,
                 transcript: None,
@@ -313,6 +315,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
             Err(err) => jack_core::ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: format!("ListPeers: could not read the session registry: {err}"),
                 blocks: None,
                 transcript: None,

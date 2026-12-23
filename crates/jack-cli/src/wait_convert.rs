@@ -168,7 +168,7 @@ impl WaitArmer for WatchArmer {
                 Ok(id)
             }
             Outcome::Error { message, .. } => Err(message),
-            Outcome::Denied { reason } => Err(reason),
+            Outcome::Denied { reason, .. } => Err(reason),
         }
     }
 

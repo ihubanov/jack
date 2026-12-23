@@ -164,8 +164,12 @@ pub fn with_scope_sentence_outcome(outcome: crate::Outcome) -> crate::Outcome {
             message: with_scope_sentence(message),
             harness_authored,
         },
-        crate::Outcome::Denied { reason } => crate::Outcome::Denied {
+        crate::Outcome::Denied {
+            reason,
+            guard_refused,
+        } => crate::Outcome::Denied {
             reason: with_scope_sentence(reason),
+            guard_refused,
         },
     }
 }
@@ -259,7 +263,8 @@ mod tests {
         ));
         assert!(matches!(
             with_scope_sentence_outcome(crate::Outcome::Denied {
-                reason: "no".into()
+                reason: "no".into(),
+                guard_refused: false,
             }),
             crate::Outcome::Denied { .. }
         ));

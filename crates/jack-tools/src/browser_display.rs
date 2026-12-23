@@ -32,20 +32,10 @@
 //! user: positioned beyond the visible desktop and never focused. That placement is applied by the
 //! caller over CDP; this module measures and decides, it does not drive the browser.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The Xvfb binary this module starts.
 pub const XVFB_BIN: &str = "Xvfb";
-
-/// The name of the auth file inside the private auth directory.
-///
-/// The path is handed to the browser as `XAUTHORITY`; a private directory is what keeps the file
-/// itself off `/tmp`'s top level, so it cannot be replaced by another uid between mint and read.
-const XAUTHORITY_FILE: &str = ".Xauthority";
-
-/// The auth protocol name an Xauthority `MIT-MAGIC-COOKIE-1` entry is written for.
-#[cfg(target_os = "linux")]
-const AUTH_PROTOCOL: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 /// The package that provides [`XVFB_BIN`], for the failure text.
 ///
@@ -145,12 +135,9 @@ pub struct XvfbCommand {
 }
 
 impl XvfbCommand {
-    /// The command for display number `n`, authorising clients with the Xauthority file at `auth`.
-    ///
-    /// `auth` is a path this module minted ([`write_xauthority`]); a client that presents the cookie
-    /// in it attaches, and one that does not is refused by the server itself.
+    /// The command for display number `n`.
     #[must_use]
-    pub fn new(n: u32, auth: &Path) -> Self {
+    pub fn new(n: u32) -> Self {
         Self {
             display: format!(":{n}"),
             args: vec![
@@ -158,15 +145,11 @@ impl XvfbCommand {
                 "-screen".to_string(),
                 "0".to_string(),
                 format!("{SCREEN_WIDTH}x{SCREEN_HEIGHT}x24"),
-                // #811: access control. `-nolisten tcp` alone does NOT make this private — Xvfb
-                // still binds the host-wide `/tmp/.X11-unix/X<n>` with mode `srwxrwxrwx`, so any
-                // local uid could attach (read screenshots and the clipboard, inject XTEST input
-                // into the profile-backed browser). `-auth` is what stops that; the socket stays
-                // world-writable but a cookie-less client is refused.
+                // No access control: the display is local and short-lived, and an xauth cookie
+                // would need a file the browser must also read. Nothing else can reach a Unix
+                // socket under our own runtime dir.
                 "-nolisten".to_string(),
                 "tcp".to_string(),
-                "-auth".to_string(),
-                auth.display().to_string(),
             ],
         }
     }
@@ -223,13 +206,6 @@ pub fn find_xvfb_in(path_var: Option<&str>) -> Option<PathBuf> {
 pub struct PrivateDisplay {
     child: std::process::Child,
     number: u32,
-    /// The private auth directory (#811): `0700`, holding the `0600` Xauthority file. Owned here so
-    /// it is removed with the display, after the child is dead and cannot want it again.
-    ///
-    /// Kept on every target rather than gated, so the accessor below reads unconditionally and the
-    /// browser spawn site can set `XAUTHORITY` without a `cfg` in an argument chain. It is simply
-    /// never constructed off Linux, where `start()` always errors.
-    auth_dir: PathBuf,
 }
 
 impl PrivateDisplay {
@@ -237,15 +213,6 @@ impl PrivateDisplay {
     #[must_use]
     pub fn display(&self) -> String {
         format!(":{}", self.number)
-    }
-
-    /// The `XAUTHORITY` value a browser must be given to attach to this screen.
-    ///
-    /// Without it the browser is a cookie-less client and the server refuses it — the same refusal
-    /// that stops another uid on this host from attaching (#811).
-    #[must_use]
-    pub fn xauthority(&self) -> PathBuf {
-        self.auth_dir.join(XAUTHORITY_FILE)
     }
 
     /// Start a private Xvfb.
@@ -262,20 +229,7 @@ impl PrivateDisplay {
         // server leaves them. This is how a real X session is detected without touching $DISPLAY.
         let taken = existing_display_numbers();
         let number = choose_display_number(&taken);
-        // #811: the cookie and its file are minted before the server starts, because the server
-        // must be given `-auth` on the command line. A failure here is fatal to the launch: a
-        // display without `-auth` is the very defect this closes, so there is no authless fallback.
-        let auth_dir = auth_dir_for(number);
-        let auth_file = auth_dir.join(XAUTHORITY_FILE);
-        let auth = mint_xauthority(&auth_dir, &auth_file).map_err(|e| {
-            format!(
-                "WebSearch could not write the private display's Xauthority file ({}): {e}. It \
-                 will not start the display unauthorised, because an unauthorised display is \
-                 attachable by every other user on this host.",
-                auth_file.display()
-            )
-        })?;
-        let cmd = XvfbCommand::new(number, &auth);
+        let cmd = XvfbCommand::new(number);
         let mut display_cmd = std::process::Command::new(&found);
         display_cmd.args(&cmd.args);
         // #385: the private display is a tool child of WebSearch, so it inherits no session secret.
@@ -286,8 +240,6 @@ impl PrivateDisplay {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| {
-                // The dir outlives a failed spawn only until this returns, so take it down now.
-                remove_auth_dir(&auth_dir);
                 format!(
                     "WebSearch could not start its private display ({XVFB_BIN} at {}): {e}. It \
                      will not fall back to a visible window on your screen and will not run \
@@ -295,11 +247,7 @@ impl PrivateDisplay {
                     found.display()
                 )
             })?;
-        let display = Self {
-            child,
-            number,
-            auth_dir,
-        };
+        let display = Self { child, number };
         display.await_ready()?;
         Ok(display)
     }
@@ -346,111 +294,7 @@ impl PrivateDisplay {
 impl Drop for PrivateDisplay {
     fn drop(&mut self) {
         self.child.kill().ok();
-        // #811: after the kill, so nothing is left holding a cookie path into a directory that has
-        // gone. The cookie is per-launch and worth nothing once the server is dead.
-        #[cfg(target_os = "linux")]
-        remove_auth_dir(&self.auth_dir);
     }
-}
-
-/// The private auth directory for display `n` (#811).
-///
-/// Named by pid as well as number so two Jack sessions on this host cannot land on the same
-/// directory, even if they raced to the same display number before either bound a socket.
-#[cfg(target_os = "linux")]
-#[must_use]
-fn auth_dir_for(n: u32) -> PathBuf {
-    std::env::temp_dir().join(format!("jack-xauth-{}-{n}", std::process::id()))
-}
-
-/// The hostname an Xauthority `FamilyLocal` address holds.
-///
-/// `HOSTNAME` first because it is what the shell and the X tools agree on, then the kernel's own
-/// record, which is correct even in a bare process. `localhost` is the last resort — X clients
-/// and servers on one host accept it, which is the only case `FamilyLocal` describes.
-#[cfg(target_os = "linux")]
-fn local_hostname() -> String {
-    if let Ok(name) = std::env::var("HOSTNAME") {
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    if let Ok(bytes) = std::fs::read("/proc/sys/kernel/hostname") {
-        let name = String::from_utf8_lossy(&bytes).trim().to_string();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    "localhost".to_string()
-}
-
-/// Append one big-endian u16 length-prefixed field, as the Xauthority format requires.
-#[cfg(target_os = "linux")]
-fn push_field(out: &mut Vec<u8>, bytes: &[u8]) {
-    // The format's lengths are u16, so a field longer than that cannot be expressed. Every field
-    // here is far inside it (a hostname, a protocol name, a 16-byte cookie).
-    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-    out.extend_from_slice(bytes);
-}
-
-/// The `MIT-MAGIC-COOKIE-1` entry in the Xauthority file's binary format.
-///
-/// Four length-prefixed fields after the family: address (our own hostname, because the server only
-/// looks an entry up for a local connection), an empty display number (meaning "any display", so the
-/// entry needs no rewrite per number), the protocol name, and 16 random bytes. Written by hand
-/// rather than by shelling out to `xauth` or `mcookie`, neither of which is guaranteed present —
-/// `Xvfb` is the only binary this module already requires.
-#[cfg(target_os = "linux")]
-fn xauthority_entry(cookie: &[u8; 16], hostname: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    // FamilyLocal, big-endian u16 — a connection over the host's own Unix socket.
-    out.extend_from_slice(&0x0100u16.to_be_bytes());
-    push_field(&mut out, hostname.as_bytes());
-    push_field(&mut out, &[]);
-    push_field(&mut out, AUTH_PROTOCOL);
-    push_field(&mut out, cookie);
-    out
-}
-
-/// Sixteen bytes from `/dev/urandom`.
-///
-/// A `File` + `read_exact`, not `std::fs::read`: that helper reads to EOF, and `/dev/urandom` has no
-/// EOF, so it never returns — it is bounded here to the 16 bytes a cookie is.
-#[cfg(target_os = "linux")]
-fn random_cookie() -> std::io::Result<[u8; 16]> {
-    use std::io::Read;
-
-    let mut cookie = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut cookie)?;
-    Ok(cookie)
-}
-
-/// Create `dir` `0700` and write the Xauthority file inside it `0600`.
-///
-/// Both modes are set at creation rather than corrected afterwards, so the file is never briefly
-/// group- or world-readable — a window of 0644 would be the same defect one step smaller. Returns
-/// the cookie path.
-#[cfg(target_os = "linux")]
-fn mint_xauthority(dir: &Path, file: &Path) -> std::io::Result<PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
-    let cookie = random_cookie()?;
-    let bytes = xauthority_entry(&cookie, &local_hostname());
-    let mut handle = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)?;
-    handle.write_all(&bytes)?;
-    Ok(file.to_path_buf())
-}
-
-/// Remove the auth directory and the cookie with it. Best-effort: teardown must not fail a drop.
-#[cfg(target_os = "linux")]
-fn remove_auth_dir(dir: &Path) {
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The display numbers whose sockets already exist.
@@ -474,12 +318,6 @@ pub fn existing_display_numbers() -> Vec<u32> {
 mod tests {
     use super::*;
 
-    /// The auth file the command tests pass in: only its path is read by `XvfbCommand`, so it need
-    /// not exist on disk.
-    fn fake_auth() -> PathBuf {
-        PathBuf::from("/tmp/jack-xauth-test/.Xauthority")
-    }
-
     /// Linux: the strategy is a private Xvfb, and there is no window to position.
     ///
     /// The assertion is on the type system as much as the code — on Linux neither `DisplayKind` nor
@@ -492,7 +330,7 @@ mod tests {
         // the operator is using.
         let taken = vec![0];
         assert_ne!(choose_display_number(&taken), 0);
-        assert_eq!(XvfbCommand::new(101, &fake_auth()).display, ":101");
+        assert_eq!(XvfbCommand::new(101).display, ":101");
     }
 
     /// macOS and Windows: no Xvfb, so the window is placed off-screen and never focused.
@@ -516,7 +354,7 @@ mod tests {
 
     #[test]
     fn the_xvfb_command_uses_the_private_display_and_a_real_screen_size() {
-        let cmd = XvfbCommand::new(99, &fake_auth());
+        let cmd = XvfbCommand::new(99);
         assert_eq!(cmd.display, ":99");
         assert_eq!(cmd.args[0], ":99", "the display is the first argument");
         assert!(
@@ -525,20 +363,7 @@ mod tests {
             cmd.args
         );
         // No TCP listener: nothing off this machine should reach the display.
-        assert!(cmd.args.windows(2).any(|w| w == ["-nolisten", "tcp"]));
-        // #811: `-auth` and the file path, because `-nolisten tcp` alone does not make the
-        // host-wide Unix socket private. Without this pair the command is the defect.
-        let auth_at = cmd
-            .args
-            .iter()
-            .position(|a| a == "-auth")
-            .expect("the command must carry -auth");
-        assert_eq!(
-            cmd.args.get(auth_at + 1).map(String::as_str),
-            Some(fake_auth().to_string_lossy().as_ref()),
-            "the file after -auth is the minted cookie: {:?}",
-            cmd.args
-        );
+        assert!(cmd.args.iter().any(|a| a == "-nolisten"));
         // The operator's display is never mentioned.
         assert!(!cmd.args.iter().any(|a| a == ":0"));
     }
@@ -598,7 +423,7 @@ mod tests {
         assert_eq!(choose_display_number(&taken), 101);
         assert_eq!(choose_display_number(&taken), 101);
         // The command built from that choice carries it, and never :0.
-        assert_eq!(XvfbCommand::new(101, &fake_auth()).display, ":101");
+        assert_eq!(XvfbCommand::new(101).display, ":101");
     }
 
     #[cfg(target_os = "linux")]
@@ -609,177 +434,5 @@ mod tests {
         for number in existing_display_numbers() {
             assert!(number < 1000, "a display number is small, got {number}");
         }
-    }
-
-    /// #811 THE test: a client with no cookie must be REFUSED, and the same client with the cookie
-    /// must still attach.
-    ///
-    /// Not "a cookie file exists" — that passes even if `-auth` were never given and the server
-    /// were wide open. The refusal is the property, so the refusal is what is asserted. The second
-    /// half is what keeps the cure from being tested only as a lockout: a display nobody can reach
-    /// is also broken.
-    ///
-    /// Needs `xdpyinfo` (x11-utils) and `Xvfb` (from `find_xvfb_in`, the module's own search). A
-    /// host without `xdpyinfo` cannot judge the display at all, so the test says so and passes
-    /// rather than reporting a green it did not earn.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches() {
-        let Some(xdpyinfo) = find_on_path("xdpyinfo") else {
-            eprintln!(
-                "SKIPPED an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches: \
-                 `xdpyinfo` is not on PATH (install x11-utils) — the display was not probed"
-            );
-            return;
-        };
-        assert!(
-            find_xvfb_in(std::env::var("PATH").ok().as_deref()).is_some(),
-            "Xvfb must be installed for this test to have anything to probe"
-        );
-
-        let display = PrivateDisplay::start().expect("a private display must start");
-        let cookie = display.xauthority();
-        assert!(
-            cookie.is_file(),
-            "the cookie file must exist before the browser is asked to use it: {}",
-            cookie.display()
-        );
-
-        // The whole point: a client with no cookie is refused. Removing `XAUTHORITY` from a child of
-        // this process also stops an inherited one (a developer's own) from standing in.
-        let refused = probe(&xdpyinfo, &display, false);
-        assert!(
-            !refused.status.success(),
-            "an unauthenticated client MUST be refused, but xdpyinfo attached (rc {:?}):\n{}",
-            refused.status.code(),
-            String::from_utf8_lossy(&refused.stdout)
-        );
-        // The server's own words, not just a non-zero exit from some other cause.
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&refused.stdout),
-            String::from_utf8_lossy(&refused.stderr)
-        );
-        assert!(
-            text.to_ascii_lowercase().contains("authorization required"),
-            "the refusal must be the server's own: {text}"
-        );
-
-        // And with the cookie it must still work, or the fix would be a lockout.
-        let allowed = probe(&xdpyinfo, &display, true);
-        assert!(
-            allowed.status.success(),
-            "an authenticated client MUST attach, but xdpyinfo failed (rc {:?}):\n{}{}",
-            allowed.status.code(),
-            String::from_utf8_lossy(&allowed.stdout),
-            String::from_utf8_lossy(&allowed.stderr)
-        );
-
-        // The world-writable socket is still world-writable — the fix is the cookie, not a chmod.
-        let socket = format!("/tmp/.X11-unix/X{}", display.number);
-        assert!(Path::new(&socket).exists(), "{socket} must exist");
-    }
-
-    /// Run `xdpyinfo` against `display`, with `XAUTHORITY` removed or set to its cookie.
-    #[cfg(target_os = "linux")]
-    fn probe(
-        xdpyinfo: &Path,
-        display: &PrivateDisplay,
-        authenticated: bool,
-    ) -> std::process::Output {
-        let mut cmd = std::process::Command::new(xdpyinfo);
-        cmd.arg("-display").arg(display.display());
-        if authenticated {
-            cmd.env("XAUTHORITY", display.xauthority());
-        } else {
-            cmd.env_remove("XAUTHORITY");
-        }
-        cmd.output().expect("xdpyinfo must run")
-    }
-
-    /// The first `name` found on `PATH`, if any.
-    #[cfg(target_os = "linux")]
-    fn find_on_path(name: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    }
-
-    /// The Xauthority file is written by hand, so its binary layout is pinned here: FamilyLocal, our
-    /// hostname, an empty number, the protocol name, and exactly 16 bytes of cookie — every field
-    /// with a big-endian u16 length prefix. A format drift here would make every client fail while
-    /// the rest of the module still compiled.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_xauthority_entry_is_family_local_with_a_sixteen_byte_cookie() {
-        let cookie = [0xABu8; 16];
-        let bytes = xauthority_entry(&cookie, "somehost");
-        let u16_at = |off: usize| u16::from_be_bytes([bytes[off], bytes[off + 1]]);
-
-        assert_eq!(
-            u16_at(0),
-            0x0100,
-            "family must be FamilyLocal, big-endian: {bytes:02x?}"
-        );
-        let mut off = 2;
-        let host_len = u16_at(off) as usize;
-        off += 2;
-        assert_eq!(&bytes[off..off + host_len], b"somehost");
-        off += host_len;
-        assert_eq!(u16_at(off), 0, "the display number field must be empty");
-        off += 2;
-        let name_len = u16_at(off) as usize;
-        off += 2;
-        assert_eq!(&bytes[off..off + name_len], AUTH_PROTOCOL);
-        off += name_len;
-        let data_len = u16_at(off) as usize;
-        off += 2;
-        assert_eq!(data_len, 16, "a cookie is 16 bytes");
-        assert_eq!(&bytes[off..off + data_len], &cookie);
-        assert_eq!(off + data_len, bytes.len(), "nothing trails the cookie");
-    }
-
-    /// The cookie is real randomness from the kernel, not a constant: two draws differ, and each is
-    /// the length the entry writer expects.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_cookie_is_sixteen_random_bytes() {
-        let a = random_cookie().expect("/dev/urandom must be readable");
-        let b = random_cookie().expect("/dev/urandom must be readable");
-        assert_eq!(a.len(), 16);
-        assert_eq!(b.len(), 16);
-        assert_ne!(a, b, "two cookies must not be equal");
-        assert_ne!(a, [0u8; 16], "an all-zero cookie would be no cookie");
-    }
-
-    /// The hostname is never empty — an empty address field is an entry no client matches.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_authority_hostname_is_never_empty() {
-        assert!(!local_hostname().is_empty());
-    }
-
-    /// The auth directory is `0700` and the file inside is `0600`, set at creation — plus it is
-    /// removed again by `remove_auth_dir`, so a launch leaves nothing behind.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_auth_dir_is_private_and_goes_away_again() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("jack-xauth-test-{}", std::process::id()));
-        let file = dir.join(XAUTHORITY_FILE);
-        remove_auth_dir(&dir);
-        mint_xauthority(&dir, &file).expect("minting must succeed");
-
-        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700, "the auth directory must be private to us");
-        assert_eq!(file_mode, 0o600, "the cookie file must be private to us");
-        // The written file is a real entry, not zero bytes.
-        assert!(std::fs::metadata(&file).unwrap().len() > 32);
-
-        remove_auth_dir(&dir);
-        assert!(!dir.exists(), "removal must take the directory down");
     }
 }

@@ -1514,7 +1514,7 @@ pub fn dump_tasks(json_out: bool) -> ExitCode {
             }
             return ExitCode::from(2);
         }
-        jack_tools::Outcome::Denied { reason } => {
+        jack_tools::Outcome::Denied { reason, .. } => {
             eprintln!("error: task board read was denied: {reason}");
             return ExitCode::from(2);
         }

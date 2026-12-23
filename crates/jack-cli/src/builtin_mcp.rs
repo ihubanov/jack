@@ -1305,7 +1305,7 @@ impl Lazy {
                 "no browser session was open and creating one failed ({message}); \
                  the call below ran without it."
             )),
-            jack_tools::Outcome::Denied { reason } => {
+            jack_tools::Outcome::Denied { reason, .. } => {
                 Some(format!("creating the browser session was denied: {reason}"))
             }
         }
