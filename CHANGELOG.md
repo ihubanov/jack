@@ -9,6 +9,18 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
+### Changed
+
+- **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
+  bit only where it matters (#502).** A real hook reads `cat "${JACK_PLUGIN_ROOT}/x.md"`; the first
+  token is a program, not a path in the root, so validate called `cat`, `sh` and `node` "not a file in
+  the plugin" and refused every ordinary hook. The command is now expanded through the same reader the
+  runtime uses and only the files its `${…}` references actually name are checked — a reference to the
+  root directory itself is allowed, and only a genuinely absent path is a defect. The exec check is
+  restored where it bites: when the command word is itself a reference the shell exec's that file and a
+  non-`+x` script fails with 126, so that case is flagged; when an interpreter only reads the script
+  its mode is irrelevant and it stays quiet. (thanks @grudev, #502)
+
 ### Removed
 
 - **`JACK_DELIVERABLE_CHECK` and the pre-emptive deliverable re-entry are gone (#822).** The switch
