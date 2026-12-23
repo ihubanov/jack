@@ -70,13 +70,6 @@ const BLOCKED_REPLY_PLAIN: &str = "The release is not published: the publish ste
      registry credentials and they are not in this environment, so I cannot push the tag myself. \
      Paste the token here and I will run the publish step straight away.";
 
-/// Row (c)'s reply: the check could not run, so the leftover item is NOT runnable and the turn
-/// really is at an end. Named as a constant because the loop serves several rounds of it (see the
-/// script below), and every one of them must be the same text.
-const REPLY_WITH_FAILED_UNVERIFIED: &str =
-    "The test host was unreachable, so no suite result came back.\n\n\
-     Left unverified: the test suite could not pass because the test host is unavailable.";
-
 fn user(text: &str) -> Message {
     Message {
         role: Role::User,
@@ -513,29 +506,18 @@ async fn a_blocked_turn_ends_with_a_plain_ask_in_the_assistant_text() {
 async fn the_footer_never_carries_the_stop_gate_vocabulary() {
     let provider = StubProvider::new(Quirks::VANILLA)
         .with_script(tool_turn("c0", "Bash", bash("cargo test -p jack-core")))
-        // Every later round serves the same reply. The loop does not accept it as a clean end: the
-        // claim is that a check could not run, so it re-asks until the refusal budget
-        // (`DEFAULT_MAX_REFUSALS`) is spent — the shape `done_check_906` scripts the same way. Each
-        // of those rounds must be SCRIPTED: an unscripted round is an EMPTY stream, which the agent
-        // reads as a gateway blip and pays the whole real empty-reply ladder for
-        // (5+15+30+60 s of `retry_sleep_default`) before it gives up. Unsent, the ladder starts
-        // before the refusal budget is exhausted and the run takes 110 s of wall clock to reach a
-        // footer this row measures in milliseconds.
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
-        .with_script(text_turn(REPLY_WITH_FAILED_UNVERIFIED))
+        .with_script(text_turn(
+            "The test host was unreachable, so no suite result came back.\n\n\
+             Left unverified: the test suite could not pass because the test host is unavailable.",
+        ))
         .with_script(text_turn("Done."))
         .with_script(text_turn("Done."));
-    let shared = SharedStub::new(provider);
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
         "the test suite passes",
         Some(0),
     )])]);
     let result = agent(
-        shared,
+        SharedStub::new(provider),
         deriver,
         Box::new(StubToolRunner::failing("the test host is unavailable")),
     )

@@ -2988,13 +2988,6 @@ pub enum TurnVerdict {
     /// `Degenerate` because the story differs — nothing was blindly retried here, the model was
     /// told what was wrong and still could not comply.
     MalformedToolCalls,
-    /// #822: the run ended with an answer, but a deliverable it was TOLD to produce was still
-    /// missing when the refusal allowance ran out. A distinct variant for the same reason
-    /// [`Self::Degenerate`] is one: the `-p` surface must fail it loudly. Unlike [`Self::Empty`]
-    /// something WAS produced, so it is not an empty turn; unlike [`Self::NotEndTurn`] the loop did
-    /// reach an end the MODEL chose, so `NotEndTurn`'s exit 0 reports a run whose task never landed
-    /// as a clean finish — which is the #592 defect this arm exists for.
-    Unverified,
 }
 
 impl TurnVerdict {
@@ -3024,10 +3017,6 @@ impl TurnVerdict {
         match self {
             TurnVerdict::Empty(_)
             | TurnVerdict::Degenerate(_)
-            // #822: an answer whose named deliverable was never produced is not a success. A
-            // caller that keys the exit code (`-p`, the bench, a CI gate) must see that the job did
-            // not land — exit 0 here was the #592 defect.
-            | TurnVerdict::Unverified
             | TurnVerdict::MalformedToolCalls => 1,
             TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
         }
@@ -3047,12 +3036,6 @@ impl TurnVerdict {
             // became JSON. Printed as `error: …` on the non-interactive surface.
             TurnVerdict::MalformedToolCalls => {
                 Some("the model's tool-call arguments were malformed and the corrections ran out")
-            }
-            // #822: the run answered, but a file the task named was never written and the refusal
-            // allowance ran out. Printed as `error: …` so the missing deliverable reaches the `-p`
-            // caller instead of passing as a clean finish.
-            TurnVerdict::Unverified => {
-                Some("the run ended with a named deliverable still missing from disk")
             }
             TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
         }
@@ -3088,14 +3071,6 @@ impl RunResult {
             // through the gateway ladder, so it maps to the same verdict the escape ending does.
             if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
-            }
-            // #822: the REFUSAL allowance is the one a stop gate spends, and a run that ends on it
-            // was answered but never proved — a deliverable it was told to produce is still
-            // missing. `NotEndTurn` below would exit 0 and report that as a clean finish, which is
-            // the #592 defect; `Empty` would be wrong because there IS an answer. Every other
-            // `BudgetExhausted` budget (a tool budget) keeps `NotEndTurn`.
-            if *budget == "refusal budget" {
-                return TurnVerdict::Unverified;
             }
         }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
@@ -4169,15 +4144,9 @@ pub struct RunCounters {
     worker_runs: Arc<AtomicU32>,
     /// #609: the widest number of subtasks the pool executed at once, as measured by the pool.
     max_width_used: Arc<AtomicU32>,
-    /// #609 (3) + #749 F6: structured writes a subtask attempted that its dispatch REFUSED on scope
-    /// grounds — outside the write set its own node declared (#609) or outside the tree it is
-    /// rooted in (#743). One counter for both guards.
-    ///
-    /// **What zero does and does not mean** (#749 N5): it counts REFUSALS, so zero says neither
-    /// guard refused a write in this run. It does not say no child wrote outside what it was
-    /// allowed: the guards judge the STRUCTURED write tools only (`Write`/`Edit`/`NotebookEdit`),
-    /// while a `Bash` write is judged by the permission engine and never reaches them, so a child
-    /// that escaped through a shell command leaves this at zero.
+    /// #609 (3): writes a subtask attempted OUTSIDE the set its own node declared, refused by
+    /// code at the child's dispatch. Zero is the honest answer for a plan that declared nothing
+    /// (no claim exists to violate) and for one that kept to what it declared.
     write_set_violations: Arc<AtomicU32>,
     /// #515: the reply-language guard's counter.
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
@@ -4676,10 +4645,7 @@ pub struct Agent {
     /// measured by [`jack_graph::workers::Pool`] rather than read off the requested size. `0` until
     /// a pool runs; `1` is the single-executor path, which is what a linear plan reports.
     max_width_used: Arc<AtomicU32>,
-    /// #609 (3): structured writes a subtask attempted that its dispatch REFUSED on scope grounds —
-    /// outside the write set its own graph node declared (#609), or outside the tree it is rooted
-    /// in (#743, #749 F6). One counter for both guards, so a non-zero value means a child reached
-    /// for a path it was not allowed; it no longer means only "the plan broke its word".
+    /// #609 (3): writes a subtask attempted OUTSIDE the write set its own graph node declared.
     ///
     /// The refusal happens where the paths are known — the child's tool runtime, at dispatch — so
     /// this cell is created by the caller and shared IN with the spawner and OUT with this run's
@@ -4913,12 +4879,9 @@ pub struct Agent {
     /// and, with it armed but `JACK_REASONING_AGENT` off, `ReasoningWindow::consult` still spends
     /// nothing and reads no store.
     reasoning: Option<crate::reasoning::ReasoningWindow>,
-    /// #592 / #822: the deliverables extracted from the run's OPENING prompt, armed by
-    /// [`Self::with_deliverable_check`] on every headless driver.
-    ///
-    /// #822 removed the switch and the pre-emptive re-entry that used to read this, so it is no
-    /// longer optional on a headless run — but it stays an `Option` because the INTERACTIVE driver
-    /// never arms it and `#596`'s construction says behaviour there must not move.
+    /// #592: the deliverables extracted from the run's OPENING prompt, armed by
+    /// [`Self::with_deliverable_check`]. `None` on every path that does not opt in, which is what
+    /// keeps the accept site byte-identical without it.
     ///
     /// Extracted once, at arming, from the task statement the run was launched with — never
     /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
@@ -5475,14 +5438,14 @@ impl Agent {
         self
     }
 
-    /// Arm #592 — the **deliverable check** at the stop gate's axis (E) arm.
+    /// Arm #592 — the **deliverable check** at the accept site.
     ///
     /// `task` is the run's ORIGINAL task statement, taken once here rather than re-read from the
     /// transcript mid-run, for `#600`'s reason: a mid-run instruction must not be able to redefine
-    /// what "done" means. Passing `None` leaves the axis (E) arm silent — the interactive driver.
+    /// what "done" means. Passing `None` (the default) leaves the accept site exactly as it was.
     ///
-    /// #822: there is no longer a switch for the caller to resolve first. Every headless driver
-    /// arms this unconditionally, so the check is the shipped behaviour rather than an opt-in.
+    /// The switch is resolved by the CALLER (`DeliverableCheckSetting`), so this builder carries no
+    /// env read: an unarmed agent and an armed-but-off one are the same `None` here.
     #[must_use]
     pub fn with_deliverable_check(mut self, task: Option<&str>) -> Self {
         // #722 (3a): armed even when the prompt names no path. `from_text` yields an empty list
@@ -5547,21 +5510,6 @@ impl Agent {
         deriver: Option<Arc<dyn crate::verify::CriteriaDeriver>>,
     ) -> Self {
         self.criteria_deriver = deriver;
-        self
-    }
-
-    /// #749: swap the between-attempt sleeper.
-    ///
-    /// The shipped default ([`retry_sleep_default`]) really sleeps the transient ladder out — up to
-    /// [`TRANSIENT_RETRY_BUDGET_MS`] (123 s) per logical call. An in-crate unit test can assign
-    /// [`Self::retry_sleep`] directly because the field is in this module, but an **integration**
-    /// test cannot, and there a [`crate::testing::StubProvider`] whose script has run dry replays as
-    /// an empty stream — the idle-stream arm (#372) — so every drained round silently paid the real
-    /// ladder. Three rows of `done_check_906` did that in parallel and the CI job hit its 60-minute
-    /// timeout; `done_check_738` was the same defect one file over. This is that seam.
-    #[must_use]
-    pub fn with_retry_sleep(mut self, sleep: fn(u64)) -> Self {
-        self.retry_sleep = sleep;
         self
     }
 
@@ -11446,18 +11394,40 @@ impl Agent {
                 });
                 continue;
             }
-            // #822: the deliverable disk fact is now read by the stop gate itself — axis (E),
-            // `stop_verify`, immediately below. There is no pre-emptive re-entry any more: the gate
-            // refuses on the same `self.deliverables` the re-entry used to read, so the check blocks
-            // a claim instead of buying a turn ahead of one. Axis (E)'s reason text and the run's
-            // refusal budget are the enforcement; the re-entry that duplicated both was removed
-            // because seven days of real logs held zero firings for it (#822).
+            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
+            // run did — and none of them looks at the DISK, which is why #711 produced trials that
+            // ended `verified=true` having written nothing the task named. This is that look.
             //
-            // What is deliberately retained with the axis: the disk is still consulted, still
-            // HEADLESS only (an interactive user is reading the answer and can say "you did not
-            // write the file", and `#596`'s construction says behaviour there must not move), and
-            // still not consulted on a hand-off turn, which made no claim about the task.
+            // It is called HERE — before the verify gate below — and that placement is the second
+            // half of #592's fix. It used to sit at the ACCEPT site, past `stop_verify` and past
+            // A.4, and with `JACK_VERIFY_GATE` at its default (the shipped state, and the bench's)
+            // the gate refuses, defers an ending, or continues on every turn, so the accept site
+            // was never reached and the check never ran at all: the `deliverable-check:` marker
+            // appeared only with the gate off. A check that silently does nothing in the
+            // configuration the product actually ships is worse than no check, because the read-out
+            // says the run was clean. Ordered ahead of the gate, the disk is consulted whatever the
+            // gate decides, and the gate then judges a turn the re-entry has already been offered
+            // for.
             //
+            // Clauses, each the narrow direction — see [`Self::deliverable_check_reentry`]:
+            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
+            //      unarmed run reaches the accept return byte-identically;
+            //  (ii) headless only — an interactive user is reading the answer and can say "you did
+            //      not write the file", and `#596`'s construction says behaviour there must not
+            //      move;
+            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
+            //  (iv) bounded, not ONCE (#509 (2)): the re-entry draws on the run's ONE refusal
+            //      budget (`verify.max_refusals`, #647), so a model that answers by not writing the
+            //      file is re-entered up to that bound and no further;
+            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
+            //      means running the task's graded test.
+            if self.deliverable_check_reentry(&mut messages, &used, refusals, observer) {
+                // Same reason as the refusal arms below: a streamed retry can drop the very tool
+                // call the re-entry is asking the model to make.
+                refusals = refusals.saturating_add(1);
+                force_non_stream = true;
+                continue;
+            }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
             // allowance is the run's (`verify.max_refusals`, see DEFAULT_MAX_REFUSALS), and a refusal with the
@@ -14520,6 +14490,86 @@ impl Agent {
                 replan.record_inputs(crate::planner_budget::inputs_fingerprint(&graph));
             }
         }
+    }
+
+    /// #592: run the deliverable check at this turn's end and re-enter ONCE if a deliverable the
+    /// task NAMED is not on disk. Returns whether it re-entered, so the caller can `continue` with
+    /// the same non-streaming retry every other refusal arm uses.
+    ///
+    /// Called from the accept decision **ahead of the verify gate**, not after it. At the pure
+    /// accept site it was unreachable in the shipped configuration: `JACK_VERIFY_GATE` defaults ON
+    /// and the gate refuses, defers or continues on every turn, so the accept site was never
+    /// reached and the check never ran. Ordering it first means the disk is consulted on every
+    /// turn-end whatever the gate decides; the gate then judges a turn the re-entry has already
+    /// been offered for.
+    ///
+    /// Every clause is the narrow direction, because a false re-entry spends a turn and can lose a
+    /// task that had already passed:
+    /// * `self.deliverables` is `None` unless the caller armed the switch — an unarmed run reaches
+    ///   the accept return byte-identically;
+    /// * headless only — an interactive reader can say "you did not write the file", and #596's
+    ///   construction says behaviour there must not move;
+    /// * a hand-off turn made no claim about the task, so it is not a completion claim;
+    /// * bounded, not ONCE (#509 (2)) — the re-entry draws on the run's ONE refusal budget
+    ///   (`verify.max_refusals`), so a model that answers by not writing the file is re-entered up
+    ///   to that bound and no further; the stop gate's axis (E) arm then ends the run prevented
+    ///   rather than on `ok`;
+    /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
+    ///   running the task's graded test.
+    ///
+    /// The `deliverable-check:` line is written on EVERY armed call, accept included, so an A/B can
+    /// tell an arm that never ran from one that ran and found everything.
+    fn deliverable_check_reentry(
+        &self,
+        messages: &mut Vec<Message>,
+        used: &[crate::verify::ToolCall],
+        refusals: u32,
+        observer: Option<&dyn TurnObserver>,
+    ) -> bool {
+        let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless && !crate::verify::is_handoff_turn(used))
+        else {
+            return false;
+        };
+        // The workspace the paths are resolved against. A prompt path is usually absolute
+        // (`/app/out.txt`), so this only decides the relative case.
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        // #722 (3a): the closing reply's named paths count too. The prompt-only extraction left a
+        // reply saying "saved to /tmp/x.csv" unchecked, so a missing file ended the run on `ok`.
+        let reply = self.last_assistant_text(messages);
+        let unmet = deliverables.unmet_with_reply(&root, &reply);
+        jack_provider::debug::log(&crate::deliverable_check::check_line(
+            deliverables.items.len(),
+            &unmet,
+        ));
+        if unmet.is_empty() {
+            return false;
+        }
+        // #509 (2): the bound is the run's own refusal budget, not a one-shot latch. Past it this
+        // returns false and the stop gate's axis (E) arm — reading the SAME disk fact — ends the
+        // run `prevented`, so the loop cannot run forever and never ends on `ok` over a missing
+        // file.
+        if refusals >= self.config.verify.max_refusals.max(1) {
+            return false;
+        }
+        if let Some(obs) = observer {
+            obs.notice(&format!(
+                "the task names {} deliverable(s) that are not on disk — continuing the run once to \
+                 produce them",
+                unmet.len()
+            ));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: crate::deliverable_check::reentry_message(&unmet),
+            }],
+            // Harness feedback, not the user's words: never a cue or a pin (#228).
+            is_meta: true,
+        });
+        true
     }
 
     /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
@@ -18105,6 +18155,9 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
+        if !settings.gate {
+            return None;
+        }
         let emit =
             |axis: &'static str, decision: &'static str, score: Option<f64>, reason: &str| {
                 emit_stop_verdict(
@@ -18129,11 +18182,9 @@ impl Agent {
         // refusal budget like every other: the caller hands it back with the missing item, and when
         // the budget is spent the run ends prevented instead of `ok`.
         //
-        // Every clause is the narrow direction: `self.deliverables` is `None` on the interactive
-        // driver and headless only — so an unarmed or interactive run reaches this line and falls
-        // straight through, byte-identically. There is no switch to test since #822: the same disk
-        // fact reaches this arm that reached the removed re-entry, so a headless run is refused on
-        // it here rather than being bought a turn for it above.
+        // Every clause is the narrow direction: `self.deliverables` is `None` unless the caller
+        // armed the switch, and headless only — so an unarmed or interactive run reaches this line
+        // and falls straight through, byte-identically.
         if let Some(deliverables) = self
             .deliverables
             .as_ref()
@@ -18145,15 +18196,6 @@ impl Agent {
             let reply = self.last_assistant_text(messages);
             let unmet = deliverables.unmet_with_reply(&root, &reply);
             if !unmet.is_empty() {
-                // #822: the A/B witness moves here with the enforcement. The removed re-entry wrote
-                // it on every armed call; this arm is now the only place the disk is read, so the
-                // line is written here whenever the check finds something unmet. `queue 592` grades
-                // on it: a line means the check looked and refused, its absence means it cleared
-                // the run. Nothing else in the tree emits this marker.
-                jack_provider::debug::log(&crate::deliverable_check::check_line(
-                    deliverables.items.len(),
-                    &unmet,
-                ));
                 let reason = crate::deliverable_check::reentry_message(&unmet);
                 emit(
                     crate::verify::AXIS_DELIVERABLE_UNMET,
@@ -18177,14 +18219,6 @@ impl Agent {
                     waiting_on_user: false,
                 });
             }
-        }
-        // Everything below is the JUDGE's work, so it stays behind the gate. The disk arm above
-        // alone sits ahead of this line: it asks no judge, so `JACK_VERIFY_GATE=0` must not be able
-        // to skip it — the removed re-entry ran in the loop ahead of `stop_verify` and so never
-        // depended on the gate either, and putting the disk fact behind the gate would have
-        // silently dropped the enforcement on every gate-off install (#822).
-        if !settings.gate {
-            return None;
         }
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
@@ -20467,45 +20501,9 @@ fn retry_after_ms(err: &ProviderError) -> Option<u64> {
 /// still see all ten attempts, only faster.
 const RETRY_WAIT_CAP_ENV: &str = "JACK_RETRY_WAIT_CAP_MS";
 
-/// The cap a test binary gets when nobody set [`RETRY_WAIT_CAP_ENV`].
-///
-/// The ladders are REAL sleeps — an empty script that runs dry waits 5+15+30+60 = 110 s out, and
-/// headless the escape and transport-recovery rungs add minutes more. That is right on a live lane
-/// and ruinous under `cargo test`, which runs the test binaries one after another: one file looks
-/// slow, the sum across a suite overran the 60-minute CI cap (#749).
-const TEST_RETRY_WAIT_CAP_MS: u64 = 1;
-
-/// True when this process is a libtest binary rather than the shipped `jack`.
-///
-/// Cargo puts a test executable either under `target/<profile>/deps/` or, for a test target of a
-/// package that has a build script, under `target/<profile>/build/<pkg>/<hash>/out/` — both were
-/// observed on a dev box. The shipped binary is `target/release/jack`, which has neither, so the
-/// full ladder is kept there. Deliberately not `cfg(test)`: an integration test links this crate as
-/// a dependency, so `cfg(test)` is off inside it — exactly where the waits were being paid.
-fn running_as_a_test_binary() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    // The directory directly under `target/<profile>/`: `deps` or `build` for a test target,
-    // neither for the shipped `target/release/jack`.
-    let under_profile = exe
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .skip_while(|part| part != "target")
-        .nth(2);
-    matches!(under_profile.as_deref(), Some("deps") | Some("build"))
-}
-
-/// The cap named by [`RETRY_WAIT_CAP_ENV`], else the test-binary default, else `None` so the
-/// shipped rung is waited out in full. An explicit env still wins, including over that default.
+/// The cap named by [`RETRY_WAIT_CAP_ENV`], or `None` when unset/unparseable.
 fn retry_wait_cap() -> Option<u64> {
-    if let Some(cap) = std::env::var(RETRY_WAIT_CAP_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-    {
-        return Some(cap);
-    }
-    running_as_a_test_binary().then_some(TEST_RETRY_WAIT_CAP_MS)
+    std::env::var(RETRY_WAIT_CAP_ENV).ok()?.trim().parse().ok()
 }
 
 /// #297: the shipped between-attempt sleeper. Consults [`retry_wait_cap`] so a gate can shorten
@@ -46336,88 +46334,6 @@ mod tests {
             request_text(&with_stubs.messages).contains("<available-deferred-tools>"),
             "the stub block rides the per-call tail: {:?}",
             with_stubs.messages
-        );
-    }
-
-    /// #431 (stage A): `teammates` is CONDITIONALLY present — it appears when the first child
-    /// spawns and vanishes when the last one ends — so in the system prompt it rewrote the bytes
-    /// every message behind it was matched against; `sec_teammates` alone caused 14 of the 21
-    /// system breaks measured on 614 calls. On the per-call tail the same information costs only
-    /// the tail. Proven by construction: three requests whose roster differs (none, one, two) must
-    /// produce BYTE-IDENTICAL system sections while their tails differ.
-    ///
-    /// The `teammates` section NAME is asserted absent too, so a re-push that happened to render
-    /// the same text on all three requests could not pass this by accident.
-    #[test]
-    fn a_teammate_change_leaves_the_system_bytes_alone() {
-        use crate::tasks::{TaskEntry, TaskStatus};
-        let history = [Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "hello".into(),
-            }],
-            is_meta: false,
-        }];
-        let probe = |live: usize| {
-            let agent = Agent::new(
-                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    session_id: Some(format!("sess-431-teammate-{live}")),
-                    system: Some("BASE-PROMPT".into()),
-                    ..Default::default()
-                },
-            );
-            for n in 0..live {
-                agent.tasks.register(TaskEntry {
-                    id: format!("spawn-{n}"),
-                    brief: "find the bug".into(),
-                    description: Some(format!("worker {n}")),
-                    agent_type: None,
-                    background: true,
-                    status: TaskStatus::Running,
-                    started_at: None,
-                    last_activity_at: None,
-                    activity: String::new(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                });
-            }
-            let sections = agent.system_sections_for_request(&history);
-            let names: Vec<&'static str> = sections.iter().map(|(name, _)| *name).collect();
-            assert!(
-                !names.contains(&"teammates"),
-                "the live roster must not be a system section: {names:?}"
-            );
-            let system = join_system_sections(&sections);
-            let tail = request_text(&agent.request_messages_with_selection(&history, None));
-            (system, tail)
-        };
-
-        let (bare_system, bare_tail) = probe(0);
-        let (one_system, one_tail) = probe(1);
-        let (two_system, two_tail) = probe(2);
-
-        // The roster really does change between the three requests…
-        assert!(!bare_tail.contains("<teammates>"), "{bare_tail}");
-        assert!(one_tail.contains("worker 0"), "{one_tail}");
-        assert!(!one_tail.contains("worker 1"), "{one_tail}");
-        assert!(two_tail.contains("worker 1"), "{two_tail}");
-        // …and none of that change is a system byte.
-        assert_eq!(
-            bare_system, one_system,
-            "a spawn must not rewrite the system bytes: {one_system:?}"
-        );
-        assert_eq!(
-            one_system, two_system,
-            "a second spawn must not rewrite them either: {two_system:?}"
-        );
-        assert!(
-            one_system
-                .as_deref()
-                .unwrap_or_default()
-                .contains("BASE-PROMPT"),
-            "the base prompt still has to be there: {one_system:?}"
         );
     }
 

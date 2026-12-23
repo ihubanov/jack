@@ -96,6 +96,13 @@ impl Frame {
     }
 
     /// A peer message frame.
+    ///
+    /// It carries no message id. An id is only worth sending if the same id can be presented twice
+    /// for one logical send — and Jack has no transport retry to do that: a send is one connection,
+    /// one write, and at most one `RECEIPT_TIMEOUT`, with any re-send being the MODEL calling the
+    /// tool again (`AGENTIC_HARNESS_SPEC.md` §peer: "never auto-retry a send that reports a
+    /// timeout"). So the wire stays byte-identical to the observed capture, and the receiver does
+    /// not dedupe — two identical messages are two messages (#840 v4 M1).
     #[must_use]
     pub fn message(
         from: impl Into<String>,

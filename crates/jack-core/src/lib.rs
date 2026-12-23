@@ -73,10 +73,10 @@ pub mod cwd_deliverable;
 pub mod degenerate;
 // #592: the deliverable check — the prompt's EXPLICIT deliverables (named output paths, their
 // stated formats, "leave no leftover files in X") extracted once, then checked against the
-// WORKSPACE when the turn ends, blocking the ending on what is missing. The only thing in
+// WORKSPACE before the final answer, with ONE re-entry naming what is missing. The only thing in
 // the tree that looks at the DISK rather than the call log, which is why it can catch the #711
-// shape the stop gate and A.4 both miss: a run that ends verified having written nothing. Always
-// on for a headless run (the switch went in #822), headless only, and it never runs a graded test.
+// shape the stop gate and A.4 both miss: a run that ends verified having written nothing. Behind
+// `JACK_DELIVERABLE_CHECK`, DEFAULT OFF, headless only, and it never runs a graded test.
 pub mod deliverable_check;
 // #725: the empty-stream counter — how often a turn's stream ended with no content and no stop
 // reason, and how many such turns an equally empty retry stranded. The loop already discards and
@@ -325,7 +325,7 @@ pub use agent::{
     EMPTY_EXHAUSTED_BUDGET, EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX,
     EMPTY_REPLY_RETRY_MAX, EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET,
     EMPTY_TRANSPORT_RECOVERIES_MAX, FOLD_MARKER, JACK_SYSTEM_PROMPT, LEAD_OWNER,
-    REFUSAL_REGRANTS_UNDECLARED, SHELL_REPORT_MARKER,
+    SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_name_as_skill, agent_tool_definition, agent_type_line, agent_type_refusal,

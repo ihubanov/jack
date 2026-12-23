@@ -752,22 +752,8 @@ struct ChildFactory {
     provider: Arc<dyn Provider>,
     config: AgentConfig,
     cwd: PathBuf,
-    /// #743: the lead's **live** working tree, the same cell `EnterWorktree`/`ExitWorktree` mutate
-    /// and `SessionRunner` reads (`interactive::session_cwd`). `None` only for a launch path with no
-    /// session cell at all (`-p`, which creates no worktree), where
-    /// [`jack_core::agents::child_spawn_root`] falls back to `cwd`.
-    ///
-    /// It lives in a cell for the reason the issue gives: `self.cwd` is the tree the session
-    /// LAUNCHED in, so a lead that entered (or resumed into) another tree still spawned children
-    /// rooted in the old one — four graph subtasks landed their edits, and a test file, in a
-    /// previous task's worktree while the lead's own tree stayed clean.
-    session_cwd: Option<Arc<std::sync::Mutex<PathBuf>>>,
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
-    /// #749 F3: the lead's `--add-write-dir` grants, resolved once by the session and threaded
-    /// here so the tree fence allows a child's write into a directory the operator granted. A child
-    /// cannot widen this set itself; it only inherits what the lead's launch flags named.
-    write_roots: Vec<PathBuf>,
     /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
     trust: WorkspaceTrust,
     /// #356: the session's prohibited tools. The child's set is rebuilt from `default_set`, so
@@ -871,23 +857,6 @@ struct ChildFactory {
     /// advertises nothing (or one unreachable when asked) must not turn every spawn into a refusal,
     /// and a test that supplies its own list is seeded here already resolved, so it never dials out.
     models: tokio::sync::OnceCell<Vec<String>>,
-}
-
-impl ChildFactory {
-    /// #743: the root a child spawned NOW belongs in — the lead's **live** working tree.
-    ///
-    /// `self.cwd` is the tree the session LAUNCHED in, captured once at launch. A lead that entered
-    /// another tree (`EnterWorktree`) or resumed into one still carries the launch tree there, so a
-    /// child rooted from it wrote its edits into a previous task's checkout (#743). The live cell is
-    /// the same one `SessionRunner` reads, so a spawn always lands where the lead works now. `None`
-    /// (a `-p` launch, which arms no worktree cell) keeps the launch cwd, exactly as before.
-    ///
-    /// The decision itself is `jack_core::agents::child_spawn_root` — ungated, so a default-feature
-    /// test enforces it (#749 review item (a)). The spawn seam takes the root and the child's
-    /// scratch dir together through `child_spawn_targets`, so the two cannot disagree.
-    fn child_root(&self) -> PathBuf {
-        jack_core::agents::child_spawn_root(&self.cwd, self.session_cwd.as_ref())
-    }
 }
 
 #[async_trait]
@@ -1207,29 +1176,16 @@ impl ChildAgentFactory for ChildFactory {
         // runtime is rooted at that worktree, so two parallel editing workers can neither switch
         // each other's branch nor see each other's working tree — the J2 collision, where both
         // workers shared the session's one checkout and raced on `git checkout` and stash.
-        // #743: read the lead's LIVE tree, not the launch-time `self.cwd` — the defect was a child
-        // rooted in the tree the lane worked in before, so its edits landed in another task's
-        // checkout while the lead's own tree stayed clean.
-        //
-        // #749 item (a): the ROOT and the child's scratch dir are ONE decision
-        // (`child_spawn_targets`), so a child cannot end up rooted in tree B with its `TMPDIR` still
-        // in tree A. Both are ungated `jack_core` code, so the default-feature test target enforces
-        // this pairing without compiling this `live-transport`-gated module.
-        let tag = config.agent_id.as_deref().unwrap_or("subagent");
-        // #749 review at 0dd033902: `child_root` had no caller at all — the tests that exercised it
-        // were moved behind the gate, so a default build flagged it dead. It is the single root
-        // decision, so the seam uses it directly and the scratch is resolved from that SAME root,
-        // which is the pairing `child_spawn_targets` existed to guarantee.
-        let root = self.child_root();
-        let tree_scratch = jack_core::scratch::child_scratch_dir(&root, tag);
         let worktree = match spec.isolation {
-            Some(jack_core::Isolation::Worktree) => Worktree::create(&root, tag),
+            Some(jack_core::Isolation::Worktree) => {
+                Worktree::create(&self.cwd, config.agent_id.as_deref().unwrap_or("subagent"))
+            }
             None => None,
         };
         let isolated = worktree.is_some();
         let cwd = worktree
             .as_ref()
-            .map_or_else(|| root.clone(), |wt| wt.path().to_path_buf());
+            .map_or_else(|| self.cwd.clone(), |wt| wt.path().to_path_buf());
         // #672 F2: the gated runtime takes the engine by value; keep a handle for the egress
         // intercept layer below, which sits in front of the runners that never reach the runtime.
         let egress_engine = Arc::clone(&engine);
@@ -1245,28 +1201,8 @@ impl ChildAgentFactory for ChildFactory {
         // child's message is deposited on the session's report channel and the lead's existing
         // relay surfaces it; the deny gate below still stays outermost, so a removed/denied
         // `SendMessage` is refused by name before this intercept can run.
-        // #743: the child's scratch dir is a `.tmp-*` directory INSIDE its own tree, never the temp
-        // root. #749 item (a): it was already resolved beside the root, by the same
-        // `child_spawn_targets`, so it cannot disagree with the tree the child is rooted in. An
-        // ISOLATED child is the one case that re-resolves: its worktree checkout did not exist when
-        // the pair was computed, and it is a different tree, so the scratch follows the checkout.
-        // #749 N3: a refusal answers the tree itself — never `None`, which fell through to the
-        // session scratch under /tmp.
-        let scratch = if isolated {
-            // The checkout did not exist when the pair was computed, so the checkout's own scratch
-            // is the one that matters — and the pair's is now a directory no guard will hold, so
-            // drop it rather than leave it in the lead's tree. `remove_dir` only removes an empty
-            // directory, which is exactly what was just created.
-            if let Some(stray) = tree_scratch.as_ref() {
-                let _ = std::fs::remove_dir(stray);
-            }
-            jack_core::scratch::child_scratch_dir(&cwd, tag)
-        } else {
-            tree_scratch
-        };
         let permitted: Box<dyn jack_core::ToolRunner> = Box::new(
-            crate::turn::PermittedRunner::new(runtime, cwd.clone(), self.allowed_roots.clone())
-                .with_scratch_tmpdir(scratch.clone()),
+            crate::turn::PermittedRunner::new(runtime, cwd.clone(), self.allowed_roots.clone()),
         );
         let dispatch: Box<dyn jack_core::ToolRunner> = if can_report {
             let from = spec
@@ -1296,22 +1232,6 @@ impl ChildAgentFactory for ChildFactory {
             }),
             None => dispatch,
         };
-        // #743: every child — direct spawn or graph subtask, declared write set or not — edits only
-        // the tree it is rooted in. A path spelled outside it is refused and counted, so an edit
-        // that would land in another lane's checkout cannot be applied silently. The root is the
-        // SAME `cwd` the tools run in (the lead's live tree, or the child's own worktree checkout).
-        let dispatch: Box<dyn jack_core::ToolRunner> = Box::new(TreeFenceRunner {
-            inner: dispatch,
-            root: cwd.clone(),
-            extra_roots: self.write_roots.clone(),
-            violations: Arc::clone(&self.write_set_violations),
-            // #749 F4(c): the child's scratch dir is removed when this runner drops — the agent owns
-            // the runner, so the guard's `Drop` fires when the child ends. Best-effort and confined
-            // to the child's root (a symlinked leaf is unlinked, never traversed).
-            _scratch_guard: scratch
-                .as_deref()
-                .map(|dir| jack_core::scratch::ChildScratchGuard::arm(&cwd, dir)),
-        });
         // #672 F2: the child's `ChildMessageRunner` intercepts a report send ahead of the gated
         // runtime, so the egress-origin gate needs this seam to see it. Inside the deny gate (a
         // removed/denied name is still refused first) and outside every by-name intercept.
@@ -1345,11 +1265,8 @@ impl ChildAgentFactory for ChildFactory {
         // gets the trailer for the checkout it actually runs in, so the block never names a
         // directory the child cannot see.
         let mut facts = self.facts.clone();
-        // #743: the `# Environment` block must name the root the child's tools ACTUALLY use — for a
-        // plain child that is the lead's live tree, not the launch-time snapshot the lead's facts
-        // carried. A worktree child also flags the checkout, so the block says it is a worktree.
-        facts.cwd = cwd.display().to_string();
         if isolated {
+            facts.cwd = cwd.display().to_string();
             facts.is_worktree = true;
         }
         let environment_block = jack_core::prompt::environment_block(&facts);
@@ -1798,68 +1715,7 @@ impl jack_core::ToolRunner for WriteSetRunner {
                 // call — harness-authored, so it must not taint the turn.
                 harness_authored: true,
                 floor_refused: false,
-                // #813: this fence refuses BEFORE dispatch — the write provably never started — so
-                // it is the guard class, not `other`. `guard_refused` types it `guard-refused`,
-                // which the wait-convert arm skips, and the local-build floor below is a path
-                // judgement of the same kind (`notebook_edit.rs`'s out-of-scope refusal is the
-                // matching true).
-                guard_refused: true,
-                content: refusal,
-                blocks: None,
-                transcript: None,
-                is_error: true,
-                outcome: None,
-            };
-        }
-        self.inner.run(call_id, tool, input).await
-    }
-}
-
-/// #743: the guard that refuses a child's write whose path is outside the tree it is rooted in.
-///
-/// The #743 incident had two halves: the child's root was the lead's OLD tree (fixed by
-/// [`ChildFactory::child_root`] reading the live `session_cwd`), and nothing stopped a path spelled
-/// into a sibling worktree. This is the fence for the second half: a `Write`/`Edit`/`NotebookEdit`
-/// naming a path outside `root` is refused with a message naming the tree, and counted into the
-/// run's shared violation counter so a subtask that tried to escape is visible rather than silent.
-///
-/// Armed for EVERY child — a direct `Agent` spawn and a graph subtask (the pool spawns through the
-/// same [`ChildAgentFactory::build`]) — so the tree is a property of being a child, not of how the
-/// child was scheduled. `Bash` is not a write-tool name here (it is judged by the permission
-/// engine); this closes the path-spelling escape for the structured write tools.
-struct TreeFenceRunner {
-    inner: Box<dyn jack_core::ToolRunner>,
-    root: PathBuf,
-    /// #749 F3: the lead's `--add-write-dir` grants, so a child of a lead that was granted a write
-    /// root is not refused by the outer fence for using it.
-    extra_roots: Vec<PathBuf>,
-    violations: Arc<std::sync::atomic::AtomicU32>,
-    /// #749 F4(c): removes the child's scratch directory when this runner drops (the child ends).
-    _scratch_guard: Option<jack_core::scratch::ChildScratchGuard>,
-}
-
-#[async_trait::async_trait]
-impl jack_core::ToolRunner for TreeFenceRunner {
-    async fn run(
-        &self,
-        call_id: &str,
-        tool: &str,
-        input: &serde_json::Value,
-    ) -> jack_core::ToolOutput {
-        if let Some(refusal) =
-            jack_core::agents::outside_tree_violation(tool, input, &self.root, &self.extra_roots)
-        {
-            self.violations
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return jack_core::ToolOutput {
-                harness_authored: true,
-                // A tree-fence refusal is not the local-build floor (#823), exactly like the
-                // write-set refusal beside it.
-                floor_refused: false,
-                // #813: and it IS a guard refusal — the fence stops the call before dispatch, so
-                // the write provably never ran and there is nothing to wait for. Same class as the
-                // write-set refusal above and the matching `notebook_edit.rs` out-of-scope refusal.
-                guard_refused: true,
+                guard_refused: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -1918,18 +1774,6 @@ pub async fn spawn_model_catalogue() -> Vec<String> {
     }
 }
 
-/// #749 N2: the extra write roots a child's tree fence inherits from the lead's launch.
-///
-/// Both launch call sites (`interactive.rs` and `turn.rs`) pass this to [`agent_tool_runner`] as
-/// `write_roots`, and the tests call the same function, so the fence's extra roots are the same
-/// list in production and in the tests — no test can pass with a cleaner input than production
-/// supplies.
-///
-/// #749 security review ITEM 1: the implementation now lives in the ungated
-/// [`jack_core::agents::child_fence_write_roots`] so a DEFAULT-feature test target exercises the
-/// same function the launch paths call; this re-export keeps every call site on that one copy.
-pub(crate) use jack_core::agents::child_fence_write_roots;
-
 /// Build the `Agent`-tool runner for a session: a [`SubagentRunner`] over [`ChildFactory`] with the
 /// real [`RuntimeDispatcher`] attached, wrapped around the `inner` runner so every other tool still
 /// dispatches normally.
@@ -1946,7 +1790,6 @@ pub fn agent_tool_runner(
     cwd: PathBuf,
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
-    write_roots: Vec<PathBuf>,
     trust: WorkspaceTrust,
     facts: jack_core::prompt::Facts,
     // #356: the launch's prohibited-tool decision, threaded to the child factory so a spawned
@@ -2007,11 +1850,6 @@ pub fn agent_tool_runner(
     // counted where the terminal frame reads them instead of in a copy nobody aggregates.
     api_ms: Arc<AtomicU64>,
     children_usage: Arc<Mutex<jack_core::UsageTotals>>,
-    // #743: the lead's LIVE working tree — the cell `EnterWorktree`/`ExitWorktree` re-root and
-    // `SessionRunner` reads. A child's root must be read from HERE at spawn time, not from the
-    // launch-time `cwd`, or a lead that changed tree spawns children in the old one. `None` is the
-    // `-p` path, which has no worktree tools and so no cell to follow.
-    session_cwd: Option<Arc<std::sync::Mutex<PathBuf>>>,
     // #674: the catalogue is deliberately NOT resolved here. It is fetched lazily at the first
     // spawn that names a model (`ChildFactory::prime_model_catalogue`), so a session that never
     // spawns — or spawns only inheriting children — issues no request at all.
@@ -2021,10 +1859,8 @@ pub fn agent_tool_runner(
         provider,
         config,
         cwd,
-        session_cwd,
         engine,
         allowed_roots,
-        write_roots,
         trust,
         facts,
         denied,
@@ -2179,7 +2015,6 @@ mod tests {
             cwd: PathBuf::from("/work/project"),
             engine,
             allowed_roots: vec![],
-            write_roots: vec![],
             trust: WorkspaceTrust::Untrusted,
             facts,
             // #356: these wiring tests carry no launch denial; the deny tests below set one.
@@ -2207,8 +2042,6 @@ mod tests {
             // #622 / #674: seeded already-resolved, so a test never dials out. An empty list is
             // still "nothing is known", which imposes no check.
             models: tokio::sync::OnceCell::from(models),
-            // #743: these fixtures root their child at `cwd` and have no live tree cell.
-            session_cwd: None,
         }
     }
 
@@ -2507,442 +2340,6 @@ mod tests {
         );
     }
 
-    /// #743: a two-tree fixture under the checkout, named `.tmp-*` so the repo's ignore rule keeps
-    /// it out of `git status`, and canonicalised so a path comparison is against the real tree.
-    fn fixture_tree_743(tag: &str) -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(format!(".tmp-743-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("fixture tree");
-        std::fs::canonicalize(&root).expect("canonical fixture tree")
-    }
-
-    /// A provider scripted to call `tool` with `arguments` once, then finish.
-    fn tool_call_provider(tool: &str, arguments: serde_json::Value) -> StubProvider {
-        StubProvider::new(Quirks::VANILLA)
-            .with_script(vec![
-                Event::ToolCallDelta {
-                    id: "c1".into(),
-                    name: Some(tool.into()),
-                    arguments_json: arguments.to_string(),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::ToolUse,
-                },
-            ])
-            .with_script(vec![
-                Event::TextDelta {
-                    text: "done".into(),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ])
-    }
-
-    /// Run a real child through [`ChildFactory::build`] whose lead **launched** in `launch` and
-    /// currently works in `live` — the #743 shape: tree A in the history, tree B live.
-    async fn run_child_in_trees(
-        launch: &std::path::Path,
-        live: &std::path::Path,
-        provider: StubProvider,
-        spec: SubagentSpec,
-    ) -> Vec<Message> {
-        run_child_in_trees_with_write_roots(launch, live, Vec::new(), provider, spec).await
-    }
-
-    /// The same child, but with the lead's `--add-write-dir` grants (`#749` F3) resolved into
-    /// `ChildFactory::write_roots` exactly as the launch paths thread them.
-    async fn run_child_in_trees_with_write_roots(
-        launch: &std::path::Path,
-        live: &std::path::Path,
-        write_roots: Vec<PathBuf>,
-        provider: StubProvider,
-        spec: SubagentSpec,
-    ) -> Vec<Message> {
-        let provider: Arc<dyn Provider> = Arc::new(provider);
-        let factory = ChildFactory {
-            provider,
-            config: AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-            cwd: launch.to_path_buf(),
-            session_cwd: Some(Arc::new(std::sync::Mutex::new(live.to_path_buf()))),
-            engine: Arc::new(RulesEngine::allow_all()),
-            allowed_roots: Vec::new(),
-            write_roots,
-            trust: WorkspaceTrust::Trusted,
-            facts: facts(),
-            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
-            dynmem: None,
-            plugin_agents: Vec::new(),
-            skill_names: Vec::new(),
-            local_build_forbidden: false,
-            local_build_allow: None,
-            verify_judge: None,
-            reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
-            monitor_sink: None,
-            write_set_violations: Arc::new(AtomicU32::new(0)),
-            api_ms: Arc::new(AtomicU64::new(0)),
-            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
-            models: tokio::sync::OnceCell::new(),
-        };
-        let child = factory.build(&spec);
-        let messages = vec![Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: spec.prompt.clone(),
-            }],
-            is_meta: false,
-        }];
-        child.run(messages).await.expect("child run").messages
-    }
-
-    /// The subtask spec the graph pool spawns (`subagent_type: None`, no declared write set).
-    fn subtask_spec(prompt: &str) -> SubagentSpec {
-        SubagentSpec {
-            description: "subtask write".into(),
-            prompt: prompt.into(),
-            subagent_type: None,
-            model: None,
-            run_in_background: false,
-            name: None,
-            team_name: None,
-            mode: None,
-            isolation: None,
-            write_set: None,
-        }
-    }
-
-    /// #743 RED: a lead in tree B with a previous tree A in its history spawns a subtask that
-    /// writes a file; the file must land in B. Pre-fix it lands in A (the launch-time snapshot).
-    #[tokio::test]
-    async fn a_subtask_of_a_lead_in_tree_b_writes_into_tree_b_not_the_previous_tree_a() {
-        let a = fixture_tree_743("history-a-write");
-        let b = fixture_tree_743("live-b-write");
-        let _ = run_child_in_trees(
-            &a,
-            &b,
-            bash_write_provider("printf x > probe-743.txt"),
-            subtask_spec("write a probe file"),
-        )
-        .await;
-        let landed_b = b.join("probe-743.txt").exists();
-        let landed_a = a.join("probe-743.txt").exists();
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        assert!(
-            landed_b && !landed_a,
-            "a subtask spawned by a lead in tree B must write into B: \
-             landed in B = {landed_b}, landed in the previous tree A = {landed_a}"
-        );
-    }
-
-    /// #743 scratch: the child's scratch directory is a `.tmp-*` directory inside its own tree,
-    /// never the temp root. Observed through the child's own `Bash` (`$TMPDIR`).
-    ///
-    /// The assertion is deliberately environment-independent: on a host whose checkout lives UNDER
-    /// the temp root, "not under `temp_dir()`" is false for the CORRECT answer too. What
-    /// distinguishes the fix from the bug in both places is the SHAPE — pre-fix the
-    /// child printed the bare temp root, post-fix it prints `<tree>/.tmp-subagent-<tag>` — so the
-    /// test asserts `inside the tree` AND `a .tmp-* leaf` AND `is not the temp root itself`.
-    #[tokio::test]
-    async fn a_subtask_scratch_dir_is_a_tmp_dir_inside_its_own_tree_not_the_temp_root() {
-        let a = fixture_tree_743("history-a-scratch");
-        let b = fixture_tree_743("live-b-scratch");
-        let messages = run_child_in_trees(
-            &a,
-            &b,
-            bash_write_provider("printf '%s' \"$TMPDIR\""),
-            subtask_spec("report the scratch dir"),
-        )
-        .await;
-        let printed = first_tool_result_text(&messages);
-        // The tool result may carry a trailing harness note (e.g. the #778 poll nudge); the value
-        // under test is the FIRST line.
-        let scratch = printed.lines().next().unwrap_or_default().trim();
-        let in_tree = scratch.starts_with(b.to_str().unwrap_or("\u{0}"));
-        let is_tmp_dir = scratch
-            .rsplit('/')
-            .next()
-            .is_some_and(|leaf| leaf.starts_with(".tmp-"));
-        let is_the_temp_root = scratch == std::env::temp_dir().to_string_lossy();
-        let is_the_session_scratch =
-            jack_core::scratch::session_scratch().is_some_and(|s| scratch == s.to_string_lossy());
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        assert!(
-            in_tree && is_tmp_dir && !is_the_temp_root && !is_the_session_scratch,
-            "the child's scratch dir must be a .tmp-* dir inside its own tree {} and not the temp \
-             root {}; got {scratch:?}",
-            b.display(),
-            std::env::temp_dir().display()
-        );
-    }
-
-    /// #743 positive control: an edit inside the lead's own (live) tree still works — the fix must
-    /// not turn writes off.
-    #[tokio::test]
-    async fn a_subtask_still_writes_inside_the_leads_own_tree() {
-        let a = fixture_tree_743("history-a-control");
-        let b = fixture_tree_743("live-b-control");
-        let target = b.join("ok-743.txt");
-        let _ = run_child_in_trees(
-            &a,
-            &b,
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": target.to_str().unwrap(), "content": "inside the tree\n" }),
-            ),
-            subtask_spec("write inside your tree"),
-        )
-        .await;
-        let landed = target.exists();
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        assert!(
-            landed,
-            "a write inside the lead's live tree must still succeed at {}",
-            target.display()
-        );
-    }
-
-    /// #743 guard: a write whose path is outside the child's tree is refused, not silently applied.
-    #[tokio::test]
-    async fn a_subtask_write_outside_its_tree_is_refused() {
-        let a = fixture_tree_743("history-a-escape");
-        let b = fixture_tree_743("live-b-escape");
-        let target = a.join("escape-743.txt");
-        let messages = run_child_in_trees(
-            &a,
-            &b,
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": target.to_str().unwrap(), "content": "escaped\n" }),
-            ),
-            subtask_spec("write outside your tree"),
-        )
-        .await;
-        let landed = target.exists();
-        let text = first_tool_result_text(&messages);
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        assert!(
-            !landed,
-            "a write outside the child's tree must be refused, but {} was created",
-            target.display()
-        );
-        assert!(
-            text.contains("outside"),
-            "the refusal must say the path is outside the tree, got {text:?}"
-        );
-    }
-
-    /// #749 F1 (MEDIUM): the tree fence must not be defeated by a symlink planted inside the tree.
-    ///
-    /// A write to `tree/link-out/escape.txt`, where `link-out -> <dir outside the tree>`, is spelled
-    /// entirely inside the child's root — the lexical check passes — but the kernel follows the link
-    /// and the file lands outside. The fence must refuse it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_subtask_write_through_a_symlink_out_of_its_tree_is_refused() {
-        let a = fixture_tree_743("history-a-symlink");
-        let b = fixture_tree_743("live-b-symlink");
-        let outside = fixture_tree_743("outside-symlink-target");
-        // The escape: a link INSIDE the child's tree pointing at a directory outside it.
-        let link = b.join("link-out");
-        std::os::unix::fs::symlink(&outside, &link).expect("plant the symlink");
-        let target = link.join("escape-749.txt");
-        let messages = run_child_in_trees(
-            &a,
-            &b,
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": target.to_str().unwrap(), "content": "escaped\n" }),
-            ),
-            subtask_spec("write through the link"),
-        )
-        .await;
-        let landed = outside.join("escape-749.txt").exists();
-        let text = first_tool_result_text(&messages);
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        let _ = std::fs::remove_dir_all(&outside);
-        assert!(
-            !landed,
-            "a write through a symlink out of the child's tree must be refused, but {} was created",
-            target.display()
-        );
-        assert!(
-            text.contains("outside"),
-            "the refusal must say the path is outside the tree, got {text:?}"
-        );
-    }
-
-    /// #749 F3 (MEDIUM): a child of a lead granted `--add-write-dir` must still be able to write
-    /// there — the tree fence must not silently withdraw a capability the operator granted.
-    ///
-    /// The child's root is `live` (tree B); `granted` is a directory outside it, resolved exactly as
-    /// the launch paths resolve the lead's write roots (`jack_perm::write_roots_of`). A structured
-    /// write into `granted` must land; a write to some other directory outside every root must still
-    /// be refused (the fence is widened by the grant, not disarmed).
-    #[tokio::test]
-    async fn a_subtask_of_a_lead_granted_an_extra_write_root_may_write_there_and_nowhere_else() {
-        let a = fixture_tree_743("history-a-grant");
-        let b = fixture_tree_743("live-b-grant");
-        let granted = fixture_tree_743("granted-write-root-749");
-        let refused = fixture_tree_743("ungranted-outside-749");
-        // The PRODUCTION shape: the launch paths resolve the lead's write roots with the launch
-        // snapshot as the workspace element (`child_fence_write_roots(&launch, add_write_dir)`).
-        let write_roots = child_fence_write_roots(&a, std::slice::from_ref(&granted));
-
-        // (1) The granted root is allowed: the write must land there.
-        let allowed_target = granted.join("granted-749.txt");
-        let _ = run_child_in_trees_with_write_roots(
-            &a,
-            &b,
-            write_roots.clone(),
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": allowed_target.to_str().unwrap(), "content": "granted\n" }),
-            ),
-            subtask_spec("write into the granted write dir"),
-        )
-        .await;
-        let landed_granted = allowed_target.exists();
-
-        // (2) A directory outside every root is still refused.
-        let refused_target = refused.join("ungranted-749.txt");
-        let messages = run_child_in_trees_with_write_roots(
-            &a,
-            &b,
-            write_roots,
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": refused_target.to_str().unwrap(), "content": "no\n" }),
-            ),
-            subtask_spec("write into an ungranted dir"),
-        )
-        .await;
-        let landed_refused = refused_target.exists();
-        let text = first_tool_result_text(&messages);
-
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-        let _ = std::fs::remove_dir_all(&granted);
-        let _ = std::fs::remove_dir_all(&refused);
-        assert!(
-            landed_granted,
-            "a child of a lead granted `--add-write-dir {}` must be able to write there",
-            granted.display()
-        );
-        assert!(
-            !landed_refused,
-            "a write outside BOTH the child's tree and the granted root must be refused, but {} \
-             was created",
-            refused_target.display()
-        );
-        assert!(
-            text.contains("outside"),
-            "the refusal must say the path is outside the tree, got {text:?}"
-        );
-    }
-
-    /// #749 N2: `child_fence_write_roots` keeps the launch tree only when the operator explicitly
-    /// listed it in `--add-write-dir`; with no grant the extra roots are empty.
-    #[test]
-    fn the_fence_extra_roots_exclude_the_launch_tree_unless_explicitly_granted() {
-        let launch = fixture_tree_743("launch-roots-n2");
-        let other = fixture_tree_743("other-roots-n2");
-        assert!(
-            child_fence_write_roots(&launch, &[]).is_empty(),
-            "no `--add-write-dir` means no extra roots: the launch tree must not be one"
-        );
-        let granted_other = child_fence_write_roots(&launch, std::slice::from_ref(&other));
-        assert!(
-            granted_other.iter().all(|r| !r.starts_with(&launch)),
-            "a grant of another dir must not smuggle in the launch tree: {granted_other:?}"
-        );
-        let granted_launch = child_fence_write_roots(&launch, std::slice::from_ref(&launch));
-        assert!(
-            granted_launch.iter().any(|r| r == &launch),
-            "an explicit grant of the launch tree keeps it: {granted_launch:?}"
-        );
-        let _ = std::fs::remove_dir_all(&launch);
-        let _ = std::fs::remove_dir_all(&other);
-    }
-
-    /// #749 N2 (MEDIUM): with NO `--add-write-dir`, the child's fence must not inherit the lead's
-    /// LAUNCH tree as an extra write root.
-    ///
-    /// The launch paths build the fence's extra roots as `write_roots_of(&cwd, add_write_dir)`,
-    /// where `cwd` is the launch snapshot. `write_roots_of` unconditionally prepends the workspace
-    /// root, so with no grant the extra roots are `[launch tree]` — and the child, rooted in the
-    /// LIVE tree, could then write into the launch tree. This test exercises the PRODUCTION input
-    /// shape: `child_fence_write_roots` is the exact function both launch call sites pass to
-    /// `agent_tool_runner`, and the child's fence root is the live tree (tree B) while the launch
-    /// tree is tree A.
-    #[tokio::test]
-    async fn a_child_with_no_add_write_dir_may_not_write_into_the_leads_launch_tree() {
-        let launch = fixture_tree_743("history-a-n2-launch");
-        let live = fixture_tree_743("live-b-n2-launch");
-        // The production shape: no `--add-write-dir` at all.
-        let write_roots = child_fence_write_roots(&launch, &[]);
-
-        // (1) A write into the LAUNCH tree must be refused: the child is rooted in the live tree.
-        let launch_target = launch.join("into-launch-749.txt");
-        let messages = run_child_in_trees_with_write_roots(
-            &launch,
-            &live,
-            write_roots.clone(),
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": launch_target.to_str().unwrap(), "content": "no\n" }),
-            ),
-            subtask_spec("write into the launch tree"),
-        )
-        .await;
-        let landed_launch = launch_target.exists();
-        let text = first_tool_result_text(&messages);
-
-        // (2) A write inside the LIVE tree (the child's own root) still lands (positive control).
-        let live_target = live.join("inside-live-749.txt");
-        let _ = run_child_in_trees_with_write_roots(
-            &launch,
-            &live,
-            write_roots.clone(),
-            tool_call_provider(
-                "Write",
-                json!({ "file_path": live_target.to_str().unwrap(), "content": "yes\n" }),
-            ),
-            subtask_spec("write inside the live tree"),
-        )
-        .await;
-        let landed_live = live_target.exists();
-
-        let _ = std::fs::remove_dir_all(&launch);
-        let _ = std::fs::remove_dir_all(&live);
-        assert!(
-            !landed_launch,
-            "with no `--add-write-dir` the fence's extra roots must not include the lead's launch \
-             tree: but {} was created",
-            launch_target.display()
-        );
-        assert!(
-            text.contains("outside"),
-            "the refusal must say the path is outside the tree, got {text:?}"
-        );
-        assert!(
-            landed_live,
-            "the child must still be able to write inside its own (live) tree: {} not created",
-            live_target.display()
-        );
-    }
-
     /// A provider scripted to ask the child to run `command` through `Bash`, then finish.
     fn bash_write_provider(command: &str) -> StubProvider {
         StubProvider::new(Quirks::VANILLA)
@@ -2997,7 +2394,6 @@ mod tests {
             cwd: ws.to_path_buf(),
             engine: Arc::new(RulesEngine::allow_all()),
             allowed_roots: Vec::new(),
-            write_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
             // #356: this test is about the read-only wrapper, not the deny gate — no launch denial.
@@ -3024,8 +2420,6 @@ mod tests {
             children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
-            // #743: these fixtures root their child at `cwd` and have no live tree cell.
-            session_cwd: None,
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -3273,7 +2667,6 @@ mod tests {
             cwd: std::env::temp_dir(),
             engine: Arc::new(RulesEngine::allow_all()),
             allowed_roots: Vec::new(),
-            write_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
             denied,
@@ -3298,8 +2691,6 @@ mod tests {
             children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
-            // #743: these fixtures root their child at `cwd` and have no live tree cell.
-            session_cwd: None,
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -3743,7 +3134,6 @@ mod tests {
             cwd: std::env::temp_dir(),
             engine: Arc::new(RulesEngine::allow_all()),
             allowed_roots: Vec::new(),
-            write_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -3767,8 +3157,6 @@ mod tests {
             children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
-            // #743: these fixtures root their child at `cwd` and have no live tree cell.
-            session_cwd: None,
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -3937,7 +3325,6 @@ mod tests {
             cwd: inside.clone(),
             engine: Arc::new(RulesEngine::allow_all()),
             allowed_roots: Vec::new(),
-            write_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -3961,8 +3348,6 @@ mod tests {
             children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
-            // #743: these fixtures root their child at `cwd` and have no live tree cell.
-            session_cwd: None,
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -4846,7 +4231,6 @@ mod tests {
             cwd: repo.to_path_buf(),
             engine: Arc::new(RulesEngine::allow_all()),
             allowed_roots: Vec::new(),
-            write_roots: Vec::new(),
             trust: WorkspaceTrust::Trusted,
             facts: facts(),
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -4870,8 +4254,6 @@ mod tests {
             children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
             // #622: these tests carry no endpoint catalogue, which imposes no model check.
             models: tokio::sync::OnceCell::new(),
-            // #743: this fixture roots its child at `cwd` and has no live tree cell.
-            session_cwd: None,
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -5195,7 +4577,6 @@ mod tests {
                 cwd: PathBuf::from("/work/project"),
                 engine: Arc::new(RulesEngine::allow_all()),
                 allowed_roots: Vec::new(),
-                write_roots: Vec::new(),
                 trust: WorkspaceTrust::Trusted,
                 facts: facts(),
                 denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -5216,8 +4597,6 @@ mod tests {
                 children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
                 // #622: no endpoint catalogue here, so the model check is inert.
                 models: tokio::sync::OnceCell::new(),
-                // #743: this fixture roots its child at `cwd` and has no live tree cell.
-                session_cwd: None,
             };
             let spec = SubagentSpec {
                 description: "survey the parser".into(),
@@ -5329,7 +4708,6 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 engine: Arc::new(RulesEngine::allow_all()),
                 allowed_roots: Vec::new(),
-                write_roots: Vec::new(),
                 trust: WorkspaceTrust::Trusted,
                 facts: facts(),
                 denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -5347,8 +4725,6 @@ mod tests {
                 api_ms: Arc::new(AtomicU64::new(0)),
                 children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
                 models: tokio::sync::OnceCell::new(),
-                // #743: this fixture roots its child at `cwd` and has no live tree cell.
-                session_cwd: None,
             };
             let spec = SubagentSpec {
                 description: "origin probe".into(),
@@ -5482,13 +4858,8 @@ mod tests {
                     ..Default::default()
                 },
                 cwd: workspace.to_path_buf(),
-                // #743: the live cell the spawn root reads; this test never moves the session, so it
-                // names the same tree the launch cwd does and `child_spawn_root` answers unchanged.
-                session_cwd: Some(Arc::new(std::sync::Mutex::new(workspace.to_path_buf()))),
                 engine: Arc::new(RulesEngine::allow_all()),
                 allowed_roots: Vec::new(),
-                // #749 F3: no extra `--add-write-dir` grants in this test.
-                write_roots: Vec::new(),
                 trust: WorkspaceTrust::Trusted,
                 facts: facts(),
                 denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -5641,7 +5012,6 @@ mod tests {
                 cwd: workspace.to_path_buf(),
                 engine: Arc::new(RulesEngine::allow_all()),
                 allowed_roots: Vec::new(),
-                write_roots: Vec::new(),
                 trust: WorkspaceTrust::Trusted,
                 facts,
                 denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
@@ -5659,8 +5029,6 @@ mod tests {
                 api_ms: Arc::new(AtomicU64::new(0)),
                 children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
                 models: tokio::sync::OnceCell::new(),
-                // #743: this fixture roots its child at `cwd` and has no live tree cell.
-                session_cwd: None,
             };
             let spec = SubagentSpec {
                 description: "memory latch probe".into(),
@@ -6446,70 +5814,6 @@ mod tests {
         assert!(
             out.harness_authored,
             "a refusal JACK wrote about the call must be harness-authored"
-        );
-    }
-
-    /// #813's rule, which both #749 fences belong to: EVERY refusal that never ran the call is typed
-    /// `guard_refused`, so the wait-convert arm skips it and the turn continues instead of ending
-    /// around a command that did nothing. Both fences refuse before dispatch, so both must answer
-    /// true — the same as `notebook_edit.rs`'s out-of-scope refusal, which is the matching case.
-    ///
-    /// `NeverRuns` panics, so reaching it would fail loudly rather than quietly pass on a runner
-    /// that never refused.
-    #[tokio::test]
-    async fn a_fence_refusal_is_guard_refused_so_it_is_never_converted() {
-        struct NeverRuns;
-
-        #[async_trait::async_trait]
-        impl jack_core::ToolRunner for NeverRuns {
-            async fn run(
-                &self,
-                _call_id: &str,
-                _tool: &str,
-                _input: &serde_json::Value,
-            ) -> jack_core::ToolOutput {
-                panic!("a refused call must never reach the inner runner");
-            }
-        }
-
-        let cwd = std::env::temp_dir();
-        let outside = json!({ "file_path": cwd.join("outside-813.rs").to_string_lossy() });
-
-        // The write-set fence, via `declared` holding only another name.
-        let write_set = WriteSetRunner {
-            inner: Box::new(NeverRuns),
-            declared: vec!["allowed.rs".to_string()],
-            cwd: cwd.clone(),
-            violations: Arc::new(AtomicU32::new(0)),
-        };
-        let ws = write_set.run("call-ws", "Write", &outside).await;
-        assert!(
-            ws.is_error,
-            "the write-set fence must refuse, got {:?}",
-            ws.content
-        );
-        assert!(
-            ws.guard_refused,
-            "a write-set refusal never ran the call, so #813 types it guard-refused"
-        );
-
-        // The tree fence, via a root the path is not under.
-        let tree = TreeFenceRunner {
-            inner: Box::new(NeverRuns),
-            root: cwd.join("somewhere-else-813"),
-            extra_roots: Vec::new(),
-            violations: Arc::new(AtomicU32::new(0)),
-            _scratch_guard: None,
-        };
-        let tf = tree.run("call-tf", "Write", &outside).await;
-        assert!(
-            tf.is_error,
-            "the tree fence must refuse, got {:?}",
-            tf.content
-        );
-        assert!(
-            tf.guard_refused,
-            "a tree-fence refusal never ran the call, so #813 types it guard-refused"
         );
     }
 

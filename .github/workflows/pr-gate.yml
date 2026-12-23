@@ -306,7 +306,7 @@ jobs:
             --trace target/test-trace.log \
             --sources crates \
             --base "$JACK_DIFF_BASE" \
-            --test-cmd "cargo test --workspace --features jack-tui/tui,jack-cli/tui"
+            --test-cmd "cargo test --workspace --features jack-tui/tui"
 
       # Floor = 157 `#[test]`/`#[tokio::test]` attributes in `crates/jack-tui/src/tui.rs`, all
       # under the single `mod tests` (0 appear before it) and none carrying a `#[cfg]` or
