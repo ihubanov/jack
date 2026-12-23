@@ -1942,6 +1942,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // The turn settled normally, so the queued prompts it delivered already reached
                 // the model. Drop them (#332's settled action) — otherwise the queue never
                 // empties and `-p` would never exit.
+                // #803 H3: the lead's marks only. A steer a child delivered is the child's to
+                // drop, at its own teardown; dropping it here as well is not wrong but would lose
+                // the attribution if the child is still running.
                 prep.prompts.discard_delivered();
                 if queued_before > 0 && prep.prompts.len() >= queued_before {
                     // The turn ended before it reached the injection seam (an early MaxTurns or
@@ -2571,6 +2574,25 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 );
                 return;
             }
+            // #464: the same body goes into the next turn's model context. Queued whether or not
+            // the transcript write succeeded — a lost journal line must not also blind the model.
+            // #474: queued as a `PeerMsg`, which carries the inbox item id the listener recorded
+            // for this arrival, so `drain` can recognise the item the inbox state already holds.
+            //
+            // #803: QUEUED BEFORE THE JOURNAL IS WRITTEN. The transcript row is the only external
+            // sight of an arrival, so it is what a sender waits on and what the held test's
+            // `send_peer` breaks at — it then sends the frame whose turn drains this queue. With
+            // the journal written first, the frame could land inside the window before the push
+            // and `drain` came up empty, so the body arrived by the agent's `fold_peer_inbox`
+            // instead. Same words, and that seam arms the origin too (`note_untrusted`) — but it
+            // arms it by the FOLD, inside a later request the drain-seam precondition never looks
+            // at, so the held test still read "no drain happened". Pushing first means the row
+            // cannot exist before the body is drainable.
+            peer_turn_inbox
+                .lock_ok()
+                .push(crate::peer_wake::PeerMsg::new(
+                    &from, &text, &reply_to, item_id,
+                ));
             match &peer_journal {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
@@ -2580,15 +2602,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 }
                 None => eprintln!("error: peer journal: no transcript to write the message to"),
             }
-            // #464: the same body goes into the next turn's model context. Queued whether or not
-            // the transcript write succeeded — a lost journal line must not also blind the model.
-            // #474: queued as a `PeerMsg`, which carries the inbox item id the listener recorded
-            // for this arrival, so `drain` can recognise the item the inbox state already holds.
-            peer_turn_inbox
-                .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(
-                    &from, &text, &reply_to, item_id,
-                ));
         },
     ) {
         Ok(peer) => peer,
@@ -2749,6 +2762,13 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // #486 part 2 slot applies it to this turn only; an idle drain latches nothing.
         let drained = crate::peer_wake::drain(&peer_inbox, &prep.peer_inbox_state);
         drained.latch(&prep.agent);
+        // #803 M1: the drain no longer marks its items presented — that would consume the body
+        // BEFORE any request carried it, and `mark_presented` is first-write-wins with no reset.
+        // Seed the ids instead, so the fold skips them (no duplicate block for the same words) and
+        // the run's own `commit_peer_presented` marks them once the request carrying the body has
+        // ANSWERED, exactly as it does for a folded block. A turn that dies first leaves them
+        // unpresented and the next drain re-serves them.
+        prep.agent.seed_peer_presented(&drained.ids);
         messages.extend(drained.messages);
         let initial_len = messages.len();
         // #611 Stage 2: seed the root goal from this session's task prompt, exactly as `-p` does.
@@ -4854,6 +4874,14 @@ async fn prepare(
     // `duration_api_ms` and `usage` reported the lead alone.
     let api_ms = Arc::new(AtomicU64::new(0));
     let children_usage = Arc::new(std::sync::Mutex::new(jack_core::UsageTotals::default()));
+    // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
+    // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
+    // interactive prompt uses.
+    //
+    // #797: created BEFORE the `Agent` runner is built rather than after it, because a child
+    // spawned through that runner now gets the same queue — a steer typed while the lead is
+    // blocked inside an `Agent` call has to reach the child's next tool round, not the lead's.
+    let prompts = jack_core::PromptQueue::new();
     let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -4873,6 +4901,9 @@ async fn prepare(
         // on this session's channel and fires `relay_wake` — the end-of-run wait already listens.
         Some(monitor_sink.clone()),
         channel.clone(),
+        // #797: the same queued-prompt channel the lead arms, so a steer typed while the lead is
+        // blocked inside an `Agent` call reaches a model at the child's next tool round.
+        prompts.clone(),
         // The same seam, cloned into the `Agent` runner: a real spawn fires
         // `SubagentStart`/`SubagentStop` — not just the unit test.
         Some(hooks.clone()),
@@ -4939,10 +4970,10 @@ async fn prepare(
         EgressInterceptRunner::new(Box::new(teams), engine.clone(), cwd.clone(), trust);
     let runner: Box<dyn ToolRunner> =
         Box::new(DenyRunner::new(denied.clone(), Box::new(intercepted)));
-    // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
+    // #468: `prompts` is created above, before the `Agent` runner, so its children share it
+    // (#797). The driver keeps this handle to deposit drained team-inbox text; the agent gets a
     // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
     // interactive prompt uses.
-    let prompts = jack_core::PromptQueue::new();
     // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
     // `judges` — the reply-language guard must outlive that move.
     let language_judge = judges.transport();

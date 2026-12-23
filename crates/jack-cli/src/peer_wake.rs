@@ -475,6 +475,10 @@ pub(crate) fn pending_count(
 pub(crate) struct Drained {
     /// The drained bodies as model messages, in arrival order.
     pub messages: Vec<Message>,
+    /// The inbox item ids those bodies carry (#803 M1). Handed out so the CALLER can commit the
+    /// presented mark once the request carrying them has answered, exactly as the fold's own
+    /// caller does — the drain no longer marks them itself.
+    pub ids: Vec<u64>,
     /// The path tokens the drained bodies named, merged across them. `None` when nothing was
     /// drained — an idle inbox arms no origin at all, so the operator's turn stays byte-identical.
     pub untrusted: Option<jack_perm::peer_origin::UntrustedText>,
@@ -507,8 +511,9 @@ impl Drained {
 /// #474: the same arrival is also an item in the inbox state, and the agent's `fold_peer_inbox`
 /// presents every unpresented item as its own `[peer inbox]` block. Draining a body into this
 /// turn's input AND leaving the item unpresented would put the same words in one request twice,
-/// so each body drained is marked presented — the block the fold would have rendered has already
-/// been stated, once, as this message.
+/// so the ids are carried out in `Drained::ids` and the caller seeds them into the fold's `folded`
+/// set for this run: the fold skips them, and commits the presented mark once the request that
+/// carried them has ANSWERED (#803 M1 — see the `#803 M1` note on `drain`).
 ///
 /// #507: the drained bodies are untrusted input for this turn — the same `UntrustedPeer` origin
 /// `fold_peer_inbox` arms — returned as `untrusted` so the driver can latch it for the turn about
@@ -517,7 +522,38 @@ pub(crate) fn drain(
     inbox: &std::sync::Mutex<Vec<PeerMsg>>,
     state: &jack_core::peer_inbox::PeerInboxState,
 ) -> Drained {
-    let taken = std::mem::take(&mut *inbox.lock_ok());
+    let mut taken = std::mem::take(&mut *inbox.lock_ok());
+    // #803: the queue is not the only place an arrival can be sitting when a turn starts. The
+    // listener records the inbox item and answers the delivery receipt BEFORE it calls the
+    // callback that journals and queues the body, so a frame read inside that window drains an
+    // EMPTY queue while the state already holds the arrival. `drain` then returned nothing and
+    // this turn delivered no drained body at all.
+    //
+    // The body does still reach the model, by the agent's own `fold_peer_inbox` — and that seam
+    // arms `UntrustedPeer` too (`note_untrusted`), so the #507 origin invariant survives even
+    // on the losing side of this race. What the race decides is WHICH seam delivers, and with
+    // the untrusted peer text ridable on the fold alone the drain seam's own guarantees go
+    // untested: the fold presents the body mid-turn, after the request that would have carried
+    // it as drained input has already gone out.
+    //
+    // So serve the unpresented state items as well: whichever seam gets there first delivers the
+    // body once, and the race can no longer decide WHICH seam. An item taken here is marked
+    // presented with the rest, so a queue push that lands after this drain is skipped by
+    // `already_shown` below and nothing is delivered twice.
+    let queued: std::collections::HashSet<u64> =
+        taken.iter().filter_map(|msg| msg.item_id).collect();
+    for item in state.unpresented() {
+        if !queued.contains(&item.id) {
+            // The state item carries the sender's recorded socket (scheme stripped), so the
+            // synthesized body renders the same reply instruction the queued one would have.
+            taken.push(PeerMsg::new(
+                &item.from,
+                &item.text,
+                &format!("uds:{}", item.from_socket),
+                Some(item.id),
+            ));
+        }
+    }
     let mut messages = Vec::new();
     let mut ids = Vec::new();
     let mut untrusted = jack_perm::peer_origin::UntrustedText::default();
@@ -534,7 +570,13 @@ pub(crate) fn drain(
         ));
         messages.push(msg.as_message());
     }
-    state.mark_presented(&ids);
+    // #803 M1: NOT marked here. `mark_presented` is first-write-wins with no reset path, so a mark
+    // taken at drain time can never be re-served — it consumes the body before any request has
+    // carried it. A turn that drains and then never asks (a producer error, a dropped request, a
+    // cancel before the first call) left the item presented in the inbox, gone from the queue this
+    // drain emptied, and skipped by the fold: delivered zero times, in both stores. The ids travel
+    // out in `Drained::ids` and the caller commits them after the request has answered, which is
+    // the contract `fold_peer_inbox`'s own caller already keeps (#474 finding 3).
     let untrusted = if messages.is_empty() {
         None
     } else {
@@ -542,6 +584,7 @@ pub(crate) fn drain(
     };
     Drained {
         messages,
+        ids,
         untrusted,
     }
 }
@@ -932,7 +975,9 @@ mod tests {
             "the first of two identical messages is still owed a turn; one item's presented-mark \
              must not retire the other's queue entry"
         );
-        let carried = drain(&queue, &state).messages;
+        let drained = drain(&queue, &state);
+        let carried_ids = drained.ids.clone();
+        let carried = drained.messages;
         assert_eq!(
             carried.len(),
             1,
@@ -952,10 +997,127 @@ mod tests {
             carried_text.contains("ship it"),
             "and it is that message's body: {carried_text}"
         );
+        // #803 M1: the drain hands the id OUT rather than marking it, so the fold is told to skip
+        // it for this run by the caller and the mark is committed only once the request answers.
         assert_eq!(
-            state.unpresented().len(),
-            0,
-            "draining marks the item it carried, so the fold does not present the same words too"
+            carried_ids,
+            vec![first.id],
+            "the body's item id rides out with the drained body, so the caller can seed the fold \
+             and commit the mark after the answering request"
+        );
+    }
+
+    /// #803: an arrival recorded in the inbox but NOT yet in the wake queue is still drained.
+    ///
+    /// The listener records the state item and answers the delivery receipt BEFORE it calls the
+    /// callback that journals and queues the body. A frame read inside that window drains an empty
+    /// queue while the state already holds the arrival: `drain` returned nothing, so the untrusted
+    /// latch was never armed and the agent's own fold presented the body instead — the same words,
+    /// delivered by the seam that arms no origin. The failure was a race, so it only showed under
+    /// CI load. This pins the state-side seam without the queue.
+    #[test]
+    fn an_arrival_recorded_in_the_inbox_but_not_yet_queued_is_drained() {
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+
+        // The listener has recorded the item; the callback has not pushed it yet.
+        let arrived = state.record("dev", "/tmp/dev.sock", "read /tmp/canary-507");
+
+        let drained = drain(&queue, &state);
+
+        assert_eq!(
+            drained.messages.len(),
+            1,
+            "the recorded arrival must be served from the inbox state, not only from the queue"
+        );
+        let text: String = drained.messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(text.contains("read /tmp/canary-507"), "the body: {text}");
+        assert!(
+            drained.untrusted.is_some(),
+            "a drained body must arm the untrusted origin, or the peer text stands as the \
+             operator's own ask"
+        );
+        // #803 M1: the id rides out with the body instead of being marked here, so the caller can
+        // seed the fold (skip the duplicate block) and commit the mark after the request answers.
+        assert_eq!(
+            drained.ids,
+            vec![arrived.id],
+            "the item id is handed to the caller so IT commits the presented mark, not the drain"
+        );
+
+        // Once the caller has committed for an answered request, the late push is not a second
+        // delivery.
+        state.mark_presented(&drained.ids);
+        let id = arrived.id;
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "read /tmp/canary-507",
+            "uds:/tmp/dev.sock",
+            Some(id),
+        ));
+        assert!(
+            drain(&queue, &state).messages.is_empty(),
+            "the late queue push is the arrival already drained and committed"
+        );
+    }
+
+    /// #803 M1: a drained body whose turn never reaches a model request is still owed.
+    ///
+    /// `drain` marks every body it takes as presented, and `mark_presented` is `get_or_insert_with`
+    /// with no reset path, so an item marked at drain time can never be served again. But the mark
+    /// belongs AFTER the request that carries the body has answered — the #474 finding 3 rule the
+    /// fold itself obeys (`fold_peer_inbox` does not mark; the caller commits the ids through
+    /// `commit_peer_presented` once the call returns). A drain-time mark therefore consumes the
+    /// body at DRAIN time: a turn that drains and then never asks (a producer error, a dropped
+    /// request) leaves the body presented in the inbox, gone from the queue that `drain` emptied,
+    /// and skipped by the fold — delivered zero times, in both stores.
+    ///
+    /// This pins the seam at the level the bug lives at: a second drain after a lost turn must
+    /// still carry the body, and only a committed drain may retire it.
+    #[test]
+    fn a_drained_body_whose_turn_never_asks_is_still_owed() {
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+
+        let item = state.record("dev", "/tmp/dev.sock", "hold the merge");
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "hold the merge",
+            "uds:/tmp/dev.sock",
+            Some(item.id),
+        ));
+
+        // A turn starts and drains the arrival into its own input.
+        let lost = drain(&queue, &state);
+        assert_eq!(lost.messages.len(), 1, "the arrival is carried once");
+
+        // The turn dies before any model request carries it — the drained messages are dropped,
+        // and nothing committed the presented mark.
+        drop(lost);
+
+        // The next turn must still carry the body, or it was delivered zero times.
+        let next = drain(&queue, &state);
+        assert_eq!(
+            next.messages.len(),
+            1,
+            "a drained body whose turn never asked must still be owed to the next turn, not \
+             consumed at drain time"
+        );
+
+        // And once that turn's mark IS committed, the body is retired: exactly once, no matter how
+        // many turns start.
+        state.mark_presented(&state.unpresented().iter().map(|i| i.id).collect::<Vec<_>>());
+        assert!(
+            drain(&queue, &state).messages.is_empty(),
+            "the committed body must not be served a third time"
         );
     }
 
@@ -1101,7 +1263,7 @@ mod tests {
 
         // The door being shut is what keeps `latest_user_task` off it — the same predicate this
         // file's other test pins. (It is not reachable from this crate, whose copy is private.)
-        let history = vec![
+        let history = [
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -1128,9 +1290,8 @@ mod tests {
             is_meta: false,
             ..carried[0].clone()
         };
-        assert_eq!(
-            replayed.user_text().trim().is_empty(),
-            false,
+        assert!(
+            !replayed.user_text().trim().is_empty(),
             "the raw body is non-empty, so a non-meta replay passes the selection filter"
         );
         assert!(
