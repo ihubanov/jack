@@ -1,27 +1,36 @@
 //! #592 acceptance, driven through the SHIPPED binary (`CARGO_BIN_EXE_jack`) over a scripted
-//! provider: `JACK_DELIVERABLE_CHECK` extracts the task's EXPLICIT deliverables from the prompt and
-//! checks them against the workspace before the final answer.
+//! provider: the task's EXPLICIT deliverables are extracted from the prompt and checked against the
+//! workspace when the turn ends.
 //!
-//! Four arms, each asserting the property the issue names:
+//! **#822 removed the re-entry and the switch that armed it.** What is left, and what this file now
+//! pins, is the enforcement: the stop gate's axis (E) arm reads the same disk fact, blocks the
+//! ending on it, and hands the turn back through the run's one refusal budget. So a missing named
+//! file now ends the run *without* `ok` rather than buying a turn ahead of the claim.
 //!
-//! * **missing** — the prompt names an output path the run never wrote, so the run re-enters ONCE
-//!   with the unmet item.
+//! Three arms, each asserting the property the issue names:
+//!
+//! * **missing** — the prompt names an output path the run never wrote, so axis (E) blocks every
+//!   turn-end up to the refusal budget and the run ends unverified.
 //! * **missing, verify gate at its DEFAULT** — the same, with `JACK_VERIFY_GATE` **unset** (the
 //!   shipped default, gate ON). This is #592's second cause: the check used to sit at the pure
 //!   accept site, which the verify gate preempts whenever it is on, so the check never ran in the
-//!   configuration the product and the bench actually ship.
-//! * **all met** — the same prompt with the file written, so no re-entry happens at all.
-//! * **off** — the same missing file with the switch unset, so **nothing** happens: no extraction,
-//!   no check, no re-entry, and the run ends on the model's own answer.
+//!   configuration the product and the bench actually ship. Axis (E) sits ahead of the gate.
+//! * **all met** — the same prompt with the file written, so nothing blocks and the run is the
+//!   one-call path.
+//!
+//! There is no switch arm any more: #822 found zero firings for it across seven days of real logs,
+//! so the check is the shipped behaviour of every headless run. The arms therefore set no
+//! `JACK_DELIVERABLE_CHECK` at all — the shipped state *is* the armed state — and `run_once` scrubs
+//! any inherited value so a developer's exported variable cannot change what is measured.
 //!
 //! The path is ABSOLUTE, the same shape the benchmark prompt uses (`/app/out.txt`), so this
 //! exercises the branch the real harness takes rather than only the relative one. It points into
 //! the per-run scratch dir, so two arms differ only by whether the file exists.
 //!
 //! The discriminator is the REQUEST BODIES, not just the call count. "The run made two calls" is
-//! also what an unrelated continuation looks like (a narration nudge, a stop-gate refusal); "the
-//! second request carried the deliverable re-entry text" can only be this mechanism. Counting
-//! occurrences of that text is also how "exactly one re-entry" is tested as a budget, not a loop.
+//! also what an unrelated continuation looks like (a narration nudge); "a later request carried the
+//! unmet-item text" can only be this mechanism, and counting occurrences of it is how the budget,
+//! rather than a loop, is tested.
 //!
 //! `live-transport` is required for a real provider; without it the whole file compiles out.
 
@@ -36,8 +45,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A normal text answer with a clean stop reason. Deliberately carries NO tool call: the run must
-/// reach the accept site as a completion claim, which is exactly the shape #592 is about (a model
-/// that says it is done).
+/// reach the turn-end as a completion claim, which is exactly the shape #592 is about (a model that
+/// says it is done).
 const TEXT_TURN: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-text-592\",\"type\":\"message\",\
@@ -65,9 +74,8 @@ const TEXT_TURN: &str = concat!(
     "data: {\"type\":\"message_stop\"}\n",
 );
 
-/// Any text the re-entry message carries (see `deliverable_check::reentry_message`). The phrase is
-/// load-bearing: it distinguishes "this mechanism re-entered" from "something else continued the
-/// run".
+/// Any text the unmet-item message carries (see `deliverable_check::reentry_message`). The phrase is
+/// load-bearing: it distinguishes "this mechanism blocked" from "something else continued the run".
 const REENTRY_MARKER: &str = "not on disk";
 
 /// The deliverable the prompt names, as an absolute path in the scratch dir — `/app/out.txt`'s
@@ -140,20 +148,22 @@ fn deaf_judge() -> String {
     format!("http://{addr}")
 }
 
-/// A scratch config home + cwd, unique per call, TRUSTED exactly as a user records it (#188).
+/// A fresh, TRUSTED scratch dir. A fresh directory is untrusted by design (#188), and an untrusted
+/// cwd refuses the session before any provider is reached — so the trust is recorded the way a user
+/// records it, with the same binary.
 fn scratch(label: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("jack-592-{label}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
-        .env("JACK_CONFIG_DIR", &dir)
         .env("HOME", &dir)
+        .env("JACK_CONFIG_DIR", &dir)
         .current_dir(&dir)
         .status()
-        .expect("run jack --trust-workspace");
+        .expect("run the trust step");
     assert!(status.success(), "recording trust must succeed");
     dir
 }
@@ -161,8 +171,8 @@ fn scratch(label: &str) -> PathBuf {
 /// What one `-p` run produced: exit code, stderr, and what the model was sent.
 ///
 /// stdout is deliberately NOT kept: the run's own answer is not what this change is about — the
-/// re-entry is decided by the request bodies and reported on stderr, so a field nothing asserts on
-/// would be dead weight (and `-D warnings` refuses it).
+/// block is decided by the request bodies and the exit code, so a field nothing asserts on would be
+/// dead weight (and `-D warnings` refuses it).
 struct Run {
     code: Option<i32>,
     stderr: String,
@@ -171,8 +181,9 @@ struct Run {
 }
 
 impl Run {
-    /// How many requests carried the deliverable re-entry. The budget proof: "exactly one re-entry"
-    /// is this number being 1, not 2 or 3.
+    /// How many requests carried the unmet-item text. The budget proof: the block is handed back
+    /// `bound` times, so this number being 0 is "the check never ran" and a single occurrence is
+    /// the old one-shot latch.
     fn reentries(&self) -> usize {
         self.requests
             .iter()
@@ -183,21 +194,13 @@ impl Run {
 
 /// Run one `-p` turn over the scripted gateway.
 ///
-/// `switch` is the `JACK_DELIVERABLE_CHECK` value: `Some("1")` arms the check, `None` leaves the
-/// variable UNSET — which is the default-off arm, and must be set by *absence* rather than by `"0"`
-/// so it is the shipped configuration being tested. `None` also REMOVES any inherited value, so a
-/// developer who exported it cannot accidentally turn the OFF arm on.
+/// `verify_gate` is `JACK_VERIFY_GATE`: `None` leaves it UNSET, which is the **shipped default (the
+/// gate is ON)**. #592's second cause lived exactly here — with the gate at its default the old
+/// accept-site placement was unreachable.
 ///
-/// `verify_gate` is the same shape for `JACK_VERIFY_GATE`: `None` leaves it UNSET, which is the
-/// **shipped default (the gate is ON)**. `#592`'s second cause lived exactly here — with the gate
-/// at its default the old accept-site placement was unreachable, so the check never ran in the
-/// configuration the product and the bench actually ship.
-fn run_once(
-    label: &str,
-    switch: Option<&str>,
-    verify_gate: Option<&str>,
-    precreate_report: bool,
-) -> (Run, PathBuf) {
+/// #822 removed the `JACK_DELIVERABLE_CHECK` switch, so there is nothing to scrub: the armed
+/// state is the shipped state and no inherited value can change what the measurement means.
+fn run_once(label: &str, verify_gate: Option<&str>, precreate_report: bool) -> (Run, PathBuf) {
     let (base_url, calls, requests) = scripted_provider();
     let judge_url = deaf_judge();
     let home = scratch(label);
@@ -231,14 +234,6 @@ fn run_once(
             command.env_remove("JACK_VERIFY_GATE");
         }
     }
-    match switch {
-        Some(value) => {
-            command.env("JACK_DELIVERABLE_CHECK", value);
-        }
-        None => {
-            command.env_remove("JACK_DELIVERABLE_CHECK");
-        }
-    }
     let out = command.output().expect("run jack -p");
 
     let run = Run {
@@ -250,46 +245,66 @@ fn run_once(
     (run, home)
 }
 
-/// Acceptance: a named output file that was never written ⇒ the re-entry names it, bounded by the
-/// run's ONE refusal budget.
+/// Acceptance: a named output file that was never written ⇒ the turn is blocked, up to the run's ONE
+/// refusal budget, and the run does not end verified.
 ///
-/// **#509 (2)**: the budget is `verify.max_refusals` (default 3), not the old one-shot latch. The
-/// latch let the run end on `ok` over a missing file after a single hand-back; the bound is a
-/// budget, not a loop: `reentries() == BOUND` is the whole assertion, and a single extra re-entry
-/// would mean the bound was not read.
+/// **#509 (2)**: the budget is `verify.max_refusals` (default 3), not a one-shot latch. The bound is
+/// a budget, not a loop: `reentries() == BOUND` is the whole assertion, and a single extra
+/// occurrence would mean the bound was not read.
+///
+/// **#822**: this is the arm the removed switch used to gate. Same disk fact, same bound, but the
+/// turn is now *refused at its end* rather than re-entered ahead of it, so the run ends unverified
+/// instead of on the model's own `ok`.
 #[test]
-fn a_missing_named_file_triggers_exactly_one_reentry() {
+fn a_missing_named_file_blocks_every_turn_end_up_to_the_budget() {
     let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
-    let (run, home) = run_once("missing", Some("1"), Some("0"), false);
+    let (run, home) = run_once("missing", Some("0"), false);
+
+    // #822: the ladder, derived rather than counted by hand. `refusals < budget` hands a block back
+    // (`agent.rs`'s stop-gate arm); the block that finds the budget SPENT instead spends a regrant,
+    // which pushes its own block and re-arms. So one grant buys `bound + 1` blocks, and the regrant
+    // ladder (`REFUSAL_REGRANTS_UNDECLARED`) buys `bound + 1` MORE grants' worth — the last of
+    // which ends instead of regranting, losing its final block to the ending.
+    let regrants = jack_core::REFUSAL_REGRANTS_UNDECLARED as usize;
+    let ladder = bound * (1 + regrants) + regrants;
 
     assert_eq!(
         run.reentries(),
-        bound,
-        "a missing deliverable must re-enter exactly up to the run's refusal budget — a budget, \
-         not a loop. calls={} stderr={}\nrequests={:#?}",
+        ladder,
+        "a missing deliverable must block up to the run's whole refusal ladder — a budget, not a \
+         loop. {ladder} = {bound} per grant over {regrants} regrants, plus the block each regrant \
+         pushes. calls={} stderr={}\nrequests={:#?}",
         run.calls,
         run.stderr,
         run.requests
     );
     assert_eq!(
         run.calls,
-        bound + 1,
-        "one ask plus one re-entry per unit of budget, and then it stops: the budget must bound a \
-         run that never writes the file. stderr={}",
+        ladder + 1,
+        "one ask plus one handed-back block per unit of ladder, and then it stops: the ladder must \
+         bound a run that never writes the file. stderr={}",
         run.stderr
     );
     assert!(
         run.requests
             .iter()
             .any(|request| request.contains("out.txt")),
-        "the re-entry must name the concrete path that is missing, not just say something was \
+        "the block must name the concrete path that is missing, not just say something was \
          missing: {:#?}",
         run.requests
     );
-    let _ = std::fs::remove_dir_all(&home);
+    // The first request is clean: a block that fired before the model had a chance to answer would
+    // be refusing a task nobody had attempted yet.
     assert!(
-        run.code.is_some(),
-        "the run still ends on the model's own answer rather than hanging: stderr={}",
+        !run.requests[0].contains(REENTRY_MARKER),
+        "the FIRST request must never carry the block: {:#?}",
+        run.requests[0]
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    assert_ne!(
+        run.code,
+        Some(0),
+        "the run ends unverified, not `ok`, over a file the task named and nobody wrote: stderr={}",
         run.stderr
     );
 }
@@ -300,29 +315,25 @@ fn a_missing_named_file_triggers_exactly_one_reentry() {
 ///
 /// Before the fix the check sat at the pure accept site, past `stop_verify`. With the gate at its
 /// default that site is never reached — the gate refuses, defers or continues first — so the check
-/// never fired at all, and it appeared to work only with the gate switched off. The marker was
-/// therefore absent in exactly the configuration the product ships.
+/// never fired at all, and it appeared to work only with the gate switched off.
 ///
 /// The gate is ON here and the judge stub answers nothing, so the gate must not be able to hide the
-/// re-entry: the check is ordered ahead of it. **#509 (2)**: the re-entry is bounded by the run's
-/// refusal budget (`verify.max_refusals`, default 3), so the assertion is "it re-entered, at least a
-/// full budget's worth": zero would mean the gate preempted the accept site again.
+/// check: axis (E) is ordered ahead of it. **#509 (2)**: the block is bounded by the run's refusal
+/// budget, so the assertion is "it blocked, at least a full budget's worth".
 ///
 /// The EXACT count is deliberately not asserted in this arm. With the gate ON the gate's own refusal
-/// spends the same budget, and #821's regrant (`REFUSAL_REGRANTS_UNDECLARED`, agent.rs:2606) hands
-/// it back — the witness run logged `grant 1 of 3`, `2 of 3`, `3 of 3`, giving 12 re-entries and
-/// `calls=16`. The exact bound is pinned by the gate-OFF arm above (`reentries() == BOUND`,
-/// `calls == BOUND + 1`), where no gate refusal competes for the budget.
+/// spends the same budget, and #821's regrant (`REFUSAL_REGRANTS_UNDECLARED`) hands it back. The
+/// exact bound is pinned by the gate-OFF arm above, where no gate refusal competes for it.
 #[test]
-fn a_missing_named_file_reenters_with_the_verify_gate_at_its_default() {
+fn a_missing_named_file_blocks_with_the_verify_gate_at_its_default() {
     let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
-    let (run, home) = run_once("missing-default-gate", Some("1"), None, false);
+    let (run, home) = run_once("missing-default-gate", None, false);
 
     assert!(
         run.reentries() >= bound,
-        "with JACK_VERIFY_GATE UNSET (the shipped default, gate ON) the deliverable check must \
-         still re-enter, at least a full refusal budget's worth — zero means the verify gate \
-         preempted the accept site again. reentries={} bound={} calls={} stderr={}\nrequests={:#?}",
+        "with JACK_VERIFY_GATE UNSET (the shipped default, gate ON) the check must still block, at \
+         least a full refusal budget's worth — zero means the verify gate preempted the accept site \
+         again. reentries={} bound={} calls={} stderr={}\nrequests={:#?}",
         run.reentries(),
         bound,
         run.calls,
@@ -333,16 +344,25 @@ fn a_missing_named_file_reenters_with_the_verify_gate_at_its_default() {
         run.requests
             .iter()
             .any(|request| request.contains("out.txt")),
-        "the re-entry must name the concrete path: {:#?}",
+        "the block must name the concrete path: {:#?}",
         run.requests
     );
     let _ = std::fs::remove_dir_all(&home);
+    assert_ne!(
+        run.code,
+        Some(0),
+        "the gate-on run is unverified for the same reason: stderr={}",
+        run.stderr
+    );
 }
 
-/// Acceptance: every named deliverable is on disk ⇒ no re-entry at all.
+/// Acceptance, and the control: every named deliverable is on disk ⇒ nothing blocks and the run is
+/// the plain one-call path that still ends `ok`.
+///
+/// Without this arm the assertions above would also pass for a check that blocked unconditionally.
 #[test]
-fn an_all_met_task_triggers_no_reentry() {
-    let (run, home) = run_once("met", Some("1"), Some("0"), true);
+fn an_all_met_task_never_blocks() {
+    let (run, home) = run_once("met", Some("0"), true);
 
     assert_eq!(
         run.reentries(),
@@ -358,27 +378,10 @@ fn an_all_met_task_triggers_no_reentry() {
         run.stderr
     );
     let _ = std::fs::remove_dir_all(&home);
-}
-
-/// Acceptance: the switch UNSET (the shipped default) ⇒ nothing happens, even with the file absent.
-#[test]
-fn the_switch_off_does_nothing() {
-    // #76: the switch is on by default, so "off" spells the opt-out rather than omitting it.
-    let (run, home) = run_once("off", Some("0"), Some("0"), false);
-
     assert_eq!(
-        run.reentries(),
-        0,
-        "with JACK_DELIVERABLE_CHECK=0 there is no extraction and no check. calls={} \
-         stderr={}\nrequests={:#?}",
-        run.calls,
-        run.stderr,
-        run.requests
-    );
-    assert_eq!(
-        run.calls, 1,
-        "the default path is byte-identical to the pre-#592 run. stderr={}",
+        run.code,
+        Some(0),
+        "the all-met run still ends on the model's own answer: stderr={}",
         run.stderr
     );
-    let _ = std::fs::remove_dir_all(&home);
 }

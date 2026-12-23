@@ -1112,15 +1112,14 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         }],
         is_meta: false,
     });
-    // #592: arm the deliverable check with THIS run's task statement, when the switch is on.
+    // #592: arm the deliverable check with THIS run's task statement. #822 made it unconditional
+    // (the switch is gone): the axis (E) stop-gate arm is the real enforcement and it must always
+    // have the statement.
     //
     // It has to be armed here rather than in `prepare`: the agent is assembled there, but the task
     // statement only exists in this driver, and the check must be extracted from the prompt the user
-    // actually wrote — not re-derived later from the transcript. `from_value` keeps the shipped
-    // default OFF, so an ordinary launch leaves the accept site exactly as it was.
-    if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
-        prep.agent.seed_deliverable_check(prompt);
-    }
+    // actually wrote — not re-derived later from the transcript.
+    prep.agent.seed_deliverable_check(prompt);
     // #805: arm the evidence tag when its OWN switch is on. Same seam and the same opt-in rule as
     // the #592 arm above: unset means off, so an ordinary launch reaches the accept site as it was.
     if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
@@ -2653,6 +2652,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // outcome, the verified bit and the final text have to be carried out of it. `None` means no
     // turn ever completed (EOF before the first frame), and a run that did nothing teaches nothing.
     let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
+    // #822: the last completed turn's verdict, carried to the exit for the same reason
+    // `last_ending` is carried — the task ends outside the loop, so the ending's own severity has
+    // to survive the loop or the process can only guess. Replaced, never accumulated.
+    let mut last_verdict: Option<TurnVerdict> = None;
 
     // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
     // frame — the same "the process is parked and nothing is running" state the `-p` path names
@@ -2781,21 +2784,15 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // It has to be armed here and not left to `run_turn`: this held driver is the path the
         // benchmark takes (`--input-format stream-json` → `main.rs` → `run_held`), so an arm that
         // existed only in `run_turn` was unreachable from every trial that could have measured it.
-        // The smoke read `0` check lines in BOTH arms -- ON and OFF identical -- which is the
-        // "switch did not reach the process" reading, and it was true of the held path alone: a
-        // `-p` run of the same binary on the same prompt writes
-        // `deliverable-check: extracted=1 unmet=1 action=reenter`.
         //
         // Per turn, not once per session, because `text` is this turn's task statement and the
         // extraction reads that statement: a held session answering two prompts is two tasks, and
         // arming from the session's first one would make the second turn check the wrong files.
         // `seed_deliverable_check` replaces, so a later turn's arm is the current one.
         //
-        // Gated on the same switch as `run_turn`, so an ordinary held launch -- which is every
-        // interactive and every unarmed harness run -- leaves this path byte-identical.
-        if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
-            prep.agent.seed_deliverable_check(&text);
-        }
+        // Unconditional since #822: the switch is gone and the axis (E) stop-gate arm is the
+        // enforcement, so every held turn must carry its statement.
+        prep.agent.seed_deliverable_check(&text);
         // #805: same arm on the held path — the benchmark takes this one, so an arm only in
         // `run_turn` would be unreachable from every trial that could measure it (the #592 lesson).
         if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
@@ -2917,6 +2914,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // the counts off it would report the last relay's spend as the whole run's.
                 let (mut run_turns, mut run_usage) = prep.agent.run_counters().turns_and_usage();
                 let answer_text = final_text(&result.messages);
+                // #822: the held loop DOES have a verdict now. Its terminal record used to hardcode
+                // `success` (#96), which meant a run that ended with a named deliverable still
+                // missing — `TurnVerdict::Unverified` — was reported as a clean finish and exited 0.
+                // The benchmark drives this path, so that is the arm where it mattered most.
+                let answer_verdict = result.verdict(&prep.model);
                 // #621: the seq is seeded from the shared observer counter so event ids stay
                 // monotonic across the frames already on the wire and this terminal one.
                 seq = stream_seq.load(Ordering::Relaxed);
@@ -2929,9 +2931,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &result,
                     &answer_text,
                     started.elapsed().as_millis() as u64,
-                    // The held loop carries no verdict of its own (#96); its terminal record keeps
-                    // the observed success shape.
-                    TurnVerdict::Success.subtype(),
+                    // #822: the turn's REAL verdict, not a hardcoded success (#96's shortcut). An
+                    // unverified ending reaches the frame as `subtype: "error"` with its reason,
+                    // which is what the benchmark's driver reads.
+                    terminal_subtype(&result, answer_verdict),
                     &mut seq,
                     herdr_stream,
                     (run_turns, run_usage),
@@ -3036,6 +3039,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     final_text,
                     result.turns,
                 ));
+                // #822: and the ending's verdict, judged on the SETTLED result (the relay above may
+                // have replaced it), so the exit is decided by the turn as it finally ended.
+                last_verdict = Some(result.verdict(&prep.model));
                 // #678: NO terminal frame is written here. Each completed turn already wrote its own
                 // `result` before this settle ran (the answer turn), or inside the settle (a relay
                 // turn) — so a frame here would be a SECOND one for the same turn, which both the
@@ -3109,7 +3115,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     if relay_abandoned {
         ExitCode::from(1)
     } else {
-        ExitCode::SUCCESS
+        // #822: the exit follows the last completed turn's VERDICT, so an unverified ending leaves
+        // the process non-zero and a driver keying on the code sees the task did not land. A
+        // session that never completed a turn has no verdict and keeps the old exit 0 — there is
+        // nothing to have left unverified.
+        ExitCode::from(last_verdict.map_or(0, TurnVerdict::exit_code))
     }
 }
 
