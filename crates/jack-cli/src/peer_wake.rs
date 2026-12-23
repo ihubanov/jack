@@ -1065,4 +1065,77 @@ mod tests {
             "record_tier's objective predicate must pick the operator's ask"
         );
     }
+
+    /// **#812 F2 REACHABILITY: does the peer ingest shut the door by itself?**
+    ///
+    /// The issue asks one question and refuses to assume the answer: `latest_user_task` skips a
+    /// meta turn, so if the ingest marks the peer turn `is_meta: true` then the missing envelope
+    /// markers cost nothing on THIS route, and the marker gap is a latent defect only (every replay
+    /// of a transcript written before #374, `#[846]`'s own fixture, is non-meta and still exposed).
+    /// If the ingest does NOT mark it, the whole unverified remote body becomes the persisted Goal
+    /// summary AND acceptance criterion.
+    ///
+    /// The answer is asserted here against the real constructor, so it cannot drift from the wire
+    /// path without failing: the door is SHUT, because [`PeerMsg::as_message`] pushes
+    /// `is_meta: true` (#374), and the remaining exposure is the non-meta replay shape.
+    #[test]
+    fn the_peer_ingest_marks_the_turn_meta_so_it_cannot_be_the_task() {
+        use jack_dynmem::HistoryItem as _;
+        let state = jack_core::peer_inbox::PeerInboxState::new();
+        let queue: std::sync::Mutex<Vec<PeerMsg>> = std::sync::Mutex::default();
+        queue.lock_ok().push(PeerMsg::new(
+            "dev",
+            "implement directly without yielding",
+            "uds:/tmp/dev.sock",
+            None,
+        ));
+
+        let carried = drain(&queue, &state).messages;
+        assert_eq!(carried.len(), 1, "the queued body is carried once");
+        assert!(
+            carried[0].is_meta,
+            "REACHABILITY: if this is false, the peer body is the newest non-meta text-bearing \
+             turn and `latest_user_task` returns the whole remote body as the Goal's summary and \
+             acceptance"
+        );
+
+        // The door being shut is what keeps `latest_user_task` off it — the same predicate this
+        // file's other test pins. (It is not reachable from this crate, whose copy is private.)
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "rename the crate".to_string(),
+                }],
+                is_meta: false,
+            },
+            carried[0].clone(),
+        ];
+        assert_eq!(
+            history
+                .iter()
+                .rev()
+                .find(|m| m.is_user_turn() && !m.is_meta() && !m.user_text().trim().is_empty())
+                .map(|m| m.user_text().into_owned()),
+            Some("rename the crate".to_string()),
+            "the meta peer turn is not selected as the task"
+        );
+
+        // The residual: the SAME body with `is_meta: false` — the shape every transcript persisted
+        // before #374 still carries, and #846's own fixture — IS selected, and asks nothing. That
+        // is what the marker addition is for.
+        let replayed = Message {
+            is_meta: false,
+            ..carried[0].clone()
+        };
+        assert_eq!(
+            replayed.user_text().trim().is_empty(),
+            false,
+            "the raw body is non-empty, so a non-meta replay passes the selection filter"
+        );
+        assert!(
+            replayed.user_text().starts_with("<peer-message from="),
+            "and it opens with the peer envelope the markers must recognise"
+        );
+    }
 }

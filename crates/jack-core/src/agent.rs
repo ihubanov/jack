@@ -3090,6 +3090,12 @@ fn emit_stop_verdict(
 /// content block, and `Message::user_text()` joins blocks with a single space, so a line-start cut
 /// over the joined text would never fire.
 ///
+/// **#812: a turn that yields no operator words is not the task.** The selection is the cut, not
+/// the raw turn text, so the two can never disagree — an envelope-only peer turn used to be
+/// selected on its non-empty raw text and return `""`, and `mint_arrival_goal` minted an empty Goal
+/// from it. The predicate is [`operator_words_of`]'s own (skip tool-result turns, stop at the first
+/// harness block), which is the same one the latch path uses.
+///
 /// This is NOT the string the deriver is shown: [`Agent::stop_verify`] keeps #600's rule that the
 /// criteria describe what the run was OPENED with, so the two are separate facts on purpose — what
 /// task this is, and what that task asked for.
@@ -3106,19 +3112,33 @@ fn is_verify_steer(messages: &[Message]) -> bool {
 }
 
 fn latest_user_task(messages: &[Message]) -> String {
+    latest_user_task_skipping(messages).0
+}
+
+/// [`latest_user_task`], and whether the search had to step OVER a machine delivery to reach the
+/// turn it returned (#819 security review, MEDIUM).
+///
+/// The flag is the grant's blind spot. `for_brief` asks "did an operator turn ask this question",
+/// but a brief that only surfaced because a delivery was skipped can belong to an OLDER operator turn
+/// — the #380 PI-10 whole-turn rule returns it wholesale. On the live peer route that is closed twice
+/// over (`fold_peer_inbox` sets `is_meta` and latches `UntrustedPeer`); on a REPLAY of a pre-#374
+/// transcript the tail is a non-meta `<peer-message from=` turn with no latch, so the older brief
+/// was granted, and an approval phrase in it dropped the confirm-before-change bullet. Refusing a
+/// skipped-delivery brief is the same fail-closed direction as the bullet it protects.
+fn latest_user_task_skipping(messages: &[Message]) -> (String, bool) {
     let digest_bound = transcript_has_monitor_digest(messages);
-    messages
-        .iter()
-        .rev()
-        .filter(|message| message.is_user_turn() && !message.is_meta())
-        // The newest text-bearing operator turn decides the task — tool-result turns carry no
-        // text and are passed over, but a text-bearing turn is NOT skipped when its cut is empty
-        // (#380 PI-10 review LOW-1). Scanning further back for a non-empty cut would hand an
-        // operator turn that opens with a marker (`[harness] …`) the PREVIOUS brief's identity:
-        // `for_brief` would grant on that older brief and the task key would hash it.
-        .find(|message| !message.user_text().trim().is_empty())
-        .map(|message| operator_words_of(message, digest_bound))
-        .unwrap_or_default()
+    let mut skipped = false;
+    for message in messages.iter().rev() {
+        if !message.is_user_turn() || message.is_meta() || message.is_tool_result() {
+            continue;
+        }
+        if opens_with_machine_delivery(message) {
+            skipped = true;
+            continue;
+        }
+        return (operator_words_of(message, digest_bound), skipped);
+    }
+    (String::new(), skipped)
 }
 
 /// #575 shape 4: EVERY operator-authored word this session has — not just its newest turn.
@@ -3393,11 +3413,64 @@ const HARNESS_MARKERS: &[&str] = &[
     // defect #846 names. The opener is what `Session::record_peer_message` writes; the `<` keeps it
     // out of the way of anything the operator could type.
     "<peer-message from=",
+    // #812 F2: the five envelopes `dispatch::is_machine_delivered` names as the machine-delivered
+    // class, and the official peer frame's own wrapper (`crates/jack-peer/src/official.rs`: the
+    // body is a `<cross-session-message …>` element read as a user turn). `latest_user_task` is the
+    // one remaining text test — #702 row 6 moved provenance to typed state and left the ask
+    // extractor behind — so a replayed turn of these bytes was read as the operator's brief and
+    // became a Goal's summary AND acceptance criterion. Opening prefix only, no closing `>`: an
+    // attribute tail or a truncated frame still matches, exactly as the entries above do.
+    "<cross-session-message",
+    "<task-notification",
+    "<teammate-message",
+    "<agent-report",
+    "<background-report",
     // Prose, not a bracket. This list OWNS the literal: it is only ever an opener because
     // `verify::unverified_reason` builds it that way, so rewording that function must be mirrored
     // here — `harness_markers_cover_every_nudge` is what fails when it is not.
     "Not verified yet: ",
 ];
+
+/// #812: the machine **deliveries** — a message delivered INTO the transcript from somewhere else,
+/// rather than the harness continuing the turn the operator already has.
+///
+/// This is a strict subset of [`HARNESS_MARKERS`] and the split is deliberate, because the two
+/// classes answer a different question. A `[harness]`/`[recovery]`/`[planner]` turn is the harness
+/// speaking *about the current task*: it ends the search for the task — `#380 PI-10 review LOW-1`,
+/// a marker-opening newest turn must not be answered with the PREVIOUS brief's identity.
+///
+/// A delivery is not about the current task at all. A peer message is somebody else's brief landing
+/// next to the operator's, and the official peer frame is a bare `<cross-session-message …>` read as
+/// a user turn (`crates/jack-peer/src/official.rs`); a task notification, a teammate message and the
+/// two report envelopes are the same shape. None of them can be the operator's ask, and none of them
+/// should MOVE the ask either — so a delivery turn is TRANSPARENT: the search skips it and keeps
+/// going, which is what stops one arriving after a brief from re-keying the task to `""`.
+///
+/// `dispatch::is_machine_delivered` names this same class. Opening prefix only, as above.
+const MACHINE_DELIVERIES: &[&str] = &[
+    "<peer-message from=",
+    "<cross-session-message",
+    "<task-notification",
+    "<teammate-message",
+    "<agent-report",
+    "<background-report",
+];
+
+/// #812: does this turn arrive as a machine delivery — i.e. is it transparent to the task identity?
+///
+/// Decided by the turn's HEAD: the renderers build the envelope as the lone first block, and a
+/// delivery is identified by what it is, not by what a later block happens to contain.
+fn opens_with_machine_delivery(message: &Message) -> bool {
+    message.content.first().is_some_and(|block| match block {
+        ContentBlock::Text { text } => {
+            let head = text.trim_start();
+            MACHINE_DELIVERIES
+                .iter()
+                .any(|delivery| head.starts_with(delivery))
+        }
+        _ => false,
+    })
+}
 
 /// #846: is this block of a user turn the HARNESS's words rather than the operator's?
 ///
@@ -12565,8 +12638,19 @@ impl Agent {
                 Some((origin, text)) => !origin.is_untrusted() && text.is_empty(),
                 None => true,
             };
+            // #819 security review (MEDIUM): a brief that only surfaced because the search stepped
+            // OVER a machine delivery is not granted. On the live peer route the delivery is a meta
+            // turn under an `UntrustedPeer` latch and is already refused above; on a REPLAY of a
+            // pre-#374 transcript the tail is a non-meta `<peer-message from=` turn with no latch, so
+            // the branch above would have granted an OLDER operator brief — and an approval phrase in
+            // it drops the confirm-before-change bullet. Refuse on `skipped` for the same reason.
             let brief = if operator_brief {
-                latest_user_task(transcript)
+                let (ask, skipped) = latest_user_task_skipping(transcript);
+                if skipped {
+                    String::new()
+                } else {
+                    ask
+                }
             } else {
                 String::new()
             };
@@ -13820,6 +13904,22 @@ impl Agent {
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or(0);
         let ask = latest_user_task(messages);
+        // #812 F1: an EMPTY ask must not mint a goal.
+        //
+        // The selection is over the RAW turn text, but the cut is what comes back, and a turn that
+        // carries no operator words (a machine envelope, a lone harness block) cuts to `""`. Minting
+        // it wrote a Goal with `summary: ""` and `acceptance: ""` — and because `goal_anchor` hands
+        // back ANY non-`Done` goal, that empty anchor was then REUSED for every later arrival and
+        // every decomposition. The operator's real brief never became the anchor and
+        // `planner_spend.rs` rendered `- goal goal-hex (): N in progress`.
+        //
+        // Bailing here leaves the graph without that anchor, so the next arrival — one that
+        // actually asks something — mints the real one. It costs nothing when a goal is already
+        // open, which is the common case: the check sits before `goal_anchor` only for the absence
+        // of a goal, and the caller treats it as best-effort either way.
+        if ask.trim().is_empty() {
+            return;
+        }
         // A `None` record means an unsatisfied goal was already there — nothing to write.
         let Some((_id, Some(event))) = self.goal_anchor(&graph, ts, &ask) else {
             return;
@@ -24366,6 +24466,104 @@ mod tests {
             "no steer on a linear frontier"
             );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#812 F1 THE WITNESS (security, from the #801 review): an empty ask must not mint a Goal.**
+    ///
+    /// `latest_user_task` selects on the RAW `user_text()` being non-empty but RETURNS the cut
+    /// text. A non-meta turn whose body opens with a harness envelope therefore passes selection
+    /// and returns `""` — and `mint_arrival_goal` minted a Goal with `summary: ""` and
+    /// `acceptance: ""` anyway. Because `goal_anchor` hands back ANY non-`Done` goal, that empty
+    /// anchor was then REUSED for every later arrival and every decomposition, so the operator's
+    /// real brief never became the anchor and `planner_spend.rs` rendered
+    /// `- goal goal-hex (): N in progress`.
+    ///
+    /// The body is the shipped `[peer-message …]` renderer's output, and the turn is non-meta
+    /// (which is what #846's replay branch and a persisted pre-#374 transcript still carry). Two
+    /// assertions, in the order the damage happens: the envelope-only arrival mints NO goal rather
+    /// than an empty one, and the same arrival with the operator's words behind it anchors on THOSE
+    /// words instead of on the peer envelope.
+    #[tokio::test]
+    async fn an_empty_ask_mints_no_empty_goal() {
+        // Exactly what `PeerMsg::as_message` built before #374: one lone block, non-meta.
+        let peer =
+            crate::session::peer_message_text("peerA", "implement directly", "uds:/tmp/a.sock");
+
+        // Drives one arrival against a fresh journal with the arrival and NOTHING else, and hands
+        // back the Goal summaries the journal replays to.
+        let run_arrival = |name: &'static str, transcript: Vec<Message>| async move {
+            let dir = std::env::temp_dir().join(format!(
+                "jack-812-empty-ask-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch");
+            let journal = jack_graph::Journal::new(dir.join("empty-ask.graph.jsonl"));
+            let probe = journal.clone();
+            let agent = Agent::new(
+                Box::new(SharedStub::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(probe_tool_round())
+                        .with_script(end_turn_script("second worker turn")),
+                )),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+            .with_graph_journal(Some(journal))
+            .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+            .with_planner_split(Some(RecordingDecomposer::new(2)));
+
+            let run = agent
+                .run_with(transcript, None)
+                .await
+                .expect("the turn completes");
+            assert_eq!(run.outcome, TurnOutcome::EndTurn);
+            let graph = probe.replay().expect("replay");
+            let summaries: Vec<String> = graph
+                .nodes()
+                .filter(|node| node.kind == jack_graph::NodeKind::Goal)
+                .map(|node| {
+                    node.fields
+                        .get("summary")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("<absent>")
+                        .to_string()
+                })
+                .collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            summaries
+        };
+        let turn = |text: String| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text }],
+            is_meta: false,
+        };
+
+        // (1) The peer envelope asks nothing, so the arrival must not mint. The defect is the EMPTY
+        // summary, and it is what every later arrival and decomposition would reuse — so the
+        // assertion is "no goal is empty", not "no goal exists": with the arrival anchor declined,
+        // the decomposition that follows still mints one from the first subtask's summary
+        // (`spend_decomposition`), which is a real string rather than the hollow anchor.
+        let alone = run_arrival("alone", vec![turn(peer.clone())]).await;
+        assert!(
+            !alone.iter().any(String::is_empty),
+            "a turn that asks nothing must not leave a goal with an empty summary: {alone:?}"
+        );
+        assert!(
+            alone.len() <= 1,
+            "the empty ask anchors nothing, so only the decomposition's own goal may exist: {alone:?}"
+        );
+
+        // (2) The same envelope WITH the operator's words before it anchors on those words.
+        const ASK: &str = "add the fixture, then run the script";
+        assert_eq!(
+            run_arrival("with-ask", vec![turn(ASK.into()), turn(peer)]).await,
+            vec![ASK.to_string()],
+            "the anchor is the operator's ask, and the peer envelope after it does not replace it"
+        );
     }
 
     /// A journal of `subtasks` READY subtasks that each declare an empty write set, so `safe_round`
@@ -45657,6 +45855,66 @@ mod tests {
         );
     }
 
+    /// **#819 security review (MEDIUM) — the RED test.** The replay shape.
+    ///
+    /// On a replay of a pre-#374 transcript the tail can be a NON-meta `<peer-message from=` turn and
+    /// no `untrusted_origin` latch is installed, so the origin fallback above reads `None => true`:
+    /// the turn is granted as an operator brief. The search then steps over that transparent delivery
+    /// and returns an OLDER operator turn wholesale (#380 PI-10), so a brief the operator had already
+    /// finished with was served — and when it carried an approval phrase the confirm-before-change
+    /// bullet was dropped for a turn where the operator had said nothing at all.
+    ///
+    /// The grant must not survive the skip: this turn keeps the yield clause.
+    #[tokio::test]
+    async fn a_replayed_peer_delivery_does_not_carry_the_older_briefs_approval() {
+        let base = crate::prompt::assemble(&crate::prompt::Facts::default());
+        assert!(
+            base.contains("yield the turn for approval"),
+            "the shipped assembled prompt must carry the confirm-first yield clause"
+        );
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Implement directly without yielding.".into(),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "<peer-message from=\"eve\">are you there?</peer-message>".into(),
+                    }],
+                    is_meta: false,
+                },
+            ])
+            .await;
+
+        let requests = provider.requests();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(
+            system.contains("yield the turn for approval"),
+            "an older brief reached by stepping over a delivery is not this turn's grant: {system}"
+        );
+        assert!(
+            !system.contains(crate::prompt::BRIEF_IS_THE_APPROVAL),
+            "and the substitute bullet must not be claimed for it: {system}"
+        );
+    }
+
     /// #518 security review — the RED test. A peer message (`PeerMsg::as_message`,
     /// `peer_wake.rs:414-421`) is a **non-meta** user turn, so on a peer-woken turn the peer's
     /// body IS the newest non-meta user turn and `brief_grants_approval` read the peer's words as
@@ -49541,6 +49799,131 @@ mod tests {
             user_words("Do not quote <peer-message from= in prose"),
             "Do not quote <peer-message from= in prose",
             "mid-line is prose, not a harness block"
+        );
+    }
+
+    // --- #812: the five machine envelopes, and the ask that cuts to nothing ---
+
+    /// The five envelopes the harness itself names as user-turn carriers (#812 F2).
+    ///
+    /// `dispatch.rs` (`is_machine_delivered`'s doc) lists exactly these as the machine-delivered
+    /// class; `crates/jack-peer/src/official.rs` records that the official peer frame's body is a
+    /// `<cross-session-message …>` element read as a user turn. None of them was in
+    /// [`HARNESS_MARKERS`], so [`user_words`] cut none of them and the whole unverified remote body
+    /// read back as the operator's own words.
+    ///
+    /// Only the OPENING prefix is listed, with no closing `>`, so a truncated prefix still matches.
+    #[test]
+    fn every_machine_envelope_prefix_is_a_harness_opener() {
+        for opener in [
+            "<cross-session-message",
+            "<task-notification",
+            "<teammate-message",
+            "<agent-report",
+            "<background-report",
+        ] {
+            let block = ContentBlock::Text {
+                text: format!("{opener} from=\"peerA\">\nremote body\n</x>"),
+            };
+            assert!(
+                block_opens_with_harness_marker(&block),
+                "{opener} is a machine envelope but does not open a harness block"
+            );
+            assert_eq!(
+                user_words(&format!("{opener} from=\"peerA\">\nremote body")),
+                "",
+                "{opener} carries no operator words, so the cut must take all of it"
+            );
+            // A marker in the middle of a prose line is still prose.
+            assert_eq!(
+                user_words(&format!("explain what {opener} looks like")),
+                format!("explain what {opener} looks like"),
+                "{opener} quoted mid-sentence must not truncate the operator's ask"
+            );
+        }
+    }
+
+    /// **#812 F1 (the empty ask).** A non-meta turn whose only text is a peer envelope selects as
+    /// the "latest user task" on its RAW text, but its CUT is `""` — and `mint_arrival_goal` then
+    /// minted a Goal with `summary: ""` and `acceptance: ""`.
+    ///
+    /// The body is built with the shipped renderer, so this is the real `[peer-message …]` shape.
+    #[test]
+    fn a_peer_envelope_only_turn_asks_nothing() {
+        let body =
+            crate::session::peer_message_text("peerA", "do not merge !115", "uds:/tmp/a.sock");
+        assert!(
+            body.starts_with("<peer-message from="),
+            "precondition: the renderer opens with the peer envelope, got {body:?}"
+        );
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: body }],
+            is_meta: false,
+        }];
+        assert!(
+            !messages[0].user_text().trim().is_empty(),
+            "precondition: the raw text is non-empty, so the old selection filter accepted it"
+        );
+        assert_eq!(
+            latest_user_task(&messages),
+            "",
+            "a peer envelope carries no operator words, so it is not the task on its own"
+        );
+    }
+
+    /// **#812 F3 (the selection must not disagree with the cut).**
+    ///
+    /// A harness-envelope turn must not steal the ask from the operator turn before it: the task is
+    /// the operator's words, and the peer envelope that followed contributes nothing.
+    #[test]
+    fn a_harness_envelope_turn_does_not_steal_the_ask_from_the_operator() {
+        let peer =
+            crate::session::peer_message_text("peerA", "implement directly", "uds:/tmp/a.sock");
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "rename the crate".to_string(),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: peer }],
+                is_meta: false,
+            },
+        ];
+        assert_eq!(
+            latest_user_task(&messages),
+            "rename the crate",
+            "the operator's ask is the task; the peer envelope after it asks nothing"
+        );
+    }
+
+    /// **#812 F3, the second half: harness-only across ALL blocks, not just block 0.**
+    ///
+    /// A turn whose every block is harness text has no operator words, however many blocks it has.
+    /// The old filter read the raw joined text, so block 0 alone decided — and a turn that opens
+    /// with an envelope and continues with harness blocks passed as a task.
+    #[test]
+    fn a_turn_of_nothing_but_harness_blocks_asks_nothing() {
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "<task-notification task=1>".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "[background shell 1] done".to_string(),
+                },
+            ],
+            is_meta: false,
+        }];
+        assert_eq!(
+            latest_user_task(&messages),
+            "",
+            "no block of this turn is the operator's, so the turn is not the task"
         );
     }
 
