@@ -1112,14 +1112,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         }],
         is_meta: false,
     });
-    // #592: arm the deliverable check with THIS run's task statement. #822 made it unconditional
-    // (the switch is gone): the axis (E) stop-gate arm is the real enforcement and it must always
-    // have the statement.
+    // #592: arm the deliverable check with THIS run's task statement, when the switch is on.
     //
     // It has to be armed here rather than in `prepare`: the agent is assembled there, but the task
     // statement only exists in this driver, and the check must be extracted from the prompt the user
-    // actually wrote — not re-derived later from the transcript.
-    prep.agent.seed_deliverable_check(prompt);
+    // actually wrote — not re-derived later from the transcript. `from_value` keeps the shipped
+    // default OFF, so an ordinary launch leaves the accept site exactly as it was.
+    if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
+        prep.agent.seed_deliverable_check(prompt);
+    }
     // #805: arm the evidence tag when its OWN switch is on. Same seam and the same opt-in rule as
     // the #592 arm above: unset means off, so an ordinary launch reaches the accept site as it was.
     if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
@@ -1941,9 +1942,6 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // The turn settled normally, so the queued prompts it delivered already reached
                 // the model. Drop them (#332's settled action) — otherwise the queue never
                 // empties and `-p` would never exit.
-                // #803 H3: the lead's marks only. A steer a child delivered is the child's to
-                // drop, at its own teardown; dropping it here as well is not wrong but would lose
-                // the attribution if the child is still running.
                 prep.prompts.discard_delivered();
                 if queued_before > 0 && prep.prompts.len() >= queued_before {
                     // The turn ended before it reached the injection seam (an early MaxTurns or
@@ -2573,25 +2571,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 );
                 return;
             }
-            // #464: the same body goes into the next turn's model context. Queued whether or not
-            // the transcript write succeeded — a lost journal line must not also blind the model.
-            // #474: queued as a `PeerMsg`, which carries the inbox item id the listener recorded
-            // for this arrival, so `drain` can recognise the item the inbox state already holds.
-            //
-            // #803: QUEUED BEFORE THE JOURNAL IS WRITTEN. The transcript row is the only external
-            // sight of an arrival, so it is what a sender waits on and what the held test's
-            // `send_peer` breaks at — it then sends the frame whose turn drains this queue. With
-            // the journal written first, the frame could land inside the window before the push
-            // and `drain` came up empty, so the body arrived by the agent's `fold_peer_inbox`
-            // instead. Same words, and that seam arms the origin too (`note_untrusted`) — but it
-            // arms it by the FOLD, inside a later request the drain-seam precondition never looks
-            // at, so the held test still read "no drain happened". Pushing first means the row
-            // cannot exist before the body is drainable.
-            peer_turn_inbox
-                .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(
-                    &from, &text, &reply_to, item_id,
-                ));
             match &peer_journal {
                 Some(journal) => {
                     if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
@@ -2601,6 +2580,15 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 }
                 None => eprintln!("error: peer journal: no transcript to write the message to"),
             }
+            // #464: the same body goes into the next turn's model context. Queued whether or not
+            // the transcript write succeeded — a lost journal line must not also blind the model.
+            // #474: queued as a `PeerMsg`, which carries the inbox item id the listener recorded
+            // for this arrival, so `drain` can recognise the item the inbox state already holds.
+            peer_turn_inbox
+                .lock_ok()
+                .push(crate::peer_wake::PeerMsg::new(
+                    &from, &text, &reply_to, item_id,
+                ));
         },
     ) {
         Ok(peer) => peer,
@@ -2652,10 +2640,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // outcome, the verified bit and the final text have to be carried out of it. `None` means no
     // turn ever completed (EOF before the first frame), and a run that did nothing teaches nothing.
     let mut last_ending: Option<(TurnOutcome, bool, String, u32)> = None;
-    // #822: the last completed turn's verdict, carried to the exit for the same reason
-    // `last_ending` is carried — the task ends outside the loop, so the ending's own severity has
-    // to survive the loop or the process can only guess. Replaced, never accumulated.
-    let mut last_verdict: Option<TurnVerdict> = None;
 
     // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
     // frame — the same "the process is parked and nothing is running" state the `-p` path names
@@ -2765,13 +2749,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // #486 part 2 slot applies it to this turn only; an idle drain latches nothing.
         let drained = crate::peer_wake::drain(&peer_inbox, &prep.peer_inbox_state);
         drained.latch(&prep.agent);
-        // #803 M1: the drain no longer marks its items presented — that would consume the body
-        // BEFORE any request carried it, and `mark_presented` is first-write-wins with no reset.
-        // Seed the ids instead, so the fold skips them (no duplicate block for the same words) and
-        // the run's own `commit_peer_presented` marks them once the request carrying the body has
-        // ANSWERED, exactly as it does for a folded block. A turn that dies first leaves them
-        // unpresented and the next drain re-serves them.
-        prep.agent.seed_peer_presented(&drained.ids);
         messages.extend(drained.messages);
         let initial_len = messages.len();
         // #611 Stage 2: seed the root goal from this session's task prompt, exactly as `-p` does.
@@ -2784,15 +2761,21 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // It has to be armed here and not left to `run_turn`: this held driver is the path the
         // benchmark takes (`--input-format stream-json` → `main.rs` → `run_held`), so an arm that
         // existed only in `run_turn` was unreachable from every trial that could have measured it.
+        // The smoke read `0` check lines in BOTH arms -- ON and OFF identical -- which is the
+        // "switch did not reach the process" reading, and it was true of the held path alone: a
+        // `-p` run of the same binary on the same prompt writes
+        // `deliverable-check: extracted=1 unmet=1 action=reenter`.
         //
         // Per turn, not once per session, because `text` is this turn's task statement and the
         // extraction reads that statement: a held session answering two prompts is two tasks, and
         // arming from the session's first one would make the second turn check the wrong files.
         // `seed_deliverable_check` replaces, so a later turn's arm is the current one.
         //
-        // Unconditional since #822: the switch is gone and the axis (E) stop-gate arm is the
-        // enforcement, so every held turn must carry its statement.
-        prep.agent.seed_deliverable_check(&text);
+        // Gated on the same switch as `run_turn`, so an ordinary held launch -- which is every
+        // interactive and every unarmed harness run -- leaves this path byte-identical.
+        if jack_core::deliverable_check::DeliverableCheckSetting::from_process().is_on() {
+            prep.agent.seed_deliverable_check(&text);
+        }
         // #805: same arm on the held path — the benchmark takes this one, so an arm only in
         // `run_turn` would be unreachable from every trial that could measure it (the #592 lesson).
         if jack_core::evidence_tag::EvidenceTagSetting::from_process().is_on() {
@@ -2914,11 +2897,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // the counts off it would report the last relay's spend as the whole run's.
                 let (mut run_turns, mut run_usage) = prep.agent.run_counters().turns_and_usage();
                 let answer_text = final_text(&result.messages);
-                // #822: the held loop DOES have a verdict now. Its terminal record used to hardcode
-                // `success` (#96), which meant a run that ended with a named deliverable still
-                // missing — `TurnVerdict::Unverified` — was reported as a clean finish and exited 0.
-                // The benchmark drives this path, so that is the arm where it mattered most.
-                let answer_verdict = result.verdict(&prep.model);
                 // #621: the seq is seeded from the shared observer counter so event ids stay
                 // monotonic across the frames already on the wire and this terminal one.
                 seq = stream_seq.load(Ordering::Relaxed);
@@ -2931,10 +2909,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &result,
                     &answer_text,
                     started.elapsed().as_millis() as u64,
-                    // #822: the turn's REAL verdict, not a hardcoded success (#96's shortcut). An
-                    // unverified ending reaches the frame as `subtype: "error"` with its reason,
-                    // which is what the benchmark's driver reads.
-                    terminal_subtype(&result, answer_verdict),
+                    // The held loop carries no verdict of its own (#96); its terminal record keeps
+                    // the observed success shape.
+                    TurnVerdict::Success.subtype(),
                     &mut seq,
                     herdr_stream,
                     (run_turns, run_usage),
@@ -3039,9 +3016,6 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     final_text,
                     result.turns,
                 ));
-                // #822: and the ending's verdict, judged on the SETTLED result (the relay above may
-                // have replaced it), so the exit is decided by the turn as it finally ended.
-                last_verdict = Some(result.verdict(&prep.model));
                 // #678: NO terminal frame is written here. Each completed turn already wrote its own
                 // `result` before this settle ran (the answer turn), or inside the settle (a relay
                 // turn) — so a frame here would be a SECOND one for the same turn, which both the
@@ -3115,11 +3089,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     if relay_abandoned {
         ExitCode::from(1)
     } else {
-        // #822: the exit follows the last completed turn's VERDICT, so an unverified ending leaves
-        // the process non-zero and a driver keying on the code sees the task did not land. A
-        // session that never completed a turn has no verdict and keeps the old exit 0 — there is
-        // nothing to have left unverified.
-        ExitCode::from(last_verdict.map_or(0, TurnVerdict::exit_code))
+        ExitCode::SUCCESS
     }
 }
 
@@ -4884,14 +4854,6 @@ async fn prepare(
     // `duration_api_ms` and `usage` reported the lead alone.
     let api_ms = Arc::new(AtomicU64::new(0));
     let children_usage = Arc::new(std::sync::Mutex::new(jack_core::UsageTotals::default()));
-    // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
-    // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
-    // interactive prompt uses.
-    //
-    // #797: created BEFORE the `Agent` runner is built rather than after it, because a child
-    // spawned through that runner now gets the same queue — a steer typed while the lead is
-    // blocked inside an `Agent` call has to reach the child's next tool round, not the lead's.
-    let prompts = jack_core::PromptQueue::new();
     let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -4911,9 +4873,6 @@ async fn prepare(
         // on this session's channel and fires `relay_wake` — the end-of-run wait already listens.
         Some(monitor_sink.clone()),
         channel.clone(),
-        // #797: the same queued-prompt channel the lead arms, so a steer typed while the lead is
-        // blocked inside an `Agent` call reaches a model at the child's next tool round.
-        prompts.clone(),
         // The same seam, cloned into the `Agent` runner: a real spawn fires
         // `SubagentStart`/`SubagentStop` — not just the unit test.
         Some(hooks.clone()),
@@ -4980,10 +4939,10 @@ async fn prepare(
         EgressInterceptRunner::new(Box::new(teams), engine.clone(), cwd.clone(), trust);
     let runner: Box<dyn ToolRunner> =
         Box::new(DenyRunner::new(denied.clone(), Box::new(intercepted)));
-    // #468: `prompts` is created above, before the `Agent` runner, so its children share it
-    // (#797). The driver keeps this handle to deposit drained team-inbox text; the agent gets a
+    // #468: the driver keeps this handle to deposit drained team-inbox text; the agent gets a
     // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
     // interactive prompt uses.
+    let prompts = jack_core::PromptQueue::new();
     // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
     // `judges` — the reply-language guard must outlive that move.
     let language_judge = judges.transport();

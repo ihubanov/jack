@@ -9,20 +9,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
-### Removed
-
-- **`JACK_DELIVERABLE_CHECK` and the pre-emptive deliverable re-entry are gone (#822).** The switch
-  armed a one-shot-ish re-entry that folded a "this file is not on disk" sentence into the next
-  request before the model had answered. Seven days of operator and lane debug logs held **zero**
-  firings of it, while the stop gate's axis (E) arm — which reads the same disk fact at the accept
-  site — carried every real block. So the re-entry, its setting enum and its switch namespace are
-  removed, and the arm that actually enforces is now armed **unconditionally** on both headless
-  drivers instead of behind the switch. Nothing changes for a run that already delivers; a run whose
-  named artifact is missing now simply blocks at the gate rather than being re-prompted for it, which
-  is one turn cheaper and ends on a recorded refusal rather than a silent pass. The check's debug
-  witness moved with the enforcement: `deliverable-check:` is written by the axis (E) refusal, so the
-  A/B gate still has a line to grade. `TaskDeliverables` and axis (E) are unchanged.
-
 ### Changed
 
 - **The `Bash` foreground `timeout` ceiling is an hour, and a clamp now says so (#9).** `MAX_TIMEOUT_MS`

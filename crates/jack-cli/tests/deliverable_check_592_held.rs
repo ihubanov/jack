@@ -8,22 +8,15 @@
 //! read `0` check lines in BOTH arms — ON and OFF identical — which is the "the switch never
 //! reached the process" reading. It was true of this driver alone, and this file pins it.
 //!
-//! **#822 removed the switch, not the arming.** Seven days of real operator and lane logs held zero
-//! firings for `JACK_DELIVERABLE_CHECK`, so the check is now unconditionally the behaviour of every
-//! headless run and the stop gate's axis (E) arm refuses the ending on the disk fact. These arms
-//! therefore set no switch at all: the shipped state IS the armed state, and what is pinned is the
-//! driver seam (an arm only in `run_turn` is unreachable from the bench) and the per-turn placement.
-//!
 //! ## The three arms
 //!
-//! * **positive** (a task naming a file the stub never writes, held): the turn-end is refused with
-//!   that path, once per unit of refusal budget, and the run ends unverified.
-//! * **all met** (the same task with the file pre-written, held): nothing blocks and the session is
-//!   the one-request path. This is the control the positive needs — without it the positive would
-//!   also pass for a check that blocked unconditionally.
-//! * **two prompts** (held): a session answering a SECOND task. The second turn must be judged
-//!   against ITS OWN statement, not the session's first one — so the last refusal in the session
-//!   names the second task's path, and the first refusal names only the first's.
+//! * **positive** (`JACK_DELIVERABLE_CHECK=1`, held): the task names an output file the stub never
+//!   writes, so the run re-enters ONCE with that path and then accepts on the model's own answer.
+//! * **switch off** (variable unset, held): byte-identical script and prompt, only the switch
+//!   differing — not one request carries the re-entry.
+//! * **two prompts** (switch on, held): a session answering a SECOND task. The second turn must be
+//!   judged against ITS OWN statement, not the session's first one — so the last re-entry in the
+//!   session names the second task's path, and the first re-entry names only the first's.
 //!
 //! The third arm is what a once-per-session arm would fail, and it is the reason the arming sits
 //! inside the loop rather than before it.
@@ -335,30 +328,24 @@ impl Ran {
     }
 }
 
-/// Drive ONE held session with the given user frames.
+/// Drive ONE held session with the given switch and user frames.
 ///
 /// The invocation is the benchmark adapter's: `--print --input-format stream-json
-/// --output-format stream-json`. `prompts` is the ONLY variable between the arms; every other one —
-/// model, flags, and the explicit removal of every neighbouring stage's switch — is identical, so a
-/// difference in the block is attributable to it.
+/// --output-format stream-json`. `switch` and `prompts` are the ONLY variables between the arms;
+/// every other variable — model, flags, and the explicit removal of every neighbouring stage's
+/// switch — is identical, so a difference in the re-entry is attributable to them.
 ///
 /// Every frame is written, then stdin is closed: EOF is a held session's task end, so the run exits
-/// on its own. `--messaging-socket-path` points into `$TMPDIR` because the peer socket is per-PID
+/// 0 on its own. `--messaging-socket-path` points into `$TMPDIR` because the peer socket is per-PID
 /// by default and two held arms in one binary would otherwise fight for it; NOT into the scratch
 /// home, whose per-arm name pushes the path past `SUN_LEN` (108 bytes) — the failure the #606 held
 /// witness recorded, where the child died before its first request and it read as a behavioural
 /// difference between arms.
-fn run_arm(label: &str, prompts: &[String], session: &str) -> Ran {
+fn run_arm(label: &str, switch: Option<&str>, prompts: &[String], session: &str) -> Ran {
     let home = scratch_home(label);
     let (base_url, bodies) = serve_gateway();
     let judge_url = deaf_judge();
     let socket = std::env::temp_dir().join(format!("j592h-{}-{label}.sock", std::process::id()));
-    // The `exit_stage` markers are written through `jack_provider::debug::log`, which is a no-op
-    // unless a sink is installed — so without this flag every `held-*`/`jack-exit` start marker is
-    // dead here and a hang cannot say which step it is in. The file lives in the arm's own scratch
-    // home and is dumped on BOTH endings (the deadline panic drops the piped stderr, so reading the
-    // pipe alone would lose exactly the log the panic needs).
-    let debug_log = home.path.join("child.log");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.args([
@@ -372,14 +359,12 @@ fn run_arm(label: &str, prompts: &[String], session: &str) -> Ran {
         "--session-id",
         session,
         "--max-turns",
-        "40",
+        "16",
         "--model",
         MODEL,
         "--messaging-socket-path",
     ])
     .arg(&socket)
-    .arg("--debug-file")
-    .arg(&debug_log)
     .env("JACK_BASE_URL", &base_url)
     .env("JACK_MODEL", MODEL)
     // A stubbed gateway needs a credential-shaped value but never checks it.
@@ -412,6 +397,13 @@ fn run_arm(label: &str, prompts: &[String], session: &str) -> Ran {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
+    // Set EXPLICITLY either way — `env_remove` on the controls — so an operator's own
+    // `JACK_DELIVERABLE_CHECK` cannot silently turn a control into a treatment.
+    match switch {
+        Some(v) => cmd.env("JACK_DELIVERABLE_CHECK", v),
+        None => cmd.env_remove("JACK_DELIVERABLE_CHECK"),
+    };
+
     let started = Instant::now();
     let mut child = cmd.spawn().expect("spawn jack in held stream-json mode");
     {
@@ -426,40 +418,6 @@ fn run_arm(label: &str, prompts: &[String], session: &str) -> Ran {
     // EOF ends the held session once the in-flight turn finishes, so the run finishes on its own.
     drop(child.stdin.take());
 
-    // DRAIN the child's pipes on their own threads, and only then poll for its exit.
-    //
-    // This is the fix for a real hang, not tidying. `try_wait` below reads no pipe, and a held
-    // session writes far more than a pipe can hold: the two-prompt arm's terminal `result` frame
-    // alone is ~62 KiB (the repeated re-entry text sits in it), and the frames already written fill
-    // the rest of the 64 KiB buffer. The child therefore parked in `pipe_write` with a COMPLETE
-    // turn on the wire and never exited, so the deadline killed a run whose work was already done.
-    // Measured on a wedged run: `/proc/<pid>/wchan` was `pipe_write`, and draining its stdout by
-    // hand (62 031 bytes) released it instantly.
-    //
-    // Reading only after `wait_with_output` is not enough — that call reads the pipes, but only
-    // once it is entered, and it is entered only after the exit this is waiting for. The two must
-    // overlap, so the readers run from the moment of spawn until the child is gone.
-    let out_pipe = child.stdout.take().expect("child stdout");
-    let err_pipe = child.stderr.take().expect("child stderr");
-    let drain = |mut pipe: std::process::ChildStdout| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    };
-    let out_reader = drain(out_pipe);
-    // `ChildStderr` is a different newtype with the same body: the stderr half is spelled out here
-    // rather than generalising a closure over two types (a closure cannot take a type parameter).
-    let err_reader = {
-        let mut pipe = err_pipe;
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    };
-
     let deadline = Instant::now() + RUN_DEADLINE;
     loop {
         if child.try_wait().expect("poll jack").is_some() {
@@ -467,31 +425,19 @@ fn run_arm(label: &str, prompts: &[String], session: &str) -> Ran {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            // Read the debug sink BEFORE panicking: `kill` takes the pipes with it, so the panic's
-            // own message is the last chance to carry the open `exit_stage` marker out.
-            let stages = std::fs::read_to_string(&debug_log).unwrap_or_default();
-            panic!(
-                "the held run ({label}) exceeded {RUN_DEADLINE:?}\n--- child debug log ({}) ---\n{}",
-                debug_log.display(),
-                stages
-            );
+            panic!("the held run ({label}) exceeded {RUN_DEADLINE:?}");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     let wall = started.elapsed();
-    // The child is reaped, so both readers are at EOF and join immediately. Joining, rather than
-    // reading after a `wait_with_output`, is what keeps the drained bytes: `wait_with_output` would
-    // find the pipes already taken by the threads above and return empty vectors.
-    let status = child.wait().expect("reap jack");
-    let stdout = out_reader.join().expect("stdout reader");
-    let stderr = err_reader.join().expect("stderr reader");
+    let out = child.wait_with_output().expect("collect jack output");
     let bodies = bodies.lock().expect("bodies").clone();
     Ran {
-        stdout: String::from_utf8_lossy(&stdout).to_string(),
-        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
         bodies,
         wall,
-        success: status.success(),
+        success: out.status.success(),
     }
 }
 
@@ -510,72 +456,57 @@ fn report(label: &str, ran: &Ran) {
 // The witness
 // --------------------------------------------------------------------------------------------
 
-/// **The positive, on the driver the bench uses.** A task naming an output path the stub never
-/// writes: the shipped binary refuses each turn end on that path, up to the run's refusal budget,
-/// and the run ends having been prevented from concluding on `ok`.
+/// **The positive, on the driver the bench uses.** Switch armed and a task naming an output path the
+/// stub never writes: the shipped binary folds the deliverable re-entry into the very next request —
+/// once — and still ends on the model's own answer.
 ///
-/// This is the arm that was RED for #592: `run_held` never called `seed_deliverable_check`, so no
-/// arm on this driver could ever carry the marker, and the activation gate read `0` check lines in
-/// both arms. It stays the arm for #822 too — with the switch gone there is no "off" to be the
-/// control, so the control is [`held_driver_with_every_deliverable_met_does_nothing`], which differs
-/// only by the file existing.
+/// This is the arm that is RED before the fix: `run_held` never called `seed_deliverable_check`, so
+/// no arm on this driver could ever carry the marker, and the activation gate read `0` check lines
+/// in both arms. Pairs with [`held_driver_with_the_switch_off_does_nothing`], which differs only by
+/// the switch, so the two together are the experiment.
 #[test]
-fn held_driver_blocks_a_missing_named_file_up_to_the_budget() {
+fn held_driver_reenters_once_for_a_missing_named_file() {
     let home = scratch_home("positive-probe");
     let prompt = prompt_naming(&home.path, "out.txt");
     let ran = run_arm(
         "positive",
+        Some("1"),
         std::slice::from_ref(&prompt),
         "59200001-0000-4000-8000-000000000001",
     );
     report("positive", &ran);
     assert!(
-        !ran.success,
-        "the blocked held run is UNVERIFIED, not a clean finish: a named file nobody wrote is \
-         still missing, so it must exit non-zero even though it answered\nstdout:\n{}\nstderr:\n{}",
+        ran.success,
+        "the re-entered held run must still finish and answer\nstdout:\n{}\nstderr:\n{}",
         ran.stdout, ran.stderr
     );
     assert!(
         ran.bodies.len() >= 2,
-        "the script needs the opening ask and the block that follows it: {}",
+        "the script needs the opening ask and the re-entry that follows it: {}",
         ran.bodies.len()
     );
     // The opening request must be clean: a seam that fired before the model had a chance to answer
     // would be checking a task nobody had attempted yet.
     assert!(
         !ran.bodies[0].contains(REENTRY_MARKER),
-        "the FIRST request must never carry the block: {}",
+        "the FIRST request must never carry the re-entry: {}",
         ran.bodies[0]
     );
-    // **#822 — why this is not "once".** The removed re-entry bought the run exactly one turn, so
-    // this arm pinned `[1..=bound]`. The disk fact now sits on the stop gate's E axis, which refuses
-    // EVERY turn end on it, and #821 hands a spent refusal budget back rather than ending the job (a
-    // budget never stops work by itself). So the block is contiguous from the request after the
-    // first claim to the last request the cap allows — more than one refusal, and the run does not
-    // get to answer its way out while the file is still absent.
     let bound = jack_core::verify::DEFAULT_MAX_REFUSALS as usize;
-    let blocks = ran.reentries();
-    let expected: Vec<usize> = (1..ran.bodies.len()).collect();
+    let expected: Vec<usize> = (1..=bound).collect();
     assert_eq!(
-        blocks,
+        ran.reentries(),
         expected,
-        "the block must fire on every request after a claim — the disk fact is on the stop gate's E \
-         axis now, so a budget spent is regranted (#821) and no turn end is accepted while the file \
-         is missing. `run_held` not arming the check would leave an empty list, which is the #592 \
-         held-path defect. {bound} is the per-grant allowance. {} requests in {:.1}s\nstdout:\n{}",
+        "the re-entry must fire on the request after each claim, up to the run's refusal budget \
+         ({bound}) — a budget, not a loop, and an empty list here means `run_held` did not arm the \
+         check, which is the #592 held-path defect. {} requests in {:.1}s\nstdout:\n{}",
         ran.bodies.len(),
         ran.wall.as_secs_f64(),
         ran.stdout
     );
     assert!(
-        blocks.len() > bound,
-        "the run must have been blocked MORE times than one budget allows ({bound}), because a spent \
-         budget is regranted rather than ending the job: {blocks:?} in {} requests",
-        ran.bodies.len()
-    );
-    assert!(
         ran.bodies[1].contains(&item_line(&home.path, "out.txt")),
-        "the block must name the concrete missing path, not just say something was missing: {}",
+        "the re-entry must name the concrete missing path, not just say something was missing: {}",
         ran.bodies[1]
     );
     // And the answer still landed: the check is an instruction, never a swallow.
@@ -586,23 +517,23 @@ fn held_driver_blocks_a_missing_named_file_up_to_the_budget() {
     );
 }
 
-/// **The control, now that there is no switch to be the control.** Byte-identical to the positive —
-/// same stub, same prompt, same flags — with the one difference the check reads: the named file
-/// already exists, so every deliverable is met.
+/// **The control the switch exists for.** Byte-identical to the positive — same stub, same prompt,
+/// same flags — with only `JACK_DELIVERABLE_CHECK` unset, which is the shipped configuration.
 ///
-/// Not one request may carry the marker, and the run is the one-call path. Without this arm the
-/// assertions above would also pass for a check that blocked unconditionally.
+/// Not one request may carry the marker, and the run is the one-call path: the pre-#592 behaviour,
+/// byte for byte.
 #[test]
-fn held_driver_with_every_deliverable_met_does_nothing() {
-    let home = scratch_home("met-probe");
+fn held_driver_with_the_switch_off_does_nothing() {
+    let home = scratch_home("off-probe");
     let prompt = prompt_naming(&home.path, "out.txt");
-    std::fs::write(home.path.join("out.txt"), b"# report\n").expect("precreate deliverable");
     let ran = run_arm(
-        "all-met",
+        "switch-off",
+        // #76: the switch is on by default, so the control arm spells the opt-out.
+        Some("0"),
         std::slice::from_ref(&prompt),
         "59200002-0000-4000-8000-000000000002",
     );
-    report("all-met", &ran);
+    report("switch-off", &ran);
     assert!(
         ran.success,
         "the control run must finish exactly as the positive did\nstdout:\n{}\nstderr:\n{}",
@@ -611,20 +542,20 @@ fn held_driver_with_every_deliverable_met_does_nothing() {
     assert_eq!(
         ran.reentries(),
         Vec::<usize>::new(),
-        "a held run whose named file is on disk was blocked anyway: {} requests, {:.1}s",
+        "a held run with JACK_DELIVERABLE_CHECK unset was re-entered anyway: {} requests, {:.1}s",
         ran.bodies.len(),
         ran.wall.as_secs_f64()
     );
     assert_eq!(
         ran.bodies.len(),
         1,
-        "the all-met held path is byte-identical to an unarmed run: one ask, no continuation. \
+        "the default held path is byte-identical to the pre-#592 run: one ask, no continuation. \
          stderr={}",
         ran.stderr
     );
     assert!(
         ran.stdout.contains(ANSWER),
-        "the all-met run still answers\nstdout:\n{}",
+        "the unarmed run still answers\nstdout:\n{}",
         ran.stdout
     );
 }
@@ -634,12 +565,12 @@ fn held_driver_with_every_deliverable_met_does_nothing() {
 ///
 /// The arming sits inside the loop, per turn. An arm placed before it — once per session, from the
 /// session's first prompt — would pass the two arms above and fail only here: turn two would check
-/// the FIRST task's path again, so the session's last block would name the first task's file and
+/// the FIRST task's path again, so the session's last re-entry would name the first task's file and
 /// the second task's file would never be named at all.
 ///
 /// The discriminator is the per-task item line, because the held loop replays the transcript: the
-/// marker itself persists into turn two's requests, so "some body carried a block" cannot say
-/// which task it belonged to. Which concrete path a block names can.
+/// marker itself persists into turn two's requests, so "some body carried a re-entry" cannot say
+/// which task it belonged to. Which concrete path a re-entry names can.
 #[test]
 fn a_second_held_prompt_is_judged_against_its_own_task() {
     let home = scratch_home("two-prompts");
@@ -647,15 +578,14 @@ fn a_second_held_prompt_is_judged_against_its_own_task() {
     let second = prompt_naming(&home.path, "second.txt");
     let ran = run_arm(
         "two-prompts",
+        Some("1"),
         &[first.clone(), second.clone()],
         "59200003-0000-4000-8000-000000000003",
     );
     report("two-prompts", &ran);
-    // Both named files are missing, so the run ends unverified — this arm is about WHICH task each
-    // block names, not about the exit code, so it only pins that a run did reach an end.
     assert!(
-        !ran.success,
-        "the two-task session ends unverified (neither file was written)\nstdout:\n{}\nstderr:\n{}",
+        ran.success,
+        "the two-task session must finish\nstdout:\n{}\nstderr:\n{}",
         ran.stdout, ran.stderr
     );
 

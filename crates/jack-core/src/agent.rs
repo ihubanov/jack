@@ -1815,12 +1815,6 @@ impl QueuedPrompt {
     }
 }
 
-/// The `delivered` owner key of an agent that is not a sub-agent (no `agent_id`).
-///
-/// A sub-agent's owner is its `agent_id`, so the two are disjoint by construction: the lead and a
-/// child sharing one [`PromptQueue`] can each be torn down without reaching the other's marks.
-pub const LEAD_OWNER: &str = "lead";
-
 /// The queued-user-prompt channel (#252): where the REPL deposits a prompt typed while a turn is
 /// already running, and where the running turn peeks it. Cheap to clone; every clone shares one
 /// queue, so the REPL and the turn thread each hold one over the same [`Arc`].
@@ -1828,23 +1822,15 @@ pub const LEAD_OWNER: &str = "lead";
 /// Kept deliberately separate from [`NotificationChannel`]: a background report is *consumed* by
 /// the fold (drained), while a queued prompt is only *peeked* — it survives the peek.
 ///
-/// The `delivered` map is the #332 handoff between the turn thread and the REPL: the turn marks a
+/// The `delivered` set is the #332 handoff between the turn thread and the REPL: the turn marks a
 /// key at the moment the prompt enters the model-visible context, and the REPL decides on the
 /// settled exit — discard the marked entries (delivered mid-turn, no follow-up turn) or clear the
 /// marks (torn down before it was safe, follow-up turn keeps it).
 #[derive(Clone)]
 pub struct PromptQueue {
     queue: Arc<Mutex<Vec<QueuedPrompt>>>,
-    /// Keys folded into the live turn's context (`QueuedPrompt::peek_key`), each mapped to the
-    /// id of the agent that folded it — [`LEAD_OWNER`] for the lead, the `agent_id` for a child.
-    ///
-    /// #803 review H3: the owner is what makes a teardown honest. The lead and a background child
-    /// share one queue, so a lead-scoped [`Self::clear_delivered`]/[`Self::discard_delivered`] over
-    /// the whole set would either forget a mark a child had already acted on (the lead's next turn
-    /// then repeats a steer the child delivered) or drop a steer a cancelled child never got out.
-    /// Only the asking owner's marks are touched now, so one agent's teardown cannot reach
-    /// another's delivery.
-    delivered: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// Keys folded into the live turn's context (`QueuedPrompt::peek_key`).
+    delivered: Arc<Mutex<std::collections::HashSet<String>>>,
     /// #744: woken when a prompt is enqueued, so a turn blocked on something that is **not** a
     /// model call can yield to the operator instead of waiting the block out. Before this the
     /// only way a prompt surfaced was the next tool round, which a lead blocked on a graph pool
@@ -1895,17 +1881,17 @@ impl PromptQueue {
 
     /// #744: is there a prompt the model has **not** been given yet?
     ///
-    /// `peek` is non-destructive and the `delivered` mark is a turn's own record that a prompt
-    /// already reached the model, so this asks the two together: something is waiting and no agent
-    /// has folded it in. A prompt surfaced this turn is still in the queue until the turn settles,
-    /// so "the queue is non-empty" would answer true forever.
+    /// `peek` is non-destructive and `mark_delivered` is the turn's own record that a prompt
+    /// already reached the model, so this asks the two together: something is waiting and it is
+    /// not one this turn already folded in. A prompt surfaced this turn is still in the queue
+    /// until the turn settles, so "the queue is non-empty" would answer true forever.
     #[must_use]
     pub fn has_undelivered(&self) -> bool {
         let delivered = self.delivered.lock_ok();
         self.queue
             .lock_ok()
             .iter()
-            .any(|prompt| !delivered.contains_key(&prompt.peek_key()))
+            .any(|prompt| !delivered.contains(&prompt.peek_key()))
     }
 
     /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything
@@ -1913,89 +1899,6 @@ impl PromptQueue {
     #[must_use]
     pub fn peek(&self) -> Vec<QueuedPrompt> {
         self.queue.lock_ok().clone()
-    }
-
-    /// #797/#803: every pending prompt **this agent has not delivered yet**, oldest first, marked
-    /// delivered to `owner` as they are taken.
-    ///
-    /// A prompt typed during a turn is delivered by whoever reaches a tool round next, which may be
-    /// a foreground sub-agent rather than the lead itself. The 2026-12-22 wedge is why: the lead
-    /// sat inside ONE foreground `Agent` call for 2 h 23 min, so its own peek could not run and the
-    /// operator's message reached no model at all.
-    ///
-    /// Delivering it to two agents would put it on the grid twice — `promote_queued_row` succeeds
-    /// once, and the second `user_message_injected_seq` falls through to a fresh row — so whichever
-    /// agent folds a prompt first owns it and every later fold skips it.
-    ///
-    /// **#803 review H2: take *and* mark in ONE lock.** This used to be `peek_undelivered` (which
-    /// cloned the `delivered` set, RELEASED it, then took the queue) followed by a separate
-    /// `mark_delivered` after the messages had been pushed. Two agents reaching a tool round in
-    /// that window both saw the key undelivered, both injected and both drew the row. Deciding and
-    /// marking under one lock makes the read atomic, and only a key actually returned is marked.
-    #[must_use]
-    pub fn take_undelivered(&self, owner: &str) -> Vec<QueuedPrompt> {
-        let mut delivered = self.delivered.lock_ok();
-        let queue = self.queue.lock_ok();
-        let mut taken = Vec::new();
-        for prompt in queue.iter() {
-            let key = prompt.peek_key();
-            if delivered.contains_key(&key) {
-                continue;
-            }
-            delivered.insert(key, owner.to_string());
-            taken.push(prompt.clone());
-        }
-        taken
-    }
-
-    /// Every pending prompt **no agent** has delivered yet, without taking them. The selection the
-    /// REPL's next turn makes (see `take_undelivered_any`) when it decides whether a burst
-    /// coalesces.
-    #[must_use]
-    pub fn peek_undelivered(&self) -> Vec<QueuedPrompt> {
-        let delivered = self.delivered.lock_ok();
-        self.queue
-            .lock_ok()
-            .iter()
-            .filter(|prompt| !delivered.contains_key(&prompt.peek_key()))
-            .cloned()
-            .collect()
-    }
-
-    /// Remove and return every pending prompt **no agent** has delivered yet, oldest first.
-    ///
-    /// #803 review H3(a): `take_one`/`take_all` read the raw queue, so a prompt another agent
-    /// already folded into a live turn — and therefore already drew on the grid — would be drawn
-    /// again by the follow-up turn. A delivered prompt stays QUEUED (the fold never removes, only
-    /// the settle decides) and is neither returned nor unmarked here: its mark is the other
-    /// agent's, and that agent's own settle discards it or its cancel clears it.
-    #[must_use]
-    pub fn take_undelivered_any(&self) -> Vec<QueuedPrompt> {
-        let delivered = self.delivered.lock_ok();
-        let mut queue = self.queue.lock_ok();
-        let mut taken = Vec::new();
-        let mut kept = Vec::new();
-        for prompt in queue.drain(..) {
-            if delivered.contains_key(&prompt.peek_key()) {
-                kept.push(prompt);
-            } else {
-                taken.push(prompt);
-            }
-        }
-        *queue = kept;
-        taken
-    }
-
-    /// Remove and return the oldest pending prompt **no agent** has delivered yet. The single-
-    /// prompt arm of the same selection; `None` when every pending prompt is already delivered.
-    #[must_use]
-    pub fn take_oldest_undelivered(&self) -> Option<QueuedPrompt> {
-        let delivered = self.delivered.lock_ok();
-        let mut queue = self.queue.lock_ok();
-        let position = queue
-            .iter()
-            .position(|prompt| !delivered.contains_key(&prompt.peek_key()))?;
-        Some(queue.remove(position))
     }
 
     /// Remove and return the oldest pending prompt — the REPL calls this to give it **its own
@@ -2021,72 +1924,26 @@ impl PromptQueue {
         std::mem::take(&mut *self.queue.lock_ok())
     }
 
-    /// #332: mark a prompt as folded into the **live** turn's model-visible context, owned by
-    /// `owner` (see [`LEAD_OWNER`]).
-    ///
-    /// The injection seam normally gets the mark from [`Self::take_undelivered`] in one lock; this
-    /// remains for the caller that decides ownership itself.
+    /// #332: mark a prompt as folded into the **live** turn's model-visible context. Set by the
+    /// turn at the injection seam, never at enqueue or at the UI emit.
     pub fn mark_delivered(&self, key: &str) {
-        self.mark_delivered_by(LEAD_OWNER, key);
+        self.delivered.lock_ok().insert(key.to_string());
     }
 
-    /// #803 review H3: the same mark, recorded against `owner`, so another agent's teardown cannot
-    /// retire it. This is what a child calls for a steer it folds in.
-    pub fn mark_delivered_by(&self, owner: &str, key: &str) {
-        self.delivered
-            .lock_ok()
-            .insert(key.to_string(), owner.to_string());
-    }
-
-    /// #809: undo `owner`'s mark on `key`, leaving the prompt queued and undelivered.
-    ///
-    /// [`Self::take_undelivered`] marks everything it hands out, but the peek seam refuses a queued
-    /// slash command (it must run as its own turn, not as model prose). Without this the mark would
-    /// survive, and the turn's `discard_delivered` would retire a command that never ran.
-    ///
-    /// Only `owner`'s own mark is lifted: if another agent holds the key, its delivery stands.
-    pub fn unmark_delivered_by(&self, owner: &str, key: &str) {
-        let mut delivered = self.delivered.lock_ok();
-        if delivered.get(key).is_some_and(|holder| holder == owner) {
-            delivered.remove(key);
-        }
-    }
-
-    /// #332: `owner`'s turn settled normally — the prompts it marked already reached the model
-    /// inside it, so drop them: no follow-up turn, and the only persist is the turn's own
-    /// transcript write.
-    ///
-    /// #803 review H3: only **`owner`'s** marks are dropped and only its own entries leave the
-    /// queue. Another agent's mark is `retain`ed, so a child's steer survives the lead's settle.
+    /// #332: the turn settled normally — the marked prompts already reached the model inside it,
+    /// so drop them: no follow-up turn, and the only persist is the turn's own transcript write.
     pub fn discard_delivered(&self) {
-        self.discard_delivered_by(LEAD_OWNER);
-    }
-
-    /// #803 review H3: `owner`'s turn settled — only its own marks and only its own entries go.
-    ///
-    /// The keys to drop are collected **from `owner`'s own marks** rather than from whatever is
-    /// left in the map. Retaining the queue against the whole map instead would drop exactly the
-    /// other agents' entries: their keys are the ones still there once `owner`'s are removed.
-    pub fn discard_delivered_by(&self, owner: &str) {
         let mut delivered = self.delivered.lock_ok();
-        let mut dropped = std::collections::HashSet::new();
-        delivered.retain(|key, holder| {
-            if holder == owner {
-                dropped.insert(key.clone());
-                false
-            } else {
-                true
-            }
-        });
-        drop(delivered);
-        if !dropped.is_empty() {
-            self.queue
-                .lock_ok()
-                .retain(|prompt| !dropped.contains(&prompt.peek_key()));
+        if delivered.is_empty() {
+            return;
         }
+        self.queue
+            .lock_ok()
+            .retain(|prompt| !delivered.contains(&prompt.peek_key()));
+        delivered.clear();
     }
 
-    /// #129: is any prompt marked delivered by `owner` but still queued?
+    /// #129: is any prompt marked delivered but still queued?
     ///
     /// The REPL needs this to tell a turn that CARRIED the prompt from one that merely touched it.
     /// A settled turn normally discards the mark (the prompt reached the model inside it), but a
@@ -2094,31 +1951,13 @@ impl PromptQueue {
     /// went in and no answer came back, so dropping it is the silent loss #129 reports.
     #[must_use]
     pub fn has_delivered(&self) -> bool {
-        self.has_delivered_by(LEAD_OWNER)
+        !self.delivered.lock_ok().is_empty()
     }
 
-    /// #803 review H3: does `owner` hold a mark?
-    #[must_use]
-    pub fn has_delivered_by(&self, owner: &str) -> bool {
-        self.delivered
-            .lock_ok()
-            .values()
-            .any(|holder| holder == owner)
-    }
-
-    /// #332: `owner`'s turn ended unsafely — cancelled, errored, aborted. Anything it marked may
-    /// not have reached the model, so forget its marks and leave those prompts queued for their own
-    /// turn.
-    ///
-    /// #803 review H3: another agent's marks are untouched, so a child's steer the lead's cancel
-    /// is told about is not resurrected for a second delivery.
+    /// #332: the turn ended unsafely — cancelled, errored, aborted. Anything marked may not have
+    /// reached the model, so forget the marks and leave the prompts queued for their own turn.
     pub fn clear_delivered(&self) {
-        self.clear_delivered_by(LEAD_OWNER);
-    }
-
-    /// #803 review H3: `owner`'s turn was torn down — its marks go, another agent's survive.
-    pub fn clear_delivered_by(&self, owner: &str) {
-        self.delivered.lock_ok().retain(|_, holder| holder != owner);
+        self.delivered.lock_ok().clear();
     }
 
     /// How many prompts are pending.
@@ -2988,13 +2827,6 @@ pub enum TurnVerdict {
     /// `Degenerate` because the story differs — nothing was blindly retried here, the model was
     /// told what was wrong and still could not comply.
     MalformedToolCalls,
-    /// #822: the run ended with an answer, but a deliverable it was TOLD to produce was still
-    /// missing when the refusal allowance ran out. A distinct variant for the same reason
-    /// [`Self::Degenerate`] is one: the `-p` surface must fail it loudly. Unlike [`Self::Empty`]
-    /// something WAS produced, so it is not an empty turn; unlike [`Self::NotEndTurn`] the loop did
-    /// reach an end the MODEL chose, so `NotEndTurn`'s exit 0 reports a run whose task never landed
-    /// as a clean finish — which is the #592 defect this arm exists for.
-    Unverified,
 }
 
 impl TurnVerdict {
@@ -3024,10 +2856,6 @@ impl TurnVerdict {
         match self {
             TurnVerdict::Empty(_)
             | TurnVerdict::Degenerate(_)
-            // #822: an answer whose named deliverable was never produced is not a success. A
-            // caller that keys the exit code (`-p`, the bench, a CI gate) must see that the job did
-            // not land — exit 0 here was the #592 defect.
-            | TurnVerdict::Unverified
             | TurnVerdict::MalformedToolCalls => 1,
             TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
         }
@@ -3047,12 +2875,6 @@ impl TurnVerdict {
             // became JSON. Printed as `error: …` on the non-interactive surface.
             TurnVerdict::MalformedToolCalls => {
                 Some("the model's tool-call arguments were malformed and the corrections ran out")
-            }
-            // #822: the run answered, but a file the task named was never written and the refusal
-            // allowance ran out. Printed as `error: …` so the missing deliverable reaches the `-p`
-            // caller instead of passing as a clean finish.
-            TurnVerdict::Unverified => {
-                Some("the run ended with a named deliverable still missing from disk")
             }
             TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
         }
@@ -3088,14 +2910,6 @@ impl RunResult {
             // through the gateway ladder, so it maps to the same verdict the escape ending does.
             if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
-            }
-            // #822: the REFUSAL allowance is the one a stop gate spends, and a run that ends on it
-            // was answered but never proved — a deliverable it was told to produce is still
-            // missing. `NotEndTurn` below would exit 0 and report that as a clean finish, which is
-            // the #592 defect; `Empty` would be wrong because there IS an answer. Every other
-            // `BudgetExhausted` budget (a tool budget) keeps `NotEndTurn`.
-            if *budget == "refusal budget" {
-                return TurnVerdict::Unverified;
             }
         }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
@@ -4904,12 +4718,9 @@ pub struct Agent {
     /// and, with it armed but `JACK_REASONING_AGENT` off, `ReasoningWindow::consult` still spends
     /// nothing and reads no store.
     reasoning: Option<crate::reasoning::ReasoningWindow>,
-    /// #592 / #822: the deliverables extracted from the run's OPENING prompt, armed by
-    /// [`Self::with_deliverable_check`] on every headless driver.
-    ///
-    /// #822 removed the switch and the pre-emptive re-entry that used to read this, so it is no
-    /// longer optional on a headless run — but it stays an `Option` because the INTERACTIVE driver
-    /// never arms it and `#596`'s construction says behaviour there must not move.
+    /// #592: the deliverables extracted from the run's OPENING prompt, armed by
+    /// [`Self::with_deliverable_check`]. `None` on every path that does not opt in, which is what
+    /// keeps the accept site byte-identical without it.
     ///
     /// Extracted once, at arming, from the task statement the run was launched with — never
     /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
@@ -4972,14 +4783,6 @@ pub struct Agent {
             jack_perm::peer_origin::UntrustedText,
         )>,
     >,
-    /// #803 M1: peer inbox ids a DRIVER already put into this turn's input (a drained wake body —
-    /// `peer_wake::drain`). Seeded into the run's `pending_peer_ids` so the fold skips them and
-    /// they are committed when the request that carried them ANSWERS, exactly like a folded block.
-    ///
-    /// The drain used to mark them at drain time, which consumed a body before any request had
-    /// carried it. `take`n once per run at the seam the vec is declared, so a seeded id can never
-    /// leak into a later turn.
-    pending_peer_seeded: Mutex<Vec<u64>>,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -5351,7 +5154,6 @@ impl Agent {
             untrusted_origin: Mutex::new(None),
             inherited_untrusted_origin: Mutex::new(None),
             pending_untrusted_origin: Mutex::new(None),
-            pending_peer_seeded: Mutex::new(Vec::new()),
         };
         // #710: publish the guard's tally so `vitals` can read it while the session runs. Both sides
         // hold the same `Arc`, so the watch reads this session's counts rather than a copy.
@@ -5466,14 +5268,14 @@ impl Agent {
         self
     }
 
-    /// Arm #592 — the **deliverable check** at the stop gate's axis (E) arm.
+    /// Arm #592 — the **deliverable check** at the accept site.
     ///
     /// `task` is the run's ORIGINAL task statement, taken once here rather than re-read from the
     /// transcript mid-run, for `#600`'s reason: a mid-run instruction must not be able to redefine
-    /// what "done" means. Passing `None` leaves the axis (E) arm silent — the interactive driver.
+    /// what "done" means. Passing `None` (the default) leaves the accept site exactly as it was.
     ///
-    /// #822: there is no longer a switch for the caller to resolve first. Every headless driver
-    /// arms this unconditionally, so the check is the shipped behaviour rather than an opt-in.
+    /// The switch is resolved by the CALLER (`DeliverableCheckSetting`), so this builder carries no
+    /// env read: an unarmed agent and an armed-but-off one are the same `None` here.
     #[must_use]
     pub fn with_deliverable_check(mut self, task: Option<&str>) -> Self {
         // #722 (3a): armed even when the prompt names no path. `from_text` yields an empty list
@@ -6580,19 +6382,6 @@ impl Agent {
         }
     }
 
-    /// #803 M1: declare the peer inbox ids the DRIVER already put into this turn's input.
-    ///
-    /// A drained wake body is in `messages` before the run starts, so these are not blocks the fold
-    /// owes — they seed the run's `pending_peer_ids`: the fold skips them (no duplicate
-    /// `[peer inbox]` block for the same words) and the single `commit_peer_presented` after the
-    /// answering request marks them. Replaces rather than appends, one call per turn, so a caller
-    /// that seeds nothing leaves the slot's previous value cleared.
-    pub fn seed_peer_presented(&self, ids: &[u64]) {
-        let mut seeded = self.pending_peer_seeded.lock_ok();
-        seeded.clear();
-        seeded.extend_from_slice(ids);
-    }
-
     /// The advertised catalogue, borrowed.
     fn tools(&self) -> std::sync::MutexGuard<'_, Vec<ToolDefinition>> {
         self.tools
@@ -6649,26 +6438,6 @@ impl Agent {
     pub fn with_queued_prompts(mut self, queue: PromptQueue) -> Self {
         self.prompts = Some(queue);
         self
-    }
-
-    /// #803: this agent's owner key in the shared [`PromptQueue`]'s `delivered` map — its
-    /// `agent_id` on a sub-agent, [`LEAD_OWNER`] on the lead.
-    ///
-    /// Every queue mark this agent sets, and every teardown action it takes, is scoped to this
-    /// value, so a lead's cancel or settle can neither restore a steer a child already delivered
-    /// nor drop one the child never got out.
-    #[must_use]
-    pub fn prompt_owner(&self) -> &str {
-        self.config.agent_id.as_deref().unwrap_or(LEAD_OWNER)
-    }
-
-    /// The shared queued-prompt channel this agent folds from, when one is armed.
-    ///
-    /// #803 review H3: a sub-agent's teardown needs its own handle on the queue to retire only
-    /// its own marks, so the owner key and this accessor travel together.
-    #[must_use]
-    pub fn prompt_queue(&self) -> Option<&PromptQueue> {
-        self.prompts.as_ref()
     }
 
     /// #876: arm the **inbound peer inbox** with this session's state. Once armed, every tool
@@ -7361,12 +7130,7 @@ impl Agent {
         // #474 review finding 3: the peer inbox ids folded into THIS round's request. Held until
         // the model call returns, because the push into `messages` is not a delivery — an aborted
         // or failed turn would otherwise consume a message the model never read.
-        //
-        // #803 M1: seeded from the driver's drain (`pending_peer_seeded`). A drained body is
-        // already IN `messages` when the run starts, so the fold must skip its id here rather than
-        // render the same words again as a `[peer inbox]` block — and both kinds are then committed
-        // by the one `commit_peer_presented` after the answering request.
-        let mut pending_peer_ids: Vec<u64> = self.pending_peer_seeded.lock_ok().drain(..).collect();
+        let mut pending_peer_ids: Vec<u64> = Vec::new();
         // #923: a report folded this run was stopped by the child progress bound, so the job is
         // unfinished. The operator rule is that a budget never stops the job: the lead owes the
         // rest of it and must not end the turn on the partial report. Latched for the RUN so the
@@ -11422,18 +11186,40 @@ impl Agent {
                 });
                 continue;
             }
-            // #822: the deliverable disk fact is now read by the stop gate itself — axis (E),
-            // `stop_verify`, immediately below. There is no pre-emptive re-entry any more: the gate
-            // refuses on the same `self.deliverables` the re-entry used to read, so the check blocks
-            // a claim instead of buying a turn ahead of one. Axis (E)'s reason text and the run's
-            // refusal budget are the enforcement; the re-entry that duplicated both was removed
-            // because seven days of real logs held zero firings for it (#822).
+            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
+            // run did — and none of them looks at the DISK, which is why #711 produced trials that
+            // ended `verified=true` having written nothing the task named. This is that look.
             //
-            // What is deliberately retained with the axis: the disk is still consulted, still
-            // HEADLESS only (an interactive user is reading the answer and can say "you did not
-            // write the file", and `#596`'s construction says behaviour there must not move), and
-            // still not consulted on a hand-off turn, which made no claim about the task.
+            // It is called HERE — before the verify gate below — and that placement is the second
+            // half of #592's fix. It used to sit at the ACCEPT site, past `stop_verify` and past
+            // A.4, and with `JACK_VERIFY_GATE` at its default (the shipped state, and the bench's)
+            // the gate refuses, defers an ending, or continues on every turn, so the accept site
+            // was never reached and the check never ran at all: the `deliverable-check:` marker
+            // appeared only with the gate off. A check that silently does nothing in the
+            // configuration the product actually ships is worse than no check, because the read-out
+            // says the run was clean. Ordered ahead of the gate, the disk is consulted whatever the
+            // gate decides, and the gate then judges a turn the re-entry has already been offered
+            // for.
             //
+            // Clauses, each the narrow direction — see [`Self::deliverable_check_reentry`]:
+            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
+            //      unarmed run reaches the accept return byte-identically;
+            //  (ii) headless only — an interactive user is reading the answer and can say "you did
+            //      not write the file", and `#596`'s construction says behaviour there must not
+            //      move;
+            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
+            //  (iv) bounded, not ONCE (#509 (2)): the re-entry draws on the run's ONE refusal
+            //      budget (`verify.max_refusals`, #647), so a model that answers by not writing the
+            //      file is re-entered up to that bound and no further;
+            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
+            //      means running the task's graded test.
+            if self.deliverable_check_reentry(&mut messages, &used, refusals, observer) {
+                // Same reason as the refusal arms below: a streamed retry can drop the very tool
+                // call the re-entry is asking the model to make.
+                refusals = refusals.saturating_add(1);
+                force_non_stream = true;
+                continue;
+            }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
             // allowance is the run's (`verify.max_refusals`, see DEFAULT_MAX_REFUSALS), and a refusal with the
@@ -14496,6 +14282,86 @@ impl Agent {
                 replan.record_inputs(crate::planner_budget::inputs_fingerprint(&graph));
             }
         }
+    }
+
+    /// #592: run the deliverable check at this turn's end and re-enter ONCE if a deliverable the
+    /// task NAMED is not on disk. Returns whether it re-entered, so the caller can `continue` with
+    /// the same non-streaming retry every other refusal arm uses.
+    ///
+    /// Called from the accept decision **ahead of the verify gate**, not after it. At the pure
+    /// accept site it was unreachable in the shipped configuration: `JACK_VERIFY_GATE` defaults ON
+    /// and the gate refuses, defers or continues on every turn, so the accept site was never
+    /// reached and the check never ran. Ordering it first means the disk is consulted on every
+    /// turn-end whatever the gate decides; the gate then judges a turn the re-entry has already
+    /// been offered for.
+    ///
+    /// Every clause is the narrow direction, because a false re-entry spends a turn and can lose a
+    /// task that had already passed:
+    /// * `self.deliverables` is `None` unless the caller armed the switch — an unarmed run reaches
+    ///   the accept return byte-identically;
+    /// * headless only — an interactive reader can say "you did not write the file", and #596's
+    ///   construction says behaviour there must not move;
+    /// * a hand-off turn made no claim about the task, so it is not a completion claim;
+    /// * bounded, not ONCE (#509 (2)) — the re-entry draws on the run's ONE refusal budget
+    ///   (`verify.max_refusals`), so a model that answers by not writing the file is re-entered up
+    ///   to that bound and no further; the stop gate's axis (E) arm then ends the run prevented
+    ///   rather than on `ok`;
+    /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
+    ///   running the task's graded test.
+    ///
+    /// The `deliverable-check:` line is written on EVERY armed call, accept included, so an A/B can
+    /// tell an arm that never ran from one that ran and found everything.
+    fn deliverable_check_reentry(
+        &self,
+        messages: &mut Vec<Message>,
+        used: &[crate::verify::ToolCall],
+        refusals: u32,
+        observer: Option<&dyn TurnObserver>,
+    ) -> bool {
+        let Some(deliverables) = self
+            .deliverables
+            .as_ref()
+            .filter(|_| self.config.dispatch.headless && !crate::verify::is_handoff_turn(used))
+        else {
+            return false;
+        };
+        // The workspace the paths are resolved against. A prompt path is usually absolute
+        // (`/app/out.txt`), so this only decides the relative case.
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        // #722 (3a): the closing reply's named paths count too. The prompt-only extraction left a
+        // reply saying "saved to /tmp/x.csv" unchecked, so a missing file ended the run on `ok`.
+        let reply = self.last_assistant_text(messages);
+        let unmet = deliverables.unmet_with_reply(&root, &reply);
+        jack_provider::debug::log(&crate::deliverable_check::check_line(
+            deliverables.items.len(),
+            &unmet,
+        ));
+        if unmet.is_empty() {
+            return false;
+        }
+        // #509 (2): the bound is the run's own refusal budget, not a one-shot latch. Past it this
+        // returns false and the stop gate's axis (E) arm — reading the SAME disk fact — ends the
+        // run `prevented`, so the loop cannot run forever and never ends on `ok` over a missing
+        // file.
+        if refusals >= self.config.verify.max_refusals.max(1) {
+            return false;
+        }
+        if let Some(obs) = observer {
+            obs.notice(&format!(
+                "the task names {} deliverable(s) that are not on disk — continuing the run once to \
+                 produce them",
+                unmet.len()
+            ));
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: crate::deliverable_check::reentry_message(&unmet),
+            }],
+            // Harness feedback, not the user's words: never a cue or a pin (#228).
+            is_meta: true,
+        });
+        true
     }
 
     /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
@@ -18081,6 +17947,9 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
+        if !settings.gate {
+            return None;
+        }
         let emit =
             |axis: &'static str, decision: &'static str, score: Option<f64>, reason: &str| {
                 emit_stop_verdict(
@@ -18105,11 +17974,9 @@ impl Agent {
         // refusal budget like every other: the caller hands it back with the missing item, and when
         // the budget is spent the run ends prevented instead of `ok`.
         //
-        // Every clause is the narrow direction: `self.deliverables` is `None` on the interactive
-        // driver and headless only — so an unarmed or interactive run reaches this line and falls
-        // straight through, byte-identically. There is no switch to test since #822: the same disk
-        // fact reaches this arm that reached the removed re-entry, so a headless run is refused on
-        // it here rather than being bought a turn for it above.
+        // Every clause is the narrow direction: `self.deliverables` is `None` unless the caller
+        // armed the switch, and headless only — so an unarmed or interactive run reaches this line
+        // and falls straight through, byte-identically.
         if let Some(deliverables) = self
             .deliverables
             .as_ref()
@@ -18121,15 +17988,6 @@ impl Agent {
             let reply = self.last_assistant_text(messages);
             let unmet = deliverables.unmet_with_reply(&root, &reply);
             if !unmet.is_empty() {
-                // #822: the A/B witness moves here with the enforcement. The removed re-entry wrote
-                // it on every armed call; this arm is now the only place the disk is read, so the
-                // line is written here whenever the check finds something unmet. `queue 592` grades
-                // on it: a line means the check looked and refused, its absence means it cleared
-                // the run. Nothing else in the tree emits this marker.
-                jack_provider::debug::log(&crate::deliverable_check::check_line(
-                    deliverables.items.len(),
-                    &unmet,
-                ));
                 let reason = crate::deliverable_check::reentry_message(&unmet);
                 emit(
                     crate::verify::AXIS_DELIVERABLE_UNMET,
@@ -18153,14 +18011,6 @@ impl Agent {
                     waiting_on_user: false,
                 });
             }
-        }
-        // Everything below is the JUDGE's work, so it stays behind the gate. The disk arm above
-        // alone sits ahead of this line: it asks no judge, so `JACK_VERIFY_GATE=0` must not be able
-        // to skip it — the removed re-entry ran in the loop ahead of `stop_verify` and so never
-        // depended on the gate either, and putting the disk fact behind the gate would have
-        // silently dropped the enforcement on every gate-off install (#822).
-        if !settings.gate {
-            return None;
         }
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
@@ -19185,13 +19035,11 @@ impl Agent {
     /// folded, so a prompt is not re-folded on the next tool round while it waits for the REPL to
     /// decide its fate.
     ///
-    /// **#332/#803: this is the delivery commit.** The instant the text is in `messages` it is part
-    /// of the context the next request is built from, so the prompts are taken from the queue with
-    /// their delivered mark set in the SAME lock ([`PromptQueue::take_undelivered`]) and the
-    /// observer is told to echo each as a user row. Taking and marking atomically is what stops a
-    /// second agent reaching a tool round in the same window from injecting the same steer. Only
-    /// what this call took is marked. The REPL then discards marked entries on a settled turn or
-    /// clears the marks on an unsafe teardown — the decision is not made here.
+    /// **#332: this is the delivery commit.** The instant the text is in `messages` it is part of
+    /// the context the next request is built from, so each inserted key is marked delivered on the
+    /// queue and the observer is told to echo it as a user row. Only what was inserted is marked:
+    /// a dedupe hit (already surfaced this turn) is not. The REPL then discards marked entries on
+    /// a settled turn or clears the marks on an unsafe teardown — the decision is not made here.
     fn peek_queued_prompts(
         &self,
         observer: Option<&dyn TurnObserver>,
@@ -19205,48 +19053,37 @@ impl Agent {
         // Before this every queued prompt was welded into one non-meta user message, so a
         // team-inbox or schedule body became the live ask and the operator's own words were
         // welded to it. Three buckets, operator first, then the team inbox, then a schedule.
-        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, u64)>> =
+        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, String, u64)>> =
             std::collections::BTreeMap::new();
-        let owner = self.prompt_owner();
-        let mut taken = queue.take_undelivered(owner);
-        // #809: a queued KNOWN slash command is code, not prose, and the intercept that runs it is
-        // at the submit site — which is only reached when the line is taken as its OWN turn.
-        // Folding it here would hand `/model` to the model as a user message, so it is skipped.
-        //
-        // The take above also MARKED it, and leaving that mark is just as wrong as folding it: the
-        // settled turn's `discard_delivered` retires owner's marks, so the command would be dropped
-        // without ever running. Unmark what is skipped, and do not admit it to `surfaced` either, so
-        // `take_queued_turn` (which selects on `peek_undelivered`) still offers it the next turn.
-        let mut skipped: Vec<String> = Vec::new();
-        taken.retain(|prompt| {
+        for prompt in queue.peek() {
+            // #809: a queued KNOWN slash command is code, not prose, and the intercept that runs it
+            // is at the submit site — which is only reached when the line is taken as its OWN turn.
+            // Folding it here would hand `/model` to the model as a user message and the settled
+            // turn's `discard_delivered` would then drop the entry, so the command would never run.
+            // Left unfolded it stays queued, and `take_queued_turn` gives it the very next turn.
             if prompt.is_command {
-                skipped.push(prompt.peek_key());
-                false
-            } else {
-                true
+                continue;
             }
-        });
-        for key in skipped {
-            queue.unmark_delivered_by(owner, &key);
-        }
-        // A key this run already surfaced (an earlier round of the same run) is dropped here. The
-        // mark it took stays — the prompt really is in `messages` — and the next round skips it
-        // again through `surfaced`, so the dedupe is unchanged.
-        taken.retain(|prompt| surfaced.insert(prompt.peek_key()));
-        for prompt in taken {
+            let key = prompt.peek_key();
+            if !surfaced.insert(key.clone()) {
+                continue;
+            }
             let rank = match prompt.origin {
                 PromptOrigin::Operator => 0,
                 PromptOrigin::TeamInbox => 1,
                 PromptOrigin::Schedule => 2,
             };
             let seq = prompt.seq();
-            buckets.entry(rank).or_default().push((prompt.text, seq));
+            buckets
+                .entry(rank)
+                .or_default()
+                .push((key, prompt.text, seq));
         }
         if buckets.is_empty() {
             return;
         }
         for (rank, batch) in buckets {
-            let texts: Vec<String> = batch.iter().map(|(text, _)| text.clone()).collect();
+            let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
             // #469: a burst folded into one round keeps its message boundaries visible (a lone
             // prompt is returned verbatim); this is the same renderer the REPL uses at turn start.
             let block = ContentBlock::Text {
@@ -19268,8 +19105,12 @@ impl Agent {
                 content: vec![block],
                 is_meta: rank != 0,
             });
+            let seqs: Vec<u64> = batch.iter().map(|(_, _, seq)| *seq).collect();
+            for (key, _, _) in &batch {
+                queue.mark_delivered(key);
+            }
             if let Some(observer) = observer {
-                for (text, seq) in &batch {
+                for (seq, text) in seqs.iter().zip(texts.iter()) {
                     if rank != 0 {
                         observer.user_message_injected_meta_seq(*seq, text);
                     } else {
@@ -38481,354 +38322,6 @@ mod tests {
             None,
             "an unanswered check fails open"
         );
-    }
-
-    /// **#797: a prompt queued while the lead is blocked inside a foreground `Agent` call is
-    /// delivered by the CHILD, and by exactly one agent.**
-    ///
-    /// The lead's own peek only runs at a tool round of its own turn, and a foreground `Agent`
-    /// call suspends that turn for as long as the child runs (2026-12-22: 2 h 23 min, one call, the
-    /// operator's stop-order reaching no model at all while the pane promised "the model sees it
-    /// at the next tool call"). The child runs tool rounds inside that call, so the child is the
-    /// nearest one — but the lead and the child share ONE queue, and a naive shared peek would
-    /// deliver the same prompt to both and show the steer twice on the grid (#332).
-    ///
-    /// `peek_undelivered` is what prevents that: whichever agent folds the prompt marks it, and
-    /// every later peek skips it. This test arms both agents over one queue and asserts the child
-    /// carries the prompt and the lead does not draw it a second time.
-    #[tokio::test]
-    async fn a_queued_prompt_is_delivered_by_the_child_once_not_by_both_agents() {
-        let queue = PromptQueue::new();
-        let provider_for = |text: &'static str| {
-            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
-                Event::TextDelta { text: text.into() },
-                Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ]))
-        };
-        // The child: a live session agent that reaches a tool round (its turn's first request)
-        // while the prompt is still pending.
-        let child_provider = provider_for("child saw the steer");
-        let child = Agent::new(
-            Box::new(child_provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_queued_prompts(queue.clone());
-        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
-
-        let child_observer = RecordingObserver::new();
-        child
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "long investigation".into(),
-                    }],
-                    is_meta: false,
-                }],
-                Some(&child_observer),
-            )
-            .await
-            .unwrap();
-
-        // The child carried the prompt on its very first request — that is the whole fix.
-        let child_first = child_provider.requests()[0]
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            child_first.contains("stop — change of plan"),
-            "the CHILD must deliver the queued prompt at its next tool round, got: {child_first}"
-        );
-        assert_eq!(
-            child_observer
-                .events()
-                .into_iter()
-                .filter(|e| e.starts_with("user:"))
-                .collect::<Vec<_>>(),
-            vec!["user:stop — change of plan".to_string()],
-            "the child draws the steer as exactly one user row"
-        );
-
-        // The lead comes back from the `Agent` call and takes its own next round. The prompt is
-        // still QUEUED (the peek never removes) and the lead is a different run with its own
-        // `surfaced` set, so only the delivered mark can stop it re-folding the same text.
-        let lead_provider = provider_for("lead ack");
-        let lead = Agent::new(
-            Box::new(lead_provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_queued_prompts(queue.clone());
-        let lead_observer = RecordingObserver::new();
-        lead.run_with(
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "resume".into(),
-                }],
-                is_meta: false,
-            }],
-            Some(&lead_observer),
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            !lead_observer
-                .events()
-                .iter()
-                .any(|e| e == "user:stop — change of plan"),
-            "the lead must NOT draw the steer a second time once the child delivered it: {:?}",
-            lead_observer.events()
-        );
-        assert!(
-            !lead_provider.requests()[0]
-                .messages
-                .iter()
-                .flat_map(|m| &m.content)
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .contains("stop — change of plan"),
-            "and must not re-inject it into the lead's context either"
-        );
-        witness("WITNESS #797 child delivered the queued prompt; lead did not repeat it");
-    }
-
-    /// **#803 review H2: two agents reaching a tool round in the SAME window deliver a steer once.**
-    ///
-    /// The old path was check-then-act: `peek_undelivered` cloned the delivered snapshot, RELEASED
-    /// it, and returned the queue, and the mark only landed much later, after every text had been
-    /// pushed into `messages`. Two agents meeting that gap both saw every key undelivered, both
-    /// injected, and both drew a `user_message_injected_seq` row — the same steer twice on the grid.
-    /// Taking *and* marking under one lock is the fix, so the second agent finds the keys delivered.
-    ///
-    /// Two things are needed to expose it, because the pre-fix window contains **no `await`**: the
-    /// first agent to enter it runs the whole span before the runtime can poll the second one. So
-    /// the agents must be genuinely parallel (`std::thread`, meeting at a barrier) and the span
-    /// itself must be long enough to overlap — a batch of prompts, not one, because the span is one
-    /// clone-and-mark per prompt. Both thread stacks are also the OS's, not a shared scheduler's.
-    ///
-    /// The existing surrogate runs the two agents one after the other, which no scheduling can
-    /// expose. This runs them CONCURRENTLY and repeats.
-    #[test]
-    fn two_agents_in_the_same_window_deliver_a_queued_steer_once() {
-        const STEERS: usize = 40;
-        // Pre-fix each round delivers `STEERS * 2` rows on the failing path, so a broken round is
-        // loud rather than a single extra row in a crowd.
-        for round in 0..3 {
-            let queue = PromptQueue::new();
-            for i in 0..STEERS {
-                queue.enqueue(QueuedPrompt::new(format!("steer-{i}")));
-            }
-            // Both agents sit at the barrier, so they enter `run_with` on their own CPUs together
-            // and reach the first loop-top peek in the same window instead of one after the other.
-            let gate = std::sync::Barrier::new(2);
-            let rows: Vec<Vec<String>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..2)
-                    .map(|_| {
-                        let queue = queue.clone();
-                        let gate = &gate;
-                        scope.spawn(move || {
-                            let rt = tokio::runtime::Builder::new_multi_thread()
-                                .worker_threads(2)
-                                .build()
-                                .expect("runtime");
-                            rt.block_on(async {
-                                let agent = Agent::new(
-                                    Box::new(SharedStub::new(
-                                        StubProvider::new(Quirks::VANILLA).with_script(vec![
-                                            Event::TextDelta {
-                                                text: "done".into(),
-                                            },
-                                            Event::MessageStop {
-                                                stop_reason: StopReason::EndTurn,
-                                            },
-                                        ]),
-                                    )),
-                                    AgentConfig {
-                                        model: "stub-model".into(),
-                                        ..Default::default()
-                                    },
-                                )
-                                .with_queued_prompts(queue);
-                                let observer = RecordingObserver::new();
-                                gate.wait();
-                                agent
-                                    .run_with(
-                                        vec![Message {
-                                            role: Role::User,
-                                            content: vec![ContentBlock::Text { text: "go".into() }],
-                                            is_meta: false,
-                                        }],
-                                        Some(&observer),
-                                    )
-                                    .await
-                                    .unwrap();
-                                observer.events()
-                            })
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("agent thread"))
-                    .collect()
-            });
-            let mut drew: Vec<String> = rows
-                .iter()
-                .flatten()
-                .filter_map(|e| e.strip_prefix("user:").map(str::to_string))
-                .collect();
-            let total = drew.len();
-            drew.sort();
-            drew.dedup();
-            assert_eq!(
-                total,
-                STEERS,
-                "round {round}: exactly {STEERS} rows — not {} (a steer drew twice)",
-                total - total.min(STEERS)
-            );
-            assert_eq!(
-                drew.len(),
-                STEERS,
-                "round {round}: every steer delivered, none repeated: {drew:?}"
-            );
-        }
-    }
-
-    /// Run one CHILD agent over `queue` to completion and return its observer rows. The child is
-    /// given an `agent_id`, so whatever it marks is marked under that id — the child half of both
-    /// H3 tests. It always folds the steer at its first loop-top peek, whatever the script says.
-    async fn child_folds_the_steer(queue: &PromptQueue, agent_id: &str) -> Vec<String> {
-        let child = Agent::new(
-            Box::new(SharedStub::new(
-                StubProvider::new(Quirks::VANILLA).with_script(vec![
-                    Event::TextDelta {
-                        text: "child ok".into(),
-                    },
-                    Event::MessageStop {
-                        stop_reason: StopReason::EndTurn,
-                    },
-                ]),
-            )),
-            AgentConfig {
-                model: "stub-model".into(),
-                agent_id: Some(agent_id.to_string()),
-                ..Default::default()
-            },
-        )
-        .with_queued_prompts(queue.clone());
-        let observer = RecordingObserver::new();
-        child
-            .run_with(
-                vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: "child brief".into(),
-                    }],
-                    is_meta: false,
-                }],
-                Some(&observer),
-            )
-            .await
-            .unwrap();
-        observer.events()
-    }
-
-    /// How many times `events` drew the steer as an operator row.
-    fn steer_rows(events: &[String]) -> usize {
-        events
-            .iter()
-            .filter(|e| *e == "user:stop — change of plan")
-            .count()
-    }
-
-    /// **#803 review H3(a): the lead's cancel must not undo a mark a child already acted on.**
-    ///
-    /// The mark had no owner: `clear_delivered` wiped the whole set, and the lead's next turn
-    /// (`take_queued_turn`) selected through the delivered set. So a child that folded a steer,
-    /// followed by the lead's cancelled turn, lost the mark while the entry was still queued — and
-    /// the lead's next turn drew a steer the child had already delivered. Scoped to its owner, the
-    /// lead's cancel leaves the child's mark standing.
-    #[tokio::test]
-    async fn a_lead_cancel_does_not_restore_a_steer_the_child_already_delivered() {
-        let queue = PromptQueue::new();
-        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
-
-        // The child reaches a tool round and folds the steer — one row, and the mark.
-        let drew = child_folds_the_steer(&queue, "child-1").await;
-        assert_eq!(
-            steer_rows(&drew),
-            1,
-            "precondition: the child delivered the steer: {drew:?}"
-        );
-
-        // The LEAD's turn is cancelled while the entry is still queued.
-        queue.clear_delivered();
-
-        assert!(
-            queue.peek_undelivered().is_empty(),
-            "the lead's next turn must not repeat a steer the child already delivered"
-        );
-        assert_eq!(
-            queue.len(),
-            1,
-            "and the prompt stays queued for its own turn"
-        );
-    }
-
-    /// **#803 review H3(b): a cancelled child's steer is not dropped by the lead's settle.**
-    ///
-    /// `discard_delivered` retained over the whole queue against the whole set, so the LEAD's
-    /// settled turn threw away anything anyone had marked. A child stopped before its request went
-    /// out had folded the steer into a context no model ever read — and the lead's settle then
-    /// discarded it, so neither model saw it. Only the settling owner's own entries go.
-    ///
-    /// The child here runs to completion rather than being cancelled (a bare agent run leaves the
-    /// queue alone either way); what matters is that the entry is still queued and still marked
-    /// **by the child** when the lead settles.
-    #[tokio::test]
-    async fn a_lead_settle_does_not_discard_a_steer_a_child_is_holding() {
-        let queue = PromptQueue::new();
-        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
-        let drew = child_folds_the_steer(&queue, "child-1").await;
-        assert_eq!(
-            steer_rows(&drew),
-            1,
-            "precondition: the child delivered the steer: {drew:?}"
-        );
-
-        // The LEAD's turn settles.
-        queue.discard_delivered();
-
-        assert_eq!(
-            queue.len(),
-            1,
-            "the lead's settle must not drop a steer the child is still holding"
-        );
-        // Still owed to the child's own turn, and taken exactly once.
-        assert_eq!(
-            queue.take_one().map(|p| p.text),
-            Some("stop — change of plan".to_string())
-        );
-        assert_eq!(queue.len(), 0);
     }
 
     #[tokio::test]

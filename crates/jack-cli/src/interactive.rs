@@ -862,15 +862,10 @@ fn names_known_command(
 /// operator's `is_meta: false` user turn and make it the live ask, which is the whole exposure
 /// #400 closes. Differing origins fall through to the oldest-first single-prompt path, so each
 /// origin reaches the turn-start seam on its own and gets its own `is_meta`.
-///
-/// #803 review H3(a): only prompts **no agent has delivered** are candidates. A steer a child
-/// already folded into a live turn was drawn on the grid by that child; taking it here as well
-/// would run its own turn and draw it a second time. A delivered prompt stays queued until the
-/// settle decides, so the selection — not the queue — is what has to skip it.
 fn take_queued_turn(
     queued: &jack_core::PromptQueue,
 ) -> Option<(String, Vec<jack_core::QueuedPrompt>)> {
-    let pending = queued.peek_undelivered();
+    let pending = queued.peek();
     let is_plain = |prompt: &jack_core::QueuedPrompt| {
         !matches!(
             prompt.text.trim_start().chars().next(),
@@ -882,14 +877,14 @@ fn take_queued_turn(
         && pending.iter().all(is_plain)
         && pending.iter().all(|p| Some(p.origin) == first_origin)
     {
-        let taken = queued.take_undelivered_any();
+        let taken = queued.take_all();
         let texts: Vec<String> = taken.iter().map(|p| p.text.clone()).collect();
         Some((jack_core::coalesce_user_prompts(&texts), taken))
     } else {
         // #891: the taken prompt comes back whole, not just its text — the turn start needs its
         // `seq` to turn the pending row it already drew into the real user row.
         queued
-            .take_oldest_undelivered()
+            .take_one()
             .map(|prompt| (prompt.text.clone(), vec![prompt]))
     }
 }
@@ -4568,10 +4563,6 @@ pub async fn run_interactive(
         // same `report_wake` Notify the idle loop already selects on.
         Some(monitor_sink.clone()),
         reports_inbox.clone(),
-        // #797: the same queued-prompt channel the lead arms, so a steer typed while the lead is
-        // blocked inside an `Agent` call reaches a model at the child's next tool round instead of
-        // waiting for the call to return. One shared queue; `peek_undelivered` delivers once.
-        queued_prompts.clone(),
         // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
         // this session's id, transcript path and cwd. The lead's own observer gets a clone (#388).
         Some(hook_seam.clone()),
@@ -6959,15 +6950,6 @@ pub async fn run_interactive(
                 // the origin armed for the next operator turn.
                 let drained = crate::peer_wake::drain(&peer_inbox, &peer_inbox_state);
                 let peer_drain_untrusted = drained.untrusted.clone();
-                // #803 M1: the drain no longer marks its items presented — that consumes the body
-                // BEFORE any request carried it, and `mark_presented` is first-write-wins with no
-                // reset path. Seed the ids instead: the fold skips them (no duplicate block for the
-                // same words) and the run's own `commit_peer_presented` marks them once the request
-                // carrying the body has ANSWERED. A turn that dies first — a cancel, a producer
-                // error — leaves them unpresented AND out of the queue this drain took them from,
-                // so the next drain re-serves them from the inbox state seam (`unpresented`),
-                // which is the same fallback #803's race fix uses.
-                agent.seed_peer_presented(&drained.ids);
                 history.extend(drained.messages);
                 let start = history.len();
                 if let Some((from, body)) = &peer_woke {
@@ -7889,8 +7871,6 @@ pub async fn run_interactive(
                         // #332: the turn was torn down. Any prompt it folded into its context may
                         // have gone down with it (the history above is re-read from disk), so it
                         // must not be treated as delivered — it stays queued and gets its own turn.
-                        // #803 H3: only the LEAD's marks; a child that delivered a steer is still
-                        // alive under this turn and must keep its mark or the steer repeats.
                         jack_provider::debug::log(&input_discard_line(
                             turn,
                             "cancelled",
@@ -8120,7 +8100,6 @@ pub async fn run_interactive(
                     Some(Err(err)) => {
                         // #332: the turn errored, so a prompt it folded in may not have reached
                         // the model — forget the marks; it stays queued for its own turn.
-                        // #803 H3: the lead's marks only, as on the cancel arm.
                         jack_provider::debug::log(&input_discard_line(
                             turn,
                             "error",
