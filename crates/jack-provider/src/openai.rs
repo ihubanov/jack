@@ -3395,6 +3395,68 @@ mod tests {
         );
     }
 
+    /// #846: a composer paste (an `Image` block on a USER message) must reach the wire as an
+    /// `image_url` part, and the operator's text must survive beside it.
+    ///
+    /// The tool-result path above is covered; this is the paste path. Nothing pinned it, which is
+    /// how a dropped paste shipped: the row kept a `[Image #1]` label, so the model read prose
+    /// naming a picture and answered "I can't read the image". Measured live against the operator's
+    /// own gateway (an OpenAI-style route, `deepseek-ai/DeepSeek-V4.1-Flash-1214`): the endpoint
+    /// answers such a part with HTTP 200 and `multimodal_tokens.image: 184`, so a missing part
+    /// here is a bug on our side and never a capability gap.
+    #[test]
+    fn a_pasted_user_image_reaches_the_wire_as_an_image_part() {
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "what is wrong here? [Image #1]".into(),
+                    },
+                    ContentBlock::Image {
+                        data: "iVBORw0KGgo=".into(),
+                        media_type: "image/png".into(),
+                    },
+                ],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let msgs = body["messages"].as_array().expect("messages array");
+        // A parts array, not a bare string: the text part first, then the image part.
+        let parts = msgs[0]["content"]
+            .as_array()
+            .expect("content must be parts");
+        assert_eq!(parts[0]["type"], "text", "the operator's words come first");
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("what is wrong here?"),
+            "the text must survive beside the image: {parts:?}"
+        );
+        assert_eq!(parts[1]["type"], "image_url", "the paste is an image part");
+        assert_eq!(
+            parts[1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=",
+            "the payload must survive as a data URL, not be dropped: {parts:?}"
+        );
+        assert!(
+            !body.to_string().contains("image omitted"),
+            "a user image is never a stand-in: {parts:?}"
+        );
+    }
+
     #[test]
     fn a_mixed_tool_result_keeps_its_text_beside_the_standin() {
         // The omission must not swallow the sibling text blocks: the tool result the model needs is
