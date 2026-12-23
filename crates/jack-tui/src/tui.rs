@@ -2524,7 +2524,10 @@ impl<B: Backend> TuiUi<B> {
         // once at least one character follows the slash (`/d`, `/dkg-`). Plugin COMMANDS above keep
         // their bare-`/` behavior (#535). Slash-menu only: a skill line still reaches the model
         // exactly as typing it does today.
-        if text.strip_prefix('/').is_some_and(|rest| !rest.trim().is_empty()) {
+        if text
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.trim().is_empty())
+        {
             extra_names.extend(
                 self.slash_skill_commands
                     .lock()
