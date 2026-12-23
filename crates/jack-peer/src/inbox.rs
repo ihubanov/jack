@@ -26,6 +26,110 @@ use std::thread::JoinHandle;
 
 use std::io;
 
+/// How long a connection is kept open, after a reply has gone out, with nothing more to read.
+///
+/// The release must key on the sender going **quiet**, not on it closing (#775). Every test the
+/// earlier #775 work added closes the write side, so every one of them releases on a FIN — but a
+/// sender is under no obligation to ever send one: a Remote Control sender holds the connection
+/// open outright, and the official runtime can read its receipt and close whenever it likes.
+/// Against such a sender the read loop parks in `read_line` for the life of the connection, the
+/// caller's connection thread is held with it, and the sender sees no EOF to wait on.
+///
+/// Measured against a live session with the write side held open: no EOF in 8 s, on both wires;
+/// with a half-close, 0.5–0.8 ms. So the wait here is the only thing between a quiet sender and
+/// its release.
+///
+/// 250 ms is chosen to be far inside the sender's own [`crate::client::RECEIPT_TIMEOUT`] (5 s) —
+/// the sender bills its timeout on the linger, so this must be much shorter than it — while still
+/// being generous for a client that means to send another frame on the same connection. Idle time
+/// is only ever paid once, at the end of a connection that has gone quiet.
+#[cfg(unix)]
+const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The bound on ONE read: the longest a connection may hold a thread without producing a whole
+/// line (#840 M1, L1).
+///
+/// [`IDLE_RELEASE`] is only consulted at a frame BOUNDARY, so on its own it bounds the second frame
+/// onward and nothing before it: a peer that connects and writes nothing parks the first
+/// `read_line` for the life of the process, and so does one that writes half a line and stops.
+/// This is the backstop for both — a read that produces no line inside it ends the connection.
+///
+/// It is a safety net, not the policy: a sender that is merely thinking is released by
+/// [`IDLE_RELEASE`] first, three orders of magnitude earlier. It is also the reason
+/// [`MAX_CONNECTIONS`] can wait rather than drop — a slot is back within this bound.
+const FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The most connections served at once (#840 M1). `serve` spawns a thread per connection, so
+/// without a cap a local peer that passes the uid check can buy unbounded threads by opening
+/// sockets. At the cap the accept loop waits for a slot, which is what the listen backlog is for.
+const MAX_CONNECTIONS: usize = 64;
+
+/// The in-flight connection count, so `serve` cannot spawn past [`MAX_CONNECTIONS`] (#840 M1).
+#[cfg(unix)]
+struct ConnSlots {
+    live: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+/// One occupied slot, released on drop.
+#[cfg(unix)]
+struct ConnPermit(std::sync::Arc<ConnSlots>);
+
+#[cfg(unix)]
+impl ConnSlots {
+    fn new() -> Self {
+        Self {
+            live: std::sync::Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Block until a slot is free, then take it.
+    fn acquire(self: &std::sync::Arc<Self>) -> ConnPermit {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        while *live >= MAX_CONNECTIONS {
+            live = self.freed.wait(live).unwrap_or_else(|e| e.into_inner());
+        }
+        *live += 1;
+        ConnPermit(std::sync::Arc::clone(self))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut live = self.0.live.lock().unwrap_or_else(|e| e.into_inner());
+        *live = live.saturating_sub(1);
+        self.0.freed.notify_one();
+    }
+}
+
+/// Whether `stream` has a byte to read within `wait`, or already has one buffered in `reader`.
+#[cfg(unix)]
+fn readable_within(reader: &BufReader<UnixStream>, wait: std::time::Duration) -> bool {
+    // Buffered bytes short-circuit to "live" without touching the fd: a sender that has already
+    // sent its next frame must not be cut off just because it beat the poll by a hair.
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let mut raw = libc::pollfd {
+        fd: reader.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `raw` is one initialized `pollfd` for a live fd owned by `reader`, and the count is
+    // its length. `poll` only reads/writes the descriptors it is given.
+    let ready = unsafe { libc::poll(&mut raw, 1, wait.as_millis() as libc::c_int) };
+    // #840 L3: the result was read as a boolean, so `-1` (an error) fell into the same arm as
+    // `0` (expiry) and an interrupted poll released a perfectly deliverable connection. A signal
+    // is not the sender going quiet, so EINTR counts as live and the loop gets another window.
+    match ready {
+        n if n > 0 => true,
+        0 => false,
+        _ => std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+    }
+}
+
 /// The transport does not exist on this target yet: an explicit refusal, never a silent no-op.
 #[cfg(windows)]
 fn unsupported() -> io::Error {
@@ -75,59 +179,23 @@ impl SocketIdentity {
 ///
 /// Removes its socket file on drop (the upstream tool's socket disappears when the process exits)
 /// — but only if the path still names the node this inbox created.
+///
+/// The inbox keeps NO id set and dedupes nothing (#840 v4 M1). An id is only worth carrying if the
+/// same id can arrive twice for one logical send. Nothing does that: `send_message_tracked` is one
+/// write on one connection whose `Silent` reply is handed back to the caller, and any re-send is the
+/// MODEL calling the tool again — which, while the id was derived from the content, minted a fresh
+/// id for a repeat and so never matched anyway. The official wire mints a fresh uuid per send for
+/// the same reason.
+///
+/// So every frame that arrives is delivered, and two identical messages 30 s apart are two
+/// messages. That is the point: the old collapse was invisible harm. A dropped second "yes" was
+/// receipted `Delivered` exactly like the first, so neither the sender nor the operator could tell
+/// it had been swallowed, and the 120 s window decided the question with no signal.
 pub struct PeerInbox {
     path: PathBuf,
     #[cfg(unix)]
     listener: UnixListener,
     identity: SocketIdentity,
-    /// #254: `msg_id`s already taken in, with the instant each was last seen, so a resend is not
-    /// delivered twice. Behind an `Arc` because each connection is handled on its own thread
-    /// (#908) and a resend always arrives on a FRESH connection — per-connection state would
-    /// dedupe nothing.
-    #[cfg(unix)]
-    seen: SeenIds,
-}
-
-/// The recent `msg_id` set behind a [`PeerInbox`] (#254).
-///
-/// Bounded by age and by count: a sender resends within seconds (it is retrying a receipt it did
-/// not get), so a short window is enough, and the cap stops a long-lived session's inbox growing
-/// without limit. An id older than [`DEDUPE_WINDOW`] is a new send, not a resend.
-#[cfg(unix)]
-type SeenIds = std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>;
-
-/// How long a taken-in `msg_id` suppresses a second delivery (#254).
-///
-/// The sender's receipt timeout is seconds, so a resend lands well inside this. Longer than that
-/// and a deliberate re-send of the same bytes would be swallowed.
-#[cfg(unix)]
-const DEDUPE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// The cap on remembered ids, so the window cannot grow the set without bound (#254).
-#[cfg(unix)]
-const DEDUPE_MAX: usize = 256;
-
-/// Record `id` and answer whether it was FRESH — `false` when it is a resend (#254).
-///
-/// Called under the lock, so two connections racing the same resend cannot both see it as fresh.
-/// Expired ids and the oldest over [`DEDUPE_MAX`] are pruned on the way through, so the set stays
-/// bounded without a sweeper thread.
-///
-/// `None` (a bare `handle_stream`, no inbox behind it) is always fresh.
-#[cfg(unix)]
-fn mark_seen(seen: Option<&SeenIds>, id: &str) -> bool {
-    let Some(seen) = seen else { return true };
-    let mut ids = seen.lock().unwrap_or_else(|e| e.into_inner());
-    let now = std::time::Instant::now();
-    ids.retain(|(_, at)| now.duration_since(*at) < DEDUPE_WINDOW);
-    if ids.iter().any(|(seen_id, _)| seen_id == id) {
-        return false;
-    }
-    ids.push((id.to_owned(), now));
-    if ids.len() > DEDUPE_MAX {
-        ids.remove(0);
-    }
-    true
 }
 
 /// Whether `meta` describes a socket PARENT directory this session may bind inside (#384).
@@ -285,8 +353,6 @@ impl PeerInbox {
             path,
             listener,
             identity,
-            #[cfg(unix)]
-            seen: SeenIds::default(),
         })
     }
 
@@ -340,14 +406,19 @@ impl PeerInbox {
     {
         std::thread::spawn(move || {
             let on_message = std::sync::Arc::new(on_message);
-            let seen = std::sync::Arc::clone(&self.seen);
+            // #840 M1: a thread per connection with no ceiling is a one-line denial of service for
+            // any local process that can pass the uid check. A slot is taken before the spawn and
+            // released when the connection ends; at the cap this waits rather than dropping the
+            // connection, and `FIRST_FRAME_TIMEOUT` means a slot is back within seconds.
+            let slots = std::sync::Arc::new(ConnSlots::new());
             for stream in self.listener.incoming() {
                 match stream {
                     Ok(stream) => {
                         let on_message = std::sync::Arc::clone(&on_message);
-                        let seen = std::sync::Arc::clone(&seen);
+                        let permit = slots.acquire();
                         std::thread::spawn(move || {
-                            let _ = Self::handle_stream_seen(stream, &*on_message, Some(&seen));
+                            let _permit = permit;
+                            let _ = Self::handle_stream_from(stream, current_uid(), &*on_message);
                         });
                     }
                     Err(_) => break,
@@ -377,24 +448,7 @@ impl PeerInbox {
     where
         F: Fn(Frame),
     {
-        Self::handle_stream_seen(stream, on_message, None)
-    }
-
-    /// [`PeerInbox::handle_stream`] with an optional shared `seen` set for resend dedupe (#254).
-    ///
-    /// `None` keeps the old behaviour (every envelope delivered) and is what a bare
-    /// `handle_stream` does; `serve` passes the inbox's set so a resend is receipted but not
-    /// delivered twice.
-    #[cfg(unix)]
-    fn handle_stream_seen<F>(
-        stream: UnixStream,
-        on_message: &F,
-        seen: Option<&SeenIds>,
-    ) -> io::Result<()>
-    where
-        F: Fn(Frame),
-    {
-        Self::handle_stream_from(stream, current_uid(), on_message, seen)
+        Self::handle_stream_from(stream, current_uid(), on_message)
     }
 
     /// [`PeerInbox::handle_stream`] with the expected uid injected, so the refusal arm can be
@@ -404,12 +458,15 @@ impl PeerInbox {
         stream: UnixStream,
         expected_uid: u32,
         on_message: &F,
-        seen: Option<&SeenIds>,
     ) -> io::Result<()>
     where
         F: Fn(Frame),
     {
         authorize_peer(&stream, expected_uid)?;
+        // #840 M1/L1: bound every individual read, so a connection that never finishes a line —
+        // none at all, or half of one — releases its thread instead of parking forever. See
+        // [`FIRST_FRAME_TIMEOUT`]; the per-connection policy is still [`IDLE_RELEASE`].
+        stream.set_read_timeout(Some(FIRST_FRAME_TIMEOUT))?;
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
         // #775 (reopened): the READ side runs on its own thread for the life of this connection,
@@ -429,7 +486,7 @@ impl PeerInbox {
         let (deliver_tx, deliver_rx) = mpsc::channel::<Frame>();
         std::thread::scope(|scope| {
             let reader_side =
-                scope.spawn(move || Self::pump(&mut reader, &mut writer, &deliver_tx, seen));
+                scope.spawn(move || Self::pump(&mut reader, &mut writer, &deliver_tx));
             for frame in deliver_rx {
                 on_message(frame);
             }
@@ -445,11 +502,24 @@ impl PeerInbox {
         reader: &mut BufReader<UnixStream>,
         writer: &mut UnixStream,
         deliver_tx: &mpsc::Sender<Frame>,
-        seen: Option<&SeenIds>,
     ) -> io::Result<()> {
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            // #840 M1/L1: a read that produces nothing inside the bound ends the connection. This
+            // is a `WouldBlock`/`TimedOut` on the stream's read timeout — a connection that never
+            // started a frame, or stopped halfway through one — and it is the only way either case
+            // gets released, since the release below only fires at a frame boundary.
+            let read = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    0
+                }
+                Err(err) => return Err(err),
+            };
+            if read == 0 {
                 break;
             }
             if line.trim().is_empty() {
@@ -469,6 +539,8 @@ impl PeerInbox {
                 // sender's own reply socket, a different connection, so this arm neither carries
                 // nor delays it.
                 Ok(Frame::Message { .. }) => {
+                    // #840 v4 M1: no dedupe. Every message frame is delivered, so two identical
+                    // sends are two messages; see the note above `PeerInbox`.
                     deliver = Some(Frame::parse(&line).unwrap());
                     Some(Frame::delivered().to_wire())
                 }
@@ -494,16 +566,13 @@ impl PeerInbox {
                         // The reply is now shaped for the runtime that is waiting on it, and is
                         // written before `on_message` runs (that call can block on a turn's lock).
                         //
-                        // #254 dedupe: a resend is RECEIPTED again — the sender needs the receipt
-                        // or it keeps retrying — but not DELIVERED again, so the turn does not
-                        // carry the same message twice. An envelope with no `msg_id` matches
-                        // nothing, so it is always taken as fresh rather than deduping every
-                        // id-less envelope against every other.
-                        let fresh = incoming.msg_id.is_empty() || mark_seen(seen, &incoming.msg_id);
-                        if fresh {
-                            deliver = Some(Frame::message(who, incoming.body, incoming.from));
-                        }
-                        Some(crate::official::receipt(Some(&incoming.msg_id), !fresh))
+                        // #840 v4 M1, official path: no dedupe here either. The id is echoed in
+                        // the receipt because the sender ties the receipt to its send, but it does
+                        // not gate delivery — so an official peer's repeated "yes" is delivered.
+                        deliver = Some(Frame::message(who, incoming.body, incoming.from));
+                        Some(crate::official::receipt(
+                            (!incoming.msg_id.is_empty()).then_some(incoming.msg_id.as_str()),
+                        ))
                     }
                     None => Some(Frame::unrecognised().to_wire()),
                 },
@@ -519,11 +588,22 @@ impl PeerInbox {
             if let Some(frame) = deliver {
                 let _ = deliver_tx.send(frame);
             }
+            // #775: a reply has gone out, so from here the connection is only worth holding while
+            // the sender still has something to say. Wait a bounded idle on THIS thread — it does
+            // not sit behind `on_message`, which is why a busy turn cannot delay it — and end the
+            // connection if it expires. A sender that sends another frame or a FIN is picked up at
+            // once, so this is not a cap on a live multi-frame sender.
+            if !readable_within(reader, IDLE_RELEASE) {
+                break;
+            }
         }
-        // The sender reached EOF, so there is nothing more to read and the caller's thread may
-        // still be inside a callback. THE EOF IS WHAT THE SENDER IS WAITING ON, so send it now
-        // rather than waiting out the turn — unconditionally, not only when a probe happened to
-        // catch the FIN (#717 for the position, #775 for it no longer being a guess).
+        // The loop ended: the sender reached EOF, or the receiver decided the connection had gone
+        // quiet, or a read inside it never finished a line (#840 M1/L1 — on those two no FIN
+        // happened at all, the receiver chose to leave). Either way there is nothing more to read
+        // and the caller's thread may still be inside a callback. THE EOF IS WHAT THE SENDER IS
+        // WAITING ON, so send it now rather than waiting out the turn — unconditionally, not only
+        // when a probe happened to catch the FIN (#717 for the position, #775 for it no longer
+        // being a guess).
         // Best-effort: a peer that has already gone must not turn a delivery that landed into an
         // error.
         let _ = writer.shutdown(std::net::Shutdown::Write);
@@ -1252,6 +1332,183 @@ mod tests {
         let _ = handle.join();
     }
 
+    /// **#775, third time**: the release must not depend on the sender ever CLOSING.
+    ///
+    /// Every release test above half-closes its write side, so every one of them releases on a
+    /// FIN. A sender is not obliged to send one. A Remote Control sender holds the connection
+    /// open outright, and an official sender is free to read its receipt and close whenever it
+    /// likes. Measured against a live session with the write side HELD OPEN: no EOF at all inside
+    /// 8 s, on both wires, against 0.5–0.8 ms when the same probe half-closes. The connection thread is held for the life of the connection, so the sender
+    /// bills its whole receipt timeout for a message that landed — the reported symptom exactly.
+    ///
+    /// This test therefore holds the write side open for the WHOLE measurement — there is no
+    /// `shutdown` anywhere in it — and requires the EOF inside 500 ms of the receipt while the
+    /// callback is gated. On the pre-fix tree the read loop parks in `read_line` and the EOF never
+    /// comes.
+    #[test]
+    fn a_sender_that_never_closes_is_still_released_after_the_receipt() {
+        let path = tmp_socket("eof-open");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        // Closed only when the test drops it: the callback outlasts the whole send.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    seen_tx.send(f).unwrap();
+                    // Stands in for the turn holding the lock delivery needs.
+                    let _ = gate_rx.recv();
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        // The official envelope, verbatim (the same capture the other official tests use).
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-775-open","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#775-OPEN: inert fixture. No action requested.\n\n"#,
+            r#"</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer.write_all(wire.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        // NO half-close here: `writer` is only dropped at the end of the test, so the only thing
+        // that can release this connection is the receiver deciding it has gone quiet.
+
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
+        assert_eq!(
+            crate::official::parse_receipt(&line),
+            Some(crate::official::OfficialReceipt::Queued),
+            "the receipt must still be in the sender's own dialect, got {line:?}"
+        );
+        let receipt_at = std::time::Instant::now();
+
+        // The read is bounded well inside the sender's receipt timeout, so a regression fails with
+        // the elapsed number rather than a bare block.
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .unwrap();
+        let mut tail = String::new();
+        match reader.read_line(&mut tail) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF after the receipt, got {n} more bytes: {tail:?}"),
+            Err(err) => panic!(
+                "Jack kept the connection open for a sender that never closes — the EOF waited on \
+                 a FIN that never came ({:?}), which is the receipt-timeout linger (#775)",
+                err.kind()
+            ),
+        }
+        let waited = receipt_at.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the EOF must follow the receipt promptly, not the sender's close: {waited:?}"
+        );
+
+        // Delivery still happened, and still reached the callback.
+        assert!(
+            matches!(
+                seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Frame::Message { .. })
+            ),
+            "the message must still be delivered to the callback"
+        );
+
+        drop(gate);
+        drop(writer);
+        let _ = handle.join();
+    }
+
+    /// The control the idle release needs: a LIVE multi-frame sender must not be cut off.
+    ///
+    /// The release now fires on silence, so a sender that is between frames is the case most at
+    /// risk of being shut down early. Three frames on one connection, 100 ms apart — well inside
+    /// [`IDLE_RELEASE`] — must all be receipted on the same connection, and only then does the
+    /// EOF come. Order is asserted, because the FIFO channel is what makes it meaningful.
+    #[test]
+    fn a_sender_that_keeps_sending_is_not_cut_off_between_frames() {
+        let path = tmp_socket("eof-live");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| seen_tx.send(f).unwrap();
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+
+        for n in 0..3 {
+            writer
+                .write_all(
+                    Frame::message("peer-live", format!("M-{n}"), "uds:/tmp/x.sock")
+                        .to_wire()
+                        .as_slice(),
+                )
+                .unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .unwrap_or_else(|err| panic!("frame {n} was cut off before its receipt: {err}"));
+            assert!(
+                Frame::parse(&line).is_ok_and(|f| f.is_delivered()),
+                "frame {n} must be receipted on the same connection, got {line:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // And the connection is released once it does go quiet.
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut tail = String::new();
+        reader
+            .read_line(&mut tail)
+            .unwrap_or_else(|err| panic!("no EOF after the last frame: {err}"));
+
+        let got: Vec<String> = (0..3)
+            .map(|_| {
+                match seen_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                {
+                    Frame::Message { text, .. } => text,
+                    other => panic!("expected a message, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            got,
+            ["M-0", "M-1", "M-2"],
+            "all three must be delivered, in order"
+        );
+
+        let _ = handle.join();
+    }
+
     ///
     /// Acking earlier must not make an absent peer look delivered. Connecting to a path with no
     /// listener is the true-gone case; a socket whose inbox has been dropped and unlinked is the
@@ -1367,21 +1624,25 @@ mod tests {
     /// must therefore come back with a receipt the official runtime can parse, and inside its own
     /// timeout, or the sender keeps retrying — but only the FIRST may reach the turn, or the same
     /// message appears twice.
+    /// #840 v4 M1 RED: the same OFFICIAL envelope sent twice is delivered TWICE.
+    ///
+    /// The complaint that reopened this: an official-runtime peer saying "yes" twice inside the
+    /// dedupe window had its second copy swallowed, and both copies were receipted identically, so
+    /// nothing on either side could tell. Since no transport retry re-presents an id, every copy on
+    /// the wire is a delivery.
     #[test]
-    fn a_resent_official_envelope_is_receipted_but_delivered_once() {
+    fn a_resent_official_envelope_is_delivered_twice() {
         let path = tmp_socket("dedupe");
         let inbox = PeerInbox::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
         let handle = {
             let listener = inbox.listener.try_clone().unwrap();
-            let seen = std::sync::Arc::clone(&inbox.seen);
             std::thread::spawn(move || {
                 let on_message = move |f: Frame| tx.send(f).unwrap();
-                // Two connections, as a resending sender makes them: dedupe must survive the
-                // first connection being closed.
+                // Two connections, as a resending sender makes them.
                 for _ in 0..2 {
                     let (stream, _) = listener.accept().unwrap();
-                    PeerInbox::handle_stream_seen(stream, &on_message, Some(&seen)).unwrap();
+                    PeerInbox::handle_stream(stream, &on_message).unwrap();
                 }
             })
         };
@@ -1407,7 +1668,7 @@ mod tests {
             let mut reader = BufReader::new(stream);
             reader
                 .get_mut()
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
             let mut line = String::new();
             reader.read_line(&mut line).unwrap_or_else(|err| {
@@ -1423,41 +1684,35 @@ mod tests {
             drop(writer);
         }
 
-        // Delivered exactly once: the first is a message, the second must not arrive at all.
-        assert!(
-            matches!(
-                rx.recv_timeout(std::time::Duration::from_secs(5)),
-                Ok(Frame::Message { .. })
-            ),
-            "the first send must be delivered"
-        );
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "the resend must be receipted but NOT delivered a second time"
-        );
-        assert!(
-            receipts[1].contains("duplicate"),
-            "the resend's receipt says so, got {:?}",
-            receipts[1]
-        );
+        // Delivered TWICE: that is the point. Both receipts are readable by the sender's runtime,
+        // and neither claims the copy was a duplicate, because nothing was suppressed.
+        for _ in 0..2 {
+            assert!(
+                matches!(
+                    rx.recv_timeout(std::time::Duration::from_secs(30)),
+                    Ok(Frame::Message { .. })
+                ),
+                "each identical send must be delivered (#840 v4 M1)"
+            );
+        }
+        for (i, line) in receipts.iter().enumerate() {
+            assert!(
+                !line.contains("duplicate"),
+                "receipt {i} must not call itself a duplicate, got {line:?}"
+            );
+        }
 
         handle.join().unwrap();
     }
 
-    /// #254: a RESENT envelope is receipted again but delivered only once.
+    /// #840 v4 M1: an identical official envelope sent twice is delivered TWICE and receipted
+    /// twice.
     ///
-    /// This is the duplicate half of the bug. The sender resends because it got no receipt; once
-    /// it gets one it stops, but a second copy is already in flight (or a sender that lost the
-    /// first race still retries), and each copy used to become another item in the turn. The
-    /// receipt must keep coming — a silent resend just loses the sender again — so the resend is
-    /// answered and only its DELIVERY is suppressed.
-    ///
-    /// Both connections are driven through `serve`, because that is the only path that passes the
-    /// inbox's dedupe set (a resend always arrives on a fresh connection, so per-connection state
-    /// would dedupe nothing).
+    /// The sender resent because it got no receipt; #840 fixed that timeout, so a resend now only
+    /// happens when the model sends again — which is a real second message and must not vanish.
+    /// Both connections are driven through `serve`, as a resending sender makes them.
     #[test]
-    fn a_resent_envelope_is_receipted_again_but_delivered_once() {
+    fn a_resent_envelope_is_receipted_and_delivered_each_time() {
         let path = tmp_socket("dupe");
         let inbox = PeerInbox::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1489,7 +1744,7 @@ mod tests {
             let mut reader = BufReader::new(stream);
             reader
                 .get_mut()
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .unwrap();
             let mut line = String::new();
             reader
@@ -1498,33 +1753,29 @@ mod tests {
             receipts.push(line);
         }
 
-        // BOTH sends were receipted, and in the dialect the sender can read. The second says it
-        // was a duplicate, so the wire shows what happened rather than silently dropping it.
+        // BOTH sends were receipted, and in the dialect the sender can read. Neither receipt calls
+        // itself a duplicate, because nothing was suppressed.
         for (i, line) in receipts.iter().enumerate() {
             assert!(
                 crate::official::parse_receipt(line).is_some(),
                 "send {i} must be receipted in the sender's dialect, got {line:?}"
             );
+            assert!(
+                !line.contains("duplicate"),
+                "receipt {i} must not call itself a duplicate, got {line:?}"
+            );
         }
-        assert!(
-            receipts[1].contains("duplicate"),
-            "the resend receipt must say it was a duplicate, got {:?}",
-            receipts[1]
-        );
 
-        // …but the turn is handed the body ONCE.
-        let first = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        match first {
-            Frame::Message { text, .. } => {
-                assert!(text.contains("JACK-#254-DUPE"), "got {text:?}");
+        // …and the turn is handed the body TWICE (#840 v4 M1).
+        for i in 0..2 {
+            let got = rx.recv_timeout(std::time::Duration::from_secs(30));
+            match got {
+                Ok(Frame::Message { text, .. }) => {
+                    assert!(text.contains("JACK-#254-DUPE"), "copy {i} got {text:?}");
+                }
+                other => panic!("expected delivered copy {i}, got {other:?}"),
             }
-            other => panic!("expected the delivered message, got {other:?}"),
         }
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(250))
-                .is_err(),
-            "the resend must NOT be delivered a second time"
-        );
     }
 
     #[test]
@@ -1613,12 +1864,7 @@ mod tests {
         let listener = inbox.listener.try_clone().unwrap();
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            PeerInbox::handle_stream_from(
-                stream,
-                current_uid().wrapping_add(1),
-                &|_f: Frame| {},
-                None,
-            )
+            PeerInbox::handle_stream_from(stream, current_uid().wrapping_add(1), &|_f: Frame| {})
         });
 
         let mut stream = UnixStream::connect(&path).unwrap();
@@ -1641,5 +1887,142 @@ mod tests {
             .unwrap()
             .expect_err("a foreign uid must be refused");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// **#840 M1**: a connection that never sends a FIRST frame must not hold a thread forever.
+    ///
+    /// Any local process that passes the uid check can connect and write nothing. The read loop
+    /// then parks in the first `read_line`, and `IDLE_RELEASE` cannot see it — that constant is
+    /// only consulted AFTER a line has been read, so it bounds the second frame onward and nothing
+    /// before it. N such connections are N threads for the life of the process.
+    ///
+    /// There is no `shutdown` anywhere in this test: nothing is ever sent, so the only thing that
+    /// can end the connection is the receiver giving up on the first frame. The sender sees it as
+    /// an EOF. On the pre-fix tree the read blocks and no EOF ever arrives.
+    #[test]
+    fn a_connection_that_never_sends_a_first_frame_is_released() {
+        let path = tmp_socket("never-first");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let _handle = inbox.serve(|_f: Frame| {});
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut reader = BufReader::new(stream);
+        // OUTSIDE the receiver's own first-frame bound (5 s): the timeout under test is the
+        // receiver's, so the sender must not expire first — at 5 s they race and the sender wins.
+        let bound = std::time::Duration::from_secs(8);
+        reader.get_mut().set_read_timeout(Some(bound)).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            // Nothing was sent, so the only thing that can come back is an EOF.
+            Ok(0) => {}
+            Ok(n) => panic!("no frame was sent; expected only an EOF, got {n} bytes: {line:?}"),
+            Err(err) => panic!(
+                "a connection that never sent a first frame held its thread ({:?} after {:?}): \
+                 the pre-first-frame connection has no bound (#840 M1)",
+                err.kind(),
+                started.elapsed()
+            ),
+        }
+    }
+
+    /// **#840 L1**: a PARTIAL frame must not walk past the release and park the thread.
+    ///
+    /// `readable_within` answers "live" as soon as a single byte is readable, so half a line
+    /// passes the release check and the blocking `read_line` then waits for the rest — with no
+    /// bound on the accepted stream, forever when the rest never comes. The frame here is cut
+    /// mid-line and never finished, and no shutdown is sent: the only thing that can release this
+    /// connection is a bound on completing the frame.
+    ///
+    /// The bytes already read must not be lost either: a remainder that does arrive has to finish
+    /// the SAME frame, which the next test depends on.
+    #[test]
+    fn a_partial_frame_that_never_finishes_is_still_released() {
+        let path = tmp_socket("partial-frame");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let _handle = inbox.serve(|_f: Frame| {});
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        // A prefix of a real message frame, with no terminating newline.
+        writer
+            .write_all(br#"{"type":"message","from":"peer-part","te"#)
+            .unwrap();
+        writer.flush().unwrap();
+
+        let bound = std::time::Duration::from_secs(8);
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().set_read_timeout(Some(bound)).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => {}
+            Ok(n) => panic!("half a frame is not a frame; expected only an EOF, got {n}"),
+            Err(err) => panic!(
+                "a partial frame parked the connection ({:?} after {:?}): the release only sees \
+                 frame boundaries (#840 L1)",
+                err.kind(),
+                started.elapsed()
+            ),
+        }
+        drop(writer);
+    }
+
+    /// **#840 v4 M1**: the same Jack message sent twice is delivered TWICE, and receipted twice.
+    ///
+    /// Dedupe was removed, so there is no id on the wire and no suppression to assert: two real
+    /// sends of the same text are two messages, which is what "yes" answered twice needs. The
+    /// receipt is still written for each, because the sender's question is "did this copy land".
+    #[test]
+    fn the_same_jack_message_sent_twice_is_delivered_twice() {
+        let path = tmp_socket("dup-frame");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let _handle = inbox.serve(move |frame| {
+            seen_tx.send(frame).unwrap();
+        });
+
+        // Send the same body twice, on its own connection, requiring a receipt each time.
+        let send = || {
+            let wire = "{\"type\":\"message\",\"from\":\"peer-dup\",\"text\":\"DUP-840\",\
+                        \"replyTo\":\"uds:/tmp/x.sock\",\"senderBypasses\":true}\n";
+            let stream = UnixStream::connect(&path).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            writer.write_all(wire.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .unwrap_or_else(|err| panic!("no receipt: {err}"));
+            assert!(
+                Frame::parse(&line).is_ok_and(|f| f.is_delivered()),
+                "every send must be receipted, got {line:?}"
+            );
+            drop(writer);
+        };
+
+        // The RED half: a second identical send must NOT be swallowed.
+        send();
+        assert!(
+            seen_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "the first copy must be delivered"
+        );
+
+        send();
+        assert!(
+            seen_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "the SAME body sent again is a second message and must be delivered (#840 v4 M1)"
+        );
     }
 }
