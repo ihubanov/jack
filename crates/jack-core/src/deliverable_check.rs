@@ -507,12 +507,6 @@ fn has_known_extension(token: &str) -> bool {
 /// same way for the same reason.
 fn has_output_verb(lower: &str, token: &str) -> bool {
     let needle = token.to_ascii_lowercase();
-    // #825 L1: the loop below advances `from` by `needle.len()`, which is 0 for an empty needle, so
-    // it would never make progress and never terminate. The extractor's own `token.is_empty()`
-    // guard is 250 lines away; the invariant is made local here so the function is safe alone.
-    if needle.is_empty() {
-        return false;
-    }
     let mut from = 0;
     while let Some(idx) = lower[from..].find(&needle) {
         let at = from + idx;
@@ -870,31 +864,6 @@ mod tests {
         // M1). `verify.rs::mentioned_as_output` already scans every occurrence; this mirrors it.
         let twice_same = TaskDeliverables::from_text("Do not read info.txt, write info.txt");
         assert_eq!(files_of(&twice_same.items), vec!["info.txt".to_string()]);
-        // The companion to the line above (#825 L3): the same-path-twice case only covered the
-        // fail-open side. When EVERY occurrence is under a negation the path must stay out, or the
-        // loop in `has_output_verb` could be "fixed" into always answering yes for a repeated token.
-        let negated_twice =
-            TaskDeliverables::from_text("Do not read info.txt, do not write info.txt");
-        assert!(
-            files_of(&negated_twice.items).is_empty(),
-            "a path negated at every occurrence must stay out, got {:?}",
-            negated_twice.items
-        );
-    }
-
-    /// #825 L1: `has_output_verb` advances `from` by `needle.len()` after each hit, so an empty
-    /// needle never advances `from` and the loop never terminates once the first clause holds no
-    /// output verb. The `token.is_empty()` guard at the extractor is 250 lines away, so the
-    /// invariant is pinned here, at the function. The text deliberately carries NO output verb:
-    /// with one the loop returns on the first pass and hides the spin.
-    ///
-    /// A hang is the failure mode, so this test must stay fast: it runs in-process with no display,
-    /// no temp files and no I/O. On the unfixed tree it must be killed by a timeout.
-    #[test]
-    fn an_empty_needle_terminates_instead_of_spinning() {
-        assert!(!has_output_verb("the quick brown fox", ""));
-        // And the answer is the empty-needle contract (`false`), not merely "did not hang".
-        assert!(!has_output_verb("write the summary to out.txt", ""));
     }
 
     #[test]

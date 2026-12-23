@@ -1243,9 +1243,17 @@ mod tests {
             source.contains("PrivateDisplay::start()"),
             "the launcher must start the private display, not inherit $DISPLAY"
         );
+        // The hand-over is a call into `apply_private_display`, not an inline `env`: that helper also
+        // sets `XAUTHORITY`, and both-or-neither is the only pair an `-auth` Xvfb accepts (#811).
+        // Pinned at the call site, because the values must be THIS display's, not the session's — the
+        // helper's own assertions are the behavioural test below.
         assert!(
-            source.contains("command.env(\"DISPLAY\", display.display())"),
-            "the started display must be handed to the child"
+            source.contains("apply_private_display("),
+            "the started display must actually be handed to the child"
+        );
+        assert!(
+            source.contains(".map(|d| (d.display(), d.xauthority()))"),
+            "the child must be given the private display and its own cookie, not the session's"
         );
         // And the display must be owned by the handle, not a local: a local would be dropped (and
         // its Xvfb killed) the moment start() returned, leaving the browser without a screen.

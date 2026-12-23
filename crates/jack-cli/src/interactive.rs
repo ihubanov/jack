@@ -4555,10 +4555,6 @@ pub async fn run_interactive(
         cwd.clone(),
         engine.clone(),
         add_dir.to_vec(),
-        // #749 F3: the operator's resolved write roots (workspace + `--add-write-dir`), so the tree
-        // fence allows a child's write into a directory the lead was granted. A child cannot widen
-        // this set itself — it only inherits the lead's launch flags.
-        crate::subagents::child_fence_write_roots(&cwd, add_write_dir),
         trust,
         // The session facts the lead's own assembled prompt renders from. `ChildFactory::build`
         // derives the sub-agent trailer's `# Environment` block from them (P-22), so an interactive
@@ -4611,10 +4607,6 @@ pub async fn run_interactive(
         // there, so the frame reports the run tree's totals rather than the lead's alone.
         Arc::clone(&api_ms),
         Arc::clone(&children_usage),
-        // #743: the lead's LIVE working tree — the cell `EnterWorktree`/`ExitWorktree` re-root
-        // above and `SessionRunner` reads below. A child reads its root from HERE at spawn time, so
-        // a lead in tree B spawns a child into B even with tree A in its history.
-        Some(Arc::clone(&session_cwd)),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,

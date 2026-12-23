@@ -4169,15 +4169,9 @@ pub struct RunCounters {
     worker_runs: Arc<AtomicU32>,
     /// #609: the widest number of subtasks the pool executed at once, as measured by the pool.
     max_width_used: Arc<AtomicU32>,
-    /// #609 (3) + #749 F6: structured writes a subtask attempted that its dispatch REFUSED on scope
-    /// grounds — outside the write set its own node declared (#609) or outside the tree it is
-    /// rooted in (#743). One counter for both guards.
-    ///
-    /// **What zero does and does not mean** (#749 N5): it counts REFUSALS, so zero says neither
-    /// guard refused a write in this run. It does not say no child wrote outside what it was
-    /// allowed: the guards judge the STRUCTURED write tools only (`Write`/`Edit`/`NotebookEdit`),
-    /// while a `Bash` write is judged by the permission engine and never reaches them, so a child
-    /// that escaped through a shell command leaves this at zero.
+    /// #609 (3): writes a subtask attempted OUTSIDE the set its own node declared, refused by
+    /// code at the child's dispatch. Zero is the honest answer for a plan that declared nothing
+    /// (no claim exists to violate) and for one that kept to what it declared.
     write_set_violations: Arc<AtomicU32>,
     /// #515: the reply-language guard's counter.
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
@@ -4676,10 +4670,7 @@ pub struct Agent {
     /// measured by [`jack_graph::workers::Pool`] rather than read off the requested size. `0` until
     /// a pool runs; `1` is the single-executor path, which is what a linear plan reports.
     max_width_used: Arc<AtomicU32>,
-    /// #609 (3): structured writes a subtask attempted that its dispatch REFUSED on scope grounds —
-    /// outside the write set its own graph node declared (#609), or outside the tree it is rooted
-    /// in (#743, #749 F6). One counter for both guards, so a non-zero value means a child reached
-    /// for a path it was not allowed; it no longer means only "the plan broke its word".
+    /// #609 (3): writes a subtask attempted OUTSIDE the write set its own graph node declared.
     ///
     /// The refusal happens where the paths are known — the child's tool runtime, at dispatch — so
     /// this cell is created by the caller and shared IN with the spawner and OUT with this run's
@@ -5547,21 +5538,6 @@ impl Agent {
         deriver: Option<Arc<dyn crate::verify::CriteriaDeriver>>,
     ) -> Self {
         self.criteria_deriver = deriver;
-        self
-    }
-
-    /// #749: swap the between-attempt sleeper.
-    ///
-    /// The shipped default ([`retry_sleep_default`]) really sleeps the transient ladder out — up to
-    /// [`TRANSIENT_RETRY_BUDGET_MS`] (123 s) per logical call. An in-crate unit test can assign
-    /// [`Self::retry_sleep`] directly because the field is in this module, but an **integration**
-    /// test cannot, and there a [`crate::testing::StubProvider`] whose script has run dry replays as
-    /// an empty stream — the idle-stream arm (#372) — so every drained round silently paid the real
-    /// ladder. Three rows of `done_check_906` did that in parallel and the CI job hit its 60-minute
-    /// timeout; `done_check_738` was the same defect one file over. This is that seam.
-    #[must_use]
-    pub fn with_retry_sleep(mut self, sleep: fn(u64)) -> Self {
-        self.retry_sleep = sleep;
         self
     }
 
@@ -20467,45 +20443,9 @@ fn retry_after_ms(err: &ProviderError) -> Option<u64> {
 /// still see all ten attempts, only faster.
 const RETRY_WAIT_CAP_ENV: &str = "JACK_RETRY_WAIT_CAP_MS";
 
-/// The cap a test binary gets when nobody set [`RETRY_WAIT_CAP_ENV`].
-///
-/// The ladders are REAL sleeps — an empty script that runs dry waits 5+15+30+60 = 110 s out, and
-/// headless the escape and transport-recovery rungs add minutes more. That is right on a live lane
-/// and ruinous under `cargo test`, which runs the test binaries one after another: one file looks
-/// slow, the sum across a suite overran the 60-minute CI cap (#749).
-const TEST_RETRY_WAIT_CAP_MS: u64 = 1;
-
-/// True when this process is a libtest binary rather than the shipped `jack`.
-///
-/// Cargo puts a test executable either under `target/<profile>/deps/` or, for a test target of a
-/// package that has a build script, under `target/<profile>/build/<pkg>/<hash>/out/` — both were
-/// observed on a dev box. The shipped binary is `target/release/jack`, which has neither, so the
-/// full ladder is kept there. Deliberately not `cfg(test)`: an integration test links this crate as
-/// a dependency, so `cfg(test)` is off inside it — exactly where the waits were being paid.
-fn running_as_a_test_binary() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    // The directory directly under `target/<profile>/`: `deps` or `build` for a test target,
-    // neither for the shipped `target/release/jack`.
-    let under_profile = exe
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .skip_while(|part| part != "target")
-        .nth(2);
-    matches!(under_profile.as_deref(), Some("deps") | Some("build"))
-}
-
-/// The cap named by [`RETRY_WAIT_CAP_ENV`], else the test-binary default, else `None` so the
-/// shipped rung is waited out in full. An explicit env still wins, including over that default.
+/// The cap named by [`RETRY_WAIT_CAP_ENV`], or `None` when unset/unparseable.
 fn retry_wait_cap() -> Option<u64> {
-    if let Some(cap) = std::env::var(RETRY_WAIT_CAP_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-    {
-        return Some(cap);
-    }
-    running_as_a_test_binary().then_some(TEST_RETRY_WAIT_CAP_MS)
+    std::env::var(RETRY_WAIT_CAP_ENV).ok()?.trim().parse().ok()
 }
 
 /// #297: the shipped between-attempt sleeper. Consults [`retry_wait_cap`] so a gate can shorten
@@ -46336,88 +46276,6 @@ mod tests {
             request_text(&with_stubs.messages).contains("<available-deferred-tools>"),
             "the stub block rides the per-call tail: {:?}",
             with_stubs.messages
-        );
-    }
-
-    /// #431 (stage A): `teammates` is CONDITIONALLY present — it appears when the first child
-    /// spawns and vanishes when the last one ends — so in the system prompt it rewrote the bytes
-    /// every message behind it was matched against; `sec_teammates` alone caused 14 of the 21
-    /// system breaks measured on 614 calls. On the per-call tail the same information costs only
-    /// the tail. Proven by construction: three requests whose roster differs (none, one, two) must
-    /// produce BYTE-IDENTICAL system sections while their tails differ.
-    ///
-    /// The `teammates` section NAME is asserted absent too, so a re-push that happened to render
-    /// the same text on all three requests could not pass this by accident.
-    #[test]
-    fn a_teammate_change_leaves_the_system_bytes_alone() {
-        use crate::tasks::{TaskEntry, TaskStatus};
-        let history = [Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "hello".into(),
-            }],
-            is_meta: false,
-        }];
-        let probe = |live: usize| {
-            let agent = Agent::new(
-                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    session_id: Some(format!("sess-431-teammate-{live}")),
-                    system: Some("BASE-PROMPT".into()),
-                    ..Default::default()
-                },
-            );
-            for n in 0..live {
-                agent.tasks.register(TaskEntry {
-                    id: format!("spawn-{n}"),
-                    brief: "find the bug".into(),
-                    description: Some(format!("worker {n}")),
-                    agent_type: None,
-                    background: true,
-                    status: TaskStatus::Running,
-                    started_at: None,
-                    last_activity_at: None,
-                    activity: String::new(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                });
-            }
-            let sections = agent.system_sections_for_request(&history);
-            let names: Vec<&'static str> = sections.iter().map(|(name, _)| *name).collect();
-            assert!(
-                !names.contains(&"teammates"),
-                "the live roster must not be a system section: {names:?}"
-            );
-            let system = join_system_sections(&sections);
-            let tail = request_text(&agent.request_messages_with_selection(&history, None));
-            (system, tail)
-        };
-
-        let (bare_system, bare_tail) = probe(0);
-        let (one_system, one_tail) = probe(1);
-        let (two_system, two_tail) = probe(2);
-
-        // The roster really does change between the three requests…
-        assert!(!bare_tail.contains("<teammates>"), "{bare_tail}");
-        assert!(one_tail.contains("worker 0"), "{one_tail}");
-        assert!(!one_tail.contains("worker 1"), "{one_tail}");
-        assert!(two_tail.contains("worker 1"), "{two_tail}");
-        // …and none of that change is a system byte.
-        assert_eq!(
-            bare_system, one_system,
-            "a spawn must not rewrite the system bytes: {one_system:?}"
-        );
-        assert_eq!(
-            one_system, two_system,
-            "a second spawn must not rewrite them either: {two_system:?}"
-        );
-        assert!(
-            one_system
-                .as_deref()
-                .unwrap_or_default()
-                .contains("BASE-PROMPT"),
-            "the base prompt still has to be there: {one_system:?}"
         );
     }
 

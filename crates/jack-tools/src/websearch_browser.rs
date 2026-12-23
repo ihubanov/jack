@@ -34,7 +34,7 @@
 
 #![cfg(feature = "webfetch")]
 
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,15 +43,24 @@ use std::time::{Duration, Instant};
 
 use crate::browser_display::PrivateDisplay;
 
-/// The port asked for first. Squire walks off a taken port by itself, so this is only a preference:
-/// the port actually in use is always read back from `DevToolsActivePort`.
-const PREFERRED_PORT: u16 = 9222;
+/// The port handed to the browser: `0`, i.e. "choose one and advertise it".
+///
+/// A fixed number cannot work here. Two Jacks (or two searches racing) then ask for the same port,
+/// and a taken one does not make Chrome walk off — it binds `[::1]` on that same number while the
+/// other holder keeps `127.0.0.1`, which is the address [`answers`] probes, so the loser looks dead
+/// for the whole readiness budget (measured). With `0` Chrome picks a free port, writes it to
+/// `DevToolsActivePort`, and every concurrent launch gets its own IPv4 endpoint (three at once,
+/// all answered — measured). The port actually in use is always read back from that file.
+const DISCOVERY_PORT: u16 = 0;
 
 /// How long a loser of the launch race waits for the winner's port before trying itself.
 const CONVERGE_BUDGET: Duration = Duration::from_secs(20);
 
 /// How long the child gets to bind its port, i.e. to become attachable at all.
 const READY_BUDGET: Duration = Duration::from_secs(30);
+
+/// Cap on the version reply's head, so a peer that never sends the blank line still ends the read.
+const MAX_VERSION_HEAD: usize = 8 * 1024;
 
 /// How long an owned browser may sit unused before it is closed.
 const IDLE: Duration = Duration::from_secs(120);
@@ -71,39 +80,53 @@ fn advertised_port(profile: &Path) -> Option<u16> {
 ///
 /// `/json/version` is a one-shot HTTP call, so it both proves the endpoint is real (a dead browser
 /// leaves the port file behind, and a socket that accepts and hangs would only move the failure
-/// later) and names the browser, which is what tells Jack's own launch from the operator's.
+/// later) and proves something *answers* there.
+///
+/// It is a **liveness probe, not an identity check**. The `Browser:` product string is returned but
+/// never parsed, so it does not tell Jack's own launch from the operator's; what actually
+/// discriminates them is the profile's `DevToolsActivePort` file (read by [`advertised_port`]) plus
+/// the typed [`Inner`]. Nor could a product string discriminate: the operator's own Chrome reports
+/// the same `Chrome/` prefix as the one Jack launches.
 fn version_on(port: u16) -> Option<String> {
     let address = ("127.0.0.1", port).to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    stream
-        .write_all(b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .ok()?;
-    let mut body = String::new();
-    BufReader::new(stream).read_to_string(&mut body).ok()?;
-    body.starts_with("HTTP/").then_some(body)
+    // The port is in `Host` as well: a real browser checks it, and curl — which every hand
+    // check of this used — always sends it.
+    let request = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    // The response **head** is read, not the whole body. `Connection: close` is a request, not a
+    // promise: Chromium answers `HTTP/1.1 200 OK` and then holds the socket open, so
+    // `read_to_string` waits for an EOF that never comes, the read times out, and `.ok()?` turns a
+    // live browser into "the debug port never answered" for the whole `READY_BUDGET` (#833,
+    // measured: `WouldBlock` on a socket that had already sent `HTTP/1.1 200 OK`). Stopping at the
+    // blank line that ends the head is enough for a liveness check and does not depend on the peer
+    // closing; the timeout stays as the backstop for a peer that sends nothing at all.
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            // EOF, or the timeout: keep the head already read and judge that.
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let ended = line == "\r\n" || line == "\n";
+                head.push_str(&line);
+                if ended || head.len() >= MAX_VERSION_HEAD {
+                    break;
+                }
+            }
+        }
+    }
+    head.starts_with("HTTP/").then_some(head)
 }
 
 /// Whether something speaks CDP on `port`.
 #[must_use]
 fn answers(port: u16) -> bool {
     version_on(port).is_some()
-}
-
-/// `preferred` when nothing holds it, else an unused port.
-#[must_use]
-fn free_port(preferred: u16) -> u16 {
-    if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
-        return preferred;
-    }
-    for _ in 0..64 {
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            if let Ok(address) = listener.local_addr() {
-                return address.port();
-            }
-        }
-    }
-    preferred
 }
 
 /// The browser binary to launch: the operator's pin when set, else installed Chrome, else Chromium.
@@ -169,7 +192,7 @@ impl Owned {
     /// Launch on `display`/`port` for `profile`, returning once the port answers.
     fn launch(profile: &Path, lock: std::fs::File) -> Result<Self, String> {
         let display = PrivateDisplay::start()?;
-        let port = free_port(PREFERRED_PORT);
+        let port = DISCOVERY_PORT;
         let binary = binary();
         let mut command = Command::new(&binary);
         command
@@ -208,11 +231,21 @@ impl Owned {
         Ok(owned)
     }
 
-    /// Wait until the port answers, so the first attach cannot race the bind.
+    /// Wait until the browser advertises a port that answers, so the first attach cannot race the
+    /// bind.
+    ///
+    /// The port awaited is the one the browser **advertises**, never one we picked: with a fixed
+    /// number two launches at once both ask for it, and the loser does not move to a new port — it
+    /// binds `[::1]` on the taken one while the winner keeps `127.0.0.1`, the address [`answers`]
+    /// probes, so polling the number we asked for would time out for the whole budget against a
+    /// browser that was ready (measured). [`DISCOVERY_PORT`] makes that moot by having Chrome choose,
+    /// and this reads its choice back: once the file names a port that answers, that is this launch,
+    /// and `self.port` becomes it.
     fn ready(&mut self) -> Result<(), String> {
         let started = Instant::now();
         while started.elapsed() < READY_BUDGET {
-            if answers(self.port) {
+            if let Some(advertised) = advertised_port(&self.profile) {
+                self.port = advertised;
                 return Ok(());
             }
             // A child that already exited will never bind; say so now, not after the whole budget.
@@ -410,5 +443,68 @@ impl Drop for Browser {
         if let Inner::Ours(owned) = &mut *self.lock() {
             owned.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_on;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    /// A live browser that answers and then **holds the connection open** is not a dead port (#833).
+    ///
+    /// This is Chromium's real shape, measured on a real browser: `/json/version` returns
+    /// `HTTP/1.1 200 OK` and the socket stays up, so `Connection: close` never arrives as an EOF.
+    /// Reading the whole body with `read_to_string` therefore blocked until the 3s read timeout and
+    /// then reported nothing — a browser that was up read as a port that never answered, and
+    /// `ready()` burned its entire 30s `READY_BUDGET` (three tests, reproduced on a clean tree).
+    ///
+    /// The server here answers and then sleeps, deliberately never closing.
+    #[test]
+    fn a_browser_that_answers_and_holds_the_connection_open_is_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Security-Policy: none\r\n\r\n")
+                .expect("write");
+            // Hold it open, far past the read timeout, the way a browser does.
+            std::thread::sleep(Duration::from_secs(5));
+        });
+
+        let started = Instant::now();
+        let answer = version_on(port);
+        let took = started.elapsed();
+
+        assert!(
+            answer.is_some(),
+            "a server that answered 200 OK is alive even though it never closed the socket"
+        );
+        // The point of the fix: decided from the response head, not by waiting out the timeout.
+        assert!(
+            took < Duration::from_secs(2),
+            "took {took:?}; the head alone should settle this well inside the read timeout"
+        );
+        server.join().expect("server");
+    }
+
+    /// A socket that accepts and sends nothing is still not a browser.
+    ///
+    /// The counterpart: fixing the hang must not turn every open port into "alive". This one costs
+    /// the read timeout, which is the backstop the fix keeps for exactly this peer.
+    #[test]
+    fn a_socket_that_accepts_and_sends_nothing_is_not_a_browser() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (_socket, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_secs(5));
+        });
+
+        assert_eq!(version_on(port), None, "silence is not an HTTP answer");
+        server.join().expect("server");
     }
 }

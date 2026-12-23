@@ -1364,6 +1364,22 @@ pub struct SquireHost {
     /// constant instead would name a port nothing is listening on — see [`SquireHost::endpoint`].
     #[cfg(feature = "webfetch")]
     resolved: std::sync::OnceLock<String>,
+    /// A profile pinned by the caller instead of derived from the environment.
+    ///
+    /// Only the test seam ([`SquireHost::with_endpoint`]) sets it. Tests cannot use the environment
+    /// the way production does: [`crate::debug_sink::test_config_dir`] points `JACK_CONFIG_DIR` at
+    /// one shared scratch dir for the whole crate and deliberately never restores it, so every test
+    /// that took the (now owned) loopback path derived the **same** profile — the losers of its
+    /// `flock` then sat out `CONVERGE_BUDGET` and failed with "another Jack holds the browser
+    /// profile … but never opened" (#833).
+    #[cfg(feature = "webfetch")]
+    profile_override: Option<PathBuf>,
+    /// The scratch directory `profile_override` points into, kept so it outlives the host.
+    ///
+    /// Kept for its `Drop` and never read — dropping it would delete the profile the override
+    /// points at — hence the leading underscore.
+    #[cfg(all(test, feature = "webfetch"))]
+    _test_profile: Option<crate::scratch::ScratchDir>,
 }
 
 /// The Squire tool that creates the browser session.
@@ -1482,6 +1498,50 @@ fn browser_profile_from_env() -> Option<PathBuf> {
         jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS),
         std::env::var_os("HOME").map(PathBuf::from),
     )
+}
+
+/// Whether the browser is Jack's own to launch and reap, given the configured endpoint.
+///
+/// **Ownership must not hinge on an endpoint being set (#777 part A).** The code once read
+/// "endpoint configured ⇒ someone else's browser", which was written for a *remote* Squire and is
+/// false for the live shape: `jack-squire-18400.service` is a loopback server whose Chrome runs on
+/// this very machine. Gating on `endpoint.is_none()` therefore made Squire launch the browser, left
+/// Jack with no handle to it, and left the process running to collide with the next search on
+/// `ProcessSingleton` — the exact defect.
+///
+/// So the test is the address, not the presence of a string:
+///
+/// - **no endpoint** — Jack starts the bundled server here, so the browser is certainly Jack's;
+/// - **a loopback address** (`127.0.0.0/8`, `::1`, `localhost`) — the server is local, so its
+///   browser is Jack's; Squire can attach to a local `cdpEndpoint` just as well as Jack can. This
+///   is the live shape;
+/// - **anything else** — a dotted name, a bare hostname (which may resolve elsewhere by search
+///   domain) or a non-loopback IP. Deliberate exception: `cdpEndpoint` is dialled by Squire *from
+///   the server's side*, so a browser Jack launched here on `127.0.0.1` would name the wrong
+///   machine on a remote host. There the server keeps its own browser and Squire's own session
+///   teardown applies.
+///
+/// The conservative direction is "not ours": a wrong attach fails the search outright, while a
+/// wrong detach only falls back to the pre-#777 behaviour of letting the server launch.
+///
+/// The host is parsed only as far as it takes to answer this — the scheme is stripped and the
+/// authority's host taken — so a trailing `/sse`, a port or userinfo cannot change the verdict.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn browser_is_jacks(endpoint: Option<&str>) -> bool {
+    let Some(endpoint) = endpoint else {
+        return true;
+    };
+    let Some(host) = crate::webfetch::host_of(endpoint) else {
+        // An endpoint with no host at all is not dialable, so nothing can be attached remotely;
+        // treating it as ours is the safe direction (Jack has a handle and reaps it).
+        return true;
+    };
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
 }
 
 /// Navigate the session to a URL.
@@ -1628,13 +1688,26 @@ impl SquireHost {
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            profile_override: None,
+            #[cfg(all(test, feature = "webfetch"))]
+            _test_profile: None,
         }
     }
 
     /// A host pinned to `endpoint` (the configuration seam).
+    ///
+    /// Under `webfetch` it also pins its **own** browser profile. The environment cannot serve here:
+    /// [`crate::debug_sink::test_config_dir`] points `JACK_CONFIG_DIR` at one shared scratch dir for
+    /// the whole crate and deliberately never restores it, so every test host deriving a profile
+    /// from it landed on the same directory — and since #833 made a loopback endpoint's browser
+    /// Jack's own, the tests collided on its `flock` and the losers failed after `CONVERGE_BUDGET`
+    /// with "another Jack holds the browser profile … but never opened" (#833).
     #[must_use]
     #[cfg(test)]
     pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        #[cfg(feature = "webfetch")]
+        let owned = crate::scratch::ScratchDir::scratch("websearch-profile");
         Self {
             endpoint: Some(endpoint.into().trim_end_matches('/').to_string()),
             #[cfg(feature = "webfetch")]
@@ -1649,6 +1722,10 @@ impl SquireHost {
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            profile_override: Some(owned.path().to_path_buf()),
+            #[cfg(all(test, feature = "webfetch"))]
+            _test_profile: Some(owned),
         }
     }
 
@@ -2168,13 +2245,16 @@ impl SquireHost {
         url: Option<&str>,
     ) -> Result<String, String> {
         // The persistent profile is **Jack's own, and only when Jack starts the browser itself**.
-        // With `JACK_SQUIRE_ENDPOINT` set the browser runs on that host, so a `userDataDir` here
-        // would name a path nothing writes — and creating it would claim a persistence Jack does
-        // not actually have on someone else's machine.
-        let profile = if self.endpoint.is_none() {
-            browser_profile_from_env()
-        } else {
-            None
+        // With a remote `JACK_SQUIRE_ENDPOINT` the browser runs on that host, so a `userDataDir`
+        // here would name a path nothing writes — and creating it would claim a persistence Jack
+        // does not actually have on someone else's machine. A *loopback* endpoint is not remote
+        // (#777 part A): its browser runs on this very machine, so this side keeps the profile.
+        let ours = browser_is_jacks(self.endpoint.as_deref());
+        let profile = match &self.profile_override {
+            // A pinned profile wins: it is an exact directory, not one derived from the environment.
+            Some(pinned) => Some(pinned.clone()),
+            None if ours => browser_profile_from_env(),
+            None => None,
         };
         // Created here, where a failure can still be reported to the model, rather than at process
         // start where an unwritable home would be invisible. A profile directory that cannot be
@@ -2196,10 +2276,12 @@ impl SquireHost {
         // What has to survive is therefore the browser: converged on one per profile, launched once
         // and closed by Jack, with every call attaching by `cdpEndpoint`.
         //
-        // Only when Jack runs the browser itself. With an endpoint set the browser is someone
-        // else's — Squire cannot attach *its own* host from inside, and their sessions are already
-        // theirs to close.
-        let attach = if self.endpoint.is_none() {
+        // That is a property of the *host*, so it is asked of the host and not of whether a
+        // string happens to be configured — see [`browser_is_jacks`]. Written the other way round
+        // (endpoint ⇒ skip), the live loopback shape had Squire launch the browser, Jack never
+        // attached, never owned it and never reaped it, and the next search died on
+        // `ProcessSingleton` (#777 part A).
+        let attach = if ours {
             match profile.as_deref() {
                 // `attach_endpoint` covers touch, liveness and replacement under one lock, so two
                 // searches cannot both converge after seeing the same dead port.
@@ -2575,6 +2657,50 @@ impl SquireHost {
             )
             .await?;
         Ok(unwrap_evaluate_reply(&text).to_string())
+    }
+}
+
+/// **Reaping at session end, not only on the idle sweep (#777 part A).**
+///
+/// The idle sweep closes an owned browser after two minutes of no searches, which is exactly the
+/// wrong time window for a session that searched once and then went quiet — the window and the
+/// profile lock then live until the process happens to outlive them. The host is the object the
+/// session drops, so dropping it is where the browser is let go.
+///
+/// Letting go of the last handle is what runs [`crate::websearch_browser::Browser`]'s teardown:
+/// the child is killed, its `DevToolsActivePort` removed and only then its private display dropped.
+/// An [`crate::websearch_browser::Inner::Theirs`] browser (the operator's own Chrome) is merely
+/// detached from, never killed, so this reaps precisely what Jack opened.
+///
+/// The idle sweep only holds a `Weak`, so it stops on its next tick once this has run rather than
+/// outliving the host. The session is cleared with the browser because a session id belongs to the
+/// browser it was created in.
+///
+/// **The drop is per SESSION, not per search — verified, and it is what makes this a fix.** A
+/// `WebSearch` is registered once into the session's `ToolSet` as an `Arc`, and that set is built
+/// once by `prepare`, before the event loop of both drivers (`run_turn`/`run_held`:
+/// `jack-cli/src/turn.rs:1023` and `:2362`), so the tool — and the `SquireHost` it holds — lives as
+/// long as the session and the browser survives every search in it. Had the tool been constructed
+/// per call, this `Drop` would reap the browser between searches and lose converge-on-one-browser
+/// entirely; the test pins the `Drop`, and the construction sites named here are what make its
+/// lifetime the session's.
+#[cfg(feature = "webfetch")]
+impl Drop for SquireHost {
+    fn drop(&mut self) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Taken out (not merely cleared) so the last handle is dropped here, outside the lock.
+        let held = self
+            .browser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(browser) = held {
+            jack_provider::debug::log(
+                "websearch: session end — releasing the browser Jack owns (the idle sweep only \
+                 covers a quiet session; a browser Jack merely attached to is left running)",
+            );
+            drop(browser);
+        }
     }
 }
 
@@ -4722,6 +4848,145 @@ mod tests {
         assert_eq!(
             args["userDataDir"], "/home/u/.jack/browser-profile",
             "the launch still names the profile, which is what the attach then shares"
+        );
+    }
+
+    // **#777 part A: ownership must not hinge on whether an endpoint is configured.** The live
+    // shape is a *loopback* Squire (`jack-squire-18400.service`), whose Chrome runs on this very
+    // machine — so gating the attach on `endpoint.is_none()` made Squire launch the browser, gave
+    // Jack no handle to it, and left it running to collide with the next search on
+    // `ProcessSingleton`. A loopback endpoint therefore has to behave exactly like no endpoint.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn an_endpoint_does_not_take_the_browser_away_from_jack() {
+        for local in [
+            "http://127.0.0.1:18400",
+            "http://127.0.0.1:18400/sse",
+            "http://localhost:18400",
+            "http://[::1]:18400",
+        ] {
+            assert!(
+                browser_is_jacks(Some(local)),
+                "{local} is the same machine, so its browser is Jack's to launch and reap"
+            );
+        }
+        assert!(
+            browser_is_jacks(None),
+            "the bundled browser is Jack's own by definition"
+        );
+        // And the args that follow from that decision: an attach, never a `userDataDir` beside it.
+        let profile = std::path::Path::new("/home/u/.jack/browser-profile");
+        let args = SquireHost::create_session_args_for(
+            None,
+            Some("https://example.test/s?q=x"),
+            Some(profile),
+            Some("http://127.0.0.1:9222"),
+        );
+        assert_eq!(
+            args["cdpEndpoint"], "http://127.0.0.1:9222",
+            "with an endpoint configured the call must still attach to Jack's own browser"
+        );
+        assert!(
+            args.get("userDataDir").is_none(),
+            "attaching names no profile: the browser that took the lock already did"
+        );
+    }
+
+    // The helper is pure, so the rule is pinned even on a default build: `create_session_args_for`
+    // and `new_session` are `webfetch`-only, but the ownership verdict is what they hang on.
+    #[test]
+    fn ownership_follows_the_address_and_not_the_presence_of_an_endpoint() {
+        assert!(
+            browser_is_jacks(None),
+            "no endpoint ⇒ the bundled browser, which is Jack's"
+        );
+        for local in [
+            "http://127.0.0.1:18400",
+            "http://localhost:18400",
+            "http://[::1]:18400/sse",
+            // The host is compared against lowercase literals, while an env var is whatever the
+            // operator typed. `host_of` lowercases, so the case is not the verdict's business — and
+            // this pins that, because a verdict that flipped on `LOCALHOST` would detach from
+            // Jack's own browser and fall back to the pre-#777 server-launch behaviour.
+            "http://LOCALHOST:18400",
+            "http://LocalHost:18400/sse",
+            "http://sub.LOCALHOST:18400",
+        ] {
+            assert!(browser_is_jacks(Some(local)), "{local} is this machine");
+        }
+        for remote in ["http://build-host:18400", "https://squire.example.test/sse"] {
+            assert!(
+                !browser_is_jacks(Some(remote)),
+                "{remote} is another machine"
+            );
+        }
+    }
+
+    // The deliberate exception. `cdpEndpoint` is dialled by Squire *from the server's side*, so a
+    // browser Jack launched here on `127.0.0.1` is simply the wrong machine for a remote host.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_remote_endpoint_leaves_the_browser_to_the_server() {
+        for remote in [
+            "http://build-host:18400",
+            "https://squire.example.test/sse",
+            "http://192.168.1.9:18400",
+            // A bare hostname is *assumed* remote: it may resolve elsewhere by search domain, and a
+            // wrong attach fails the search while a wrong detach only falls back to a server launch.
+            "http://build-host:18400",
+        ] {
+            assert!(
+                !browser_is_jacks(Some(remote)),
+                "{remote} runs its browser elsewhere, so an endpoint here would name the wrong host"
+            );
+        }
+    }
+
+    // **Reaping at session end, not only on the 120s idle.** The idle sweep only closes a browser
+    // that nobody searched on for two minutes; a session that did one search and went quiet would
+    // keep the window (and the profile lock) until the process happened to outlive it. The host is
+    // the object the session drops, so the drop is where it is released.
+    //
+    // **Why the clones.** Both slots are `Arc`s, so keeping a clone alive after the host is gone
+    // outlives an ordinary field drop — which is what makes this a discriminator rather than a
+    // tautology. Only the host's own `Drop` empties the slot, and emptying it (rather than leaving
+    // it to the last surviving clone) is what releases the browser now rather than whenever some
+    // other holder happens to go. The `Weak` keeps no strong reference of its own, so it dies
+    // exactly when the last real handle does.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_dropped_host_releases_its_browser_at_session_end() {
+        let host = SquireHost::from_env();
+        let browser = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::websearch_browser::Browser::new(crate::websearch_browser::Inner::Theirs {
+                port: 9222,
+            }),
+        ));
+        let watch = std::sync::Arc::downgrade(&browser);
+        *host.browser.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::sync::Arc::clone(&browser));
+        *host.session.lock().unwrap_or_else(|e| e.into_inner()) = Some("pw-1".to_string());
+        drop(browser);
+
+        // Outlive the host, so an ordinary field drop is not enough to satisfy the assertions.
+        let slot = std::sync::Arc::clone(&host.browser);
+        let session = std::sync::Arc::clone(&host.session);
+        assert!(watch.upgrade().is_some(), "the host holds the browser");
+
+        drop(host);
+
+        assert!(
+            slot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the host must empty its browser slot when the session ends"
+        );
+        assert!(
+            session.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "a session id belongs to the browser it was created in, so it goes with it"
+        );
+        assert!(
+            watch.upgrade().is_none(),
+            "the host must let go of its browser when the session ends: dropping the last handle is \
+             what runs the teardown that kills the child and its private display (#777)"
         );
     }
 

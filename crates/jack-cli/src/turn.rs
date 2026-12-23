@@ -4898,10 +4898,6 @@ async fn prepare(
         cwd.clone(),
         engine.clone(),
         add_dir.to_vec(),
-        // #749 F3: the operator's resolved write roots (workspace + `--add-write-dir`), so the tree
-        // fence allows a child's write into a directory the lead was granted. A child cannot widen
-        // this set itself — it only inherits the lead's launch flags.
-        crate::subagents::child_fence_write_roots(&cwd, add_write_dir),
         trust,
         // The session facts the lead's own assembled prompt renders from. `ChildFactory::build`
         // derives the sub-agent trailer's `# Environment` block from them (P-22), so the child
@@ -4951,9 +4947,6 @@ async fn prepare(
         // there, so the frame reports the run tree's totals rather than the lead's alone.
         Arc::clone(&api_ms),
         Arc::clone(&children_usage),
-        // #743: `-p` creates no worktree and arms no cwd cell (§#167), so there is no live tree to
-        // follow — the child roots at the launch cwd, exactly as before.
-        None,
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
@@ -7483,11 +7476,6 @@ pub(crate) struct PermittedRunner {
     /// A counter rather than a flag: the runner is built per turn, and the count is what tells a
     /// test it saw the same event twice.
     build_refused: Arc<AtomicBool>,
-    /// #743: the scratch directory this runner points its tools at, when its owner resolved one that
-    /// is NOT the session's. A spawned child is handed a `.tmp-*` directory inside its own working
-    /// tree (`jack_core::scratch::child_scratch_dir`), so its scratch lands on the checkout's disk
-    /// rather than in the temp root. `None` keeps the session scratch, byte-identical to before.
-    scratch_tmpdir: Option<PathBuf>,
 }
 
 impl PermittedRunner {
@@ -7507,17 +7495,6 @@ impl PermittedRunner {
             background: Arc::new(OnceLock::new()),
             selector: None,
             build_refused: Arc::new(AtomicBool::new(false)),
-            scratch_tmpdir: None,
-        }
-    }
-
-    /// #743: point this runner's tools at a scratch directory of its owner's choosing — the child
-    /// factory hands a spawned child a `.tmp-*` dir inside the tree the child edits.
-    #[must_use]
-    pub(crate) fn with_scratch_tmpdir(self, dir: Option<PathBuf>) -> Self {
-        Self {
-            scratch_tmpdir: dir,
-            ..self
         }
     }
 
@@ -7568,14 +7545,7 @@ impl ToolRunner for PermittedRunner {
             // the runner — the same "not known when the runner is built" shape `background`
             // handles, but the answer is a plain session fact. A child factory in this process
             // reads this SAME value, so a sub-agent cannot mint a path under its own session id.
-            //
-            // #743: a spawned child is handed a `.tmp-*` dir inside its own tree
-            // (`with_scratch_tmpdir`), and that wins over the session scratch; `None` (the lead, and
-            // any runner that never resolved one) keeps the session scratch byte-identical.
-            scratch_tmpdir: self
-                .scratch_tmpdir
-                .clone()
-                .or_else(jack_core::scratch::session_scratch),
+            scratch_tmpdir: jack_core::scratch::session_scratch(),
             // #827: the session's shim dir, read from the process cell like the scratch dir above.
             shim_path: jack_perm::session_shim(),
         };

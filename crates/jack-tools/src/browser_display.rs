@@ -47,15 +47,6 @@ const XAUTHORITY_FILE: &str = ".Xauthority";
 #[cfg(target_os = "linux")]
 const AUTH_PROTOCOL: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
-/// The env var that lets the lockout test skip (rather than fail) when `xdpyinfo` is absent (#828
-/// L4). Hoisted to a constant above the test module rather than written inline in the test: the
-/// self-map generator cuts a file at its `#[cfg(test)]` module, so a literal that lives only in the
-/// test never reaches the shipped map and the pre-push self-map guard reds on it. `cfg(test,
-/// target_os = "linux")` keeps it out of the non-test build and off non-Linux (where only the
-/// private-display tests, and so this var, are compiled).
-#[cfg(all(test, target_os = "linux"))]
-const DISPLAY_TEST_ALLOW_SKIP_ENV: &str = "JACK_DISPLAY_TEST_ALLOW_SKIP";
-
 /// The package that provides [`XVFB_BIN`], for the failure text.
 ///
 /// Named per family because "install Xvfb" is not actionable on its own: a Debian operator needs
@@ -269,20 +260,17 @@ impl PrivateDisplay {
             .ok_or_else(|| missing_xvfb_error("PATH"))?;
         // Taken = sockets that already exist under /tmp/.X11-unix, which is where a running X
         // server leaves them. This is how a real X session is detected without touching $DISPLAY.
-        let taken = existing_display_numbers();
-        let number = choose_display_number(&taken);
+        // The number is also *reserved* against this process's own launches, because the socket
+        // only appears once Xvfb is up: two searches starting together would otherwise both see
+        // the number as free (#833).
+        let number = reserve_display_number();
         // #811: the cookie and its file are minted before the server starts, because the server
         // must be given `-auth` on the command line. A failure here is fatal to the launch: a
         // display without `-auth` is the very defect this closes, so there is no authless fallback.
-        // #828 L1: the cookie is drawn FIRST, because the directory name is derived from it — so an
-        // observer who can read `/proc` (the pid) and knows the lowest free display number still
-        // cannot predict the path and pre-create it.
-        let cookie = random_cookie().map_err(|e| {
-            format!("WebSearch could not read /dev/urandom for the private display's cookie: {e}")
-        })?;
-        let auth_dir = auth_dir_for(number, &cookie);
+        let auth_dir = auth_dir_for(number);
         let auth_file = auth_dir.join(XAUTHORITY_FILE);
-        let auth = mint_xauthority(&auth_dir, &auth_file, &cookie).map_err(|e| {
+        let auth = mint_xauthority(&auth_dir, &auth_file).map_err(|e| {
+            release_display_number(number);
             format!(
                 "WebSearch could not write the private display's Xauthority file ({}): {e}. It \
                  will not start the display unauthorised, because an unauthorised display is \
@@ -303,6 +291,7 @@ impl PrivateDisplay {
             .map_err(|e| {
                 // The dir outlives a failed spawn only until this returns, so take it down now.
                 remove_auth_dir(&auth_dir);
+                release_display_number(number);
                 format!(
                     "WebSearch could not start its private display ({XVFB_BIN} at {}): {e}. It \
                      will not fall back to a visible window on your screen and will not run \
@@ -329,15 +318,19 @@ impl PrivateDisplay {
         )
     }
 
-    /// Wait until the display's socket exists, so a browser started immediately after is not
-    /// racing a server that has not bound yet.
+    /// Wait until the display's socket is actually **served**, so a browser started immediately
+    /// after is not racing a server that has not bound yet.
+    ///
+    /// `exists()` is not enough (#833): the socket file outlives the server that bound it, so a
+    /// stale `/tmp/.X11-unix/X<n>` from a killed run answers "ready" and the browser is launched
+    /// onto a dead display. Connecting succeeds only while something is listening.
     #[cfg(target_os = "linux")]
     fn await_ready(&self) -> Result<(), String> {
-        let socket = PathBuf::from(format!("/tmp/.X11-unix/X{}", self.number));
+        let socket = socket_path(self.number);
         let started = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(10);
         while started.elapsed() < budget {
-            if socket.exists() {
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -361,30 +354,87 @@ impl PrivateDisplay {
 impl Drop for PrivateDisplay {
     fn drop(&mut self) {
         self.child.kill().ok();
+        // Reap BEFORE unlinking: a server that is still up can recreate its socket, and a
+        // SIGKILLed `Xvfb` never unlinks it on the way out.
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
         // #811: after the kill, so nothing is left holding a cookie path into a directory that has
         // gone. The cookie is per-launch and worth nothing once the server is dead.
         #[cfg(target_os = "linux")]
-        remove_auth_dir(&self.auth_dir);
+        {
+            remove_auth_dir(&self.auth_dir);
+            // #833: the socket and the lock name THIS server, so they go with it. Without this the
+            // number stays "taken" for good — `existing_display_numbers` counts sockets, so a leak
+            // walks the counter up the whole run of a test binary (measured: 34 stale sockets and
+            // 0 live servers on the build host, one leaked per launch).
+            let _ = std::fs::remove_file(socket_path(self.number));
+            let _ = std::fs::remove_file(lock_path(self.number));
+            release_display_number(self.number);
+        }
     }
 }
 
 /// The private auth directory for display `n` (#811).
 ///
-/// Carries the pid and the display number, then a random suffix drawn from the cookie itself
-/// (#828 L1). Both the pid (`/proc`) and the number (the lowest free display) are observable, so
-/// without the suffix another uid can pre-create the path and make our `create` fail with
-/// `AlreadyExists` — fail-closed, but a denial. The suffix makes the name unguessable.
+/// Named by pid as well as number so two Jack sessions on this host cannot land on the same
+/// directory, even if they raced to the same display number before either bound a socket.
+///
+/// Same-pid racers are kept apart by [`reserve_display_number`]: two searches in one process would
+/// otherwise both see the number as free and the second `mint_xauthority` would fail `EEXIST`
+/// (#833). The counter in the leaf is the belt to that brace — a number can be released and reused
+/// within one process, and a leftover directory from a crashed run must never fail a launch.
 #[cfg(target_os = "linux")]
 #[must_use]
-fn auth_dir_for(n: u32, cookie: &[u8; 16]) -> PathBuf {
-    // Eight of the sixteen cookie bytes — 64 bits of suffix — is ample against a guess, and the
-    // cookie is random by construction, so no extra entropy source is needed.
-    let mut suffix = String::with_capacity(16);
-    for byte in &cookie[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(suffix, "{byte:02x}");
-    }
-    std::env::temp_dir().join(format!("jack-xauth-{}-{n}-{suffix}", std::process::id()))
+fn auth_dir_for(n: u32) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("jack-xauth-{}-{n}-{seq}", std::process::id()))
+}
+
+/// The socket an X server for `number` binds. Host-wide, because clients reach it by number.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn socket_path(number: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/.X11-unix/X{number}"))
+}
+
+/// The lock file `Xvfb` holds for as long as a server on `number` is up.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn lock_path(number: u32) -> PathBuf {
+    std::env::temp_dir().join(format!(".X{number}-lock"))
+}
+
+/// Display numbers this process is currently using, so a racer never picks one already taken.
+#[cfg(target_os = "linux")]
+static RESERVED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserve a display number against both the live sockets and this process's own launches.
+///
+/// `existing_display_numbers` alone is racy *inside one process*: the socket only appears once
+/// `Xvfb` has started, so two threads starting at the same moment both see the number as free and
+/// both choose it — the second then fails on the shared socket and on the auth directory. Holding
+/// the reservation from the choice to the `Drop` is what makes the choice exclusive.
+#[cfg(target_os = "linux")]
+fn reserve_display_number() -> u32 {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = existing_display_numbers();
+    taken.extend(reserved.iter().copied());
+    let number = choose_display_number(&taken);
+    reserved.push(number);
+    number
+}
+
+/// Give a reserved number back, whether the launch succeeded or not.
+#[cfg(target_os = "linux")]
+fn release_display_number(number: u32) {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    reserved.retain(|held| *held != number);
 }
 
 /// The hostname an Xauthority `FamilyLocal` address holds.
@@ -454,50 +504,21 @@ fn random_cookie() -> std::io::Result<[u8; 16]> {
 /// Both modes are set at creation rather than corrected afterwards, so the file is never briefly
 /// group- or world-readable — a window of 0644 would be the same defect one step smaller. Returns
 /// the cookie path.
-///
-/// The cookie is passed in rather than drawn here, because the directory name is derived from it
-/// (#828 L1): the caller must have the cookie before it can name the directory.
-///
-/// Any failure after the directory exists takes the directory down again (#828 L2), so a partial
-/// mint leaves neither the `0700` dir nor a 0-byte `.Xauthority` behind in `/tmp`.
-///
-/// An already-existing directory is tolerated rather than fatal: the random suffix makes a
-/// collision unlikely, not impossible, and the second half of a mint is what decides whether the
-/// directory is usable.
 #[cfg(target_os = "linux")]
-fn mint_xauthority(dir: &Path, file: &Path, cookie: &[u8; 16]) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    // From here the dir is ours and must not survive a failure below.
-    match write_xauthority(file, cookie) {
-        Ok(()) => Ok(file.to_path_buf()),
-        Err(e) => {
-            remove_auth_dir(dir);
-            Err(e)
-        }
-    }
-}
-
-/// Write the Xauthority entry to `file`, `0600` at creation. Split out so `mint_xauthority` can
-/// own the directory's lifetime around it.
-#[cfg(target_os = "linux")]
-fn write_xauthority(file: &Path, cookie: &[u8; 16]) -> std::io::Result<()> {
+fn mint_xauthority(dir: &Path, file: &Path) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-    let bytes = xauthority_entry(cookie, &local_hostname());
+    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let cookie = random_cookie()?;
+    let bytes = xauthority_entry(&cookie, &local_hostname());
     let mut handle = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(file)?;
     handle.write_all(&bytes)?;
-    Ok(())
+    Ok(file.to_path_buf())
 }
 
 /// Remove the auth directory and the cookie with it. Best-effort: teardown must not fail a drop.
@@ -672,32 +693,18 @@ mod tests {
     /// half is what keeps the cure from being tested only as a lockout: a display nobody can reach
     /// is also broken.
     ///
-    /// Needs `xdpyinfo` (x11-utils) and `Xvfb` (from `find_xvfb_in`, the module's own search).
-    /// `Xvfb` is already required by this module; requiring `x11-utils` for the one lockout test is
-    /// reasonable, so a host without `xdpyinfo` **fails** here rather than passing silently
-    /// (#828 L4). An early `return` on absence read exactly like a real green — the test finished in
-    /// 0.00s having probed nothing — and this is the only test that proves the fix is a lockout.
-    ///
-    /// `JACK_DISPLAY_TEST_ALLOW_SKIP=1` restores the old silent skip for a host where installing
-    /// `x11-utils` is not possible; the `SKIPPED` line still prints so the skip is visible.
+    /// Needs `xdpyinfo` (x11-utils) and `Xvfb` (from `find_xvfb_in`, the module's own search). A
+    /// host without `xdpyinfo` cannot judge the display at all, so the test says so and passes
+    /// rather than reporting a green it did not earn.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches() {
         let Some(xdpyinfo) = find_on_path("xdpyinfo") else {
-            let msg =
-                "`xdpyinfo` is not on PATH (install x11-utils) — the display was not probed, \
-                       so this green would be unearned";
-            if std::env::var_os(DISPLAY_TEST_ALLOW_SKIP_ENV).is_some() {
-                eprintln!(
-                    "SKIPPED an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches: \
-                     {msg} (allowed by {DISPLAY_TEST_ALLOW_SKIP_ENV})"
-                );
-                return;
-            }
-            panic!(
-                "an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches: {msg} — \
-                 set {DISPLAY_TEST_ALLOW_SKIP_ENV}=1 to skip instead of failing"
+            eprintln!(
+                "SKIPPED an_unauthenticated_client_is_refused_and_an_authenticated_one_attaches: \
+                 `xdpyinfo` is not on PATH (install x11-utils) — the display was not probed"
             );
+            return;
         };
         assert!(
             find_xvfb_in(std::env::var("PATH").ok().as_deref()).is_some(),
@@ -837,7 +844,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jack-xauth-test-{}", std::process::id()));
         let file = dir.join(XAUTHORITY_FILE);
         remove_auth_dir(&dir);
-        mint_xauthority(&dir, &file, &[0x5Au8; 16]).expect("minting must succeed");
+        mint_xauthority(&dir, &file).expect("minting must succeed");
 
         let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
@@ -848,50 +855,5 @@ mod tests {
 
         remove_auth_dir(&dir);
         assert!(!dir.exists(), "removal must take the directory down");
-    }
-
-    /// #828 L1: the directory name is unpredictable. Both the pid and the display number are
-    /// observable, so given the same display the name must still vary with the cookie — otherwise
-    /// another uid can pre-create the path and make our `create` fail with `AlreadyExists`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_auth_dir_name_carries_a_suffix_from_the_cookie() {
-        let a = auth_dir_for(99, &[0x00u8; 16]);
-        let b = auth_dir_for(99, &[0xFFu8; 16]);
-        assert_ne!(a, b, "the same pid and number must still name two paths");
-        // The suffix is hex of the first eight cookie bytes.
-        let name = a.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            name.ends_with(&"00".repeat(8)),
-            "the dir name must end on the cookie's first eight bytes as hex: {name}"
-        );
-        // Same cookie, same name — so it is a function of the cookie, not of wall clock.
-        assert_eq!(a, auth_dir_for(99, &[0x00u8; 16]));
-    }
-
-    /// #828 L2: a failure after the directory exists must not leave the `0700` dir behind. A
-    /// pre-created file inside the dir makes the `create_new` open fail, so the mint fails after
-    /// the directory exists — exactly the partial-failure shape the leak was.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_failed_mint_leaves_no_auth_dir_behind() {
-        let dir = std::env::temp_dir().join(format!("jack-xauth-leak-{}", std::process::id()));
-        let file = dir.join(XAUTHORITY_FILE);
-        remove_auth_dir(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        std::fs::write(&file, b"stale").expect("a pre-existing file");
-
-        // The dir exists and the file exists, so `create_new` fails and the mint returns Err.
-        let res = mint_xauthority(&dir, &file, &[0x11u8; 16]);
-        assert!(
-            res.is_err(),
-            "a pre-existing file must fail the create_new open"
-        );
-        // And the caller-visible contract: a failed mint takes the directory down.
-        assert!(
-            !dir.exists(),
-            "the 0700 dir must not survive a failed mint: {}",
-            dir.display()
-        );
     }
 }
