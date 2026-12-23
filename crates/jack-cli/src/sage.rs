@@ -3620,7 +3620,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         Outcome::Error { message, .. } => {
             json!({ "tool": tool, "status": "error", "content": message, "data": Value::Null })
         }
-        Outcome::Denied { reason, .. } => {
+        Outcome::Denied { reason } => {
             json!({ "tool": tool, "status": "denied", "content": reason, "data": Value::Null })
         }
     }

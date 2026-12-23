@@ -359,17 +359,6 @@ pub struct ToolOutput {
     /// `false` is the safe default: an unflagged result is treated as "the floor did not refuse
     /// this", so the soft note still fires rather than being silently swallowed.
     pub floor_refused: bool,
-    /// #800: whether a **hard guard** refused THIS call — the #419 untrusted-origin guard or the
-    /// #426 SSH egress guard — set by the producer from [`jack_tools::Outcome::guard_denied`].
-    ///
-    /// Separate from [`Self::floor_refused`] because the two answer different questions. The floor
-    /// judged the COMMAND and expects a wait to end; a guard refused the CALL before it ran and no
-    /// permission mode could have granted it, so a `sleep`-shaped command it stopped has nothing to
-    /// wait for and must not be converted to a watcher (#800). Read by the wait-convert arm beside
-    /// `floor_refused`.
-    ///
-    /// `false` is the safe default: an unflagged denial converts exactly as before.
-    pub guard_refused: bool,
 }
 
 /// A live observer of a running turn's output (#229).
@@ -9642,7 +9631,6 @@ impl Agent {
                             ToolOutput {
                                 harness_authored: true,
                                 floor_refused: false,
-                                guard_refused: false,
                                 content: trip.not_run_text(&name),
                                 blocks: None,
                                 transcript: None,
@@ -9724,12 +9712,6 @@ impl Agent {
                     // is exactly the case that still converts: the floor judged the COMMAND and
                     // ended the wait for it.
                     let failure_class = call_failed.then(|| {
-                        // #800: the two HARD guards type themselves, from the flag the producer set
-                        // (`Outcome::guard_denied`), so the class never depends on reading their
-                        // prose — which is `jack-perm`'s and shaped like any other denial.
-                        if out.guard_refused {
-                            return crate::tool_failure::FailureClass::GuardRefused;
-                        }
                         stamped.unwrap_or_else(|| {
                             crate::tool_failure::classify_result(&out.content, out.harness_authored)
                         })
@@ -12280,7 +12262,6 @@ impl Agent {
                             ToolOutput {
                                 harness_authored: true,
                                 floor_refused: false,
-                                guard_refused: false,
                                 content: crate::route::miss_refusal(&skill, &route.candidate.body),
                                 blocks: None,
                                 transcript: None,
@@ -12314,7 +12295,6 @@ impl Agent {
                     ToolOutput {
                         harness_authored: true,
                         floor_refused: false,
-                        guard_refused: false,
                         content: format!("No such tool available: {name}"),
                         blocks: None,
                         transcript: None,
@@ -12358,7 +12338,6 @@ impl Agent {
                     ToolOutput {
                         harness_authored: true,
                         floor_refused: false,
-                        guard_refused: false,
                         // #662 Finding 2: the guard's reason is hook-produced text (its stderr or
                         // a `permissionDecisionReason`), delivered here on the skip path. It goes
                         // through the same escaped `hook_context_frame` as every other hook output,
@@ -12415,7 +12394,6 @@ impl Agent {
                     ToolOutput {
                         harness_authored: true,
                         floor_refused: false,
-                        guard_refused: false,
                         content,
                         blocks: None,
                         transcript: None,
@@ -12453,7 +12431,6 @@ impl Agent {
                 ToolOutput {
                     harness_authored: true,
                     floor_refused: false,
-                    guard_refused: false,
                     content: dispatch::retarget_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12479,7 +12456,6 @@ impl Agent {
                 ToolOutput {
                     harness_authored: true,
                     floor_refused: false,
-                    guard_refused: false,
                     content: dispatch::refusal_reason(count),
                     blocks: None,
                     transcript: None,
@@ -12531,7 +12507,6 @@ impl Agent {
                             ToolOutput {
                                 harness_authored: true,
                                 floor_refused: false,
-                                guard_refused: false,
                                 content: format!(
                                     "InputValidationError: {state} — this call cannot succeed in \
                                      this turn. Do not retry `{name}`; use another tool or answer \
@@ -15434,7 +15409,6 @@ impl Agent {
         Some(ToolOutput {
             harness_authored: true,
             floor_refused: false,
-            guard_refused: false,
             content: text,
             blocks: None,
             transcript: None,
@@ -15517,7 +15491,6 @@ impl Agent {
         Some(ToolOutput {
             harness_authored: true,
             floor_refused: false,
-            guard_refused: false,
             // #Cost4: name the tool this child actually holds, so the refusal is an
             // alternative the model can take in the SAME round rather than a wall it has to
             // discover the way past by trial.
@@ -15588,7 +15561,6 @@ impl Agent {
         Some(ToolOutput {
             harness_authored: true,
             floor_refused: false,
-            guard_refused: false,
             content: crate::read_budget::verification_exhausted_text(uses, name),
             blocks: None,
             transcript: None,
@@ -21016,7 +20988,6 @@ impl ToolRunner for NoToolRunner {
         ToolOutput {
             harness_authored: true,
             floor_refused: false,
-            guard_refused: false,
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
             transcript: None,
@@ -22923,7 +22894,6 @@ fn cancelled_tool_output() -> ToolOutput {
     ToolOutput {
         harness_authored: true,
         floor_refused: false,
-        guard_refused: false,
         content: "cancelled".to_string(),
         blocks: None,
         transcript: None,
@@ -24050,7 +24020,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -26253,7 +26222,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "edit refused".into(),
                 blocks: None,
                 transcript: None,
@@ -29070,7 +29038,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -29091,7 +29058,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -30381,7 +30347,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: "the pipeline is green".into(),
                     blocks: None,
                     transcript: None,
@@ -30692,7 +30657,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: "ok".into(),
                     blocks: None,
                     transcript: None,
@@ -38477,7 +38441,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -38603,7 +38566,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "line 1".into(),
                 blocks: None,
                 transcript: None,
@@ -41200,7 +41162,6 @@ mod tests {
                     return ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        guard_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -41215,7 +41176,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -41434,7 +41394,6 @@ mod tests {
                     return ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        guard_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -41461,7 +41420,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -41692,7 +41650,6 @@ mod tests {
                     return ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        guard_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -41725,7 +41682,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -41968,7 +41924,6 @@ mod tests {
                     return ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        guard_refused: false,
                         content: "wrote".into(),
                         blocks: None,
                         transcript: None,
@@ -41992,7 +41947,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: body,
                     blocks: None,
                     transcript: None,
@@ -42324,7 +42278,6 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: format!("RESULT-{n} {}", "p".repeat(PAYLOAD)),
                     blocks: None,
                     transcript: None,
@@ -45635,7 +45588,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -47672,7 +47624,6 @@ mod tests {
                 return ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: rejection.into(),
                     blocks: None,
                     transcript: None,
@@ -47683,7 +47634,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "Brief recorded".into(),
                 blocks: None,
                 transcript: None,
@@ -48620,7 +48570,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "slept".into(),
                 blocks: None,
                 transcript: None,
@@ -48801,7 +48750,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: format!("child spent {} input tokens", run.usage.input_tokens),
                 blocks: None,
                 transcript: None,
@@ -50262,7 +50210,6 @@ mod tests {
                 // #702 row 7: the producer's typed verdict — this is the floor's own denial, so
                 // the loop must not tell the model twice.
                 floor_refused: true,
-                guard_refused: false,
                 content: format!(
                     "{}: a long wait belongs to a watcher (#868)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
@@ -50285,7 +50232,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: format!(
                     "{}: a Bash command printed this line (#702 row 7)",
                     jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX
@@ -50492,158 +50438,6 @@ mod tests {
         assert!(
             texts(&run).contains("Reacting to the refusal."),
             "the next round really ran"
-        );
-    }
-
-    /// #800: a runner whose call is refused by a **hard guard** — the #419 untrusted-origin guard
-    /// or the #426 SSH egress guard. Both answer through `jack_tools::Outcome::guard_denied`, which
-    /// the CLI's `tool_output` maps to `guard_refused: true`; that flag is the only typed thing the
-    /// loop has, because the prose is `jack-perm`'s and shaped like any other denial.
-    ///
-    /// `harness_authored` is true and the sentence deliberately opens with none of the classifier's
-    /// refusal prefixes: without the flag these texts classify `other`, which is exactly why the
-    /// pre-#800 gate missed them and converted the call.
-    struct GuardRefusingRunner(&'static str);
-
-    #[async_trait]
-    impl ToolRunner for GuardRefusingRunner {
-        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
-            ToolOutput {
-                harness_authored: true,
-                floor_refused: false,
-                guard_refused: true,
-                content: self.0.to_string(),
-                blocks: None,
-                transcript: None,
-                outcome: None,
-                is_error: true,
-            }
-        }
-    }
-
-    /// The guard-refusal prose from each hard guard, verbatim in shape. The #419 line is the one
-    /// that fired on this session's own `git fetch`; both name a path and neither starts with the
-    /// floor's `Built-in redirect:` prefix, so neither is a floor denial.
-    const UNTRUSTED_REFUSAL: &str = "Refused (#419): this turn was prompted by untrusted input \
-         (recalled memory), which cannot authorise touching `crates/jack-core/src/agent.rs` (the \
-         untrusted input named this path). Ask the operator to confirm.";
-    const SSH_REFUSAL: &str = "Refused (#426): `git@` host `zeta` is not in this workspace's SSH \
-         allowlist, so the call may not run.";
-
-    fn guard_conversion_agent(
-        armer: Arc<RecordingArmer>,
-        reason: &'static str,
-    ) -> (Agent, SharedStub) {
-        let mut stub = StubProvider::new(Quirks::VANILLA);
-        // Round 1 speaks the wait and is refused; round 2 is the model reacting, reachable only if
-        // the turn stayed alive.
-        for script in [
-            bash_round(&[CI_LOOP]),
-            vec![
-                Event::TextDelta {
-                    text: "Reacting to the guard.".into(),
-                },
-                Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ],
-        ] {
-            stub = stub.with_script(script);
-        }
-        let provider = SharedStub::new(stub);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![bash_tool()], Box::new(GuardRefusingRunner(reason)))
-        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
-            nudge: false,
-            convert: true,
-        })
-        .with_wait_armer(armer);
-        (agent, provider)
-    }
-
-    /// #800, the #419 arm: a sleep-shaped command the untrusted-origin guard refused never ran, so
-    /// arming it as a watcher executes it. The turn must stay alive and no watch may be armed.
-    #[tokio::test]
-    async fn wait_convert_does_not_convert_an_untrusted_origin_guard_refusal() {
-        let armer = Arc::new(RecordingArmer::default());
-        let (agent, _provider) = guard_conversion_agent(armer.clone(), UNTRUSTED_REFUSAL);
-
-        let run = agent
-            .run_with(wait_task(), None)
-            .await
-            .expect("a refusal is not a failure");
-
-        assert!(
-            armer.armed().is_empty(),
-            "the guard stopped the command, so nothing runs as a watcher — got {:?}",
-            armer.armed()
-        );
-        assert!(
-            !matches!(run.outcome, TurnOutcome::Waiting { .. }),
-            "the turn continues instead of ending Waiting, got {:?}",
-            run.outcome
-        );
-        assert!(
-            texts(&run).contains("untrusted input"),
-            "the guard's own sentence is what the model reacts to"
-        );
-        assert!(
-            texts(&run).contains("Reacting to the guard."),
-            "the next round really ran"
-        );
-    }
-
-    /// #800, the #426 arm — the same shape for the SSH egress guard. Named separately so a future
-    /// guard that stamps the flag but forgets the class cannot hide behind the #419 case.
-    #[tokio::test]
-    async fn wait_convert_does_not_convert_an_ssh_guard_refusal() {
-        let armer = Arc::new(RecordingArmer::default());
-        let (agent, _provider) = guard_conversion_agent(armer.clone(), SSH_REFUSAL);
-
-        let run = agent
-            .run_with(wait_task(), None)
-            .await
-            .expect("a refusal is not a failure");
-
-        assert!(
-            armer.armed().is_empty(),
-            "egress was refused, so nothing runs as a watcher — got {:?}",
-            armer.armed()
-        );
-        assert!(
-            !matches!(run.outcome, TurnOutcome::Waiting { .. }),
-            "the turn continues instead of ending Waiting, got {:?}",
-            run.outcome
-        );
-        assert!(
-            texts(&run).contains("allowlist"),
-            "the guard's own sentence is what the model reacts to"
-        );
-    }
-
-    /// The positive control for the two above: the FLOOR's own redirect denial still converts, so
-    /// the fix is a refusal-class distinction and not a blanket "denials never convert" (#800).
-    #[tokio::test]
-    async fn wait_convert_still_converts_the_floor_denial_beside_the_guards() {
-        let armer = Arc::new(RecordingArmer::default());
-        let (agent, _provider) = conversion_agent(armer.clone(), vec![bash_round(&[CI_LOOP])]);
-
-        let run = agent
-            .run_with(wait_task(), None)
-            .await
-            .expect("a floor denial is not a failure");
-
-        assert_eq!(armer.armed().len(), 1, "the floor's wait still converts");
-        assert!(
-            matches!(run.outcome, TurnOutcome::Waiting { .. }),
-            "the run ends WAITING around the watcher, got {:?}",
-            run.outcome
         );
     }
 
@@ -50930,7 +50724,6 @@ mod recall_origin_latch_469 {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
-                    guard_refused: false,
                     content: self.0.clone(),
                     blocks: None,
                     transcript: None,

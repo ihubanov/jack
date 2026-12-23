@@ -421,7 +421,6 @@ impl ToolRunner for PerCallRunner {
         ToolOutput {
             harness_authored: false,
             floor_refused: false,
-            guard_refused: false,
             content: self.outputs[index].clone(),
             blocks: None,
             transcript: None,

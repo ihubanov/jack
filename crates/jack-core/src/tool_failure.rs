@@ -86,17 +86,6 @@ pub enum FailureClass {
     /// (#895). Pinned to `edit.rs`'s `OUT_OF_SCOPE` sentence, which opens with the `NOT_READ`
     /// wording and is checked FIRST so it cannot be swallowed by it.
     FileOutOfScope,
-    /// A **hard guard** refused the call before it ran: the #419 untrusted-origin guard or the #426
-    /// SSH egress guard. Stamped from the producer's own typed flag
-    /// ([`crate::agent::ToolOutput::guard_refused`], set from `jack_tools::Outcome::Denied`), never
-    /// classified from the text, and deliberately NOT [`Self::Permission`]: a guard refusal is one
-    /// no permission mode could have granted.
-    ///
-    /// It is a refusal class so the #786 wait-convert gate covers it (#800). Before this variant the
-    /// guards' prose classified as `other`, so `is_refusal_tag` answered false on exactly the two
-    /// refusals that can never be granted, and a `sleep`-shaped command they stopped was converted
-    /// to a watcher — executing the command the guard had just refused.
-    GuardRefused,
     /// `Edit` refused the call because `old_string` did not match the file as written — not found,
     /// or ambiguous without `replace_all` (`docs/spec/tools/edit-write.md` §4).
     EditNoMatch,
@@ -129,7 +118,6 @@ impl FailureClass {
             Self::FileNotRead => TAG_FILE_NOT_READ.to_string(),
             Self::FileStale => TAG_FILE_STALE.to_string(),
             Self::FileOutOfScope => TAG_FILE_OUT_OF_SCOPE.to_string(),
-            Self::GuardRefused => TAG_GUARD_REFUSED.to_string(),
             Self::EditNoMatch => TAG_EDIT_NO_MATCH.to_string(),
             Self::Other => "other".to_string(),
         }
@@ -181,10 +169,6 @@ pub const TAG_FILE_STALE: &str = "file-stale";
 pub const TAG_FILE_OUT_OF_SCOPE: &str = "file-out-of-scope";
 /// The tag [`FailureClass::EditNoMatch`] renders (#351).
 pub const TAG_EDIT_NO_MATCH: &str = "edit-no-match";
-/// The tag [`FailureClass::GuardRefused`] renders (#800). One tag for both hard guards: every reader
-/// treats them alike (a refusal, a call that never ran, nothing to wait for), and what distinguishes
-/// them for going forward is already carried in the refusal prose each produces.
-pub const TAG_GUARD_REFUSED: &str = "guard-refused";
 
 /// Classify one failed tool call from its result text **and the producer's authorship flag** (#702).
 ///

@@ -240,7 +240,6 @@ impl ToolRunner for FileRunner {
         ToolOutput {
             harness_authored: false,
             floor_refused: false,
-            guard_refused: false,
             content: format!("{tool} applied to {path}"),
             blocks: None,
             transcript: None,

@@ -94,7 +94,6 @@ impl jack_core::ToolRunner for CountingReadRunner {
         jack_core::ToolOutput {
             harness_authored: false,
             floor_refused: false,
-            guard_refused: false,
             content: format!("{tool}: gate 1 rejects a stale lock"),
             blocks: None,
             transcript: None,

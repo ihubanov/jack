@@ -110,7 +110,6 @@ impl ToolRunner for FlaggedRunner {
         ToolOutput {
             harness_authored: self.harness_authored,
             floor_refused: false,
-            guard_refused: false,
             content: self.content.clone(),
             blocks: None,
             transcript: None,

@@ -130,7 +130,6 @@ impl ToolRunner for ReportRunner {
             return ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: "wrote".into(),
                 blocks: None,
                 transcript: None,
@@ -160,7 +159,6 @@ impl ToolRunner for ReportRunner {
         ToolOutput {
             harness_authored: false,
             floor_refused: false,
-            guard_refused: false,
             content: body,
             blocks: None,
             transcript: None,

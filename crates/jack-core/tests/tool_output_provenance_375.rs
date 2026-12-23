@@ -141,7 +141,6 @@ impl ToolRunner for GuardedRunner {
             return ToolOutput {
                 harness_authored: true,
                 floor_refused: false,
-                guard_refused: false,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -158,7 +157,6 @@ impl ToolRunner for GuardedRunner {
         ToolOutput {
             harness_authored,
             floor_refused: false,
-            guard_refused: false,
             content,
             blocks: None,
             transcript: None,

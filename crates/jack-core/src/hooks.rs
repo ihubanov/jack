@@ -1591,7 +1591,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1616,7 +1615,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
@@ -1713,7 +1711,6 @@ mod tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,

@@ -416,6 +416,10 @@
         },
         {
           "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-perm/src/ssh_guard.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-tasks/src/lib.rs"
         },
         {
@@ -449,6 +453,10 @@
         {
           "name": "JACK_DIRECTIVE_NAME_MAP",
           "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
+          "name": "JACK_DISPLAY_TEST_ALLOW_SKIP",
+          "path": "crates/jack-tools/src/browser_display.rs"
         },
         {
           "name": "JACK_DYNMEM_SCOPE",

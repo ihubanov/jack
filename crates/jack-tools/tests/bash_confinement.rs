@@ -68,7 +68,7 @@ fn text(out: &Outcome) -> String {
     match out {
         Outcome::Ok { content, .. } => content.clone(),
         Outcome::Error { message, .. } => message.clone(),
-        Outcome::Denied { reason, .. } => reason.clone(),
+        Outcome::Denied { reason } => reason.clone(),
     }
 }
 

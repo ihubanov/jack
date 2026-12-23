@@ -6992,7 +6992,6 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content,
                 blocks,
                 transcript,
@@ -7011,7 +7010,6 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             outcome: None,
             harness_authored,
             floor_refused: false,
-            guard_refused: false,
         },
         // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
         // harness-authored. The reason may NAME a path, and may never re-latch it.
@@ -7019,19 +7017,11 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
         // #702 row 7: whether this denial came from the BUILT-IN REDIRECT floor is decided HERE,
         // where the permission layer's own sentence is still in hand, and carried to the loop as a
         // typed flag — never re-derived there from the result text.
-        jack_tools::Outcome::Denied {
-            reason,
-            guard_refused,
-        } => {
+        jack_tools::Outcome::Denied { reason } => {
             // `reason` here IS the permission layer's own sentence (the `Deny(DECISION)` arm of
             // `ToolRuntime::invoke`), so recognising this floor at the producer is not the text
             // guess #702 row 7 removed — the loop never re-derives it from a tool result.
             let floor_refused = reason.starts_with(jack_perm::BUILTIN_REDIRECT_DENIAL_PREFIX);
-            // #800: and the same treatment for the two HARD guards. Their refusals are prose from
-            // `jack-perm` like the floor's, so a text read in the loop cannot tell them apart from
-            // any other denial; the flag is set by the seam that knew it was a guard
-            // (`Outcome::guard_denied`). The floor's denial types `other` and still converts; a
-            // guard's types `guard-refused`, which `is_refusal_tag` answers true for.
             ToolOutput {
                 content: reason,
                 blocks: None,
@@ -7040,7 +7030,6 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 outcome: None,
                 harness_authored: true,
                 floor_refused,
-                guard_refused,
             }
         }
     }
@@ -7156,7 +7145,6 @@ impl ToolRunner for DenyRunner {
                 // bytes — it names no external content, so it must not taint the turn.
                 harness_authored: true,
                 floor_refused: false,
-                guard_refused: false,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -7251,7 +7239,6 @@ impl ToolRunner for EgressInterceptRunner {
                         // the turn that reads it (the same rule as `DenyRunner`'s refusal).
                         harness_authored: true,
                         floor_refused: false,
-                        guard_refused: false,
                         content: reason,
                         blocks: None,
                         transcript: None,
@@ -7316,7 +7303,6 @@ impl ToolRunner for McpRunner {
                     Err(message) => ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
-                        guard_refused: false,
                         content: message,
                         blocks: None,
                         transcript: None,
@@ -7523,7 +7509,7 @@ impl ToolRunner for PermittedRunner {
         let outcome = self.runtime.invoke(tool, input.clone(), &ctx).await;
         // The refusal arms the annotation for the rest of the turn. Keyed on the prefix so no other
         // denial (a credential floor, a rules denial) can arm it — the two texts are distinct.
-        if let jack_tools::Outcome::Denied { reason, .. } = &outcome {
+        if let jack_tools::Outcome::Denied { reason } = &outcome {
             if reason.starts_with(jack_perm::LOCAL_BUILD_DENIAL_PREFIX) {
                 self.build_refused.store(true, Ordering::Relaxed);
             }
@@ -7533,7 +7519,7 @@ impl ToolRunner for PermittedRunner {
         // target is pooled, so without this the model would need a `find_tools` round-trip before
         // its retry could succeed. Only this floor's own reasons are recognised (the text is
         // matched against jack-perm's constants), so no other denial sets the loaded set.
-        if let jack_tools::Outcome::Denied { reason, .. } = &outcome {
+        if let jack_tools::Outcome::Denied { reason } = &outcome {
             if let (Some(selector), Some(names)) =
                 (self.selector.as_ref(), redirect_tools_for_reason(reason))
             {
@@ -8910,7 +8896,7 @@ mod engine_tests {
             )
             .await;
         match &asked {
-            jack_tools::Outcome::Denied { reason, .. } => {
+            jack_tools::Outcome::Denied { reason } => {
                 // EQUALITY, not `contains`: the ask reason plus the runtime's fail-closed wrapper,
                 // pinned exactly, so a different deny path that happens to mention approval fails.
                 assert_eq!(
@@ -8942,7 +8928,7 @@ mod engine_tests {
         match &write {
             // EQUALITY on the shared helper, not `contains`: a second deny path with different
             // wording (or a different gate) must fail this test.
-            jack_tools::Outcome::Denied { reason, .. } => assert_eq!(
+            jack_tools::Outcome::Denied { reason } => assert_eq!(
                 reason,
                 &plan_deny_reason("Write"),
                 "the write must be refused by exactly the plan gate"
@@ -9922,7 +9908,6 @@ mod deny_tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,
@@ -10076,7 +10061,6 @@ mod egress_intercept_tests {
             ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
-                guard_refused: false,
                 content: format!("ran {tool}"),
                 blocks: None,
                 transcript: None,

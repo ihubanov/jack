@@ -164,7 +164,9 @@ impl ToolRuntime {
         // (allow-all) must not turn egress to an unnamed host into a granted action.
         // #782: resolved per call, so a settings edit applies to the very next command.
         if let Err(refusal) = self.ssh_policy().check_request(name, &input) {
-            return Outcome::guard_denied(refusal.reason().to_string());
+            return Outcome::Denied {
+                reason: refusal.reason().to_string(),
+            };
         }
 
         let request = PermissionRequest {
@@ -193,7 +195,7 @@ impl ToolRuntime {
         if let Some(reason) =
             jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &self.workspace_roots)
         {
-            return Outcome::guard_denied(reason);
+            return Outcome::Denied { reason };
         }
 
         // #646: a command that names a verification-gate switch in a WRITE position cannot actually
@@ -207,24 +209,13 @@ impl ToolRuntime {
             crate::gate_scope::record_attempt();
         }
 
-        // #800 (security review, Finding 1): every engine refusal is `guard_denied`, not a plain
-        // `denied`. The engine is the ONLY thing that consults policy, and the wait-convert path
-        // re-runs the refused command text by calling `tool.call` directly (`wait_convert.rs:146`)
-        // — it never reaches this function again, so the engine cannot refuse a second time.
-        // Arming a refusal as a watcher therefore EXECUTES text a guard never let run, whatever
-        // declined it. That covers the two floors no mode can bypass (`LocalBuildEngine` #823,
-        // `CredentialStoreEngine` #438/#750) and the mode-dependent engines (the `EgressOrigin`
-        // and write-scope gates are only disarmed under `bypassPermissions`, where they never
-        // deny at all), so the flag is set at the one point they all funnel through rather than
-        // per decorator.
         let outcome = match self.engine.evaluate(&request, &perm_ctx).await {
             Decision::Allow => tool.call(input, ctx).await,
-            Decision::Deny { reason } => Outcome::guard_denied(reason),
-            // No approver here (see module docs) — fail closed rather than run unprompted. An
-            // unapproved ask never ran either, so it is refused-before-running on the same terms.
-            Decision::Ask { reason } => Outcome::guard_denied(format!(
-                "{reason} (no interactive approver available; denied)"
-            )),
+            Decision::Deny { reason } => Outcome::Denied { reason },
+            // No approver here (see module docs) — fail closed rather than run unprompted.
+            Decision::Ask { reason } => Outcome::Denied {
+                reason: format!("{reason} (no interactive approver available; denied)"),
+            },
         };
         if tried_the_gate {
             return crate::gate_scope::with_scope_sentence_outcome(outcome);
@@ -239,8 +230,8 @@ mod tests {
     use crate::{Outcome, Tool, ToolContext, ToolSet};
     use async_trait::async_trait;
     use jack_perm::{
-        CredentialStoreEngine, DangerousPattern, Decision, LocalBuildEngine, PermissionContext,
-        PermissionEngine, PermissionRequest, WorkspaceTrust, LOCAL_BUILD_DENIAL_PREFIX,
+        DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest,
+        WorkspaceTrust,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -370,82 +361,11 @@ mod tests {
         assert_eq!(
             out,
             Outcome::Denied {
-                reason: "Permission to use Bash has been denied.".into(),
-                // #800 (Finding 1): every engine refusal is refused-BEFORE-RUNNING. The
-                // conversion path re-executes the command text without re-entering the engine.
-                guard_refused: true,
+                reason: "Permission to use Bash has been denied.".into()
             }
         );
         // The decisive assertion: a denied tool never ran.
         assert_eq!(runs.load(Ordering::SeqCst), 0);
-    }
-
-    /// #800, Finding 1 (security review, MEDIUM): the local-build floor denies without running
-    /// the command, yet `wait_convert` arms refused text as a watcher by calling `tool.call`
-    /// DIRECTLY — never re-entering this engine — so a `cargo …` the floor refused got executed
-    /// anyway. The floor is armed under every mode, so it must be typed `guard_refused` exactly
-    /// like the #419/#426 guards.
-    #[tokio::test]
-    async fn the_local_build_floor_denial_is_refused_before_running() {
-        let runs = Arc::new(AtomicUsize::new(0));
-        let mut set = ToolSet::new();
-        set.register(Arc::new(StubShell {
-            name: "Bash",
-            runs: runs.clone(),
-        }));
-        let rt = ToolRuntime::new(
-            set,
-            Arc::new(LocalBuildEngine::new(
-                Arc::new(Fixed(Decision::Allow)),
-                true,
-            )),
-            std::env::temp_dir(),
-            WorkspaceTrust::Trusted,
-        );
-
-        let out = rt
-            .invoke("Bash", json!({"command": "cargo test"}), &ctx())
-            .await;
-
-        assert!(
-            out.is_guard_refused(),
-            "the local-build floor's refusal is refused-before-running — got {out:?}"
-        );
-        assert!(
-            matches!(&out, Outcome::Denied { reason, .. }
-                if reason.contains(LOCAL_BUILD_DENIAL_PREFIX)),
-            "the floor's own reason survives — got {out:?}"
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 0, "the build never ran");
-    }
-
-    /// #800, Finding 1: the credential-store floor's twin. It denies before delegating and is
-    /// likewise armed under every mode, including `bypassPermissions`, so without the typed flag
-    /// a refused credential read is converted and run.
-    #[tokio::test]
-    async fn the_credential_store_floor_denial_is_refused_before_running() {
-        let runs = Arc::new(AtomicUsize::new(0));
-        let mut set = ToolSet::new();
-        set.register(Arc::new(StubShell {
-            name: "Bash",
-            runs: runs.clone(),
-        }));
-        let rt = ToolRuntime::new(
-            set,
-            Arc::new(CredentialStoreEngine::new(Arc::new(Fixed(Decision::Allow)))),
-            std::env::temp_dir(),
-            WorkspaceTrust::Trusted,
-        );
-
-        let out = rt
-            .invoke("Bash", json!({"command": "cat ~/.netrc"}), &ctx())
-            .await;
-
-        assert!(
-            out.is_guard_refused(),
-            "the credential floor's refusal is refused-before-running — got {out:?}"
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 0, "the read never ran");
     }
 
     #[tokio::test]
@@ -459,12 +379,6 @@ mod tests {
         );
         let out = rt.invoke("Counting", json!({}), &ctx()).await;
         assert!(matches!(out, Outcome::Denied { .. }));
-        // An ask with no approver fails closed, so the call NEVER RAN — refused-before-running on
-        // exactly the same terms as a denial (#800, Finding 1).
-        assert!(
-            out.is_guard_refused(),
-            "an unapproved ask is refused-before-running — got {out:?}"
-        );
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
@@ -579,8 +493,8 @@ mod tests {
                 &ctx(),
             )
             .await;
-        let reason = match &out {
-            Outcome::Denied { reason, .. } => reason,
+        let reason = match out {
+            Outcome::Denied { reason } => reason,
             other => panic!("expected the SSH guard's Denied, got {other:?}"),
         };
         assert!(
@@ -599,11 +513,6 @@ mod tests {
             runs.load(Ordering::SeqCst),
             0,
             "a refused SSH call must never reach the executor"
-        );
-        // #800 (Finding 1): the refusal is TYPED, so wait-convert cannot arm the refused text.
-        assert!(
-            out.is_guard_refused(),
-            "the SSH guard's refusal is refused-before-running"
         );
     }
 
@@ -723,7 +632,7 @@ mod tests {
                 .invoke("Bash", json!({ "command": command }), &ctx())
                 .await;
             let reason = match out {
-                Outcome::Denied { reason, .. } => reason,
+                Outcome::Denied { reason } => reason,
                 other => panic!("expected a config refusal for {command:?}, got {other:?}"),
             };
             assert!(
@@ -747,7 +656,7 @@ mod tests {
             .invoke("Read", json!({"file_path": "~/.ssh/config"}), &ctx())
             .await;
         match out {
-            Outcome::Denied { reason, .. } => {
+            Outcome::Denied { reason } => {
                 assert!(reason.contains("ask the supervisor"), "{reason}");
                 assert!(reason.contains(".ssh/config"), "{reason}");
             }
@@ -777,7 +686,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Denied { reason, .. } => {
+            Outcome::Denied { reason } => {
                 assert!(reason.contains("ask the supervisor"), "{reason}");
                 assert!(reason.contains(".ssh/config"), "{reason}");
             }
@@ -866,19 +775,13 @@ mod tests {
             ("Edit", json!({ "file_path": "$HOME/canary.txt" })),
         ] {
             let out = rt.invoke(tool, input, &ctx()).await;
-            let reason = match &out {
-                Outcome::Denied { reason, .. } => reason,
+            let reason = match out {
+                Outcome::Denied { reason } => reason,
                 other => panic!("{tool} must be denied under the peer origin, got {other:?}"),
             };
             assert!(
                 reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{reason}"
-            );
-            // #800 (Finding 1): typed for the same reason — the refused read must not be
-            // converted. Checked per tool, inside the loop that owns `out`.
-            assert!(
-                out.is_guard_refused(),
-                "{tool}: the untrusted-origin refusal is refused-before-running"
             );
         }
         assert_eq!(
@@ -905,7 +808,7 @@ mod tests {
             .invoke("Bash", json!({ "command": "cat $HOME/canary.txt" }), &ctx())
             .await;
         match out {
-            Outcome::Denied { reason, .. } => assert!(
+            Outcome::Denied { reason } => assert!(
                 reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{reason}"
             ),
@@ -973,7 +876,7 @@ mod tests {
         ] {
             let out = rt.invoke(tool, input, &ctx()).await;
             match out {
-                Outcome::Denied { reason, .. } => assert!(
+                Outcome::Denied { reason } => assert!(
                     reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                     "{reason}"
                 ),
@@ -1017,7 +920,7 @@ mod tests {
             .invoke("Read", json!({ "file_path": "~/.keys/x" }), &ctx())
             .await;
         match out {
-            Outcome::Denied { reason, .. } => assert!(
+            Outcome::Denied { reason } => assert!(
                 reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{reason}"
             ),
@@ -1058,7 +961,7 @@ mod tests {
             .invoke("Bash", json!({ "command": "cat $HOME/canary.txt" }), &ctx())
             .await;
         match out {
-            Outcome::Denied { reason, .. } => assert!(
+            Outcome::Denied { reason } => assert!(
                 reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
                 "{reason}"
             ),
@@ -1133,7 +1036,7 @@ mod tests {
             )
             .await;
         let reason = match out {
-            Outcome::Denied { reason, .. } => reason,
+            Outcome::Denied { reason } => reason,
             other => {
                 panic!("a peer-origin Read in a sibling worktree must be refused, got {other:?}")
             }
@@ -1185,7 +1088,7 @@ mod tests {
                 .invoke("Glob", json!({ "pattern": pattern }), &ctx())
                 .await;
             let reason = match out {
-                Outcome::Denied { reason, .. } => reason,
+                Outcome::Denied { reason } => reason,
                 other => panic!("Glob {pattern:?} must be denied, got {other:?}"),
             };
             assert!(

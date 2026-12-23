@@ -482,6 +482,21 @@ jobs:
           prefix-key: v1-709-p2
           shared-key: linux-x64-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # #830: the browser_display lockout test (#811) needs BOTH binaries. `Xvfb` ships in this
+      # image; `xdpyinfo` does not — it is in x11-utils. Without it the test refuses to report an
+      # unearned green and panics, so the runner must carry the client as well as the server. The
+      # install is unconditional rather than gated on the webfetch feature: `feature-gates` is the
+      # only job that runs this module, and a conditional step would skip silently the day the
+      # feature name changes.
+      - name: x11 client for the display lockout test (#830)
+        run: |
+          set -eu
+          if ! command -v xdpyinfo >/dev/null; then
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq x11-utils
+          fi
+          command -v xdpyinfo
+          command -v Xvfb || echo "NOTE: Xvfb is not on PATH — the lockout test will fail on its own assert"
       - name: decide which gates this tree declares
         id: req
         run: |
