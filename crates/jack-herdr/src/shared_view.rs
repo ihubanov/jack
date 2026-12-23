@@ -355,13 +355,29 @@ pub fn is_create_session(tool: &str) -> bool {
 /// Prepare a `create_session` call: attach it to the pane's View and return what the model must
 /// know about the result.
 ///
-/// `input` is edited in place: `cdpEndpoint` is added, and the caller's own `shared` control key is
-/// removed again (the server it is forwarded to does not declare it).
+/// `input` is edited in place: `cdpEndpoint` is added, the caller's own `shared` control key is
+/// removed again (the server it is forwarded to does not declare it), and `headless` is **forced**
+/// to `true` — not merged, so whatever the caller said (or omitted) is overwritten.
+///
+/// The force is #834's ruling: the model does not get to choose a visible browser. WebSearch earns
+/// a visible browser by running the headless one first and retrying it only after the page's own
+/// check refused it, so a model-issued `create_session` naming `headless: false` would bypass the
+/// whole ruling — no check, no refusal, no notice. Forcing the field here keeps that decision in
+/// Jack. Two limits, stated rather than papered over:
+///
+/// (a) The field only bites on a **launch**. When the call attaches through the `cdpEndpoint` this
+/// function just added to an already-running pane browser, it is Squire that decides whether a
+/// launch-only field is honoured at all — and the attached browser's visibility is whatever the
+/// pane already had. If the pane is showing a window, the model is attached to a window.
+/// (b) This is the direct-MCP path, driven by the model rather than by jack-tools'
+/// `after_headless_check`, so neither the check nor the one-shot notice runs for it. What applies
+/// here is narrower: the session it asks for is headless, and a later session it creates is
+/// headless again.
 ///
 /// `None` means the call is not a shared-view call at all — wrong tool, no pane, no kill-switchable
 /// environment, not a web session, no pane token, or no share probe answered. Returning `None` is
 /// always a pass-through, never an error: a pane whose bridge is down must not stop a browser from
-/// starting.
+/// starting. A pass-through is left untouched, `headless` included.
 #[must_use]
 pub fn intercept(tool: &str, input: &mut Map<String, Value>, env: &Env) -> Option<String> {
     if !is_create_session(tool) || !env.is_active() {
@@ -413,6 +429,11 @@ pub fn intercept(tool: &str, input: &mut Map<String, Value>, env: &Env) -> Optio
         "cdpEndpoint".to_owned(),
         Value::String(format!("http://127.0.0.1:{port}")),
     );
+    // #834: the model does not choose a visible browser. Overwritten unconditionally, including a
+    // caller-supplied `false`, because a headed launch here would skip the check, the refusal and
+    // the notice entirely. Placed after every early `return None` so a pass-through keeps whatever
+    // the caller said. See the doc comment for the two things this does and does not cover.
+    input.insert("headless".to_owned(), Value::Bool(true));
 
     Some(if is_exclusive(mode.as_ref()) {
         claim(&url, pane, &token);
@@ -459,6 +480,7 @@ pub fn session_ended(tool: &str, env: &Env) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 
@@ -608,10 +630,56 @@ mod tests {
         assert!(note.contains("co-drive"), "{note}");
         // The caller's control key does not travel to a server that never declared it.
         assert!(!input.contains_key("shared"));
-        // Everything the caller did say is still there.
+        // Everything else the caller did say is still there.
         assert_eq!(input["platform"], "web");
         assert_eq!(input["userDataDir"], "/tmp/profile");
+        // ...except `headless`, which is FORCED rather than kept: the model does not get to pick a
+        // visible browser (#834), so a caller-supplied `false` comes back `true`.
+        assert_eq!(
+            input["headless"], true,
+            "the caller asked for false; the intercept forces true anyway"
+        );
         assert!(f.stub.lines()[0].starts_with("GET /api/share?pane_id=wB%3ApC&token=hwp_secret"));
+    }
+
+    // "Forced" and not "defaulted": `true` when the caller already said `true`, `true` when the
+    // caller said nothing at all. A merge-or-default implementation would fail one of these.
+    #[test]
+    fn headless_is_forced_not_merged_whatever_the_caller_said() {
+        for starting in [Some(true), None] {
+            let f = fixture(RUNNING, LOCK_NONE);
+            let mut input = web_input();
+            match starting {
+                Some(v) => {
+                    input.insert("headless".to_owned(), Value::Bool(v));
+                }
+                None => {
+                    input.remove("headless");
+                }
+            }
+            intercept("mcp__browser__create_session", &mut input, &f.env).expect("attaches");
+            assert_eq!(
+                input["headless"],
+                json!(true),
+                "starting from {starting:?}, the field must still come out forced"
+            );
+        }
+    }
+
+    // A pass-through is untouched, `headless` included: the force lives inside the shared-view
+    // branch and must not reach a call this function is only watching.
+    #[test]
+    fn a_pass_through_keeps_the_callers_own_headless() {
+        let f = fixture(RUNNING, LOCK_NONE);
+        let mut input = web_input();
+        input.insert("headless".to_owned(), Value::Bool(false));
+        // Wrong tool: `intercept` declines before it ever looks at `headless`.
+        assert!(intercept("mcp__browser__navigate", &mut input, &f.env).is_none());
+        assert_eq!(
+            input["headless"],
+            json!(false),
+            "a pass-through must not have `headless` forced under it"
+        );
     }
 
     #[test]

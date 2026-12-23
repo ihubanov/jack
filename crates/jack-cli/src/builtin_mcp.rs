@@ -47,6 +47,9 @@ use jack_provider::ToolDefinition;
 // `McpTool` implements `jack_tools::Tool`, not the provider's: the roster refresh reads a
 // connected tool through these accessors to build model-facing definitions.
 use jack_tools::Tool as _;
+// #834: the shared `create_session` argument builder and its visibility choice, so this crate
+// never spells `platform`/`headless` itself.
+use jack_tools::{create_session_args, Visibility};
 use serde_json::Value;
 
 /// #746: every notice this module raises goes through the session-notice seam rather than straight
@@ -1291,10 +1294,14 @@ impl Lazy {
             return None;
         }
         let create = session.tool(&format!("{prefix}create_session"))?;
-        // `platform` is the schema's only required field; `headless` is left at Squire's own
-        // default so a pane that shares a View (#853) keeps whichever it would have had.
+        // #834: the arguments come from the ONE shared builder, so this path can no longer drift
+        // from WebSearch's own. `headless: true` is therefore sent here too, explicitly, instead of
+        // being left to Squire's default.
         let made = create
-            .call(serde_json::json!({ "platform": "web" }), ctx)
+            .call(
+                create_session_args(None, None, None, Visibility::Headless),
+                ctx,
+            )
             .await;
         match made {
             jack_tools::Outcome::Ok { content, .. } => Some(format!(
@@ -2261,6 +2268,128 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             "the unverified cached copy must end in the named integrity refusal, got: {err}"
         );
         std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// A transport that answers from a table and records every `tools/call` argument object.
+    ///
+    /// The CLI's implicit-session path is only reachable through a live `ServerSession`, so the
+    /// session is assembled directly and the one thing under test — the ARGUMENTS `create_session`
+    /// is invoked with — is captured verbatim rather than inferred from a live server's behaviour.
+    struct RecordingTransport {
+        /// `(tool name, arguments)`, in call order.
+        sent: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl jack_mcp::McpTransport for RecordingTransport {
+        fn kind(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn request(&self, method: &str, params: Value) -> Result<Value, jack_mcp::McpError> {
+            assert_eq!(method, "tools/call", "only tool calls are made here");
+            let name = params["name"].as_str().unwrap_or_default().to_string();
+            let args = params["arguments"].clone();
+            self.sent.lock().unwrap().push((name.clone(), args));
+            // `list_sessions` must report none, or `create_session_if_none` returns early.
+            let text = if name == "list_sessions" {
+                "No active sessions found."
+            } else {
+                "ok"
+            };
+            Ok(serde_json::json!({ "content": [{ "type": "text", "text": text }] }))
+        }
+
+        async fn notify(&self, _method: &str, _params: Value) -> Result<(), jack_mcp::McpError> {
+            Ok(())
+        }
+    }
+
+    /// #834 item (c), the CLI half: the implicit-session path must go through the ONE shared
+    /// builder, so it can never spell `platform`/`headless` itself again.
+    ///
+    /// This is the regression that matters most. The old hand-built `{"platform":"web"}` omitted
+    /// `headless` entirely and so silently inherited Squire's default — the field that #834 made
+    /// the whole subject. Asserting the argument object EQUALS the builder's output pins both that
+    /// the builder is used and that headless is sent explicitly, so a future edit cannot drop
+    /// either without failing here.
+    #[tokio::test]
+    async fn the_implicit_session_creation_uses_the_shared_headless_builder() {
+        let transport = std::sync::Arc::new(RecordingTransport {
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let def = |name: &str| jack_mcp::McpToolDef {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let session = ServerSession {
+            name: SQUIRE.to_string(),
+            status: jack_mcp::ServerStatus::Connected,
+            tools: vec![
+                McpTool::new(SQUIRE, def("list_sessions"), transport.clone()),
+                McpTool::new(SQUIRE, def("create_session"), transport.clone()),
+            ],
+            prompts: Vec::new(),
+            resources: Vec::new(),
+            instructions: String::new(),
+            transport: transport.clone(),
+        };
+        let lazy = Lazy::new(Builtin {
+            name: SQUIRE.to_string(),
+            config: McpServerConfig {
+                name: SQUIRE.to_string(),
+                transport: TransportConfig::Stdio {
+                    command: "true".to_string(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            },
+            defs: Vec::new(),
+        });
+        // Private to this module, so the fake session is injected rather than spawned.
+        // Not `.expect()`: `set`'s error type is `ServerSession`, which is not `Debug`.
+        assert!(
+            lazy.session.set(Ok(session)).is_ok(),
+            "the session cell is empty until now"
+        );
+
+        let scratch = std::env::temp_dir();
+        let ctx = jack_tools::ToolContext {
+            workspace_root: scratch.clone(),
+            cwd: scratch,
+            call_id: "834-cli".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let note = lazy
+            .create_session_if_none("mcp__squire__playwright_click", &ctx)
+            .await;
+        assert!(
+            note.is_some(),
+            "a session was reported missing, so one is created"
+        );
+
+        let sent = transport.sent.lock().unwrap();
+        let (_, args) = sent
+            .iter()
+            .find(|(name, _)| name == "create_session")
+            .expect("create_session must actually be called");
+        assert_eq!(
+            *args,
+            jack_tools::create_session_args(None, None, None, jack_tools::Visibility::Headless),
+            "the CLI must send exactly the shared builder's arguments, not its own object"
+        );
+        assert_eq!(
+            args["headless"], true,
+            "#834: headless is the default and is sent explicitly, never left to Squire"
+        );
+        assert_eq!(args["platform"], "web");
     }
 }
 

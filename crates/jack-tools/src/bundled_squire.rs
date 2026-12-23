@@ -951,16 +951,19 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
         )
     })?;
     let endpoint = format!("http://127.0.0.1:{port}/sse");
-    // #555 operator ruling: the browser is real and headed, and on Linux it runs on a **private
-    // Xvfb this Jack starts** — never the operator's own `$DISPLAY`, which would put a window on
-    // the screen they are using. Starting the display here (and holding it for the server's whole
-    // life, so it is killed when the server is dropped) is what makes that true rather than
-    // aspirational. A missing Xvfb fails loudly with the package named; there is no fallback to a
-    // visible window and none to headless, because both are the outcomes the ruling forbids.
+    // #834 reversed #555's default: the browser Jack opens first is **headless**, and a visible one
+    // is opened only after a headless attempt actually failed its own detection check. The private
+    // Xvfb below exists for that FALLBACK window: on Linux it is what keeps the visible browser off
+    // the operator's screen (never their own `$DISPLAY`). Starting the display here, and holding it
+    // for the server's whole life so it dies with the server, is what makes that true rather than
+    // aspirational. A missing Xvfb fails loudly with the package named.
     //
-    // macOS and Windows have no Xvfb, so the ruling's other branch applies: a headed window placed
-    // off-screen by the caller (`browser_display::off_screen_placement`). Those platforms therefore
-    // keep their normal session display — failing here would forbid the only way they can run.
+    // The fallback is announced to the operator exactly once (see the `#834` notice in
+    // `websearch.rs`), so a visible window is never a surprise.
+    //
+    // macOS and Windows have no Xvfb, so the fallback window there is placed off-screen by the
+    // caller (`browser_display::off_screen_placement`). Those platforms therefore keep their normal
+    // session display — failing here would forbid the only way they can run.
     #[cfg(target_os = "linux")]
     let display = Some(crate::browser_display::PrivateDisplay::start()?);
     #[cfg(not(target_os = "linux"))]
