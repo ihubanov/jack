@@ -836,9 +836,7 @@ pub use watch_output::{
     WatchRegistry,
 };
 pub use webfetch::WebFetch;
-pub use websearch::{
-    after_headless_check, create_session_args, fallback_notice, AfterCheck, Visibility, WebSearch,
-};
+pub use websearch::WebSearch;
 pub use write::Write;
 
 /// The default built-in tool set: the M1 walking-skeleton [`Bash`] tool plus the M2 filesystem
