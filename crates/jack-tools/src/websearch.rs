@@ -23,7 +23,8 @@
 //! framing; the [`BrowserHost`] seam is what lets every rule above be tested with no browser at all
 //! (§9.1), which is what §9.2 says the offline half must look like.
 
-#[cfg(feature = "webfetch")]
+// Unconditional: [`create_session_args`] is `pub` and takes a `Path`, so it must build in a
+// default build too — the CLI calls it from one.
 use std::path::Path;
 #[cfg(any(feature = "webfetch", test))]
 use std::path::PathBuf;
@@ -349,6 +350,150 @@ pub enum Answer {
     },
 }
 
+/// Whether the browser a session is created for starts `--headless` or as a visible window.
+///
+/// **Headless is the default (#834).** A visible browser is the fallback, opened only after the
+/// headless browser's own check actually refused — the page's self-report or a probe failure, never
+/// a launch failure and never speculatively. Passed into [`create_session_args`] rather than
+/// assumed, so the choice is made by [`after_headless_check`] and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// No window anywhere: `--headless`. The default on every launch.
+    Headless,
+    /// A real window on the private display (Xvfb on Linux, off-screen elsewhere). The fallback.
+    Visible,
+}
+
+impl Visibility {
+    /// `true` for [`Visibility::Headless`], so the JSON field is `headless: true` on the default.
+    #[must_use]
+    pub fn headless(self) -> bool {
+        matches!(self, Self::Headless)
+    }
+}
+
+/// The `create_session` argument builder, shared by **both** producers (#834).
+///
+/// There used to be two of these: this crate's `SquireHost::create_session_args` and a hand-built
+/// `{"platform":"web"}` in the CLI's implicit-session path. The CLI's copy sent no `headless` at
+/// all and so quietly tracked Squire's own default — the exact silent coupling that let #555's
+/// ruling rot. One builder now serves both, and it always names `headless` explicitly.
+///
+/// `platform` is `"web"` and is the field the tool actually declares and requires
+/// (`create-session.js:545`). The older `sessionType` is not in the schema, so Squire ignored it
+/// and the call came back empty on the live host.
+#[must_use]
+pub fn create_session_args(
+    url: Option<&str>,
+    profile: Option<&Path>,
+    attach: Option<&str>,
+    visibility: Visibility,
+) -> serde_json::Value {
+    session_args_with(
+        chrome_override().as_deref(),
+        url,
+        profile,
+        attach,
+        visibility,
+    )
+}
+
+/// [`create_session_args`] with the pinned browser binary injected, so a test need not touch the
+/// process environment (`std::env::set_var` races every sibling test in the binary).
+#[must_use]
+fn session_args_with(
+    chrome: Option<&str>,
+    url: Option<&str>,
+    profile: Option<&Path>,
+    attach: Option<&str>,
+    visibility: Visibility,
+) -> serde_json::Value {
+    // `headless` is always sent, never omitted: Squire defaults it true by `opts.headless !== false`
+    // (`create-session.js:189`), so an omitted field would silently follow Squire's future behaviour
+    // instead of stating what #834 asked for.
+    let mut args = json!({ "platform": "web", "headless": visibility.headless() });
+    if let Some(chrome) = chrome {
+        args["executablePath"] = Value::String(chrome.to_owned());
+    }
+    if let Some(url) = url {
+        args["url"] = Value::String(url.to_owned());
+    }
+    // Attach first, profile only when not attaching. A `userDataDir` alongside a `cdpEndpoint`
+    // describes a launch that is not happening, and Squire ignores it there anyway.
+    if let Some(attach) = attach {
+        args["cdpEndpoint"] = Value::String(attach.to_owned());
+    } else if let Some(profile) = profile {
+        args["userDataDir"] = Value::String(profile.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// What to do after the headless check has been asked about a session.
+///
+/// Pure, and taking the check's own refusal rather than a browser, so a unit test drives the
+/// decision with no host and no live server. The trigger is the existing verification refusal
+/// ([`SquireHost::check_headless`]) and not a guess: only a real `Some(refusal)` escalates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterCheck {
+    /// The check passed, or this was already the visible retry: carry on as we are.
+    Stay,
+    /// The headless browser failed the check: reopen visible and re-check.
+    GoVisible,
+}
+
+/// Decide whether a headless check that REFUSED earns the one visible retry (#834).
+///
+/// **Visible only after a real refusal, and only once.** The refusal is [`check_headless`]'s own —
+/// the page's self-report or a probe fault — and not a launch failure. `already_visible` is the
+/// anti-loop guard: on the visible retry a second refusal must end as the error rather than open
+/// another browser.
+#[must_use]
+pub fn after_headless_check(refusal: Option<&str>, already_visible: bool) -> AfterCheck {
+    match (refusal, already_visible) {
+        (Some(_), false) => AfterCheck::GoVisible,
+        _ => AfterCheck::Stay,
+    }
+}
+
+/// The one sentence told to the operator when the fallback fires (#834).
+///
+/// Emitted exactly once per search — not once per engine and not once per attempt — because it is
+/// about the browser the whole search will share.
+#[must_use]
+pub fn fallback_notice() -> &'static str {
+    "The headless browser failed its check, so a visible browser is being opened instead."
+}
+
+/// One search attempt, escalated to a visible browser if — and only if — the headless one failed
+/// the check (#834).
+///
+/// Generic over the host and free-standing so a test can drive the whole decision and the one
+/// retry with a scripted stand-in, no browser and no live server. It exists precisely so the loop
+/// rules ("once", "a second failure ends as an error") are pinned by a unit test rather than only
+/// by a live run.
+///
+/// The order is: search; on [`Answer::Headless`] ask [`after_headless_check`]; if that says
+/// [`AfterCheck::GoVisible`], raise the visibility, tell the operator once, and search **exactly
+/// once** more. The second result is returned whatever it is — a second refusal included, which is
+/// what stops a loop.
+pub async fn search_with_visibility_fallback<H: BrowserHost + ?Sized>(
+    host: &H,
+    engine: Engine,
+    query: &str,
+) -> Answer {
+    match host.search(engine, query).await {
+        Answer::Headless { detail } => {
+            if after_headless_check(Some(&detail), host.visible()) == AfterCheck::GoVisible {
+                host.go_visible().await;
+                host.set_notice(fallback_notice().to_string());
+                return host.search(engine, query).await;
+            }
+            Answer::Headless { detail }
+        }
+        other => other,
+    }
+}
+
 /// The two ways a page can be "not results", distinguished by **what the page is** (§4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Block {
@@ -397,6 +542,36 @@ pub trait BrowserHost: Send + Sync + std::fmt::Debug {
 
     /// The endpoint this host dials, for §7's failure text.
     fn endpoint(&self) -> String;
+
+    /// Whether this host has already opened a visible browser for #834's fallback.
+    ///
+    /// The anti-loop guard for [`after_headless_check`]: a host that is already visible must not be
+    /// asked to go visible again. Defaults to `false`, so a host that never falls back is unchanged.
+    fn visible(&self) -> bool {
+        false
+    }
+
+    /// Reopen the browser **visible** after the headless browser failed its check (#834).
+    ///
+    /// Owner of the browser and session here, so this tears both down: the next `search` creates a
+    /// fresh session on a visible browser. Idempotent (a second call is a no-op). Defaults to
+    /// nothing, because a host with no browser of its own has nothing to reopen.
+    async fn go_visible(&self) {}
+
+    /// Take the one-shot #834 notice, if the fallback has fired since this was last read.
+    ///
+    /// **Taken, not read**, so the operator is told exactly once: a notice left in place would be
+    /// repeated on every later result from the same host, and one re-read per engine would repeat it
+    /// within a single search. Defaults to `None` for a host with no fallback.
+    fn take_notice(&self) -> Option<String> {
+        None
+    }
+
+    /// Arm the one-shot #834 notice for the next rendered result.
+    ///
+    /// Separate from [`BrowserHost::go_visible`] so the loop can drive both through the seam and a
+    /// test can observe the notice without a real browser. Defaults to nothing.
+    fn set_notice(&self, _notice: String) {}
 }
 
 // --- human pace (§5) --------------------------------------------------------------------------
@@ -987,6 +1162,42 @@ impl Tool for WebSearch {
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+        let mut out = self.call_with_fallback(input).await;
+        // #834: the fallback fires inside the host, but the operator hears about it here, once,
+        // prepended to whatever the call produced. Taken rather than read, so a search that spent
+        // several engines is still told once and a later search is not told again.
+        //
+        // Attached to the FAILURE as well as the success, because a visible retry that also fails
+        // is the one case where the sentence matters most: without it the operator reads a bare
+        // refusal about a browser they were never told had been swapped, and has no way to know a
+        // fallback happened at all. `harness_authored` is left exactly as the producer set it —
+        // the note is Jack's own text and the refusal is already Jack-authored.
+        if let Some(note) = self.host.take_notice() {
+            match &mut out {
+                Outcome::Ok { content, .. } => {
+                    *content = if content.is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n\n{content}")
+                    };
+                }
+                Outcome::Error { message, .. } => {
+                    *message = format!("{note}\n\n{message}");
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl WebSearch {
+    /// The search itself, before the #834 notice is attached.
+    ///
+    /// An inherent method rather than part of `Tool`: `call` has to run this first and then
+    /// prepend the notice to whatever it produced, and a trait method could not be given that
+    /// wrapper without duplicating the body.
+    async fn call_with_fallback(&self, input: Value) -> Outcome {
         let Some(query) = input.get("query").and_then(Value::as_str) else {
             return Outcome::error("WebSearch: missing required `query`");
         };
@@ -1031,7 +1242,9 @@ impl Tool for WebSearch {
                 Self::log_record(&record);
                 return Outcome::error(Pace::refusal(engine, wait));
             }
-            match self.host.search(engine, &sent).await {
+            // #834: through the shared driver, so the one visible retry belongs to ANY host on the
+            // seam rather than only to `SquireHost`, and a test can drive it with a scripted host.
+            match search_with_visibility_fallback(self.host.as_ref(), engine, &sent).await {
                 Answer::Results(hits) => {
                     // The operator check, and it is a fact about the URLs rather than an opinion
                     // about the page: when the query pinned `site:`/`-site:` and NOT ONE result
@@ -1348,6 +1561,15 @@ pub struct SquireHost {
     /// host rather than on every engine. A refusal is deliberately not cached: it returns early.
     #[cfg(feature = "webfetch")]
     headless_checked: std::sync::OnceLock<bool>,
+    /// Whether this host has already taken the visible fallback (#834).
+    ///
+    /// The anti-loop guard for [`after_headless_check`]: once true, a second refusal is reported as
+    /// the error rather than spent on another browser.
+    #[cfg(feature = "webfetch")]
+    visible: std::sync::atomic::AtomicBool,
+    /// The one-shot #834 notice, **taken** rather than read so it can be rendered exactly once.
+    #[cfg(feature = "webfetch")]
+    notice: Mutex<Option<String>>,
     /// The one browser this host attaches to (#777), or `None` until the first search.
     ///
     /// Held for the life of the host for the reason `bundled` is: it is the durable object under a
@@ -1411,11 +1633,9 @@ const TOOL_CREATE_SESSION: &str = "create_session";
 /// Set it to fail loudly on a host without real Chrome rather than silently measuring Chrome for
 /// Testing; leave it unset and WebSearch still needs no setup. See
 /// [`SquireHost::create_session_args`].
-#[cfg(feature = "webfetch")]
 const CHROME_ENV: &str = "JACK_CHROME";
 
 /// The Chrome binary the operator pinned via [`CHROME_ENV`], if any.
-#[cfg(feature = "webfetch")]
 pub(crate) fn chrome_override() -> Option<String> {
     chrome_override_from(std::env::var(CHROME_ENV).ok())
 }
@@ -1426,7 +1646,6 @@ pub(crate) fn chrome_override() -> Option<String> {
 /// Trimmed and treated as absent when blank, so an empty export (a common way to "unset" in a
 /// shell script) does not become the path "" and turn every session into a launch failure.
 #[must_use]
-#[cfg(feature = "webfetch")]
 fn chrome_override_from(raw: Option<String>) -> Option<String> {
     raw.map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -1625,6 +1844,10 @@ impl SquireHost {
             #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
             #[cfg(feature = "webfetch")]
+            visible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "webfetch")]
+            notice: Mutex::new(None),
+            #[cfg(feature = "webfetch")]
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
@@ -1645,6 +1868,10 @@ impl SquireHost {
             mcp: tokio::sync::Mutex::new(McpHandshake::Uninitialized),
             #[cfg(feature = "webfetch")]
             headless_checked: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            visible: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "webfetch")]
+            notice: Mutex::new(None),
             #[cfg(feature = "webfetch")]
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
@@ -1969,6 +2196,33 @@ enum Landing {
 
 #[cfg(feature = "webfetch")]
 impl SquireHost {
+    /// The visibility a session this host creates should use (#834).
+    ///
+    /// Headless unless the fallback has fired. Read from the same flag [`after_headless_check`]
+    /// guards on, so the decision and the launch cannot disagree.
+    fn visibility(&self) -> Visibility {
+        if self.visible.load(std::sync::atomic::Ordering::Relaxed) {
+            Visibility::Visible
+        } else {
+            Visibility::Headless
+        }
+    }
+
+    /// Take the one-shot #834 notice, if the fallback has fired since it was last read.
+    ///
+    /// Taken rather than read so it reaches the model exactly once: a notice left in place would be
+    /// repeated on every later result from the same host.
+    #[cfg(feature = "webfetch")]
+    fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Arm the one-shot #834 notice, armed by the driver when the fallback fires.
+    #[cfg(feature = "webfetch")]
+    fn set_notice(&self, notice: String) {
+        *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    }
+
     /// Ask the page which headless tells it can see, once per session (#555).
     ///
     /// Returns the refusal text when the browser looks headless, and `None` when it looks like the
@@ -1976,10 +2230,16 @@ impl SquireHost {
     /// the browser cannot be asked at all, that is reported as a refusal with its own reason,
     /// because "we could not verify we are invisible" and "we are invisible" are different claims
     /// and only the second is safe to search with.
+    ///
+    /// The refusal is the escalation trigger (#834), and it is the **check's own** refusal: either
+    /// the page's self-report (its `navigator.webdriver`, user agent, plugins, languages, headless
+    /// default — see [`parse_headless_signals`]) or a probe failure. It is not a launch failure, so
+    /// a hostile page that answers the probe dishonestly, or a transient probe fault, escalates
+    /// toward the safer browser too.
     #[cfg(feature = "webfetch")]
     async fn check_headless(&self, client: &reqwest::Client, session: &str) -> Option<String> {
         // Only the first page pays: this is a property of the browser, not of the page, so
-        // re-asking on every engine would turn a one-off launch fault into a repeated cost.
+        // re-asking on every engine would turn a one-off probe fault into a repeated cost.
         if self.headless_checked.get().is_some() {
             return None;
         }
@@ -1992,7 +2252,7 @@ impl SquireHost {
                 return Some(format!(
                     "WebSearch could not verify that its browser is not detectable as headless \
                      (the check failed: {status}). It will not send a search it cannot vouch for. \
-                     Jack runs a real headed browser behind a private display and never spoofs \
+                     Jack runs a headless browser first and retries it visible, and never spoofs \
                      headers."
                 ))
             }
@@ -2156,17 +2416,19 @@ impl SquireHost {
     /// `sessionType`, which is not in the schema, so Squire ignored it and the call came back empty
     /// — measured on the live host, where `{"sessionType":"WEB"}` produced `''` and no error.
     ///
-    /// `headless: false` is the operator's ruling: **never a visible window, never headless**. It
-    /// is not a preference — Squire defaults `headless` to *true* (`create-session.js:189`,
-    /// `opts.headless !== false`), so omitting it is what produced a headless browser, with its
-    /// `HeadlessChrome` user agent and empty plugin list. The browser is headed and made invisible
-    /// by its display (a private Xvfb on Linux, off-screen placement elsewhere), never by
-    /// `--headless`.
+    /// **#834 reversed the default: headless is now the default.** Until #834 the browser was always
+    /// headed and merely made invisible by a private display; the ruling now is that a **headless**
+    /// browser is opened first, and a visible one only after a headless attempt actually failed its
+    /// own check ([`Visibility::Visible`], reached only through [`after_headless_check`]). The
+    /// Xvfb display and off-screen placement still exist — they are what makes that *fallback*
+    /// window invisible — and the fallback is announced to the operator exactly once. `headless` is
+    /// always sent either way, never omitted, so it cannot drift back to Squire's own default.
     async fn new_session(
         &self,
         client: &reqwest::Client,
         url: Option<&str>,
     ) -> Result<String, String> {
+        let visibility = self.visibility();
         // The persistent profile is **Jack's own, and only when Jack starts the browser itself**.
         // With `JACK_SQUIRE_ENDPOINT` set the browser runs on that host, so a `userDataDir` here
         // would name a path nothing writes — and creating it would claim a persistence Jack does
@@ -2218,7 +2480,7 @@ impl SquireHost {
             .call_tool(
                 client,
                 TOOL_CREATE_SESSION,
-                Self::create_session_args(url, profile.as_deref(), attach.as_deref()),
+                Self::create_session_args(url, profile.as_deref(), attach.as_deref(), visibility),
             )
             .await?;
         // The reply names the binary it actually launched (Squire 1.34.12+). **Asserted, not merely
@@ -2243,10 +2505,16 @@ impl SquireHost {
 
     /// The `create_session` arguments, named so a test can pin them.
     ///
-    /// Split out because the failure mode is a one-token edit: `headless` defaults to *true* on
-    /// Squire's side, so flipping or dropping that field turns the browser headless and no unit test
-    /// would see it without this seam. `new_session` itself cannot be exercised without a live
-    /// server, and the ruling it encodes is too easy to undo by accident to leave unpinned.
+    /// Split out because the failure mode is a one-token edit: `headless` was once always `false`
+    /// and is now `true` by default (#834), so flipping or dropping that field changes which browser
+    /// the search runs on and no unit test would see it without this seam. `new_session` itself
+    /// cannot be exercised without a live server, and the ruling it encodes is too easy to undo by
+    /// accident to leave unpinned.
+    ///
+    /// The field is always **sent**, never omitted: Squire defaults it true by `opts.headless !==
+    /// false` (`create-session.js:189`), so an omitted field would follow Squire's future behaviour
+    /// instead of stating what #834 asked for. The one module-level builder
+    /// [`create_session_args`] serves this path and the CLI's alike.
     ///
     /// **Binary identity is the second load-bearing field.** Since Squire 1.34.12 an explicit
     /// `channel`/`executablePath` *throws* instead of falling back (`create-session.js:472` and
@@ -2279,8 +2547,15 @@ impl SquireHost {
         url: Option<&str>,
         profile: Option<&Path>,
         attach: Option<&str>,
+        visibility: Visibility,
     ) -> serde_json::Value {
-        Self::create_session_args_for(chrome_override().as_deref(), url, profile, attach)
+        session_args_with(
+            chrome_override().as_deref(),
+            url,
+            profile,
+            attach,
+            visibility,
+        )
     }
 
     /// [`SquireHost::create_session_args`] with the binary injected.
@@ -2297,27 +2572,15 @@ impl SquireHost {
     /// `profile` is the persistent browser profile, or `None` when there is none to pass — see
     /// [`browser_profile_dir`] for why it is Jack's own directory and never a real browser profile.
     #[must_use]
+    #[cfg(test)]
     fn create_session_args_for(
         chrome: Option<&str>,
         url: Option<&str>,
         profile: Option<&Path>,
         attach: Option<&str>,
+        visibility: Visibility,
     ) -> serde_json::Value {
-        let mut args = json!({ "platform": "web", "headless": false });
-        if let Some(chrome) = chrome {
-            args["executablePath"] = Value::String(chrome.to_owned());
-        }
-        if let Some(url) = url {
-            args["url"] = Value::String(url.to_owned());
-        }
-        // Attach first, profile only when not attaching. A `userDataDir` alongside a `cdpEndpoint`
-        // describes a launch that is not happening, and Squire ignores it there anyway.
-        if let Some(attach) = attach {
-            args["cdpEndpoint"] = Value::String(attach.to_owned());
-        } else if let Some(profile) = profile {
-            args["userDataDir"] = Value::String(profile.to_string_lossy().into_owned());
-        }
-        args
+        session_args_with(chrome, url, profile, attach, visibility)
     }
 
     /// The host's browser for `profile`, converging on one on first use.
@@ -2580,76 +2843,29 @@ impl SquireHost {
 
 #[async_trait]
 impl BrowserHost for SquireHost {
+    /// Forward the one-shot #834 notice to the inherent store.
+    ///
+    /// Without this the trait default answers `None` and the fallback sentence is armed and then
+    /// silently dropped — the operator never hears it (it is the one half of #834 that lives here).
+    #[cfg(feature = "webfetch")]
+    fn take_notice(&self) -> Option<String> {
+        SquireHost::take_notice(self)
+    }
+
+    /// Arm the notice. Forwarded for the same reason.
+    #[cfg(feature = "webfetch")]
+    fn set_notice(&self, notice: String) {
+        SquireHost::set_notice(self, notice);
+    }
+
+    /// One search, with no visibility retry of its own.
+    ///
+    /// The retry lives in [`search_with_visibility_fallback`] (driven by the tool) and not here, so
+    /// there is exactly ONE place that decides to open a visible browser and exactly one place that
+    /// announces it. This method only performs a single attempt and reports the refusal.
     #[cfg(feature = "webfetch")]
     async fn search(&self, engine: Engine, query: &str) -> Answer {
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-        {
-            Ok(client) => client,
-            Err(e) => {
-                return Answer::Unreachable {
-                    detail: format!("HTTP client init failed ({e})"),
-                }
-            }
-        };
-        let url = engine.query_url(query);
-        let (session, opened_on_url) = match self.session(&client, Some(url.as_str())).await {
-            Ok(session) => session,
-            // A DataDome hard block arrives here as a typed error, and it is an engine-level
-            // block rather than an unreachable browser — see `session_failure`.
-            Err(detail) => return session_failure(detail),
-        };
-        // A freshly created session was opened *at* `url`, so navigating again would reload the
-        // same page for nothing — but "opened at" is Squire's claim, not evidence, so the page is
-        // still probed and compared. A reused session has to be sent to `url` — and a navigate
-        // whose reply is discarded is no evidence either (#907: see `navigate`), so nothing below
-        // may read the page until it is PROVEN to be the requested one.
-        let landing = if opened_on_url {
-            match self.current_page(&client, &session).await {
-                Ok((seen, probe)) if is_the_requested_page(&url, &seen) => Landing::Landed {
-                    probe,
-                    session: session.clone(),
-                },
-                // The session did not land on the query (a previous session's page despite the
-                // fresh id, or a redirect off it): fall through to the escalating guard.
-                _ => self.land_on(&client, &session, &url).await,
-            }
-        } else {
-            self.land_on(&client, &session, &url).await
-        };
-        let (probe, session) = match landing {
-            Landing::Landed { probe, session } => (probe, session),
-            Landing::Transport(detail) => return Answer::Unreachable { detail },
-            Landing::Blocked(answer) => return answer,
-            // A browser that is there and showing the wrong page is a page that did not arrive,
-            // so the status is the mismatch itself and §6.1's text renders it without inventing
-            // an HTTP status.
-            Landing::Mismatch(detail) => {
-                return Answer::PageFailed {
-                    status: detail,
-                    url,
-                }
-            }
-        };
-        // #555: ask the page whether it can see this is a robot, BEFORE spending an engine on it.
-        // A headless-looking browser is refused rather than sent: the site would block it, and
-        // `--headless` is precisely what the operator ruled out. The check runs on the first page
-        // only — the browser does not change mid-session, and re-asking every engine would turn a
-        // one-off launch fault into a repeated cost.
-        if let Some(detail) = self.check_headless(&client, &session).await {
-            return Answer::Headless { detail };
-        }
-        if let Some(block) = classify_page(&probe, &probe) {
-            return Answer::Blocked(block);
-        }
-        match self
-            .evaluate(&client, &session, Self::hits_expression())
-            .await
-        {
-            Ok(text) => Answer::Results(parse_hits(&text)),
-            Err(status) => Answer::PageFailed { status, url },
-        }
+        self.search_once(engine, query).await
     }
 
     /// Without the `webfetch` feature there is no HTTP client: the host is unreachable, and §7's
@@ -2659,6 +2875,30 @@ impl BrowserHost for SquireHost {
         Answer::Unreachable {
             detail: "this build has no HTTP client (enable the `webfetch` feature)".to_string(),
         }
+    }
+
+    /// Whether this host has already taken the visible fallback (#834).
+    #[cfg(feature = "webfetch")]
+    fn visible(&self) -> bool {
+        self.visible.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Open a visible browser in place of the refused headless one (#834).
+    ///
+    /// The flag is raised **before** the teardown so a concurrent search does not reopen headless.
+    /// Both the session and the browser handle are dropped: a session belongs to the browser it was
+    /// created in, and the next `search` must converge on a fresh, visible launch rather than
+    /// attach the old one.
+    #[cfg(feature = "webfetch")]
+    async fn go_visible(&self) {
+        if self
+            .visible
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.browser.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Ask Squire's solver to clear the captcha on the page it is showing.
@@ -2753,6 +2993,84 @@ impl BrowserHost for SquireHost {
         self.endpoint
             .clone()
             .unwrap_or_else(|| "the bundled browser server (not started yet)".to_string())
+    }
+}
+
+impl SquireHost {
+    /// One search attempt over the session, with the browser in whatever state it is now.
+    ///
+    /// Split out of [`BrowserHost::search`] so the #834 retry can run exactly this again on a
+    /// visible browser without the outer function's decision logic running twice.
+    #[cfg(feature = "webfetch")]
+    async fn search_once(&self, engine: Engine, query: &str) -> Answer {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return Answer::Unreachable {
+                    detail: format!("HTTP client init failed ({e})"),
+                }
+            }
+        };
+        let url = engine.query_url(query);
+        let (session, opened_on_url) = match self.session(&client, Some(url.as_str())).await {
+            Ok(session) => session,
+            // A DataDome hard block arrives here as a typed error, and it is an engine-level
+            // block rather than an unreachable browser — see `session_failure`.
+            Err(detail) => return session_failure(detail),
+        };
+        // A freshly created session was opened *at* `url`, so navigating again would reload the
+        // same page for nothing — but "opened at" is Squire's claim, not evidence, so the page is
+        // still probed and compared. A reused session has to be sent to `url` — and a navigate
+        // whose reply is discarded is no evidence either (#907: see `navigate`), so nothing below
+        // may read the page until it is PROVEN to be the requested one.
+        let landing = if opened_on_url {
+            match self.current_page(&client, &session).await {
+                Ok((seen, probe)) if is_the_requested_page(&url, &seen) => Landing::Landed {
+                    probe,
+                    session: session.clone(),
+                },
+                // The session did not land on the query (a previous session's page despite the
+                // fresh id, or a redirect off it): fall through to the escalating guard.
+                _ => self.land_on(&client, &session, &url).await,
+            }
+        } else {
+            self.land_on(&client, &session, &url).await
+        };
+        let (probe, session) = match landing {
+            Landing::Landed { probe, session } => (probe, session),
+            Landing::Transport(detail) => return Answer::Unreachable { detail },
+            Landing::Blocked(answer) => return answer,
+            // A browser that is there and showing the wrong page is a page that did not arrive,
+            // so the status is the mismatch itself and §6.1's text renders it without inventing
+            // an HTTP status.
+            Landing::Mismatch(detail) => {
+                return Answer::PageFailed {
+                    status: detail,
+                    url,
+                }
+            }
+        };
+        // #555/#834: ask the page whether it can see this is a robot, BEFORE spending an engine on
+        // it. A browser that fails is refused rather than sent, and `search` turns that refusal
+        // into the one visible retry. The check runs on the first page only — the browser does not
+        // change mid-session, and re-asking every engine would turn a one-off probe fault into a
+        // repeated cost.
+        if let Some(detail) = self.check_headless(&client, &session).await {
+            return Answer::Headless { detail };
+        }
+        if let Some(block) = classify_page(&probe, &probe) {
+            return Answer::Blocked(block);
+        }
+        match self
+            .evaluate(&client, &session, Self::hits_expression())
+            .await
+        {
+            Ok(text) => Answer::Results(parse_hits(&text)),
+            Err(status) => Answer::PageFailed { status, url },
+        }
     }
 }
 
@@ -2988,6 +3306,11 @@ mod tests {
         solves: Mutex<Vec<SolveOutcome>>,
         asked: Mutex<Vec<Engine>>,
         endpoint: String,
+        /// #834: the visible flag and its one-shot notice, so the fallback loop is drivable here.
+        visible: std::sync::atomic::AtomicBool,
+        notice: Mutex<Option<String>>,
+        /// How many times the host was asked to reopen visible — the anti-loop evidence.
+        went_visible: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeHost {
@@ -2997,7 +3320,15 @@ mod tests {
                 solves: Mutex::new(solves),
                 asked: Mutex::new(Vec::new()),
                 endpoint: "http://stub.invalid:8477/sse".to_string(),
+                visible: std::sync::atomic::AtomicBool::new(false),
+                notice: Mutex::new(None),
+                went_visible: std::sync::atomic::AtomicUsize::new(0),
             })
+        }
+
+        #[cfg(feature = "webfetch")]
+        fn went_visible(&self) -> usize {
+            self.went_visible.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn asked(&self) -> Vec<Engine> {
@@ -3045,6 +3376,25 @@ mod tests {
 
         fn endpoint(&self) -> String {
             self.endpoint.clone()
+        }
+
+        fn visible(&self) -> bool {
+            self.visible.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        async fn go_visible(&self) {
+            self.went_visible
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.visible
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn take_notice(&self) -> Option<String> {
+            self.notice.lock().unwrap().take()
+        }
+
+        fn set_notice(&self, notice: String) {
+            *self.notice.lock().unwrap() = Some(notice);
         }
     }
 
@@ -4552,22 +4902,246 @@ mod tests {
         assert!(signals.failure().is_none());
     }
 
-    // The ruling's central value, pinned because nothing else can see it: Squire defaults
-    // `headless` to true, so a flipped or dropped field here is a headless browser with a
-    // `HeadlessChrome` user agent and an empty plugin list — and no other unit test would notice,
-    // because creating a session needs a live server.
+    // The default visibility, pinned because nothing else can see it: the builder must always send
+    // `headless` ITSELF, and send `true`. Squire defaults the field true by `opts.headless !== false`,
+    // so an omitted field would silently track Squire's future behaviour instead of stating #834's
+    // ruling — and creating a session needs a live server, so no other unit test would notice.
     #[cfg(feature = "webfetch")]
     #[test]
-    fn the_browser_session_is_created_headed_and_never_headless() {
-        let args = SquireHost::create_session_args(None, None, None);
+    fn the_session_is_created_headless_by_default() {
+        let args = create_session_args(None, None, None, Visibility::Headless);
         assert_eq!(args["platform"], "web", "the web platform is required");
         assert_eq!(
-            args["headless"], false,
-            "headless must be explicitly false: Squire defaults it to true"
+            args["headless"], true,
+            "headless must be sent explicitly and true: #834 made headless the DEFAULT (it reverses \
+             #555), and Squire's own default must not be the thing that decides it"
+        );
+        // Explicit means present-and-false is never implied: the key exists even when defaulted.
+        assert!(
+            args.get("headless").is_some(),
+            "the field may never be omitted, or the default would live in Squire and not in Jack"
         );
     }
 
-    // The URL is what makes Squire's DataDome check run at all: `create-session.js:690` sits inside
+    // The other side of the same seam: the fallback really does ask for a window, so a broken
+    // `Visibility::headless` mapping cannot silently make the retry headless too.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_visible_session_is_created_headed() {
+        let args = create_session_args(None, None, None, Visibility::Visible);
+        assert_eq!(
+            args["headless"], false,
+            "the fallback browser is a real window"
+        );
+        assert_eq!(
+            args["platform"], "web",
+            "the platform is the same on both paths"
+        );
+    }
+
+    // --- #834: the visible fallback, its single trigger and its single notice -------------------
+
+    // The decision itself, PURE: no browser, no host, no live server. The trigger must be the
+    // check's own refusal and nothing else — a check that PASSED must never open a window, which is
+    // exactly the speculative launch #834 forbids. And the fallback is spent once: already visible
+    // plus another refusal must come back `Stay` so the caller reports instead of reopening, which
+    // is what stops a persistently detectable browser from looping.
+    #[test]
+    fn a_visible_browser_is_earned_only_by_a_headless_refusal_and_only_once() {
+        assert_eq!(
+            after_headless_check(Some("navigator.webdriver is true"), false),
+            AfterCheck::GoVisible,
+            "a real refusal from the headless browser is the one and only trigger"
+        );
+        assert_eq!(
+            after_headless_check(None, false),
+            AfterCheck::Stay,
+            "the check passed, so the headless browser stays: no window is opened for nothing"
+        );
+        assert_eq!(
+            after_headless_check(Some("still HeadlessChrome"), true),
+            AfterCheck::Stay,
+            "already visible and refused again: report it, never reopen — this is the anti-loop"
+        );
+        assert_eq!(
+            after_headless_check(None, true),
+            AfterCheck::Stay,
+            "the visible retry that passes simply carries on"
+        );
+    }
+
+    // The notice, once. Two properties, both of which a per-engine implementation would break:
+    // the wording says what is happening and why, and `take_notice` yields it exactly once.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_fallback_notice_names_the_visible_browser_and_fires_once() {
+        let notice = fallback_notice();
+        assert!(notice.contains("visible browser"), "{notice}");
+        assert!(
+            notice.contains("headless"),
+            "the reason must be stated: {notice}"
+        );
+        assert!(
+            !notice.contains('\n'),
+            "it is one sentence for the operator, not a report: {notice}"
+        );
+
+        let host = SquireHost::with_endpoint("http://127.0.0.1:1");
+        host.set_notice(notice.to_string());
+        assert_eq!(
+            host.take_notice().as_deref(),
+            Some(notice),
+            "first read sees it"
+        );
+        assert_eq!(
+            host.take_notice(),
+            None,
+            "and the second read does not repeat it"
+        );
+    }
+
+    // The whole loop through the seam, so the "exactly once" rule is proven and not just intended.
+    // A per-engine or per-attempt notice is the bug this catches.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn the_fallback_opens_one_visible_browser_and_tells_the_operator_once() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Headless {
+                    detail: "navigator.webdriver is true".into(),
+                },
+                Answer::Results(vec![Hit {
+                    title: "t".into(),
+                    url: "https://example.test/a".into(),
+                    snippet: "s".into(),
+                }]),
+            ],
+            Vec::new(),
+        );
+        let answer = search_with_visibility_fallback(host.as_ref(), Engine::Google, "q").await;
+        assert!(
+            matches!(answer, Answer::Results(_)),
+            "the visible retry's result is returned, not the refusal: {answer:?}"
+        );
+        assert_eq!(
+            host.went_visible(),
+            1,
+            "exactly one visible browser is opened"
+        );
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google, Engine::Google],
+            "the retry is the same engine, searched twice"
+        );
+        assert_eq!(
+            host.take_notice().as_deref(),
+            Some(fallback_notice()),
+            "the operator is told, in the one sentence, that a visible browser is opening"
+        );
+        assert!(
+            host.take_notice().is_none(),
+            "and is told EXACTLY once: a second read must find nothing"
+        );
+    }
+
+    // A search whose check passed must look exactly as it did before #834: one attempt, no window,
+    // no notice.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_passing_check_opens_no_window_and_says_nothing() {
+        let host = FakeHost::new(
+            vec![Answer::Results(vec![Hit {
+                title: "t".into(),
+                url: "https://example.test/a".into(),
+                snippet: "s".into(),
+            }])],
+            Vec::new(),
+        );
+        let answer = search_with_visibility_fallback(host.as_ref(), Engine::Google, "q").await;
+        assert!(matches!(answer, Answer::Results(_)), "{answer:?}");
+        assert_eq!(host.went_visible(), 0, "nothing was opened speculatively");
+        assert_eq!(host.asked(), vec![Engine::Google], "one attempt only");
+        assert!(
+            host.take_notice().is_none(),
+            "so there is nothing to announce"
+        );
+    }
+
+    // The anti-loop rule: if the visible browser ALSO fails the check, the refusal comes back as
+    // the error after exactly one retry — never a third attempt, and never a second notice.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_second_refusal_ends_as_the_error_after_one_retry() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Headless {
+                    detail: "navigator.webdriver is true".into(),
+                },
+                Answer::Headless {
+                    detail: "HeadlessChrome in the agent".into(),
+                },
+            ],
+            Vec::new(),
+        );
+        let answer = search_with_visibility_fallback(host.as_ref(), Engine::Google, "q").await;
+        match answer {
+            Answer::Headless { detail } => assert!(
+                detail.contains("HeadlessChrome"),
+                "the SECOND refusal is the one reported, so it is not a stale copy: {detail}"
+            ),
+            other => panic!("a second failure must surface as the refusal, got {other:?}"),
+        }
+        assert_eq!(
+            host.went_visible(),
+            1,
+            "still only one visible browser was opened"
+        );
+        assert_eq!(host.asked().len(), 2, "two attempts, and no more");
+    }
+
+    // The seam above is blind to the tool's own `call`: the note is attached there, not in the
+    // driver, so only driving `call` can see it. When the visible retry ALSO fails, the operator
+    // must still be told a fallback happened — that is exactly the case where the sentence matters
+    // most, and the case a notice attached only to `Outcome::Ok` could not reach.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_double_refusal_still_carries_the_fallback_notice_to_the_operator() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Headless {
+                    detail: "navigator.webdriver is true".into(),
+                },
+                Answer::Headless {
+                    detail: "HeadlessChrome in the agent".into(),
+                },
+            ],
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        match tool.call(json!({ "query": "rust release" }), &ctx()).await {
+            Outcome::Error { message, .. } => {
+                assert_eq!(
+                    message.matches(fallback_notice()).count(),
+                    1,
+                    "the operator is told once that a visible browser was opened: {message}"
+                );
+                assert!(
+                    message.starts_with(fallback_notice()),
+                    "the sentence is prepended, never appended after the error body: {message}"
+                );
+                assert!(
+                    message.contains("HeadlessChrome"),
+                    "and the SECOND refusal detail is still reported, not lost to the note: \
+                     {message}"
+                );
+            }
+            other => {
+                panic!("a double refusal is still the error, and it must carry the note: {other:?}")
+            }
+        }
+        assert_eq!(host.went_visible(), 1, "one visible browser, no loop");
+    }
+
     // `if (initialUrl)`, and the `navigate` tool performs no detection. Omitting it would leave the
     // typed `datadome_hard_block` error unreachable and make the engine fallback dead code.
     #[cfg(feature = "webfetch")]
@@ -4578,12 +5152,14 @@ mod tests {
             Some("https://example.test/search?q=x"),
             None,
             None,
+            Visibility::Headless,
         );
         assert_eq!(
             args["url"], "https://example.test/search?q=x",
             "the initial url is what lets a DataDome block be detected"
         );
-        let none = SquireHost::create_session_args_for(None, None, None, None);
+        let none =
+            SquireHost::create_session_args_for(None, None, None, None, Visibility::Headless);
         assert!(
             none.get("url").is_none(),
             "no url means no url field, rather than an empty one"
@@ -4603,14 +5179,15 @@ mod tests {
             None,
             None,
             None,
+            Visibility::Headless,
         );
         assert_eq!(
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
         );
         assert_eq!(
-            args["headless"], false,
-            "pinning must not disturb headedness"
+            args["headless"], true,
+            "pinning must not disturb the default visibility"
         );
         assert_eq!(
             args["platform"], "web",
@@ -4621,12 +5198,13 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn an_absent_chrome_pins_nothing() {
-        let args = SquireHost::create_session_args_for(None, None, None, None);
+        let args =
+            SquireHost::create_session_args_for(None, None, None, None, Visibility::Headless);
         assert!(
             args.get("executablePath").is_none(),
             "with no override nothing is pinned: WebSearch must work on a host with no Chrome"
         );
-        assert_eq!(args["headless"], false, "the heading ruling still holds");
+        assert_eq!(args["headless"], true, "the visibility default still holds");
     }
 
     #[cfg(feature = "webfetch")]
@@ -4661,12 +5239,19 @@ mod tests {
     #[test]
     fn the_persistent_profile_is_passed_as_a_user_data_dir() {
         let profile = std::path::Path::new("/home/u/.jack/browser-profile");
-        let args = SquireHost::create_session_args_for(None, None, Some(profile), None);
+        let args = SquireHost::create_session_args_for(
+            None,
+            None,
+            Some(profile),
+            None,
+            Visibility::Headless,
+        );
         assert_eq!(
             args["userDataDir"], "/home/u/.jack/browser-profile",
             "the profile must travel as `userDataDir`, the name Squire's schema declares"
         );
-        let none = SquireHost::create_session_args_for(None, None, None, None);
+        let none =
+            SquireHost::create_session_args_for(None, None, None, None, Visibility::Headless);
         assert!(
             none.get("userDataDir").is_none(),
             "no profile means no key, rather than an empty path Squire would treat as one"
@@ -4686,6 +5271,7 @@ mod tests {
             Some("https://example.test/s?q=x"),
             Some(profile),
             Some("http://127.0.0.1:9222"),
+            Visibility::Headless,
         );
         assert_eq!(
             args["cdpEndpoint"], "http://127.0.0.1:9222",
@@ -4703,8 +5289,8 @@ mod tests {
              run (create-session.js:690 is inside `if (initialUrl)`), so a block still registers"
         );
         assert_eq!(
-            args["headless"], false,
-            "#555: attaching must not disturb headedness"
+            args["headless"], true,
+            "#834: attaching must not disturb the headless default either"
         );
     }
 
@@ -4714,7 +5300,13 @@ mod tests {
     #[test]
     fn a_first_search_still_launches_when_there_is_nothing_to_attach_to() {
         let profile = std::path::Path::new("/home/u/.jack/browser-profile");
-        let args = SquireHost::create_session_args_for(None, None, Some(profile), None);
+        let args = SquireHost::create_session_args_for(
+            None,
+            None,
+            Some(profile),
+            None,
+            Visibility::Headless,
+        );
         assert!(
             args.get("cdpEndpoint").is_none(),
             "with no browser yet there is nothing to attach to, so no endpoint is sent"
@@ -4843,6 +5435,43 @@ mod tests {
                 "`{garbled}` must not be read as a clean headed browser: {signals:?}"
             );
         }
+    }
+
+    // The `Err` arm of the check has its own wording, and it is the operator-facing text on the
+    // double-failure path: a probe that could not be taken refuses, the visible retry refuses too,
+    // and this sentence is what the operator reads. It must not still claim the browser is headed
+    // by default (#834 made it headless-first), and it must keep the "will not send a search it
+    // cannot vouch for" clause and the status.
+    #[cfg(feature = "webfetch")]
+    #[tokio::test]
+    async fn a_check_that_cannot_be_taken_says_headless_first_and_still_refuses() {
+        // Nothing listens on port 1, so `evaluate` fails at the transport and the `Err` arm runs.
+        let host = SquireHost::with_endpoint("http://127.0.0.1:1");
+        let client = reqwest::Client::new();
+        let detail = host
+            .check_headless(&client, "sess-x")
+            .await
+            .expect("a check that could not be taken is a refusal, never a pass");
+        assert!(
+            detail.contains("headless browser first"),
+            "it names the new headless-first order: {detail}"
+        );
+        assert!(
+            detail.contains("retries it visible"),
+            "and the visible retry: {detail}"
+        );
+        assert!(
+            !detail.contains("runs a real headed browser behind a private display"),
+            "the old headed-by-default claim must be gone: {detail}"
+        );
+        assert!(
+            detail.contains("will not send a search it cannot vouch for"),
+            "the refusal clause survives: {detail}"
+        );
+        assert!(
+            detail.contains("never spoofs"),
+            "so does the no-spoof rule: {detail}"
+        );
     }
 
     // A DataDome hard block is an engine-level block, not a broken browser. Squire 1.34.13 throws
