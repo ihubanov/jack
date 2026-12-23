@@ -5820,9 +5820,13 @@ pub async fn run_interactive(
                                         // and a child's content milestone is relayed as-is. One event
                                         // per line — the renderer welds an embedded `\n` into a
                                         // single row (#186).
-                                        pending_child_notices.extend(
-                                            report.render().lines().map(|line| line.to_string()),
-                                        );
+                                        // #841: ONE event for the whole report, not one per line.
+                                        // The report is `header\nbody\nfull output: <log>`, and the
+                                        // renderer folds it to a single summary row — the body stays
+                                        // in the log. Splitting it here handed the renderer a bare
+                                        // header with no body, so it could count nothing and every
+                                        // window's raw bytes became rows under the answer.
+                                        pending_child_notices.push(report.render());
                                         // Always: this is what the relay turn's fold reads.
                                         relay_reports.notify(report);
                                     }
@@ -7865,10 +7869,13 @@ pub async fn run_interactive(
                 // reports it was given — the surface half of "a child's report reaches the user
                 // without a prompt". Emitted here (not at drain time) so a report never appears
                 // before the turn that carries it has actually made its request.
-                for line in pending_child_notices.drain(..) {
+                //
+                // #841: each entry is a WHOLE report here, and the renderer folds it to one
+                // summary row; its bytes stay in the job log the row names.
+                for report in pending_child_notices.drain(..) {
                     ui.emit(UiEvent::Notice {
                         level: jack_tui::NoticeLevel::Info,
-                        message: line,
+                        message: report,
                     })
                     .await;
                 }

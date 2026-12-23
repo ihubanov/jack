@@ -12862,8 +12862,120 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
 }
 
 // ---------------------------------------------------------------------------
-// #552 — a FINISHED monitor wakes an idle lane.
+// #841 — a monitor window folds to ONE row under the answer.
 //
+// The operator report (session `critics`, pane wE:p6): a turn ends with its answer, and the
+// monitor it started then prints its raw stdout into the transcript BELOW that answer — a whole
+// extracted document, table cell by table cell. The answer ends up buried hundreds of rows up.
+//
+// This row is the smallest shape of that: the turn's answer, then a watch that prints 200 lines.
+// The window must arrive as ONE summary row that names the job, its size and the log, the answer
+// must still be on screen under it, and the body must still be reachable — `ctrl+o` (the
+// full-detail view, #336/#685) restores the stored notice block one row per line.
+//
+// 200 lines is what makes the two builds distinguishable rather than a matter of degree: they are
+// ~200 transcript rows against a 40-row frame, so on the unfolded build the answer is provably off
+// screen, not merely further away.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_841_a_monitor_window_folds_to_one_row_under_the_answer() {
+    let _serial = pty_lock();
+    let home = private_home("841-fold");
+    // Print all 200 lines in one burst, then stay alive past the first 5 s sample so the delivery
+    // is a mid-stream WINDOW (the shape the report is about) rather than the exit line.
+    let command = "i=0; while [ $i -lt 200 ]; do echo \"CELL_841_$i\"; i=$((i+1)); done; sleep 8";
+    let monitor_input = serde_json::json!({
+        "command": command,
+        "description": "print docx text part 1",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-841", "Monitor", &monitor_input)),
+            GatewayReply::now(text_turn_body("ANSWER_841_THE_ANSWER")),
+            // The relay turn that the window wakes; kept short so the frame cannot fill.
+            GatewayReply::now(text_turn_body("RELAYED_841")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "extract that document for me");
+
+    // The turn is over and its answer is on screen before any notice arrives.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ANSWER_841_THE_ANSWER")),
+        "the turn's answer never rendered:\n{}",
+        sess.grid_text()
+    );
+
+    // The window lands as ONE folded row: `[note] ▸ shell monitor-<id> ("<desc>") update: 200
+    // lines (full output: <log>)`. The marker is the `[background shell …]` one — a monitor's
+    // notice is delivered wrapped in it, and the inner `[monitor "…"]` line is attribution the
+    // summary already carries.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{25b8} shell monitor-")),
+        "the monitor window never arrived as a folded summary row:\n{}",
+        sess.grid_text()
+    );
+    let screen = sess.grid_text();
+
+    // Exactly ONE row for the window — the fold, not 200 rows of its bytes.
+    let folded_rows: Vec<&str> = screen
+        .lines()
+        .filter(|l| l.contains("\u{25b8} shell monitor-"))
+        .collect();
+    assert_eq!(
+        folded_rows.len(),
+        1,
+        "the window did not fold to a single row:\n{screen}"
+    );
+    // The raw cells are NOT in the transcript while the fold is closed.
+    assert!(
+        !screen.contains("CELL_841_0") && !screen.contains("CELL_841_199"),
+        "the window's own lines were drawn instead of folded:\n{screen}"
+    );
+    // The answer stays on screen with the notice under it — the whole point of the fold.
+    assert!(
+        screen.contains("ANSWER_841_THE_ANSWER"),
+        "the answer was pushed off screen by the monitor output:\n{screen}"
+    );
+    let answer_row = screen
+        .lines()
+        .position(|l| l.contains("ANSWER_841_THE_ANSWER"))
+        .expect("the answer row is on screen (asserted above)");
+    let notice_row = screen
+        .lines()
+        .position(|l| l.contains("\u{25b8} shell monitor-"))
+        .expect("the folded row is on screen (asserted above)");
+    assert!(
+        notice_row > answer_row,
+        "the folded notice is not under the answer (notice row {notice_row}, answer row \
+         {answer_row}):\n{screen}"
+    );
+    // The row names the log the bytes live in, so the fold is not a dead end.
+    let folded = folded_rows[0];
+    assert!(
+        folded.contains("200 lines") && folded.contains("full output: "),
+        "the folded row does not name the size and the log:\n{folded}"
+    );
+
+    // Unfolding shows the lines: `ctrl+o` restores the stored notice block, one row per line.
+    sess.send(&[0x0f]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
+        "ctrl+o never opened the full-detail view:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("CELL_841_199")),
+        "unfolding never showed the window's lines:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 // `accept_431` above covers the mid-stream window deliberately: its `sleep 8` keeps the script
 // alive past the first sample, so the delivery that reaches the lead is a window rather than the
 // exit event. The behaviour this row pins is the OTHER half, and it is the one the issue reports:

@@ -192,6 +192,190 @@ pub fn grouped_line(key: &str, count: usize) -> String {
     format!("[note] {key}: {count} updates")
 }
 
+/// #913/#306: how many body lines still ride the summary row itself instead of being counted away.
+///
+/// One: a single-line body is the whole fact — a repeated line with its `(×40)` count, a child's
+/// milestone — and the row was already one line before #841, so folding it spends nothing and hides
+/// the only copy. A two-line body already has something to gain from the count, and keeps it.
+const INLINE_BODY_LINES: usize = 1;
+
+/// #841: fold a **block** notice into ONE summary row, or `None` when it is already one line.
+///
+/// A background report is a header, the job's raw output, and (for a monitor) the `full output:`
+/// log line. Rendered verbatim it is hundreds of rows — an extracted document, cell by cell — and
+/// it buries the answer above it. The summary keeps the attribution, the size and the way the job
+/// ended, and names the log the body now lives in; the body itself is what the full-detail view
+/// (`ctrl+o`, #336/#685) restores from [`NoticeBlock::full`].
+///
+/// Only the shapes with a body are folded. The one-line shapes a producer already emits — a
+/// stalled watch, a window with no bytes — are one row already and are left alone.
+///
+/// The `▸` marks the row as collapsible, matching the collapsed tool card's affordance.
+///
+/// Lines are counted over the body only, and the `full output:` line is excluded from that count
+/// (it is the pointer, not output). An EMPTY body folds to `None`: a producer that already writes
+/// one line has nothing to unfold, so the row keeps its own text.
+#[must_use]
+pub fn fold_summary(message: &str) -> Option<String> {
+    // The header is the first line; a one-line notice has no body to fold.
+    let (header, body) = message.split_once('\n')?;
+    if body.trim().is_empty() {
+        return None;
+    }
+    // The body is counted and the log is lifted the same way for both shapes: the job's own bytes
+    // are the lines, the `full output:` pointer is not, and the inner `[monitor "…"]` line is
+    // attribution the row already carries. A shell report WRAPS a monitor window, so its last body
+    // line is that pointer — the inner header and the pointer can even share one line.
+    let mut carried: Vec<&str> = Vec::new();
+    let mut path: Option<&str> = None;
+    // A shell report is boilerplate-wrapped: `Command <status>: <cmd>`, the `Full output:` pointer
+    // and the `--- output tail ---` rule all sit ahead of the job's own bytes. They are attribution
+    // the row already carries (or the pointer it lifts), so they must not count toward the inline
+    // threshold — counted, those three alone exceed it, and a one-line fold such as
+    // `HEARTBEAT_OK  (×40)` would be folded away WITH its marker, the only copy the operator has.
+    let mut before_tail = header.starts_with("[background shell");
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // The producer capitalises this pointer; the monitor path writes it lowercase.
+        if let Some((_, found)) = line
+            .rsplit_once("full output: ")
+            .or_else(|| line.rsplit_once("Full output: "))
+        {
+            path = Some(found.trim());
+            continue;
+        }
+        if line.starts_with("[monitor ") {
+            continue;
+        }
+        if before_tail && (line == "--- output tail ---" || line.starts_with("Command ")) {
+            continue;
+        }
+        before_tail = false;
+        carried.push(line);
+    }
+    let lines = carried.len();
+    // #913/#306: a SMALL body rides the row itself. Folding is only worth it when the body would
+    // cost rows; a one-fact body — a repeated line with its count, a child's milestone — is exactly
+    // the content a count alone would throw away, and it was already one row before #841. Below the
+    // threshold the body is inlined after the attribution and the row reads as it always did; the
+    // line count is then redundant and is dropped, so the row never reads `done: 1 lines`.
+    let inline = if lines > 0 && lines <= INLINE_BODY_LINES {
+        format!(": {}", carried.join(" / "))
+    } else {
+        String::new()
+    };
+    // `None` when the report carried no output lines of its own — a job's ENDING line is exactly
+    // that: the inner header and the `full output:` pointer on one line, no bytes. The row then
+    // names the job and its outcome without a `0 lines` that would read as an empty watch.
+    let size = if lines == 0 || !inline.is_empty() {
+        String::new()
+    } else {
+        format!(": {lines} lines")
+    };
+    let log = match path {
+        Some(path) => format!(" (full output: {path})"),
+        None => String::new(),
+    };
+    // A monitor window: `[monitor "<desc>"<ending>]`. The ending word is kept — it is the outcome
+    // the operator needs.
+    if let Some(rest) = header.strip_prefix("[monitor \"") {
+        let (desc, tail) = rest.split_once('"')?;
+        let tail = tail.trim_end_matches(']');
+        return Some(format!("▸ monitor \"{desc}\"{tail}{inline}{size}{log}"));
+    }
+    // A background shell / sub-agent update or report: `[background <kind> <id> ("<desc>") <ending>]`.
+    if let Some(rest) = header.strip_prefix("[background ") {
+        let (kind_id, tail) = rest.split_once(' ')?;
+        let tail = tail.trim_end_matches(']');
+        return Some(format!("▸ {kind_id} {tail}{inline}{size}{log}"));
+    }
+    None
+}
+
+/// #841: the same summary row after `count` repeated windows from one source.
+///
+/// The row keeps the newest window's full summary — attribution, size and the `full output:` log —
+/// and prefixes how many windows it now stands for. A bare `N updates` would drop the path, which
+/// is the only way to reach the output once the body is folded away.
+#[must_use]
+pub fn grouped_summary(summary: &str, count: usize) -> String {
+    format!("{summary} ({count} windows)")
+}
+
+/// #841: give `next` the size `previous` carried, when `next` has none of its own.
+///
+/// A job's ENDING report is the same row as its window, but it carries no bytes — it is the inner
+/// header and the `full output:` pointer, or nothing at all. Without this the row would replace
+/// `: 200 lines` with nothing at the very moment the job ends, and the size would be lost exactly
+/// where the operator is most likely to want it.
+#[must_use]
+pub fn carry_size(previous: &str, next: &str) -> String {
+    if next.contains(" lines") {
+        return next.to_string();
+    }
+    // The size segment is the last `: <n> lines` in the previous summary; the digits are checked
+    // so a description that itself contains `: ` cannot supply a bogus one.
+    //
+    // The scan walks BYTE offsets, and the summary starts with the `▸` collapsible mark, a
+    // three-byte char — so an offset inside it is not a valid slice point. It is skipped rather
+    // than clamped: index 2 is only ever a candidate, and the real `: ` is a boundary anyway.
+    let Some((_, digits)) = (0..previous.len()).rev().find_map(|i| {
+        if !previous.is_char_boundary(i) {
+            return None;
+        }
+        previous[i..]
+            .strip_prefix(": ")
+            .and_then(|rest| rest.split(" lines").next())
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|n| (i, n))
+    }) else {
+        return next.to_string();
+    };
+    let size = format!(": {digits} lines");
+    // Reinsert BEFORE a trailing log pointer, so the pointer stays last.
+    match next.rsplit_once(" (full output: ") {
+        Some((head, tail)) => format!("{head}{size} (full output: {tail}"),
+        None => format!("{next}{size}"),
+    }
+}
+
+/// #841: the source key a FOLDED notice groups by — stable across the window→ending transition.
+///
+/// [`source_key`] deliberately refuses a monitor's `finished:` line, because as a *separate row* the
+/// outcome would be worth keeping. Folded, the summary already carries the ending word, so the
+/// window and the exit are ONE row that ends by naming how the job ended — and a second row would
+/// put the raw body back on screen under the answer.
+///
+/// `None` for anything not folded, so a caller can simply prefer this over [`source_key`].
+#[must_use]
+pub fn fold_key(message: &str) -> Option<String> {
+    let (header, body) = message.split_once('\n')?;
+    if body.trim().is_empty() {
+        return None;
+    }
+    if let Some(rest) = header.strip_prefix("[monitor \"") {
+        let (desc, _) = rest.split_once('"')?;
+        return Some(format!("monitor {desc}"));
+    }
+    if let Some(rest) = header.strip_prefix("[background ") {
+        let (kind, after) = rest.split_once(' ')?;
+        let (id, tail) = after.split_once(' ')?;
+        // #306/#913: a background progress WINDOW groups onto its own row; the terminal report
+        // (`completed`, `failed`, `unfinished: continuing`) keeps a row of its own. Windows are
+        // progress and may be absorbed into a count, but the finish is the outcome the operator
+        // waits for — joining it would overwrite the row and the outcome would never be readable.
+        // A monitor is the exception: its ending already rides the summary's own tail.
+        if !tail.contains(") update]") {
+            return None;
+        }
+        return Some(format!("{kind} {id}"));
+    }
+    None
+}
+
 /// Is this a model-call retry step (`… retrying — attempt 3 of 10`)?
 ///
 /// Retries are the ONE kind of notice that must reuse its row: the ladder is a progress
@@ -458,5 +642,135 @@ mod tests {
     fn a_trailing_newline_does_not_add_a_blank_row() {
         assert_eq!(shorten_lines("one\ntwo\n"), vec!["one", "two"]);
         assert!(shorten_lines("").is_empty());
+    }
+
+    /// #841: the reported defect at its smallest — a monitor window is a header plus 200 lines of
+    /// the job's own bytes. Folded, it is ONE row naming the job, the size and the log; the body is
+    /// what the full-detail view restores.
+    #[test]
+    fn a_monitor_window_folds_to_one_summary_row() {
+        let body: String = (1..=200).map(|n| format!("cell_{n}\n")).collect();
+        let window = format!(
+            "[monitor \"extract the docx\" output]\n{body}full output: /var/log/jack/monitor-1.log"
+        );
+        assert_eq!(
+            fold_summary(&window),
+            Some(
+                "▸ monitor \"extract the docx\" output: 200 lines \
+                 (full output: /var/log/jack/monitor-1.log)"
+                    .to_string()
+            )
+        );
+        // The count is over body lines, so the `full output:` pointer is never counted as output.
+        assert!(!fold_summary(&window).unwrap().contains("201 lines"));
+    }
+
+    /// The ending word rides the summary, so a folded window still says how the job ended — the
+    /// fact #463/#685 keep a `finished:` line for when it is a row of its own. The one-line body
+    /// is the whole fact, so it rides the row instead of being replaced by a `1 lines` count.
+    #[test]
+    fn a_folded_window_keeps_its_ending() {
+        let text =
+            "[monitor \"watch a\" finished: exit code 0]\nready\nfull output: /var/log/a.log";
+        assert_eq!(
+            fold_summary(text),
+            Some(
+                "▸ monitor \"watch a\" finished: exit code 0: ready (full output: /var/log/a.log)"
+                    .to_string()
+            )
+        );
+    }
+
+    /// A background shell's update is the same fold, over the marker that carries no log path.
+    #[test]
+    fn a_shell_update_folds_too() {
+        let text =
+            "[background shell watch-4 (\"the Release run finishes\") update]\nstep one\nstep two";
+        assert_eq!(
+            fold_summary(text),
+            Some("▸ shell watch-4 (\"the Release run finishes\") update: 2 lines".to_string())
+        );
+    }
+
+    /// #913/#306 GATE 923's unit half: a shell REPORT wraps the job's one folded line in three
+    /// boilerplate lines — `Command <status>: <cmd>`, `Full output:` and the `--- output tail ---`
+    /// rule. Those are attribution, not output, so they cannot count toward the inline threshold:
+    /// counted, three alone exceed it and the `HEARTBEAT_OK  (×40)` line is folded away with its
+    /// marker, which is the only copy the operator has.
+    #[test]
+    fn a_shell_reports_boilerplate_does_not_count_toward_the_inline_threshold() {
+        let text = "[background shell shell-913 (\"the noisy watcher\") completed]\n\
+                    Command exit code 0: for i in $(seq 1 40); do echo HEARTBEAT_OK; done\n\
+                    Full output: /var/log/jack/shell-913.log\n\
+                    --- output tail ---\n\
+                    HEARTBEAT_OK  (×40)";
+        assert_eq!(
+            fold_summary(text),
+            Some(
+                "▸ shell shell-913 (\"the noisy watcher\") completed: HEARTBEAT_OK  (×40) \
+                 (full output: /var/log/jack/shell-913.log)"
+                    .to_string()
+            )
+        );
+    }
+
+    /// The same boilerplate over a real multi-line tail still folds: the exemption above must not
+    /// turn a 200-line report into an inline row that carries all of it.
+    #[test]
+    fn a_shell_reports_real_tail_still_folds() {
+        let body: String = (1..=200).map(|n| format!("cell_{n}\n")).collect();
+        let text = format!(
+            "[background shell shell-2 (\"extract\") completed]\nCommand exit code 0: cat t.txt\n\
+             Full output: /var/log/jack/shell-2.log\n--- output tail ---\n{body}"
+        );
+        assert_eq!(
+            fold_summary(&text),
+            Some(
+                "▸ shell shell-2 (\"extract\") completed: 200 lines \
+                 (full output: /var/log/jack/shell-2.log)"
+                    .to_string()
+            )
+        );
+    }
+
+    /// The one-line shapes a producer already writes are one row already: nothing to unfold, so the
+    /// row keeps its own text.
+    #[test]
+    fn a_one_line_notice_does_not_fold() {
+        for one_line in [
+            "[monitor \"watch a\" stalled: no new output for 120s] full output: /var/log/a.log",
+            "model: opus",
+            "exiting",
+            "[background subagent sub-1 (\"explore\") update]",
+        ] {
+            assert_eq!(fold_summary(one_line), None, "{one_line} must not fold");
+        }
+    }
+
+    /// A folded window and its exit are ONE row, so the ending does not put the body back. This is
+    /// the opposite of `source_key`'s rule, which `fold_key` is preferred over for a folded notice.
+    #[test]
+    fn a_folded_window_and_its_exit_share_a_key() {
+        assert_eq!(
+            fold_key("[monitor \"watch a\" finished: exit code 0]\nx\nfull output: /a.log"),
+            fold_key("[monitor \"watch a\" output]\ny\nfull output: /a.log")
+        );
+        assert_ne!(
+            fold_key("[monitor \"watch a\" output]\ny\nfull output: /a.log"),
+            fold_key("[monitor \"watch b\" output]\ny\nfull output: /b.log")
+        );
+    }
+
+    /// A repeat keeps the whole summary and gains a count — a bare `N updates` would drop the log
+    /// path, which is the only way to the folded bytes.
+    #[test]
+    fn a_repeated_fold_keeps_its_path_and_counts() {
+        let summary = "▸ monitor \"watch a\" output: 200 lines (full output: /var/log/a.log)";
+        let shown = grouped_summary(summary, 3);
+        assert_eq!(
+            shown,
+            "▸ monitor \"watch a\" output: 200 lines (full output: /var/log/a.log) (3 windows)"
+        );
+        assert!(shown.contains("/var/log/a.log"));
     }
 }
