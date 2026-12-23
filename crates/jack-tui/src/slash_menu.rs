@@ -163,6 +163,12 @@ pub const COMMANDS: &[Command] = &[
         alias_of: Some("/quit"),
     },
     Command {
+        name: "/quiet",
+        description: "show tool calls, thoughts and narration as one line each",
+        usage: Some("/quiet [on|off]"),
+        alias_of: None,
+    },
+    Command {
         name: "/quit",
         description: "end the session",
         usage: None,
@@ -400,6 +406,12 @@ fn is_subsequence(needle: &[char], cmd: &str) -> bool {
     needle.iter().all(|n| it.any(|h| h == *n))
 }
 
+/// `/quiet` shares a stem with `/quit`. Up to where they part, Tab keeps meaning `/quit`, so
+/// `/quiet` stays in the dropdown but out of the completion.
+pub(crate) fn yields_to_quit(input: &str, command: &str) -> bool {
+    command == "/quiet" && input.len() > 1 && "/qui".starts_with(input)
+}
+
 /// The longest unambiguous completion of `input` against the real command list, if Tab should
 /// change it: the sole match, or the longest common prefix of several — but only when that prefix
 /// is longer than `input` (otherwise Tab would do nothing and should be a no-op). `None` means
@@ -414,7 +426,7 @@ pub fn complete(input: &str) -> Option<String> {
     let prefixed: Vec<&'static str> = ms
         .iter()
         .copied()
-        .filter(|command| command.starts_with(input))
+        .filter(|command| command.starts_with(input) && !yields_to_quit(input, command))
         .collect();
     let candidates = if prefixed.is_empty() { ms } else { prefixed };
     match candidates.as_slice() {
@@ -459,6 +471,7 @@ mod tests {
         // or the takeover verb grammar). Anything absent takes none.
         const ARG_TAKERS: &[&str] = &[
             "/help",
+            "/quiet",
             "/model",
             "/server",
             "/review-queue",
@@ -532,8 +545,11 @@ mod tests {
     fn q_tab_resolves_to_quit() {
         // `/review-queue` contains a `q`, so it is a fuzzy match too — but Tab must still extend
         // `/q` to the command it is a prefix of (#519).
-        assert_eq!(matches("/q"), vec!["/quit", "/review-queue"]);
+        assert_eq!(matches("/q"), vec!["/quit", "/quiet", "/review-queue"]);
+        // `/quiet` shares the stem but does not take the completion over.
         assert_eq!(complete("/q").as_deref(), Some("/quit"));
+        assert_eq!(complete("/qui").as_deref(), Some("/quit"));
+        assert_eq!(complete("/quie").as_deref(), Some("/quiet"));
     }
 
     /// #866: an IRC name is an ALIAS. It resolves to the command it renames, and the plain name
@@ -628,6 +644,7 @@ mod tests {
                 "/effort",
                 "/help",
                 "/model",
+                "/quiet",
                 // #693 added both: `/rename` (r-e-n-a-m-e) and `/resume` (r-e-s-u-m-e) carry an
                 // `e`, so the matcher owes them a match here for the same reason `/takeover`
                 // does. Ranking places each by length, beside the other six-letter `/model`.

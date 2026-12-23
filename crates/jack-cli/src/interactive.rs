@@ -1296,6 +1296,22 @@ fn installed_build_binary() -> Option<std::path::PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// What `/quiet` answers, naming the live chords so a rebound key is never mis-advertised.
+fn quiet_notice(on: bool, keymap: &jack_tui::Keymap) -> String {
+    if !on {
+        return "quiet off".to_string();
+    }
+    let chord = |action| keymap.composer_binding(action).map(|key| key.label());
+    let mut out = "quiet on".to_string();
+    if let Some(key) = chord(ComposerKey::ToggleTranscript) {
+        out.push_str(&format!(" \u{b7} {key} expands or collapses one row"));
+    }
+    if let Some(key) = chord(ComposerKey::FullTranscript) {
+        out.push_str(&format!(" \u{b7} {key} shows everything"));
+    }
+    out
+}
+
 /// #398: the argv the re-exec hands the installed build — THIS process's own argv, minus the
 /// session selectors the re-exec replaces, plus `--resume <session id>`.
 ///
@@ -2486,6 +2502,8 @@ pub async fn run_interactive(
     // the environment decide — passed through rather than resolved in `main`, because only this
     // function has the resolved settings layers.
     theme_choice: Option<&str>,
+    // `--quiet[=bool]`; `None` defers to `ui.quiet`.
+    quiet_choice: Option<bool>,
     herdr: Option<&jack_herdr::state::StateHandle>,
     // #693: `jack --resume` with no id. The picker cannot be raised before the terminal exists,
     // so the flag is carried in and answered once the renderer owns the screen.
@@ -2813,6 +2831,7 @@ pub async fn run_interactive(
     let settings_layers = jack_config::SettingsLayers::resolve(&cwd, &config_home);
     let keymap = crate::keybindings::resolve(&settings_layers);
     ui.set_keymap(keymap.clone());
+    let quiet_keymap = keymap.clone();
 
     // 3b. The workspace-trust question (#202), asked THROUGH the TUI now that it owns the screen —
     //     `main` used to ask it with a bare `read_line` before the TUI existed. The answer comes
@@ -3481,6 +3500,11 @@ pub async fn run_interactive(
             }
         };
         ui.set_theme(chosen_theme);
+        ui.set_quiet(quiet_choice.unwrap_or_else(|| {
+            crate::session_facts::resolved_setting(&settings_layers, "ui.quiet")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }));
         // #738: the `irc` theme's nick — `ui.nick`, else the OS username. Set unconditionally: it
         // is inert on every other theme, and resolving it here keeps the renderer environment-free.
         let configured_nick = crate::session_facts::resolved_setting(&settings_layers, "ui.nick")
@@ -3620,6 +3644,7 @@ pub async fn run_interactive(
     let mode_confirmed_driver = Arc::clone(&mode_confirmed);
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
+    let full_transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
     let card_pager_ui = Arc::clone(&ui);
     // #472: the key reader expands/collapses the running children's raw tool calls.
@@ -3991,7 +4016,9 @@ pub async fn run_interactive(
         // T-41: the key reader opens the opt-in dialog before the mode ever flips.
         move || mode_confirm_ui.render_mode_confirm(),
         // T-44: `ctrl+o` toggles the full-screen transcript scrollback view (renderer-owned state).
-        move || transcript_ui.toggle_transcript_screen(),
+        // In quiet mode the same key expands or collapses one row instead.
+        move || transcript_ui.toggle_row_or_transcript(),
+        move || full_transcript_ui.toggle_transcript_screen(),
         // T-24: `ctrl+r` collapses/expands the rendered thinking block (renderer-owned rows).
         move || thinking_ui.toggle_thinking(),
         // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
@@ -5571,11 +5598,7 @@ pub async fn run_interactive(
     if resume_picker {
         match crate::takeover::resume_rows(&store, Some(&plan.id)) {
             Ok(rows) if rows.is_empty() => {
-                ui.emit(UiEvent::Notice {
-                    level: jack_tui::NoticeLevel::Info,
-                    message: "no past sessions here".into(),
-                })
-                .await;
+                ui.reply("no past sessions here".into());
             }
             Ok(rows) => {
                 session_open = Some(PickerSurface::Resume);
@@ -6018,18 +6041,10 @@ pub async fn run_interactive(
                             let shown = out.combined();
                             let shown = shown.trim_end_matches('\n');
                             if shown.is_empty() {
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: "(no output)".into(),
-                                })
-                                .await;
+                                ui.reply("(no output)".into());
                             } else {
                                 for line in shown.lines() {
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: line.to_string(),
-                                    })
-                                    .await;
+                                    ui.reply(line.to_string());
                                 }
                             }
                             // #547: the review runs in the BACKGROUND over a CHEAP context and
@@ -6199,11 +6214,7 @@ pub async fn run_interactive(
                                 jack_core::exit_reason::record(
                                     jack_core::exit_reason::Cause::ExplicitExit,
                                 );
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: "exiting".into(),
-                                })
-                                .await;
+                                ui.reply("exiting".into());
                                 break;
                             }
                             // #212: the help must tell the TRUTH. `/notacommand` is now
@@ -6226,6 +6237,26 @@ pub async fn run_interactive(
                                 }
                             }
                             "effort" => Some(format!("effort: {effort}")),
+                            // Bare toggles. The transcript already on screen is re-laid too.
+                            "quiet" => {
+                                let arg = cmd
+                                    .trim_start()
+                                    .split_once(char::is_whitespace)
+                                    .map_or("", |(_, rest)| rest.trim());
+                                let on = match arg.to_ascii_lowercase().as_str() {
+                                    "" => Some(!ui.quiet()),
+                                    "on" => Some(true),
+                                    "off" => Some(false),
+                                    _ => None,
+                                };
+                                Some(match on {
+                                    Some(on) => {
+                                        ui.set_quiet(on);
+                                        quiet_notice(on, &quiet_keymap)
+                                    }
+                                    None => format!("/quiet takes on or off, not {arg:?}"),
+                                })
+                            }
                             // #708: the same registry `jack vitals` runs. One line per check, and a
                             // FAIL is folded into the reply so the operator sees the cause and its
                             // fix without leaving the session. The probes are std-only and
@@ -6273,15 +6304,11 @@ pub async fn run_interactive(
                                 let (choices, list_error) =
                                     model_choices(&settings_layers, &current).await;
                                 if let Some(reason) = list_error {
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: format!(
-                                            "model: could not read the gateway's model list \
-                                             ({reason}); offering the models this session \
-                                             configures"
-                                        ),
-                                    })
-                                    .await;
+                                    ui.reply(format!(
+                                        "model: could not read the gateway's model list \
+                                         ({reason}); offering the models this session \
+                                         configures"
+                                    ));
                                 }
                                 if args.is_empty() {
                                     model_open = Some(jack_tui::ModelPicker::new(
@@ -6354,11 +6381,7 @@ pub async fn run_interactive(
                                     if !args.is_empty() {
                                         match crate::assets::plugins_command(args, &cwd) {
                                             Ok(message) => {
-                                                ui.emit(UiEvent::Notice {
-                                                    level: jack_tui::NoticeLevel::Info,
-                                                    message,
-                                                })
-                                                .await;
+                                                ui.reply(message);
                                             }
                                             Err(err) => {
                                                 ui.emit(UiEvent::Error { message: err }).await;
@@ -6456,11 +6479,7 @@ pub async fn run_interactive(
                                                 false,
                                                 Some(&cwd),
                                             );
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message,
-                                            })
-                                            .await;
+                                            ui.reply(message);
                                         }
                                         Ok(rows) => {
                                             session_open = Some(PickerSurface::Takeover);
@@ -6509,11 +6528,7 @@ pub async fn run_interactive(
                                                             all,
                                                             Some(&cwd),
                                                         );
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message,
-                                                    })
-                                                    .await;
+                                                    ui.reply(message);
                                                 }
                                                 Ok(rows) => {
                                                     session_open = Some(PickerSurface::Takeover);
@@ -6565,11 +6580,7 @@ pub async fn run_interactive(
                                         Ok(rows) if rows.is_empty() => {
                                             // A finding, not a failure (§6.2): an empty folder must
                                             // say so rather than show an empty box.
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message: "no past sessions here".into(),
-                                            })
-                                            .await;
+                                            ui.reply("no past sessions here".into());
                                         }
                                         Ok(rows) => {
                                             session_open = Some(PickerSurface::Resume);
@@ -6585,11 +6596,7 @@ pub async fn run_interactive(
                                         // re-reading the file it is writing would drop this
                                         // terminal's unsaved handle onto its own transcript.
                                         Some(id) if id == plan.id => {
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message: format!("already in session {id}"),
-                                            })
-                                            .await;
+                                            ui.reply(format!("already in session {id}"));
                                         }
                                         Some(id) => {
                                             let left =
@@ -6706,23 +6713,15 @@ pub async fn run_interactive(
                                         ("cancel", "all") => {
                                             match schedule_store::remove_mine(&config_home, &sid) {
                                                 Ok(0) => {
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message:
-                                                            "cancelled nothing — this session \
-                                                                  has no schedules"
-                                                                .into(),
-                                                    })
-                                                    .await;
+                                                    ui.reply(
+                                                        "cancelled nothing — this session has no schedules"
+                                                            .into(),
+                                                    );
                                                 }
                                                 Ok(n) => {
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: format!(
-                                                            "cancelled {n} schedule(s) of this session"
-                                                        ),
-                                                    })
-                                                    .await;
+                                                    ui.reply(format!(
+                                                        "cancelled {n} schedule(s) of this session"
+                                                    ));
                                                 }
                                                 Err(reason) => {
                                                     ui.emit(UiEvent::Error { message: reason })
@@ -6754,11 +6753,7 @@ pub async fn run_interactive(
                                                             removed.id
                                                         ),
                                                     };
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: said,
-                                                    })
-                                                    .await;
+                                                    ui.reply(said);
                                                 }
                                                 Err(reason) => {
                                                     ui.emit(UiEvent::Error { message: reason })
@@ -6812,11 +6807,7 @@ pub async fn run_interactive(
                                                     format!("could not read the name: {err}")
                                                 }
                                             };
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message,
-                                            })
-                                            .await;
+                                            ui.reply(message);
                                         } else {
                                             // The guard `lock_ok()` returns is a TEMPORARY: in a
                                             // `match` scrutinee it lives until the whole match
@@ -6846,13 +6837,9 @@ pub async fn run_interactive(
                                                         &plan.id,
                                                         &history,
                                                     );
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: format!(
-                                                            "renamed this session to `{arg}`"
-                                                        ),
-                                                    })
-                                                    .await;
+                                                    ui.reply(format!(
+                                                        "renamed this session to `{arg}`"
+                                                    ));
                                                 }
                                                 Err(err) => {
                                                     ui.emit(UiEvent::Error {
@@ -6915,11 +6902,7 @@ pub async fn run_interactive(
                             }
                         };
                         if let Some(message) = reply {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message,
-                            })
-                            .await;
+                            ui.reply(message);
                         }
                         // The turn is already answered for a DOOR command (it rewrote the text and
                         // wants the model to run it), so only a plain in-line command stops here.
@@ -8279,19 +8262,11 @@ pub async fn run_interactive(
                                 agent.set_model(&name);
                                 // The status line is the header row: rewrite its model segment.
                                 ui.set_model(&name);
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: format!("model: {name}"),
-                                })
-                                .await;
+                                ui.reply(format!("model: {name}"));
                             }
                         }
                         jack_tui::ModelChoice::Cancel => {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: "/model — cancelled".into(),
-                            })
-                            .await;
+                            ui.reply("/model — cancelled".into());
                         }
                     }
                 }
@@ -8402,11 +8377,7 @@ pub async fn run_interactive(
                             match store.delete(&id) {
                                 Ok(()) => {
                                     ui.session_deleted(&id);
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: format!("deleted session {id}"),
-                                    })
-                                    .await;
+                                    ui.reply(format!("deleted session {id}"));
                                 }
                                 // A live pid is the ordinary refusal, and it has its own words —
                                 // the pid, terminal and the way out.
@@ -8436,11 +8407,7 @@ pub async fn run_interactive(
                                 PickerSurface::Takeover => "/takeover session — cancelled",
                                 PickerSurface::Resume => "/resume — cancelled",
                             };
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: message.into(),
-                            })
-                            .await;
+                            ui.reply(message.into());
                         }
                     }
                 }
@@ -8487,11 +8454,7 @@ pub async fn run_interactive(
                                     Ok(()) => format!("{server} — reconnected"),
                                     Err(e) => format!("{server} — reconnect failed: {e}"),
                                 };
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message,
-                                })
-                                .await;
+                                ui.reply(message);
                             }
                             RowAction::Disable | RowAction::Enable => {
                                 crate::assets::mcp_toggle(&server);
@@ -8543,11 +8506,7 @@ pub async fn run_interactive(
                         .await;
                     }
                 } else {
-                    ui.emit(UiEvent::Notice {
-                        level: jack_tui::NoticeLevel::Info,
-                        message: "/restart — declined; nothing was restarted".into(),
-                    })
-                    .await;
+                    ui.reply("/restart — declined; nothing was restarted".into());
                 }
             }
         }
@@ -10382,6 +10341,7 @@ fn spawn_key_reader<
     O,
     G,
     T,
+    FT,
     R,
     U,
     V,
@@ -10427,6 +10387,7 @@ fn spawn_key_reader<
     on_mode: O,
     on_mode_confirm: G,
     on_transcript: T,
+    on_full_transcript: FT,
     on_thinking: R,
     on_card_pager: U,
     card_pager_open: V,
@@ -10492,6 +10453,7 @@ fn spawn_key_reader<
     U: Fn() + Send + 'static,
     V: Fn() -> bool + Send + 'static,
     T: Fn() + Send + 'static,
+    FT: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
     C: Fn() -> bool + Send + 'static,
@@ -10943,6 +10905,7 @@ fn spawn_key_reader<
                         // same key toggles it back. A dialog/rewind overlay still owns the keyboard
                         // (routed earlier), so this never fires mid-answer.
                         Some(ComposerKey::ToggleTranscript) => on_transcript(),
+                        Some(ComposerKey::FullTranscript) => on_full_transcript(),
                         // T-24: `ctrl+r` collapses/expands the rendered thinking block. The
                         // renderer owns the row range, so the reader just asks it to flip; the
                         // reasoning already in the transcript is rewritten in place.
@@ -11488,15 +11451,11 @@ async fn rewind_restore<B: Backend + Send>(
 ) {
     match h.restore(turn) {
         Ok(report) => {
-            ui.emit(UiEvent::Notice {
-                level: jack_tui::NoticeLevel::Info,
-                message: format!(
-                    "/rewind {turn} — restored {} file(s); removed {} created after the turn",
-                    report.written.len(),
-                    report.removed.len()
-                ),
-            })
-            .await;
+            ui.reply(format!(
+                "/rewind {turn} — restored {} file(s); removed {} created after the turn",
+                report.written.len(),
+                report.removed.len()
+            ));
         }
         Err(err) => {
             ui.emit(UiEvent::Error {
@@ -11567,11 +11526,7 @@ async fn rewind_begin<B: Backend + Send>(
 /// Emit one `/rewind` info line (one `Notice` per line — the renderer welds an embedded `\n` into a
 /// single row, so multi-line output must go out as separate notices).
 async fn rewind_notice<B: Backend + Send>(ui: &TuiUi<B>, message: &str) {
-    ui.emit(UiEvent::Notice {
-        level: jack_tui::NoticeLevel::Info,
-        message: message.to_string(),
-    })
-    .await;
+    ui.reply(message.to_string());
 }
 
 /// The built-in + MCP tool dispatcher for the interactive session (the `-p` `McpRunner` shape).

@@ -1523,7 +1523,8 @@ impl Session {
             libc::forkpty(
                 &mut master,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                // `*mut` on apple, `*const` elsewhere; this coerces to both.
+                std::ptr::null_mut(),
                 &mut ws as *mut libc::winsize,
             )
         };
@@ -27254,4 +27255,167 @@ fn gate789_the_chord_then_the_number_copies_the_same_bytes() {
     );
     witness("the chord + `1` carried the same fenced bytes as the label");
     sess.quit();
+}
+
+/// One assistant message of `thinking`, `text` and one tool call: what an agent's step looks like.
+fn narrated_step_body(thinking: &str, text: &str, id: &str, tool: &str, input: &str) -> String {
+    let mut out = String::new();
+    let mut event = |name: &str, data: serde_json::Value| {
+        out.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+    };
+    event(
+        "message_start",
+        serde_json::json!({"type":"message_start","message":{"id":"t","type":"message",
+            "role":"assistant","content":[],"model":"m","stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":1,"output_tokens":0}}}),
+    );
+    let blocks = [
+        (
+            serde_json::json!({"type":"thinking","thinking":""}),
+            serde_json::json!({"type":"thinking_delta","thinking":thinking}),
+        ),
+        (
+            serde_json::json!({"type":"text","text":""}),
+            serde_json::json!({"type":"text_delta","text":text}),
+        ),
+        (
+            serde_json::json!({"type":"tool_use","id":id,"name":tool,"input":{}}),
+            serde_json::json!({"type":"input_json_delta","partial_json":input}),
+        ),
+    ];
+    for (index, (block, delta)) in blocks.into_iter().enumerate() {
+        event(
+            "content_block_start",
+            serde_json::json!({"type":"content_block_start","content_block":block,"index":index}),
+        );
+        event(
+            "content_block_delta",
+            serde_json::json!({"type":"content_block_delta","delta":delta,"index":index}),
+        );
+        event(
+            "content_block_stop",
+            serde_json::json!({"type":"content_block_stop","index":index}),
+        );
+    }
+    event(
+        "message_delta",
+        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},
+            "usage":{"input_tokens":1,"output_tokens":1}}),
+    );
+    event("message_stop", serde_json::json!({"type":"message_stop"}));
+    out
+}
+
+const QUIET_ASK: &str = "fix the loader and explain why it broke, not only the patch please \
+     because I have to tell the others QUIET_ASK_END";
+
+/// Two narrated steps, a third call that fails, and an answer.
+fn quiet_session() -> String {
+    let command = |tag: &str, exit: u8| {
+        serde_json::json!({ "command": format!(
+            "for n in $(seq 1 30); do echo {tag}_$n; done; : {} {tag}_CMDEND; exit {exit}",
+            "padding ".repeat(16)
+        )})
+        .to_string()
+    };
+    serve_seq(vec![
+        narrated_step_body(
+            "The loader splits on newlines. THOUGHT_A_REST",
+            "Let me look at the loader first. NARR_A_REST",
+            "q_a",
+            "Bash",
+            &command("OUTA", 0),
+        ),
+        narrated_step_body(
+            "I will run the tests instead of guessing. THOUGHT_B_REST",
+            "Now I check the edge case. NARR_B_REST",
+            "q_b",
+            "Bash",
+            &command("OUTB", 0),
+        ),
+        tool_use_turn_body("q_c", "Bash", &command("OUTC", 7)),
+        text_turn_body("The loader dropped the last key.\n\nQUIET_ANSWER_END"),
+    ])
+}
+
+/// Quiet mode in a real terminal, at both ordinary widths: every event between the ask and the
+/// answer is one row, the ends are whole, `ctrl+o` opens and closes a single row, and `/quiet`
+/// switches the same transcript back.
+#[test]
+fn quiet_mode_draws_one_row_per_event_and_ctrl_o_toggles_one() {
+    let _serial = pty_lock();
+    for cols in [80u16, 120] {
+        let base = quiet_session();
+        let home = temp_home();
+        let sess = Session::start_at(&base, &home, &["--quiet"], true, &[], true, None, cols, 40);
+        await_or_block!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared:\n{}",
+            sess.grid_text()
+        );
+        sess.send(QUIET_ASK.as_bytes());
+        std::thread::sleep(Duration::from_millis(80));
+        sess.send(b"\r");
+        let settled = |what: &str, pred: &dyn Fn(&str) -> bool| -> String {
+            sess.wait_settled(|g| pred(g))
+                .unwrap_or_else(|| panic!("{what} at {cols}:\n{}", sess.grid_text()))
+        };
+        let closed = settled("the turn never finished", &|g| {
+            g.contains("QUIET_ANSWER_END") && g.matches(" Bash ").count() == 3
+        });
+        println!("=== quiet, {cols} columns ===\n{closed}");
+        let on = |g: &str, needle: &str| g.lines().filter(|l| l.contains(needle)).count();
+        for row in [
+            "\u{25b8} The loader splits on newlines.",
+            "\u{25b8} Let me look at the loader first.",
+            "\u{25b8} I will run the tests instead of guessing.",
+            "\u{25b8} Now I check the edge case.",
+            "\u{2718} Bash for n in",
+        ] {
+            assert_eq!(on(&closed, row), 1, "{row} at {cols}:\n{closed}");
+        }
+        assert_eq!(on(&closed, "\u{2714} Bash for n in"), 2, "{closed}");
+        assert!(closed.contains("QUIET_ASK_END"), "{closed}");
+        for hidden in ["_REST", "CMDEND", "OUTA_1", "OUTB_1", "OUTC_1", "exit 7"] {
+            assert!(!closed.contains(hidden), "{hidden} leaked:\n{closed}");
+        }
+
+        // The newest row opens, alone; the same key closes it, and the frame is as it was.
+        sess.send(&[0x0f]);
+        let open = settled("ctrl+o opened nothing", &|g| g.contains("OUTC_1"));
+        println!("=== ctrl+o, {cols} columns ===\n{open}");
+        assert!(
+            !open.contains("OUTA_1") && !open.contains("_REST"),
+            "{open}"
+        );
+        assert!(
+            !open.contains("to close"),
+            "the full-screen view opened:\n{open}"
+        );
+        sess.send(&[0x0f]);
+        let again = settled("ctrl+o closed nothing", &|g| !g.contains("OUTC_1"));
+        let transcript = |g: &str| -> Vec<String> {
+            g.lines()
+                .skip_while(|l| !l.contains("fix the loader"))
+                .take_while(|l| !l.contains("QUIET_ANSWER_END"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(transcript(&again), transcript(&closed));
+
+        // ctrl+f is the whole transcript, where nothing is held back.
+        sess.send(&[0x06]);
+        settled("ctrl+f opened no transcript", &|g| g.contains("to close"));
+        sess.send(&[0x06]);
+        settled("ctrl+f did not close it", &|g| !g.contains("to close"));
+
+        sess.send(b"/quiet off");
+        std::thread::sleep(Duration::from_millis(80));
+        sess.send(b"\r");
+        let loud = settled("/quiet off changed nothing", &|g| {
+            g.contains("NARR_A_REST") && g.contains("NARR_B_REST")
+        });
+        println!("=== /quiet off, {cols} columns ===\n{loud}");
+        sess.quit();
+    }
 }

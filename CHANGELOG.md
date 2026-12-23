@@ -9,6 +9,16 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
+### Added
+
+- **Quiet mode: everything except your messages and Jack's answers takes one row
+  (`--quiet`, `/quiet`).** Each tool call, thought, notice and piece of narration between tool calls
+  is a single row that never wraps; warnings are orange and errors red. `ctrl+o` expands or collapses
+  one row in place, and the new `ctrl+f` (`full-transcript`) opens the full-screen transcript that
+  `ctrl+o` still opens when the mode is off. It is **off by default**: turn it on with `jack --quiet`,
+  `/quiet [on|off]` in a session, or `"ui": {"quiet": true}` in settings. Nothing is discarded, so
+  switching it off restores the ordinary layout, history included. `-p` output does not change.
+
 ### Removed
 
 - **`JACK_DELIVERABLE_CHECK` and the pre-emptive deliverable re-entry are gone (#822).** The switch
