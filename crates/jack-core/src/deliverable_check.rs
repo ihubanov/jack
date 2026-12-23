@@ -1,6 +1,12 @@
-//! #592: the **deliverable check** — before the final answer, check the task's EXPLICIT
-//! deliverables against the workspace, and re-enter the loop ONCE naming what is missing. Behind
-//! `JACK_DELIVERABLE_CHECK`, DEFAULT ON; an explicit falsy value is the opt-out.
+//! #592: the **deliverable check** — the task's EXPLICIT deliverables are checked against the
+//! workspace when the turn is about to be accepted, so a run that wrote nothing the task named does
+//! not end on a pass.
+//!
+//! #822 removed the switch that armed it and the pre-emptive re-entry that went with it: seven days
+//! of real logs held zero firings. What is left here is the part that enforces — the
+//! stop gate's axis (E) arm in `agent.rs` reads this module's findings and blocks the ending on
+//! them, which is the same disk fact the re-entry used to act on and the fact the verification gate
+//! had already been blocking on (266 blocks in that same week, on the reason it exists for).
 //!
 //! ## The failure this exists for
 //!
@@ -35,66 +41,20 @@
 //! deliverable and is not extracted. An unextracted deliverable costs nothing; an invented one is a
 //! false re-entry, which spends a turn and can lose a task that had already passed.
 //!
-//! ## Fail-open, and the one re-entry
+//! ## Fail-open, and the refusal budget
 //!
 //! Every uncertainty resolves to **not unmet**: a file that cannot be read, a path that cannot be
 //! resolved, a format that cannot be decided. Only two facts are certain enough to spend the run's
 //! turn on — a **named file that does not exist or is empty**, and a **stated directory holding
-//! something the prompt did not name**. The re-entry is latched to ONCE per run, so a model that
-//! ignores it still ends the run with its own answer; the check can never loop and can never
-//! withhold what the model said.
+//! something the prompt did not name**. The block draws on the run's own refusal budget
+//! (`verify.max_refusals`), so a model that answers without writing the file is refused up to that
+//! bound, the run then ends `prevented` rather than on `ok`, and the check can never withhold what
+//! the model said.
 //!
 //! It is also **headless only**: an interactive user is reading the answer and can say "you did not
 //! write the file", and `#596`'s construction says interactive behaviour must not move.
 
 use std::path::{Path, PathBuf};
-
-/// The one switch. Polarity follows the #824 promotion convention: the merged default is ON, and an
-/// explicit falsy spelling (`0`, `false`, `no`, `off`) is the opt-out.
-pub const DELIVERABLE_CHECK_ENV: &str = "JACK_DELIVERABLE_CHECK";
-
-/// Whether this session checks the prompt's explicit deliverables before the final answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DeliverableCheckSetting {
-    /// Nothing is extracted, nothing is checked, no line changes. The opt-out.
-    Off,
-    /// The check runs. Unset, empty and every unrecognised value land here. **This is the default.**
-    #[default]
-    On,
-}
-
-impl DeliverableCheckSetting {
-    /// Whether the check runs at all.
-    #[must_use]
-    pub fn is_on(self) -> bool {
-        matches!(self, DeliverableCheckSetting::On)
-    }
-
-    /// The setting's own polarity rule, over any `JACK_DELIVERABLE_CHECK` value.
-    ///
-    /// The default is **ON**: unset, empty and every unrecognised value leave it on. An explicit
-    /// falsy spelling — `0`, `false`, `no`, `off`, case-insensitive and trimmed — is the opt-out.
-    /// Pure, so the rule is unit-testable without mutating — or racing on — the process
-    /// environment.
-    #[must_use]
-    pub fn from_value(value: Option<&str>) -> Self {
-        let off = value
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"));
-        if off {
-            DeliverableCheckSetting::Off
-        } else {
-            DeliverableCheckSetting::On
-        }
-    }
-
-    /// Resolve the setting from the process environment (see [`DELIVERABLE_CHECK_ENV`]).
-    #[must_use]
-    pub fn from_process() -> Self {
-        Self::from_value(std::env::var(DELIVERABLE_CHECK_ENV).ok().as_deref())
-    }
-}
 
 /// The format a deliverable was stated to have. Only formats this check can decide cheaply and
 /// certainly are represented: a format it cannot parse would be a guess, and a guess is a false
@@ -466,13 +426,20 @@ impl TaskDeliverables {
     }
 }
 
-/// The one line the run writes when the check runs, so an A/B can tell an arm that never fired
-/// from one that fired and found nothing — the same reason `#640`'s seam logs its own tally.
+/// The one line written when the check refuses, so an A/B can tell a run the check cleared from one
+/// it blocked — the same reason `#640`'s seam logs its own tally.
+///
+/// #822 removed the switch and the pre-emptive re-entry, so this is no longer emitted on every
+/// armed call: it is written by the stop gate's axis (E) arm (`agent.rs`), on the refusals only.
+/// Its absence therefore means "looked and cleared", not "did not look".
 #[must_use]
 pub fn check_line(extracted: usize, unmet: &[Unmet]) -> String {
     format!(
         "deliverable-check: extracted={extracted} unmet={} action={}",
         unmet.len(),
+        // Kept as a two-valued field rather than collapsed to `reenter`: the callers of this
+        // function are the refusal paths today, but the reader of a log wants the vocabulary it
+        // always had, and `action=accept` costs nothing to keep reading.
         if unmet.is_empty() {
             "accept"
         } else {
@@ -481,7 +448,7 @@ pub fn check_line(extracted: usize, unmet: &[Unmet]) -> String {
     )
 }
 
-/// The one sentence the model is handed when something it was asked for is not on disk.
+/// The reason a stop-gate block carries when something the task asked for is not on disk.
 #[must_use]
 pub fn reentry_message(unmet: &[Unmet]) -> String {
     let mut out = String::from(
@@ -746,41 +713,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
-    }
-
-    #[test]
-    fn unset_and_a_typo_are_on_and_an_explicit_falsy_is_off() {
-        for value in [
-            None,
-            Some(""),
-            Some("  "),
-            Some("of"),
-            Some("nonsense"),
-            Some("1"),
-            Some("true"),
-            Some("TRUE"),
-            Some(" yes "),
-            Some("on"),
-            Some("On"),
-        ] {
-            assert_eq!(
-                DeliverableCheckSetting::from_value(value),
-                DeliverableCheckSetting::On,
-                "{value:?} must be On"
-            );
-        }
-        for value in ["0", "false", "no", "off", "FALSE", " Off "] {
-            assert_eq!(
-                DeliverableCheckSetting::from_value(Some(value)),
-                DeliverableCheckSetting::Off,
-                "{value:?} must be Off"
-            );
-        }
-        assert_eq!(
-            DeliverableCheckSetting::default(),
-            DeliverableCheckSetting::On,
-            "the shipped default is ON"
-        );
     }
 
     #[test]
