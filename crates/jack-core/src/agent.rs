@@ -2988,6 +2988,13 @@ pub enum TurnVerdict {
     /// `Degenerate` because the story differs — nothing was blindly retried here, the model was
     /// told what was wrong and still could not comply.
     MalformedToolCalls,
+    /// #822: the run ended with an answer, but a deliverable it was TOLD to produce was still
+    /// missing when the refusal allowance ran out. A distinct variant for the same reason
+    /// [`Self::Degenerate`] is one: the `-p` surface must fail it loudly. Unlike [`Self::Empty`]
+    /// something WAS produced, so it is not an empty turn; unlike [`Self::NotEndTurn`] the loop did
+    /// reach an end the MODEL chose, so `NotEndTurn`'s exit 0 reports a run whose task never landed
+    /// as a clean finish — which is the #592 defect this arm exists for.
+    Unverified,
 }
 
 impl TurnVerdict {
@@ -3017,6 +3024,10 @@ impl TurnVerdict {
         match self {
             TurnVerdict::Empty(_)
             | TurnVerdict::Degenerate(_)
+            // #822: an answer whose named deliverable was never produced is not a success. A
+            // caller that keys the exit code (`-p`, the bench, a CI gate) must see that the job did
+            // not land — exit 0 here was the #592 defect.
+            | TurnVerdict::Unverified
             | TurnVerdict::MalformedToolCalls => 1,
             TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
         }
@@ -3036,6 +3047,12 @@ impl TurnVerdict {
             // became JSON. Printed as `error: …` on the non-interactive surface.
             TurnVerdict::MalformedToolCalls => {
                 Some("the model's tool-call arguments were malformed and the corrections ran out")
+            }
+            // #822: the run answered, but a file the task named was never written and the refusal
+            // allowance ran out. Printed as `error: …` so the missing deliverable reaches the `-p`
+            // caller instead of passing as a clean finish.
+            TurnVerdict::Unverified => {
+                Some("the run ended with a named deliverable still missing from disk")
             }
             TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
         }
@@ -3071,6 +3088,14 @@ impl RunResult {
             // through the gateway ladder, so it maps to the same verdict the escape ending does.
             if *budget == EMPTY_EXHAUSTED_BUDGET || *budget == EMPTY_TRANSPORT_BUDGET {
                 return TurnVerdict::Empty(EmptyTurn::NoContent);
+            }
+            // #822: the REFUSAL allowance is the one a stop gate spends, and a run that ends on it
+            // was answered but never proved — a deliverable it was told to produce is still
+            // missing. `NotEndTurn` below would exit 0 and report that as a clean finish, which is
+            // the #592 defect; `Empty` would be wrong because there IS an answer. Every other
+            // `BudgetExhausted` budget (a tool budget) keeps `NotEndTurn`.
+            if *budget == "refusal budget" {
+                return TurnVerdict::Unverified;
             }
         }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
@@ -4879,9 +4904,12 @@ pub struct Agent {
     /// and, with it armed but `JACK_REASONING_AGENT` off, `ReasoningWindow::consult` still spends
     /// nothing and reads no store.
     reasoning: Option<crate::reasoning::ReasoningWindow>,
-    /// #592: the deliverables extracted from the run's OPENING prompt, armed by
-    /// [`Self::with_deliverable_check`]. `None` on every path that does not opt in, which is what
-    /// keeps the accept site byte-identical without it.
+    /// #592 / #822: the deliverables extracted from the run's OPENING prompt, armed by
+    /// [`Self::with_deliverable_check`] on every headless driver.
+    ///
+    /// #822 removed the switch and the pre-emptive re-entry that used to read this, so it is no
+    /// longer optional on a headless run — but it stays an `Option` because the INTERACTIVE driver
+    /// never arms it and `#596`'s construction says behaviour there must not move.
     ///
     /// Extracted once, at arming, from the task statement the run was launched with — never
     /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
@@ -5438,14 +5466,14 @@ impl Agent {
         self
     }
 
-    /// Arm #592 — the **deliverable check** at the accept site.
+    /// Arm #592 — the **deliverable check** at the stop gate's axis (E) arm.
     ///
     /// `task` is the run's ORIGINAL task statement, taken once here rather than re-read from the
     /// transcript mid-run, for `#600`'s reason: a mid-run instruction must not be able to redefine
-    /// what "done" means. Passing `None` (the default) leaves the accept site exactly as it was.
+    /// what "done" means. Passing `None` leaves the axis (E) arm silent — the interactive driver.
     ///
-    /// The switch is resolved by the CALLER (`DeliverableCheckSetting`), so this builder carries no
-    /// env read: an unarmed agent and an armed-but-off one are the same `None` here.
+    /// #822: there is no longer a switch for the caller to resolve first. Every headless driver
+    /// arms this unconditionally, so the check is the shipped behaviour rather than an opt-in.
     #[must_use]
     pub fn with_deliverable_check(mut self, task: Option<&str>) -> Self {
         // #722 (3a): armed even when the prompt names no path. `from_text` yields an empty list
@@ -11394,40 +11422,18 @@ impl Agent {
                 });
                 continue;
             }
-            // #592: the deliverable check. Every gate above reasons about the CALL LOG — what the
-            // run did — and none of them looks at the DISK, which is why #711 produced trials that
-            // ended `verified=true` having written nothing the task named. This is that look.
+            // #822: the deliverable disk fact is now read by the stop gate itself — axis (E),
+            // `stop_verify`, immediately below. There is no pre-emptive re-entry any more: the gate
+            // refuses on the same `self.deliverables` the re-entry used to read, so the check blocks
+            // a claim instead of buying a turn ahead of one. Axis (E)'s reason text and the run's
+            // refusal budget are the enforcement; the re-entry that duplicated both was removed
+            // because seven days of real logs held zero firings for it (#822).
             //
-            // It is called HERE — before the verify gate below — and that placement is the second
-            // half of #592's fix. It used to sit at the ACCEPT site, past `stop_verify` and past
-            // A.4, and with `JACK_VERIFY_GATE` at its default (the shipped state, and the bench's)
-            // the gate refuses, defers an ending, or continues on every turn, so the accept site
-            // was never reached and the check never ran at all: the `deliverable-check:` marker
-            // appeared only with the gate off. A check that silently does nothing in the
-            // configuration the product actually ships is worse than no check, because the read-out
-            // says the run was clean. Ordered ahead of the gate, the disk is consulted whatever the
-            // gate decides, and the gate then judges a turn the re-entry has already been offered
-            // for.
+            // What is deliberately retained with the axis: the disk is still consulted, still
+            // HEADLESS only (an interactive user is reading the answer and can say "you did not
+            // write the file", and `#596`'s construction says behaviour there must not move), and
+            // still not consulted on a hand-off turn, which made no claim about the task.
             //
-            // Clauses, each the narrow direction — see [`Self::deliverable_check_reentry`]:
-            //  (i) `self.deliverables` is `None` unless the caller armed the switch, so an
-            //      unarmed run reaches the accept return byte-identically;
-            //  (ii) headless only — an interactive user is reading the answer and can say "you did
-            //      not write the file", and `#596`'s construction says behaviour there must not
-            //      move;
-            //  (iii) a hand-off turn made no claim about the task, so it is not a completion claim;
-            //  (iv) bounded, not ONCE (#509 (2)): the re-entry draws on the run's ONE refusal
-            //      budget (`verify.max_refusals`, #647), so a model that answers by not writing the
-            //      file is re-entered up to that bound and no further;
-            //  (v) a numeric bar never reaches here: `unmet` cannot report one, because proving it
-            //      means running the task's graded test.
-            if self.deliverable_check_reentry(&mut messages, &used, refusals, observer) {
-                // Same reason as the refusal arms below: a streamed retry can drop the very tool
-                // call the re-entry is asking the model to make.
-                refusals = refusals.saturating_add(1);
-                force_non_stream = true;
-                continue;
-            }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces a correction turn (forced non-streaming); #647: the
             // allowance is the run's (`verify.max_refusals`, see DEFAULT_MAX_REFUSALS), and a refusal with the
@@ -14490,86 +14496,6 @@ impl Agent {
                 replan.record_inputs(crate::planner_budget::inputs_fingerprint(&graph));
             }
         }
-    }
-
-    /// #592: run the deliverable check at this turn's end and re-enter ONCE if a deliverable the
-    /// task NAMED is not on disk. Returns whether it re-entered, so the caller can `continue` with
-    /// the same non-streaming retry every other refusal arm uses.
-    ///
-    /// Called from the accept decision **ahead of the verify gate**, not after it. At the pure
-    /// accept site it was unreachable in the shipped configuration: `JACK_VERIFY_GATE` defaults ON
-    /// and the gate refuses, defers or continues on every turn, so the accept site was never
-    /// reached and the check never ran. Ordering it first means the disk is consulted on every
-    /// turn-end whatever the gate decides; the gate then judges a turn the re-entry has already
-    /// been offered for.
-    ///
-    /// Every clause is the narrow direction, because a false re-entry spends a turn and can lose a
-    /// task that had already passed:
-    /// * `self.deliverables` is `None` unless the caller armed the switch — an unarmed run reaches
-    ///   the accept return byte-identically;
-    /// * headless only — an interactive reader can say "you did not write the file", and #596's
-    ///   construction says behaviour there must not move;
-    /// * a hand-off turn made no claim about the task, so it is not a completion claim;
-    /// * bounded, not ONCE (#509 (2)) — the re-entry draws on the run's ONE refusal budget
-    ///   (`verify.max_refusals`), so a model that answers by not writing the file is re-entered up
-    ///   to that bound and no further; the stop gate's axis (E) arm then ends the run prevented
-    ///   rather than on `ok`;
-    /// * a numeric bar never reaches here: `unmet` cannot report one, because proving it means
-    ///   running the task's graded test.
-    ///
-    /// The `deliverable-check:` line is written on EVERY armed call, accept included, so an A/B can
-    /// tell an arm that never ran from one that ran and found everything.
-    fn deliverable_check_reentry(
-        &self,
-        messages: &mut Vec<Message>,
-        used: &[crate::verify::ToolCall],
-        refusals: u32,
-        observer: Option<&dyn TurnObserver>,
-    ) -> bool {
-        let Some(deliverables) = self
-            .deliverables
-            .as_ref()
-            .filter(|_| self.config.dispatch.headless && !crate::verify::is_handoff_turn(used))
-        else {
-            return false;
-        };
-        // The workspace the paths are resolved against. A prompt path is usually absolute
-        // (`/app/out.txt`), so this only decides the relative case.
-        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        // #722 (3a): the closing reply's named paths count too. The prompt-only extraction left a
-        // reply saying "saved to /tmp/x.csv" unchecked, so a missing file ended the run on `ok`.
-        let reply = self.last_assistant_text(messages);
-        let unmet = deliverables.unmet_with_reply(&root, &reply);
-        jack_provider::debug::log(&crate::deliverable_check::check_line(
-            deliverables.items.len(),
-            &unmet,
-        ));
-        if unmet.is_empty() {
-            return false;
-        }
-        // #509 (2): the bound is the run's own refusal budget, not a one-shot latch. Past it this
-        // returns false and the stop gate's axis (E) arm — reading the SAME disk fact — ends the
-        // run `prevented`, so the loop cannot run forever and never ends on `ok` over a missing
-        // file.
-        if refusals >= self.config.verify.max_refusals.max(1) {
-            return false;
-        }
-        if let Some(obs) = observer {
-            obs.notice(&format!(
-                "the task names {} deliverable(s) that are not on disk — continuing the run once to \
-                 produce them",
-                unmet.len()
-            ));
-        }
-        messages.push(Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: crate::deliverable_check::reentry_message(&unmet),
-            }],
-            // Harness feedback, not the user's words: never a cue or a pin (#228).
-            is_meta: true,
-        });
-        true
     }
 
     /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
@@ -18155,9 +18081,6 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
-        if !settings.gate {
-            return None;
-        }
         let emit =
             |axis: &'static str, decision: &'static str, score: Option<f64>, reason: &str| {
                 emit_stop_verdict(
@@ -18182,9 +18105,11 @@ impl Agent {
         // refusal budget like every other: the caller hands it back with the missing item, and when
         // the budget is spent the run ends prevented instead of `ok`.
         //
-        // Every clause is the narrow direction: `self.deliverables` is `None` unless the caller
-        // armed the switch, and headless only — so an unarmed or interactive run reaches this line
-        // and falls straight through, byte-identically.
+        // Every clause is the narrow direction: `self.deliverables` is `None` on the interactive
+        // driver and headless only — so an unarmed or interactive run reaches this line and falls
+        // straight through, byte-identically. There is no switch to test since #822: the same disk
+        // fact reaches this arm that reached the removed re-entry, so a headless run is refused on
+        // it here rather than being bought a turn for it above.
         if let Some(deliverables) = self
             .deliverables
             .as_ref()
@@ -18196,6 +18121,15 @@ impl Agent {
             let reply = self.last_assistant_text(messages);
             let unmet = deliverables.unmet_with_reply(&root, &reply);
             if !unmet.is_empty() {
+                // #822: the A/B witness moves here with the enforcement. The removed re-entry wrote
+                // it on every armed call; this arm is now the only place the disk is read, so the
+                // line is written here whenever the check finds something unmet. `queue 592` grades
+                // on it: a line means the check looked and refused, its absence means it cleared
+                // the run. Nothing else in the tree emits this marker.
+                jack_provider::debug::log(&crate::deliverable_check::check_line(
+                    deliverables.items.len(),
+                    &unmet,
+                ));
                 let reason = crate::deliverable_check::reentry_message(&unmet);
                 emit(
                     crate::verify::AXIS_DELIVERABLE_UNMET,
@@ -18219,6 +18153,14 @@ impl Agent {
                     waiting_on_user: false,
                 });
             }
+        }
+        // Everything below is the JUDGE's work, so it stays behind the gate. The disk arm above
+        // alone sits ahead of this line: it asks no judge, so `JACK_VERIFY_GATE=0` must not be able
+        // to skip it — the removed re-entry ran in the loop ahead of `stop_verify` and so never
+        // depended on the gate either, and putting the disk fact behind the gate would have
+        // silently dropped the enforcement on every gate-off install (#822).
+        if !settings.gate {
+            return None;
         }
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
