@@ -98,7 +98,6 @@ export JACK_COMPANION_INTERRUPT=1
 
 # Verification: finish the job, and finish it right
 export JACK_VERIFY_DONE_CHECK=1           # check the task is really done before stopping
-export JACK_DELIVERABLE_CHECK=1           # check stated deliverables exist
 export JACK_VERIFY_GOAL_KINDS=1           # judge each goal by its kind
 export JACK_VERIFY_STOP_GATE_RELAY=1
 export JACK_VERIFY_REFUSAL_EVIDENCE=1
