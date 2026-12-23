@@ -3039,8 +3039,10 @@ fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> Vec<std::path::Pat
     let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
     // The project root normally arrives through the flag (a launch wrapper passes it), so split it
     // back out to place it at its own tier rather than the flag's.
-    let (project, explicit): (Vec<_>, Vec<_>) =
-        plugin_dir.iter().cloned().partition(|root| *root == project_root);
+    let (project, explicit): (Vec<_>, Vec<_>) = plugin_dir
+        .iter()
+        .cloned()
+        .partition(|root| *root == project_root);
     let mut roots = explicit;
     if project_root.is_dir() && project.is_empty() {
         // Not passed by the wrapper, but present in the tree: still the project tier, and still
