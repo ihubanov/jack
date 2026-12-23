@@ -1233,7 +1233,10 @@ fn plugin_json_manifest_mcp_servers_are_discovered() {
 
     let (code, stdout, err) = run_isolated(&["--plugin-dir", r, "--dump-mcp", "--json"]);
     assert_eq!(code, Some(0), "{err:?}");
-    assert_eq!(err, "", "no unresolved-variable warning for a plain server: {err:?}");
+    assert_eq!(
+        err, "",
+        "no unresolved-variable warning for a plain server: {err:?}"
+    );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-mcp is JSON");
     let servers = parsed.as_array().expect("an array of servers");
     assert_eq!(
