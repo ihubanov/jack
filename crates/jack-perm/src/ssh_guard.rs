@@ -76,7 +76,7 @@
 //! is the observation, and the contract is stated against it.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
@@ -104,6 +104,14 @@ const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// for. Only a new process resets it, and it is set only when a line is really emitted, so a run
 /// with nothing to report does not burn the slot.
 static DISAGREEMENT_NOTICED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the #782 unreadable-settings notice has already been emitted by this process.
+///
+/// A sibling of [`DISAGREEMENT_NOTICED`] rather than a shared flag: an unreadable file and a
+/// disagreement are different events and the operator should learn about both. Once per
+/// **process** for the same reason — the layer is re-read before every command, so a per-call
+/// notice would repeat until the file was fixed.
+static SETTINGS_UNREADABLE_NOTICED: AtomicBool = AtomicBool::new(false);
 
 /// Programs whose first operand is a remote destination (ssh-family).
 const SSH_PROGRAMS: &[&str] = &["ssh", "sftp"];
@@ -224,6 +232,12 @@ impl SshPolicy {
     pub fn from_settings_layers(layers: &jack_config::SettingsLayers) -> Self {
         let mut settings: Vec<(String, String)> = Vec::new();
         let Ok(Some(value)) = jack_config::read_layer(&layers.user) else {
+            // Only a read/parse *failure* is reported; `Ok(None)` is an absent file, which is
+            // normal. `read_layer` maps `NotFound` to `Ok(None)` and a parse error to `Err`, so
+            // this arm is reached for both and `notice_unreadable` is called for the error only.
+            if let Err(err) = jack_config::read_layer(&layers.user) {
+                Self::default_allowlist().notice_unreadable(&layers.user, &err);
+            }
             return Self::from_parts(
                 &settings,
                 std::env::var(SSH_ALLOW_HOSTS_ENV).ok().as_deref(),
@@ -302,14 +316,35 @@ impl SshPolicy {
             .map(|(source, _)| source.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        jack_provider::diag::emit(&format!(
+        jack_provider::diag::emit(&harden_line(&format!(
             "SSH allowlist: {files} and the inherited `{SSH_ALLOW_HOSTS_ENV}` disagree; both are \
              unioned, so nothing is refused that either list allows. The file names `{}`; the \
              variable names `{}`. Put the hosts you want in the file and unset the variable in \
              the launcher, or expect the variable's hosts to keep applying (#782).",
             join_hosts(&settings_hosts),
             join_hosts(&inherited_hosts),
-        ));
+        )));
+    }
+
+    /// Tell the operator once per process that their settings file could not be read (#782 F1).
+    ///
+    /// The fail-closed direction is already right — an unreadable layer contributes nothing and
+    /// the built-in floor plus the variable still apply — but it is *silent*, and this is the case
+    /// the operator most needs told about: they just hand-edited the file, their hosts vanish, and
+    /// every command they expect to work is refused with a reason naming only the other sources.
+    /// Nothing in that refusal hints their own file failed to parse.
+    ///
+    /// `NotFound` is not reported: an absent file is normal and simply the bare default.
+    fn notice_unreadable(&self, path: &Path, err: &std::io::Error) {
+        if SETTINGS_UNREADABLE_NOTICED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        jack_provider::diag::emit(&harden_line(&format!(
+            "SSH allowlist: `{}` is unreadable: {err}; its SSH hosts are ignored. The built-in \
+             defaults and `{SSH_ALLOW_HOSTS_ENV}` still apply, so the list is narrower than the \
+             file says until it is fixed (#782).",
+            path.display(),
+        )));
     }
 
     /// [`Self::from_process`] over an explicit environment value only.
@@ -1506,6 +1541,35 @@ fn join_hosts(hosts: &BTreeSet<String>) -> String {
     hosts.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
+/// Longest notice line emitted before it is truncated. The row is a plain `Span::styled` with no
+/// wrapping machinery of its own; a file listing two hundred hosts should not paint one enormous
+/// line across the pane.
+const MAX_NOTICE_LEN: usize = 400;
+
+/// Harden one diagnostic line for a rendered span: fold every control character to a space, then
+/// bound the length (#782 F2).
+///
+/// The notice carries operator-hand-edited file content. `hosts_of` already splits on `,`, space,
+/// `\t` and `\n`, so only a stray `\r` or ESC survives into the text — and an ESC in a
+/// `Span::styled` executes at draw (OSC 52 rewrites the clipboard, CSI clears the screen). The path
+/// is folded too, because it comes from `JACK_CONFIG_DIR` rather than from a literal.
+///
+/// Folding to a space rather than dropping: the pieces are already separated by spaces, so a
+/// folded control char cannot glue two hosts together into one misleading token the operator would
+/// retype. Truncation keeps the head, which carries the file and the first hosts, and marks itself
+/// with `…` so a clipped line is never mistaken for the whole list.
+fn harden_line(line: &str) -> String {
+    let folded: String = line
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if folded.chars().count() <= MAX_NOTICE_LEN {
+        return folded;
+    }
+    let head: String = folded.chars().take(MAX_NOTICE_LEN).collect();
+    format!("{}…", head.trim_end())
+}
+
 /// Canonical form used for allowlist membership: trimmed, bracketed IPv6 unwrapped, lowercased,
 /// and a trailing root dot removed.
 fn normalize_host(host: &str) -> String {
@@ -2076,19 +2140,27 @@ mod tests {
 
     /// Install a process-wide diagnostic sink and return the lines it captured.
     ///
-    /// `diag::install` is first-wins, and nothing else in this crate installs one, so the first
-    /// caller in a test binary owns it.
+    /// `diag::install` is first-wins, so the sink is installed once and every caller shares the
+    /// same buffer ([`DIAG_LINES`]) — a second `capture_diag` that installed a fresh `Arc` would
+    /// hand back a buffer nothing writes to. Callers clear it under [`ENV_LOCK`] before asserting.
     fn capture_diag() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink_seen = std::sync::Arc::clone(&seen);
-        let sink: jack_provider::diag::Sink = std::sync::Arc::new(move |line: &str| {
-            sink_seen.lock().unwrap().push(line.to_string());
-            true
+        let seen = DIAG_LINES.get_or_init(|| {
+            let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_seen = std::sync::Arc::clone(&seen);
+            let sink: jack_provider::diag::Sink = std::sync::Arc::new(move |line: &str| {
+                sink_seen.lock().unwrap().push(line.to_string());
+                true
+            });
+            jack_provider::diag::install(sink);
+            seen
         });
-        jack_provider::diag::install(sink);
-        seen
+        std::sync::Arc::clone(seen)
     }
+
+    /// The single shared capture buffer behind [`capture_diag`].
+    static DIAG_LINES: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> =
+        std::sync::OnceLock::new();
 
     /// #782: when the operator's settings file and the inherited variable name different lists,
     /// the union still applies (nothing regresses) AND the operator is told **once**, by name,
@@ -2108,6 +2180,7 @@ mod tests {
         DISAGREEMENT_NOTICED.store(false, std::sync::atomic::Ordering::Relaxed);
 
         let seen = capture_diag();
+        seen.lock().unwrap().clear();
         let home = scratch("disagree");
         write_user_env(&home, "alpha.example,shared.example");
         std::env::set_var("JACK_CONFIG_DIR", &home);
@@ -2143,6 +2216,128 @@ mod tests {
             1,
             "a second build must not repeat the notice"
         );
+
+        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
+        std::env::remove_var("JACK_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #782 F1: a settings file that does not parse contributes nothing — the fail-closed
+    /// direction — but the operator is TOLD, once, naming the file and the reason.
+    ///
+    /// Silence here is the worst case for the operator: they just hand-edited the file, their
+    /// hosts vanish, and the refusal they hit names only the defaults and the variable with no
+    /// hint that their own file failed. `NotFound` stays silent, so this must not over-fire on an
+    /// absent file either.
+    #[test]
+    fn an_unreadable_settings_file_is_noticed_once_and_still_fails_closed() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SETTINGS_UNREADABLE_NOTICED.store(false, std::sync::atomic::Ordering::Relaxed);
+        DISAGREEMENT_NOTICED.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let seen = capture_diag();
+        seen.lock().unwrap().clear();
+        let home = scratch("unreadable");
+        // Truncated mid-write: exactly what an interrupted editor save leaves behind.
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"env":{"JACK_SSH_ALLOW_HOSTS":"#,
+        )
+        .expect("write broken settings");
+        std::env::set_var("JACK_CONFIG_DIR", &home);
+        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "still-allowed.example");
+
+        let policy = SshPolicy::from_process();
+
+        // (a) fail-closed: the file's hosts are gone, the variable still applies.
+        assert!(
+            policy.allows("still-allowed.example"),
+            "the variable must still apply: {policy:?}"
+        );
+
+        // (b) one line naming the path and the reason.
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "expected exactly one notice, got {lines:?}");
+        let notice = &lines[0];
+        for needle in [
+            "settings.json",
+            "unreadable",
+            "ignored",
+            SSH_ALLOW_HOSTS_ENV,
+        ] {
+            assert!(notice.contains(needle), "`{needle}` missing from {notice}");
+        }
+        assert!(
+            !notice.chars().any(char::is_control),
+            "the notice must carry no control characters: {notice:?}"
+        );
+
+        // (c) once per process.
+        let _second = SshPolicy::from_process();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a second build must not repeat the notice"
+        );
+
+        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
+        std::env::remove_var("JACK_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #782 F2: hosts reach a `Span::styled` unfiltered, so a stray `\r` or ESC executes at draw
+    /// (OSC 52 rewrites the clipboard). The line must carry no control character, and a long list
+    /// must be bounded rather than painted as one enormous row.
+    #[test]
+    fn the_notice_folds_control_characters_and_is_bounded() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        DISAGREEMENT_NOTICED.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let seen = capture_diag();
+        seen.lock().unwrap().clear();
+        let home = scratch("controlch");
+
+        // A bare `\r` and a real CSI sequence mid-host, plus enough hosts to overflow the bound.
+        // Both are written escaped: serde_json rejects a raw control character inside a string,
+        // so an unescaped `\r` here would fail the parse and exercise F1 instead.
+        let many: Vec<String> = (0..80).map(|n| format!("h{n:02}.example")).collect();
+        let mut hosts = many.join(",");
+        hosts.push_str(",carriage\\rreturn.example,esc\\u001b[31mcolour.example");
+        std::fs::write(
+            home.join("settings.json"),
+            format!(r#"{{"env":{{"JACK_SSH_ALLOW_HOSTS":"{hosts}"}}}}"#),
+        )
+        .expect("write settings");
+        std::env::set_var("JACK_CONFIG_DIR", &home);
+        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "other.example");
+
+        let policy = SshPolicy::from_process();
+        assert!(policy.allows("other.example"));
+
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "expected exactly one notice, got {lines:?}");
+        let notice = &lines[0];
+
+        assert!(
+            !notice.chars().any(char::is_control),
+            "no control character may reach the span: {notice:?}"
+        );
+        assert!(
+            notice.chars().count() <= MAX_NOTICE_LEN + 1,
+            "the line must stay bounded, got {} chars",
+            notice.chars().count()
+        );
+        assert!(
+            notice.ends_with('…'),
+            "a clipped line must mark itself: {notice:?}"
+        );
+        // The folded pieces are still readable, split by a space rather than glued together.
+        assert!(notice.contains("carriage return.example"), "{notice}");
+        assert!(notice.contains("esc [31mcolour.example"), "{notice}");
 
         std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
         std::env::remove_var("JACK_CONFIG_DIR");
