@@ -881,11 +881,17 @@ pub struct GraphCounts {
     /// worker count asked for (#609). `1` is the single-executor path and `0` means no pool ran, so
     /// a linear plan reports `1` in every trial — the invariant the width change predicts.
     max_width_used: u32,
-    /// #609 (3): writes a worker attempted outside the set its own graph node declared.
+    /// #609 (3): structured writes a child attempted that its dispatch REFUSED on scope grounds.
     ///
     /// Refused at the child's dispatch — its tool runtime is what knows the paths — and tallied
-    /// here so a plan that widened on a false claim is visible rather than merely slower. `0` for
-    /// a plan that declared nothing (no claim exists to violate) and for one that kept its word.
+    /// here so a plan that widened on a false claim, or a child that spelled a path outside its
+    /// own tree, is visible rather than merely slower. Two guards feed this one number: the
+    /// declared-write-set check (#609) and the tree fence (#743, #749 F6).
+    ///
+    /// **What zero does and does not mean** (#749 N5): it counts REFUSALS, so zero says neither
+    /// guard refused anything in this run — not that no child wrote outside what it was allowed.
+    /// Both guards judge the structured write tools only; a `Bash` write is judged by the
+    /// permission engine and never reaches either, so a shell escape leaves this at zero.
     write_set_violations: u32,
 }
 

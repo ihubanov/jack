@@ -802,6 +802,220 @@ pub fn session_scratch() -> Option<PathBuf> {
     CURRENT.get().cloned().flatten()
 }
 
+/// #743: the scratch directory for a **spawned child**, inside the child's own working tree.
+///
+/// The operator ruling on #743: "a helper put 36 scratch files in /tmp (laptop RAM) instead of its
+/// tree. … Write scratch into the worktree's `.tmp-*` dir, never `/tmp`." The session scratch of
+/// [#session_scratch] lives under the **temp root**, which is `/tmp` on a stock Linux box (a small
+/// tmpfs); a child that needs a scratch space is therefore given one inside the checkout it edits,
+/// named `.tmp-*` so the repository's own `/.tmp-*/` ignore rule keeps it out of `git status`.
+///
+/// `root` is the root the child's tools actually run in (the lead's live working tree, or the
+/// child's own `isolation: "worktree"` checkout). `tag` is the child's agent id, so two concurrent
+/// children in one tree do not share — and delete — one directory.
+///
+/// #749 N3: a REFUSAL is no longer a fail-open to the session scratch. Returning `None` put the
+/// child back on the session scratch under the temp root — the exact #743 symptom — for a leaf that
+/// was right there but unusable. So every refusal (`:838-845`'s planted symlink, a non-directory
+/// leaf, a failed `mkdir`, a leaf that resolves outside `root`) now answers **`root` itself**: the
+/// child's own tree. The placement stays inside the checkout the child edits, which is what #743
+/// asks for; the cost of the degrade is only that the scratch files land beside the tree's own
+/// files instead of in a `.tmp-*` leaf of ours, and that [`ChildScratchGuard`] therefore leaves the
+/// root alone.
+///
+/// `None` is now only the "there is no tree to place anything in" case — `root` itself will not
+/// canonicalise — where the session scratch is the only thing left to name.
+///
+/// #749 F4 (LOW), three parts, all fixed here:
+/// (a) the directory is created with mode 0700 (not the default 0777 & umask) so a child's scratch
+///     files are not group/world-readable on a shared host;
+/// (b) a leaf that is a SYMLINK (or whose resolved path lands outside `root`) is not followed, so a
+///     pre-planted `root/.tmp-subagent-subagent-N -> /elsewhere` cannot redirect the child's
+///     `TMPDIR` outside its tree;
+/// (c) the directory is removed when the child ends by [`ChildScratchGuard`], confined to `root`.
+#[must_use]
+pub fn child_scratch_dir(root: &Path, tag: &str) -> Option<PathBuf> {
+    // Keep the tag to a filename-safe alphabet: an agent id may carry characters a path should not.
+    let safe: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let base = root.join(format!(".tmp-subagent-{safe}"));
+    // The one "nothing to place it in" case, and so the only `None`: with no resolvable root there
+    // is no tree to keep the child in and the session scratch is all that is left to name.
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    // #749 F4(b): a pre-planted symlink at the leaf would redirect the child's scratch outside the
+    // tree. #749 N3: refuse the LEAF, not the tree — the child stays on `root` itself rather than
+    // falling through to the session scratch under the temp root (see the doc above).
+    if let Ok(meta) = std::fs::symlink_metadata(&base) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Some(root.to_path_buf());
+        }
+    }
+    // #749 M1: the leaf is claimed PER SPAWN, not per tag. Two sessions' first spawn in one tree
+    // both carry the default tag `subagent`, so a tag-derived name had them share one directory and
+    // the second child's `ChildScratchGuard` removed the first child's still-live leaf. The claim
+    // is exclusive, and a taken name takes a pid+counter suffix, so each child owns its own leaf
+    // and a guard's removal can only ever touch the one it was armed on.
+    // #749 F4(a): the claim creates with 0700, never the default 0777 & umask. A failed claim is
+    // the same refusal as a failed `mkdir`: keep the child on its tree.
+    let Ok(dir) = claim_child_leaf(&base) else {
+        return Some(root.to_path_buf());
+    };
+    // #749 F4(b): confirm the created dir actually resolves inside `root` — a symlinked ANCESTOR
+    // (`root` itself being a link, or a parent component) could still land elsewhere.
+    let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
+        return Some(root.to_path_buf());
+    };
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Some(root.to_path_buf());
+    }
+    Some(dir)
+}
+
+/// #749 M1: claim a child's scratch leaf **exclusively**, so two spawns can never share one directory.
+///
+/// The bare name is claimed first, for the ordinary one-spawn-per-tag case. When it is taken — a
+/// sibling spawn, or a leaf an earlier child left behind — a `pid-counter` suffix is claimed
+/// instead. The counter is process-wide and monotonic, so two spawns of the same tag in one process
+/// never land on the same name, and the pid keeps two processes apart. That is what makes the leaf
+/// unique per SPAWN rather than per tag: [`ChildScratchGuard`] armed on one child's leaf can then
+/// only ever remove that child's own directory, never a live sibling's.
+///
+/// `create_dir_all` is not enough on its own — it silently succeeds on an existing directory, which
+/// is exactly how two spawns ended up sharing one leaf. The claim is a bare `create_dir`, then the
+/// existing [`create_private_dir`] tightens the fresh leaf to 0700 through the fd.
+fn claim_child_leaf(base: &Path) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let claim = |dir: &Path| -> std::io::Result<()> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // EXCLUSIVE: no `recursive(true)`, so a name already in use is refused rather than shared.
+        std::fs::create_dir(dir)?;
+        create_private_dir(dir)
+    };
+    if claim(base).is_ok() {
+        return Ok(base.to_path_buf());
+    }
+    let stem = base
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(".tmp-subagent");
+    // A handful of attempts is plenty: the counter is monotonic, so another miss can only be a
+    // stale directory left behind by an earlier process.
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = base.with_file_name(format!("{stem}-{}-{n}", std::process::id()));
+        if claim(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::other("no free child scratch leaf"))
+}
+
+/// Create `dir` (and any missing parents) and set its leaf mode to 0700.
+///
+/// Parents created on the way get the default mode deliberately: they are the tree's own existing
+/// directories in the normal case, and the leaf is the directory that holds the scratch files.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // `mode` is masked by the process umask, which can only REMOVE bits — so 0700 stays private.
+        // #749 N3: `recursive(true)` so a leaf that ALREADY EXISTS is not an `AlreadyExists` error.
+        // Without it, a `.tmp-subagent-N` left behind by an earlier child of the same tag made this
+        // whole resolver answer `None` — the fail-open to the session scratch — even though the
+        // directory was right there and only its mode was in doubt. Directory creation is
+        // idempotent here precisely because the leaf being present is the case that used to fail.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        // A dir that already existed keeps its old mode; tighten it to 0700 as well.
+        // #749 N4: through an OPEN HANDLE, not by path. `path.chmod` re-resolves the whole path, so
+        // a leaf swapped between the create above and the chmod below would have had the wrong
+        // inode tightened — and on a symlinked leaf, a different one entirely. `File::set_permissions`
+        // is `fchmod` on the fd we opened, so the mode lands on the inode this call resolved once.
+        //
+        // #749 N4 (residual): the OPEN was still a path resolution, and a plain `File::open` follows
+        // a symlink — so a leaf swapped for a link between the `symlink_metadata` gate in
+        // [`child_scratch_dir`] and here would have had its TARGET tightened while the child went on
+        // scratching at the path. `O_NOFOLLOW` refuses the swap (`ELOOP`), and `O_DIRECTORY` pins
+        // the kind, so the fd can only be the directory this resolver meant. `libc` is already a
+        // dependency of this crate for `flock` (#465); both flags land in `.custom_flags` because
+        // `OpenOptions::custom_flags` ADDS rather than replaces.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// #749 F4(c): removes a child's scratch directory when the child ends, **confined to the root**.
+///
+/// Armed from `root` and the directory [`child_scratch_dir`] returned; the `Drop` is best-effort
+/// (a cleanup failure never fails a run) and refuses to touch anything whose parent resolves
+/// outside `root` — a symlinked leaf is unlinked, never traversed, so a planted link cannot make
+/// the cleanup delete an unrelated directory.
+#[derive(Debug)]
+pub struct ChildScratchGuard {
+    root: PathBuf,
+    dir: PathBuf,
+}
+
+impl ChildScratchGuard {
+    /// Arm cleanup of `dir` when this guard drops.
+    #[must_use]
+    pub fn arm(root: &Path, dir: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// Remove the scratch directory now (best-effort, confined to the root). Idempotent.
+    pub fn cleanup(&self) {
+        let Ok(canonical_root) = std::fs::canonicalize(&self.root) else {
+            return;
+        };
+        let Some(parent) = self.dir.parent() else {
+            return;
+        };
+        let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
+            return;
+        };
+        if !canonical_parent.starts_with(&canonical_root) {
+            return;
+        }
+        match std::fs::symlink_metadata(&self.dir) {
+            // A symlink at the leaf: unlink the link itself; never traverse it.
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = std::fs::remove_file(&self.dir);
+            }
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for ChildScratchGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// The cell [`session_scratch`] reads.
 static CURRENT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -1348,6 +1562,117 @@ mod tests {
         assert_eq!(
             std::fs::read(&treasure).expect("the outside file is still readable"),
             b"keep me"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #749 F4(a): the child's scratch leaf must be mode 0700, not the default 0777 & umask.
+    #[cfg(unix)]
+    #[test]
+    fn child_scratch_dir_is_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_root("child-scratch-perms");
+        let dir = child_scratch_dir(&root, "subagent-9").expect("scratch dir");
+        let mode = std::fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(mode, 0o700, "child scratch dir must be 0700, got {mode:o}");
+    }
+
+    /// #749 F4(b) + N3: a pre-planted symlink at the leaf must never be followed out of root — and
+    /// #749 N3: the refusal must not be plain `None`, which drops the child on the session scratch
+    /// under the temp root (the #743 symptom). It answers the tree itself instead.
+    #[cfg(unix)]
+    #[test]
+    fn child_scratch_dir_refuses_a_planted_symlink() {
+        let root = scratch_root("child-scratch-symlink");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        let leaf = root.join(".tmp-subagent-subagent-7");
+        std::os::unix::fs::symlink(&elsewhere, &leaf).expect("plant the symlink");
+        let got = child_scratch_dir(&root, "subagent-7");
+        let _ = std::fs::remove_dir_all(&root);
+        let got = got.expect("a refused leaf must still name a place to scratch, not None");
+        assert_eq!(
+            got,
+            root,
+            "a symlinked scratch leaf must fail closed to the tree itself, got {}",
+            got.display()
+        );
+        assert!(
+            !got.starts_with(&elsewhere),
+            "the refused leaf must not be the link target {}, got {}",
+            elsewhere.display(),
+            got.display()
+        );
+    }
+
+    /// #749 N4: the tighten must land on the fd, opened `O_NOFOLLOW|O_DIRECTORY`. The witness is a
+    /// leaf that a swapped symlink sits on: with a plain `File::open` the open FOLLOWS the link and
+    /// chmods the link's TARGET (elsewhere, and not what the child will scratch in); with
+    /// `O_NOFOLLOW` the open refuses the link, so the caller's fail-closed arm keeps the child on
+    /// the tree and the foreign target's mode is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_refuses_a_leaf_that_is_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_root("child-scratch-nofollow");
+        let target = root.join("target-dir");
+        std::fs::create_dir_all(&target).expect("target dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen the target");
+        let leaf = root.join(".tmp-subagent-subagent-8");
+        std::os::unix::fs::symlink(&target, &leaf).expect("plant the leaf link");
+
+        let got = create_private_dir(&leaf);
+        let target_mode = std::fs::metadata(&target)
+            .expect("stat the link target")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            got.is_err(),
+            "a leaf that is a symlink must be refused by O_NOFOLLOW, got {got:?}"
+        );
+        assert_eq!(
+            target_mode, 0o777,
+            "the foreign link target must not have been chmodded, got {target_mode:o}"
+        );
+    }
+
+    /// #749 F4(c): the guard removes the scratch dir on drop, and a symlinked leaf is unlinked
+    /// without touching its target.
+    #[cfg(unix)]
+    #[test]
+    fn child_scratch_guard_removes_the_dir_and_never_follows_a_leaf_link() {
+        let root = scratch_root("child-scratch-guard");
+        let dir = child_scratch_dir(&root, "subagent-3").expect("scratch dir");
+        std::fs::write(dir.join("scratch.txt"), b"x").expect("scratch file");
+        {
+            let _guard = ChildScratchGuard::arm(&root, &dir);
+        }
+        assert!(
+            !dir.exists(),
+            "dropping the guard must remove the scratch dir"
+        );
+
+        // Now a symlinked leaf: the guard must unlink the link, not delete the target.
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).expect("victim");
+        let treasure = victim.join("keep.txt");
+        std::fs::write(&treasure, b"keep").expect("keep");
+        let leaf = root.join(".tmp-subagent-subagent-4");
+        std::os::unix::fs::symlink(&victim, &leaf).expect("plant the leaf symlink");
+        let _guard = ChildScratchGuard::arm(&root, &leaf);
+        _guard.cleanup();
+        assert!(
+            std::fs::symlink_metadata(&leaf).is_err(),
+            "the leaf symlink itself must be gone"
+        );
+        assert!(
+            treasure.is_file(),
+            "the guard must never traverse a leaf link and delete its target"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
