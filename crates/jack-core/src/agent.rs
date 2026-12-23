@@ -1744,6 +1744,32 @@ pub struct QueuedPrompt {
     /// Set by the REPL, which owns the command registry; an UNKNOWN `/word` stays `false` and is
     /// still sent to the model, as before.
     pub is_command: bool,
+    /// #846: the images the operator attached to this prompt, read off the clipboard (or a pasted
+    /// image path) at the composer.
+    ///
+    /// They ride the PROMPT, not just the submit event, because a paste made while a turn is
+    /// running goes through this queue: the submit arm used to discard `images` with `..`, so the
+    /// text arrived with an `[Image #1]` label and the model answered "I can't read the image".
+    /// The fold and the drain now both carry these into real image blocks.
+    pub images: Vec<QueuedImage>,
+}
+
+/// #846: one image attached to a queued prompt.
+///
+/// A core-local twin of the renderer's `ComposerImage`: `jack-core` does not depend on `jack-tui`,
+/// so the queue carries what the wire needs (`data` is the base64 payload, `media_type` its MIME
+/// type) and the REPL rebuilds its own type at the drain. `label` is the `[Image #N]` the operator
+/// saw, kept for provenance; `bytes` is the decoded size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedImage {
+    /// The `[Image #N]` label the operator saw in the composer.
+    pub label: String,
+    /// The base64 payload, ready for `ContentBlock::Image`.
+    pub data: String,
+    /// The payload's MIME type (`image/png`, `image/jpeg`, …).
+    pub media_type: String,
+    /// The payload's size in BYTES (decoded).
+    pub bytes: usize,
 }
 
 impl QueuedPrompt {
@@ -1756,7 +1782,16 @@ impl QueuedPrompt {
             origin: PromptOrigin::Operator,
             seq: next_queued_seq(),
             is_command: false,
+            images: Vec::new(),
         }
+    }
+
+    /// #846: attach the images that came with this prompt, so neither the mid-turn fold nor the
+    /// turn-start drain can lose them.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<QueuedImage>) -> Self {
+        self.images = images;
+        self
     }
 
     /// #809: this text names a KNOWN slash command, so the mid-turn fold skips it and the line
@@ -19229,7 +19264,9 @@ impl Agent {
         // Before this every queued prompt was welded into one non-meta user message, so a
         // team-inbox or schedule body became the live ask and the operator's own words were
         // welded to it. Three buckets, operator first, then the team inbox, then a schedule.
-        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, u64)>> =
+        // #846: the images ride beside the text — a prompt queued mid-turn carries the paste, so
+        // folding only the text is what left the model a bare `[Image #1]` with no picture.
+        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, u64, Vec<QueuedImage>)>> =
             std::collections::BTreeMap::new();
         let owner = self.prompt_owner();
         let mut taken = queue.take_undelivered(owner);
@@ -19264,18 +19301,28 @@ impl Agent {
                 PromptOrigin::Schedule => 2,
             };
             let seq = prompt.seq();
-            buckets.entry(rank).or_default().push((prompt.text, seq));
+            buckets
+                .entry(rank)
+                .or_default()
+                .push((prompt.text, seq, prompt.images));
         }
         if buckets.is_empty() {
             return;
         }
         for (rank, batch) in buckets {
-            let texts: Vec<String> = batch.iter().map(|(text, _)| text.clone()).collect();
+            let texts: Vec<String> = batch.iter().map(|(text, _, _)| text.clone()).collect();
             // #469: a burst folded into one round keeps its message boundaries visible (a lone
             // prompt is returned verbatim); this is the same renderer the REPL uses at turn start.
-            let block = ContentBlock::Text {
+            let mut content = vec![ContentBlock::Text {
                 text: coalesce_user_prompts(&texts),
-            };
+            }];
+            // #846: the operator's own paste survives the fold as real blocks.
+            for image in batch.iter().flat_map(|(_, _, images)| images.iter()) {
+                content.push(ContentBlock::Image {
+                    data: image.data.clone(),
+                    media_type: image.media_type.clone(),
+                });
+            }
             // #400: ONLY an operator prompt is the operator's ask. A team-inbox or schedule prompt
             // is injected content, so it is `is_meta: true` — exactly what `fold_peer_inbox` does
             // for the parallel peer path: `live_ask_index` takes the newest non-meta text-bearing
@@ -19289,11 +19336,11 @@ impl Agent {
             // or the request's pin — the model read it as more of the tool round it arrived on.
             messages.push(Message {
                 role: Role::User,
-                content: vec![block],
+                content,
                 is_meta: rank != 0,
             });
             if let Some(observer) = observer {
-                for (text, seq) in &batch {
+                for (text, seq, _) in &batch {
                     if rank != 0 {
                         observer.user_message_injected_meta_seq(*seq, text);
                     } else {

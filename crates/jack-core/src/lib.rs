@@ -319,11 +319,11 @@ pub use agent::coalesce_user_prompts;
 pub use agent::is_harness_block;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
-    EmptyTurn, NotificationChannel, PromptOrigin, PromptQueue, QueuedPrompt, ReportFold,
-    RunCounters, RunResult, SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput,
-    ToolRunner, TurnObserver, TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, EMPTY_ESCAPE_ROUNDS,
-    EMPTY_EXHAUSTED_BUDGET, EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE, EMPTY_REFIRE_MAX,
-    EMPTY_REPLY_RETRY_MAX, EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET,
+    EmptyTurn, NotificationChannel, PromptOrigin, PromptQueue, QueuedImage, QueuedPrompt,
+    ReportFold, RunCounters, RunResult, SpawnHandle, SpawnKind, StopGateRecord, StopGateTally,
+    ToolOutput, ToolRunner, TurnObserver, TurnVerdict, UsageTotals, BRIEF_TOOL_NAME,
+    EMPTY_ESCAPE_ROUNDS, EMPTY_EXHAUSTED_BUDGET, EMPTY_RECOVER_ROUNDS, EMPTY_REFIRE_CONSEQUENCE,
+    EMPTY_REFIRE_MAX, EMPTY_REPLY_RETRY_MAX, EMPTY_SILENCE_BUDGET, EMPTY_TRANSPORT_BUDGET,
     EMPTY_TRANSPORT_RECOVERIES_MAX, FOLD_MARKER, JACK_SYSTEM_PROMPT, LEAD_OWNER,
     REFUSAL_REGRANTS_UNDECLARED, SHELL_REPORT_MARKER,
 };

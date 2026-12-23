@@ -647,24 +647,13 @@ mod tests {
             .expect("delivered");
 
         let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // #840 v4 M1: the wire carries no message id at all, so the received frame is exactly the
-        // id-less `Frame::message`. The DELIVERY RECEIPT — what this test is about — is unchanged:
-        // `deliver` above returned Ok, which is the peer having acked.
-        let Frame::Message {
-            from,
-            text,
-            reply_to,
-            sender_bypasses,
-        } = got
-        else {
-            panic!("expected a message frame, got {got:?}");
-        };
-        assert_eq!(from, "peerC-yj");
-        assert_eq!(text, "HELLO-FROM-A-PROBE");
-        assert_eq!(reply_to, format!("uds:{}", own.display()));
-        assert!(
-            sender_bypasses,
-            "a session peer bypasses the permission floor"
+        assert_eq!(
+            got,
+            Frame::message(
+                "peerC-yj",
+                "HELLO-FROM-A-PROBE",
+                format!("uds:{}", own.display())
+            )
         );
 
         // No identity bound => a clean failure, never a silent drop.

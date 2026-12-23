@@ -5650,11 +5650,24 @@ pub async fn run_interactive(
             // the operator. A team-inbox drain or a due schedule is flagged `is_meta` at the turn
             // start below, so it reaches the model without becoming the operator's ask.
             promote_meta = taken.iter().any(|p| !p.origin.is_operator());
+            // #846: the images that came with a queued prompt reach the row as real blocks. The
+            // label is already in the text; without this the turn started with `[Image #1]` prose
+            // and the model answered "I can't read the image".
+            let queued_images: Vec<jack_tui::ComposerImage> = taken
+                .iter()
+                .flat_map(|prompt| prompt.images.iter())
+                .map(|image| jack_tui::ComposerImage {
+                    label: image.label.clone(),
+                    data: image.data.clone(),
+                    media_type: image.media_type.clone(),
+                    bytes: image.bytes,
+                })
+                .collect();
             (
                 InputEvent::Submit {
                     text,
                     display: String::new(),
-                    images: Vec::new(),
+                    images: queued_images,
                 },
                 false,
             )
@@ -7058,11 +7071,16 @@ pub async fn run_interactive(
                     // The label stays in the text so the operator's own turn reads as they wrote
                     // it, and each block carries only its payload and media type.
                     let mut content = vec![ContentBlock::Text { text: text.clone() }];
+                    // The same blocks feed the session record below, which wants them in their
+                    // wire form rather than as composer attachments.
+                    let mut image_blocks: Vec<ContentBlock> = Vec::new();
                     for image in &images {
-                        content.push(ContentBlock::Image {
+                        let block = ContentBlock::Image {
                             data: image.data.clone(),
                             media_type: image.media_type.clone(),
-                        });
+                        };
+                        content.push(block.clone());
+                        image_blocks.push(block);
                     }
                     // #332 phase 2: a prompt about Jack itself gets the matching self-map rows
                     // pushed ahead of it, so the answer is read off the artifact instead of
@@ -7117,7 +7135,13 @@ pub async fn run_interactive(
                         let _ = journal.seed_goal(&text, 0);
                     }
                     if let Some(session) = session.as_ref() {
-                        if let Err(err) = session.lock_ok().record_prompt(&text) {
+                        // #846: the record must hold what the model was handed — the payload, not
+                        // just the `[Image #N]` label — or a `--resume` replays prose to a model
+                        // that can no longer see the picture.
+                        if let Err(err) = session
+                            .lock_ok()
+                            .record_prompt_with_images(&text, &image_blocks)
+                        {
                             // #746: this runs with the pane live, between the operator's prompt and
                             // the model call. stderr here lands in the composer row and stays.
                             crate::notice_sink::emit(&format!("error: session: {err}"));
@@ -7727,7 +7751,7 @@ pub async fn run_interactive(
                             // on the grid (#332) and never twice. That in-place rewrite is why the
                             // note itself still does not echo the prompt: a second copy would be a
                             // row to keep in step with the first.
-                            Some(InputEvent::Submit { text, .. }) => {
+                            Some(InputEvent::Submit { text, images, .. }) => {
                                 if !text.trim().is_empty() {
                                     // #497: the submit arrived mid-turn, so it took the QUEUED
                                     // path rather than opening a turn — the first question a
@@ -7742,11 +7766,25 @@ pub async fn run_interactive(
                                     // at the submit site, which only its own turn reaches. Marked,
                                     // the fold leaves it alone, it survives the settle, and the
                                     // outer loop's `take_queued_turn` gives it that turn.
+                                    // #846: the images RIDE THE PROMPT. The submit arm used to
+                                    // discard them with `..`, so a paste made while the turn was
+                                    // busy reached the model as a bare `[Image #1]`.
                                     let prompt = if names_known_command(&text, &plugin_commands) {
                                         jack_core::QueuedPrompt::command(text.clone())
                                     } else {
                                         jack_core::QueuedPrompt::new(text.clone())
-                                    };
+                                    }
+                                    .with_images(
+                                        images
+                                            .iter()
+                                            .map(|image| jack_core::QueuedImage {
+                                                label: image.label.clone(),
+                                                data: image.data.clone(),
+                                                media_type: image.media_type.clone(),
+                                                bytes: image.bytes,
+                                            })
+                                            .collect(),
+                                    );
                                     let seq = prompt.seq();
                                     queued_prompts.enqueue(prompt);
                                     // #497: the mid-turn push is on the record, with the same
@@ -10714,7 +10752,12 @@ fn spawn_key_reader<
                             }
                             // No image on the clipboard is the ordinary case, not a failure.
                             Ok(None) => on_notice("the clipboard holds no image to attach"),
-                            Err(message) => on_notice(&message),
+                            // #846 point 3: an image that could NOT be attached says so AT ONCE and
+                            // by name. Silence is the whole bug — the composer looked as if it took
+                            // the paste while nothing reached the request, so the model answered
+                            // "I can't read the image" a round later with no clue why. The reason is
+                            // the worker's own (`too large to send…`, a read failure), verbatim.
+                            Err(message) => on_notice(&format!("image not attached: {message}")),
                         }
                     }
                     if echo_owed {
@@ -12718,6 +12761,43 @@ mod tests {
             long.chars().count(),
             "chars= is the prompt's real length, not the preview's: {line}"
         );
+    }
+
+    /// #846: an image pasted MID-TURN rides the queued prompt and comes back on the drain, so the
+    /// turn start can rebuild its blocks. This is the defect: the submit arm took the text and
+    /// dropped `images` with `..`, the queue had no field to hold them, and the model was sent a
+    /// `[Image #1]` label with no picture — then answered "I can't read the image".
+    #[test]
+    fn a_queued_prompt_carries_its_images_to_the_drain() {
+        let queue = jack_core::PromptQueue::new();
+        queue.enqueue(
+            jack_core::QueuedPrompt::new("what is wrong here? [Image #1]").with_images(vec![
+                jack_core::QueuedImage {
+                    label: "[Image #1]".into(),
+                    data: "iVBORw0KGgo=".into(),
+                    media_type: "image/png".into(),
+                    bytes: 8,
+                },
+            ]),
+        );
+
+        let (text, taken) = take_queued_turn(&queue).expect("the queued prompt yields a turn");
+        assert!(
+            text.contains("[Image #1]"),
+            "the label stays in the text: {text}"
+        );
+        assert_eq!(taken.len(), 1);
+        let images = &taken[0].images;
+        assert_eq!(
+            images.len(),
+            1,
+            "the paste must survive the queue: {images:?}"
+        );
+        assert_eq!(
+            images[0].data, "iVBORw0KGgo=",
+            "the payload survives verbatim"
+        );
+        assert_eq!(images[0].media_type, "image/png");
     }
 
     /// #469: a burst of plain prompts waiting when a turn is taken becomes ONE coalesced turn

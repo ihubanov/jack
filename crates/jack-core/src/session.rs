@@ -1307,6 +1307,28 @@ impl Session {
     ///
     /// [`io::Error`] if the record cannot be durably written.
     pub fn record_prompt(&mut self, text: &str) -> io::Result<()> {
+        self.record_prompt_with_images(text, &[])
+    }
+
+    /// #846: the prompt **and its attached images** open the turn.
+    ///
+    /// `record_prompt` built exactly one `ContentBlock::Text`, so the payload never reached the
+    /// disk: the composer showed `[Image #1]` and the model, handed a bare string, answered "I
+    /// can't read the image". Measured on the operator's own transcript, 48 of 53 dropped image
+    /// rows arrived at an idle composer — this writer was the primary drop, not the queue.
+    ///
+    /// A prompt with NO images keeps the single-`Text` shape (which `message_to_wire` collapses to
+    /// a bare string, spec §4.1); an image keeps the block-array form, because that is what a
+    /// `--resume` replays to the model.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_prompt_with_images(
+        &mut self,
+        text: &str,
+        images: &[ContentBlock],
+    ) -> io::Result<()> {
         let now = now_rfc3339_millis();
         self.write_line(&json!({
             "type": "queue-operation",
@@ -1323,11 +1345,13 @@ impl Session {
         }))?;
 
         let uuid = new_session_id();
+        let mut content = vec![ContentBlock::Text {
+            text: text.to_string(),
+        }];
+        content.extend(images.iter().cloned());
         let message = Message {
             role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: text.to_string(),
-            }],
+            content,
             is_meta: false,
         };
         let mut record = self.envelope("user", &message);
