@@ -11,8 +11,10 @@
 //! Six checks, chosen because each one has already cost a real plugin:
 //!
 //! * `manifest` — the manifest directory's `plugin.json` exists, is JSON, and names the plugin;
-//! * `hooks` — every hook command names a file in the root, is executable, and answers a sample
-//!   payload of its own event inside [`HOOK_BUDGET`] with `0` (carry on) or `2` (deny);
+//! * `hooks` — every plugin-root file a hook command references exists, and the command runs
+//!   through the shell (as the runtime runs it) and answers a sample payload of its own event inside
+//!   [`HOOK_BUDGET`] with `0` (carry on) or `2` (deny). The program name of a command is NOT treated
+//!   as a plugin file: `cat "${CLAUDE_PLUGIN_ROOT}/x.md"` names a program, not a path in the root;
 //! * `secrets` — no credential is pasted into the payload's own files;
 //! * `mcp` — every server's command resolves, and a plugin that declares servers also declares its
 //!   `scope`, because the default is user-wide and a project-only server fires in every tree;
@@ -98,46 +100,61 @@ fn check_manifest(root: &Path, out: &mut Validation) -> Option<serde_json::Value
         .and_then(|body| serde_json::from_str(&body).ok())
 }
 
-/// Every hook command is a file in the root, is executable, and answers a sample event in budget.
+/// Every hook command's plugin-root references exist, and the command answers a sample event in
+/// budget.
+///
+/// **The program name is not a plugin file.** A real hook is `cat "${CLAUDE_PLUGIN_ROOT}/x.md"`,
+/// `sh $JACK_PLUGIN_ROOT/hooks/run.sh`, or a bare script; treating the first token of such a
+/// command as a root-relative path flagged every interpreter (`cat`, `sh`, `node`) as "not a file
+/// in the plugin". Instead the command is expanded through the SAME reader the runtime uses
+/// ([`jack_core::hooks::expand_plugin_root_with_paths`]), and only the files those `${…}`/`$…`
+/// references actually name are checked. A reference to the root directory itself (`cd $ROOT`) is
+/// allowed — it exists; only a path that is genuinely absent is a defect.
 fn check_hooks(root: &Path, out: &mut Validation) {
+    let root_text = root.to_string_lossy();
     for (event, command) in hook_commands(root) {
-        let Some(token) = command.split_whitespace().next() else {
+        if command.split_whitespace().next().is_none() {
             out.findings
                 .push(format!("hooks: `{event}` carries an empty command"));
             continue;
-        };
-        let rel = token
-            .strip_prefix("$JACK_PLUGIN_ROOT/")
-            .unwrap_or(token)
-            .trim_start_matches("./");
-        let path = root.join(rel);
-        if !path.is_file() {
-            out.findings.push(format!(
-                "hooks: `{event}` runs `{rel}`, which is not a file in the plugin"
-            ));
-            continue;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).map(|m| m.permissions().mode());
-            if !mode.is_ok_and(|mode| mode & 0o111 != 0) {
+        let (expanded, probes) =
+            jack_core::hooks::expand_plugin_root_with_paths(&command, &root_text);
+        let mut missing = false;
+        for path in &probes {
+            // `exists`, not `is_file`: a command may address the root DIRECTORY (`cd $ROOT`), and a
+            // directory that is present is not a missing file. Only what is truly absent is flagged.
+            if !path.exists() {
+                let shown = path.strip_prefix(root).unwrap_or(path.as_path());
                 out.findings.push(format!(
-                    "hooks: `{rel}` is not executable (chmod +x it, or the session cannot run it)"
+                    "hooks: `{event}` references `{}`, which is not a file in the plugin",
+                    shown.display()
                 ));
-                continue;
+                missing = true;
             }
         }
-        run_hook(root, &event, &path, out);
+        if missing {
+            continue;
+        }
+        run_hook(root, &event, &expanded, out);
     }
 }
 
-/// Fire one hook with a sample payload of its own event and judge the answer.
-fn run_hook(root: &Path, event: &str, path: &Path, out: &mut Validation) {
+/// Fire one hook command with a sample payload of its own event and judge the answer.
+///
+/// Mirrors the runtime: a `command` hook is a **shell string**, run through `/bin/sh -c` with the
+/// root exported under both names (so a script that reads the variable itself sees it) and the
+/// payload on stdin. Running the whole command — not a single resolved path — is what lets a
+/// `cat "${CLAUDE_PLUGIN_ROOT}/x.md"` hook be judged correctly instead of being mistaken for a
+/// plugin-relative executable.
+fn run_hook(root: &Path, event: &str, command: &str, out: &mut Validation) {
     let payload = serde_json::to_vec(&sample_payload(event)).unwrap_or_else(|_| b"{}".to_vec());
-    let spawn = Command::new(path)
+    let spawn = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
         .current_dir(root)
         .env("JACK_PLUGIN_ROOT", root)
+        .env("CLAUDE_PLUGIN_ROOT", root)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -647,6 +664,76 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.starts_with("components:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write a `hooks/hooks.json` whose single `SessionStart` command is `command`.
+    fn hooks(dir: &Path, command: &str) {
+        let path = dir.join("hooks");
+        std::fs::create_dir_all(&path).expect("hooks dir");
+        let doc = serde_json::json!({
+            "hooks": {
+                "SessionStart": [ { "hooks": [ { "type": "command", "command": command } ] } ]
+            }
+        });
+        std::fs::write(path.join("hooks.json"), doc.to_string()).expect("hooks.json");
+    }
+
+    /// A minimal manifest plus a hooks block, so a hook-only root is otherwise valid.
+    fn hook_root(tag: &str, command: &str) -> PathBuf {
+        let dir = root(tag);
+        manifest(&dir, r#"{"name": "demo"}"#);
+        hooks(&dir, command);
+        dir
+    }
+
+    /// The reported bug: `cat "${CLAUDE_PLUGIN_ROOT}/hooks/x.md"` named `cat` as the program and a
+    /// real file as its argument, yet validate flagged `cat` as "not a file in the plugin". With the
+    /// referenced file present the root must be clean.
+    #[test]
+    fn a_program_run_on_an_existing_plugin_file_is_not_flagged() {
+        let dir = hook_root(
+            "program-reader",
+            "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/existing.md\"",
+        );
+        std::fs::write(dir.join("hooks").join("existing.md"), "read me\n").unwrap();
+        assert!(validate(&dir).ok(), "{}", validate(&dir).render());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Negative control: the fix must not make the hook check vacuous. A command that references a
+    /// plugin file that is genuinely absent is still refused, and the finding names the path.
+    #[test]
+    fn a_hook_referencing_a_missing_plugin_file_is_still_flagged() {
+        let dir = hook_root(
+            "missing-ref",
+            "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/missing.md\"",
+        );
+        let report = validate(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.starts_with("hooks:") && f.contains("missing.md")),
+            "{}",
+            report.render()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the unbraced `$JACK_PLUGIN_ROOT/…` spelling a real plugin ships (see the golden
+    /// example) still resolves and validates — the check did not regress the form that already worked.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_jack_plugin_root_hook_script_still_validates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = hook_root("bare-root", "$JACK_PLUGIN_ROOT/hooks/run.sh");
+        let script = dir.join("hooks").join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        let mut perm = std::fs::metadata(&script).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&script, perm).unwrap();
+        assert!(validate(&dir).ok(), "{}", validate(&dir).render());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

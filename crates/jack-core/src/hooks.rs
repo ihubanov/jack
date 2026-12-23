@@ -557,7 +557,15 @@ fn expand_plugin_root(command: &str, root: &str) -> String {
 /// with the same quote tracking the rewrite uses, because a root with a space makes a plain
 /// whitespace split ambiguous. Only words that actually contain an expansion are reported — a
 /// command that never names the root yields nothing.
-fn expand_plugin_root_with_paths(command: &str, root: &str) -> (String, Vec<std::path::PathBuf>) {
+///
+/// `pub` for `jack plugin validate`: the pre-flight check must find the very paths the runtime
+/// probes, so it calls THIS reader rather than growing a second, drifting scanner. The returned
+/// expanded command is what the shell would run, which is what the validator executes to judge a
+/// hook before anyone is told the plugin is finished.
+pub fn expand_plugin_root_with_paths(
+    command: &str,
+    root: &str,
+) -> (String, Vec<std::path::PathBuf>) {
     let quoted = shell_single_quote(root);
     let mut paths = Vec::new();
     let bytes = command.as_bytes();
