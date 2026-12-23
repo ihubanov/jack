@@ -20,6 +20,10 @@
 //!      re-read on every resolution so an edit applies to the next command (#782). A peer
 //!      session, a memory entry or tool output cannot widen the list — only files on disk do.
 //!
+//!      When the file and the variable disagree the two lists are **named once** on a
+//!      diagnostic line, so the operator learns the launcher's variable is also in play instead
+//!      of failing silently. The union still applies; nothing is dropped (#782).
+//!
 //!    **No machine is compiled in** ([`DEFAULT_ALLOW_HOSTS`] is empty). Which hosts exist is a
 //!    deployment fact, not a product fact, so a literal here goes stale at the first rename and
 //!    hands a fresh checkout reach over machines its own operator never chose. Bare, the
@@ -73,6 +77,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -90,6 +95,15 @@ pub const DEFAULT_ALLOW_HOSTS: &[&str] = &[];
 
 /// Loopback names: reaching the local machine is not egress.
 const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// Whether the #782 disagreement notice has already been emitted by this process.
+///
+/// Once per **process**, not once per resolution: the allowlist is rebuilt before every command,
+/// so a per-resolution notice would print on every SSH call until the operator edited a file. One
+/// line, on the first resolution that actually sees two different lists, is what the brief asks
+/// for. Only a new process resets it, and it is set only when a line is really emitted, so a run
+/// with nothing to report does not burn the slot.
+static DISAGREEMENT_NOTICED: AtomicBool = AtomicBool::new(false);
 
 /// Programs whose first operand is a remote destination (ssh-family).
 const SSH_PROGRAMS: &[&str] = &["ssh", "sftp"];
@@ -229,11 +243,24 @@ impl SshPolicy {
     }
 
     /// The union of the built-in defaults with every settings contribution and the inherited
-    /// environment value — pure, so the rule is tested without touching the filesystem.
+    /// environment value — pure with respect to the filesystem, so the rule is tested
+    /// without touching it.
     ///
     /// Union, never override, and widen-only: each source can add hosts and none can remove one.
     /// A source is named in `sources` only when it actually contributed a host, so the refusal
     /// text names what widened the list rather than every file that happened to be consulted.
+    ///
+    /// **When the settings value and the inherited variable disagree, the operator is told once**
+    /// (#782). The union is right — neither list is authoritative, so dropping one would
+    /// refuse a host the operator meant to allow — but it is *silent*, and silence leaves
+    /// the operator who edits `settings.json` believing that file is the whole story while a
+    /// launcher's exported variable keeps contributing hosts they cannot see in it. So on the
+    /// first resolution that sees two different non-empty lists the two are named side by side
+    /// through [`jack_provider::diag`]: a `-!-` notice row in a session, plain stderr headless.
+    /// That seam is deliberate — a peer session, a memory entry or tool output cannot
+    /// author it, and unlike an [`SshRefusal`] it does not wait for something to be refused
+    /// first. The notice fires once per **process** ([`DISAGREEMENT_NOTICED`]); two identical
+    /// lists, or one side absent, are not a disagreement and stay silent.
     #[must_use]
     pub fn from_parts(settings: &[(String, String)], inherited: Option<&str>) -> Self {
         let mut policy = Self::default_allowlist();
@@ -243,7 +270,46 @@ impl SshPolicy {
         if let Some(value) = inherited {
             policy.absorb(&format!("inherited `{SSH_ALLOW_HOSTS_ENV}`"), value);
         }
+        policy.notice_disagreement(settings, inherited);
         policy
+    }
+
+    /// Emit the one-time #782 notice when the settings value and the inherited variable name
+    /// different non-empty host lists. See [`Self::from_parts`] for why it exists and where it
+    /// goes.
+    fn notice_disagreement(&self, settings: &[(String, String)], inherited: Option<&str>) {
+        let Some(inherited) = inherited else {
+            return;
+        };
+        let settings_hosts: BTreeSet<String> = settings
+            .iter()
+            .flat_map(|(_, value)| hosts_of(value))
+            .collect();
+        let inherited_hosts = hosts_of(inherited);
+        // One side absent (or both) is not a disagreement: only the list that exists applies,
+        // and naming an empty one would read as though something had been overridden.
+        if settings_hosts.is_empty() || inherited_hosts.is_empty() {
+            return;
+        }
+        if settings_hosts == inherited_hosts {
+            return;
+        }
+        if DISAGREEMENT_NOTICED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let files = settings
+            .iter()
+            .map(|(source, _)| source.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        jack_provider::diag::emit(&format!(
+            "SSH allowlist: {files} and the inherited `{SSH_ALLOW_HOSTS_ENV}` disagree; both are \
+             unioned, so nothing is refused that either list allows. The file names `{}`; the \
+             variable names `{}`. Put the hosts you want in the file and unset the variable in \
+             the launcher, or expect the variable's hosts to keep applying (#782).",
+            join_hosts(&settings_hosts),
+            join_hosts(&inherited_hosts),
+        ));
     }
 
     /// [`Self::from_process`] over an explicit environment value only.
@@ -1424,6 +1490,22 @@ fn copy_option_takes_value(program: &str, option: &str) -> bool {
     !option.contains('=') && list.contains(&option)
 }
 
+/// The distinct canonical hosts a comma/whitespace separated value names, for the disagreement
+/// notice. Compared, never stored: membership still comes from [`SshPolicy::absorb`].
+fn hosts_of(value: &str) -> BTreeSet<String> {
+    value
+        .split([',', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(normalize_host)
+        .collect()
+}
+
+/// A host set as the backticked text the notice quotes.
+fn join_hosts(hosts: &BTreeSet<String>) -> String {
+    hosts.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
 /// Canonical form used for allowlist membership: trimmed, bracketed IPv6 unwrapped, lowercased,
 /// and a trailing root dot removed.
 fn normalize_host(host: &str) -> String {
@@ -1990,6 +2072,81 @@ mod tests {
             format!(r#"{{"env":{{"{SSH_ALLOW_HOSTS_ENV}":"{hosts}"}}}}"#),
         )
         .expect("write layer");
+    }
+
+    /// Install a process-wide diagnostic sink and return the lines it captured.
+    ///
+    /// `diag::install` is first-wins, and nothing else in this crate installs one, so the first
+    /// caller in a test binary owns it.
+    fn capture_diag() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = std::sync::Arc::clone(&seen);
+        let sink: jack_provider::diag::Sink = std::sync::Arc::new(move |line: &str| {
+            sink_seen.lock().unwrap().push(line.to_string());
+            true
+        });
+        jack_provider::diag::install(sink);
+        seen
+    }
+
+    /// #782: when the operator's settings file and the inherited variable name different lists,
+    /// the union still applies (nothing regresses) AND the operator is told **once**, by name,
+    /// that the launcher's variable is also in play. The silent half of the extend is the gap:
+    /// the union alone leaves the operator believing only the file they edited applies.
+    ///
+    /// The notice goes out through [`jack_provider::diag`] - the `-!-` notice row, or stderr when
+    /// no renderer owns the terminal. That is a surface a peer session, a memory entry or tool
+    /// output cannot author, unlike an `SshRefusal`, which only exists when something is refused.
+    #[test]
+    fn a_disagreement_between_settings_and_the_inherited_env_is_noticed_once() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A prior case may already have burned the once-per-process latch; this case owns the flag
+        // for as long as it holds the lock.
+        DISAGREEMENT_NOTICED.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let seen = capture_diag();
+        let home = scratch("disagree");
+        write_user_env(&home, "alpha.example,shared.example");
+        std::env::set_var("JACK_CONFIG_DIR", &home);
+        std::env::set_var(SSH_ALLOW_HOSTS_ENV, "shared.example,gamma.example");
+
+        let first = SshPolicy::from_process();
+        // (a) the union is still the union - the notice must not change what is allowed.
+        for host in ["alpha.example", "shared.example", "gamma.example"] {
+            assert!(
+                first.allows(host),
+                "`{host}` must still be allowed: {first:?}"
+            );
+        }
+
+        // (b) exactly one line, naming BOTH lists so the operator learns which two disagree.
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "expected exactly one notice, got {lines:?}");
+        let notice = &lines[0];
+        for needle in [
+            "alpha.example",
+            "gamma.example",
+            SSH_ALLOW_HOSTS_ENV,
+            "settings.json",
+        ] {
+            assert!(notice.contains(needle), "`{needle}` missing from {notice}");
+        }
+
+        // Once per process: the very next resolution is silent.
+        let second = SshPolicy::from_process();
+        assert!(second.allows("alpha.example"), "the union still holds");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a second build must not repeat the notice"
+        );
+
+        std::env::remove_var(SSH_ALLOW_HOSTS_ENV);
+        std::env::remove_var("JACK_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A source that adds nothing is not named, so the refusal does not imply an empty list was
