@@ -220,8 +220,34 @@ const OUTPUT_VERBS: &[&str] = &[
 /// The words a prohibition is built from. A verb in this list's shadow says the run did NOT
 /// produce the thing (#779): "info.txt was not written by this run" is a statement about a path the
 /// run left alone, and the helper's own wording is exactly the case that used to re-enter.
+///
+/// The contracted and non-`not` forms are here for the same reason (#779 M2): "cannot", "won't" and
+/// "isn't" are negations the speaker wrote as one word, and "avoid"/"refrain" carry the prohibition
+/// on the verb itself rather than through a `not` at all. Missing any one of them let the whole
+/// #779 defect survive for that phrasing — the path stayed a deliverable and the gate demanded it.
 const NEGATIONS: &[&str] = &[
-    "not", "never", "no", "nothing", "none", "without", "dont", "don't",
+    "not",
+    "never",
+    "no",
+    "nothing",
+    "none",
+    "without",
+    "dont",
+    "don't",
+    "cannot",
+    "can't",
+    "won't",
+    "isn't",
+    "wasn't",
+    "didn't",
+    "neither",
+    "avoid",
+    "avoids",
+    "avoided",
+    "avoiding",
+    "refrain",
+    "refrains",
+    "refrained",
 ];
 
 /// The phrases that state a directory must be left clean.
@@ -506,20 +532,33 @@ fn has_known_extension(token: &str) -> bool {
 ///
 /// The cut is over **sentence punctuation only** — see [`clause_bounds`] for why a dot inside a
 /// path or file token is not one.
+///
+/// **Every** occurrence of the token is examined, not just the first (#779 M1). A path named twice
+/// — "Do not read info.txt, write info.txt" — has its prohibition in the first clause and its real
+/// output verb in the second; stopping at the first occurrence read only the prohibition and
+/// dropped a path the brief genuinely orders written. `verify.rs::mentioned_as_output` scans the
+/// same way for the same reason.
 fn has_output_verb(lower: &str, token: &str) -> bool {
-    let Some(at) = lower.find(&token.to_ascii_lowercase()) else {
-        return false;
-    };
-    let (clause_start, clause_end) = clause_bounds(lower.as_bytes(), at, at + token.len());
-    let clause = &lower[clause_start..clause_end];
-    let words: Vec<&str> = clause
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|word| !word.is_empty())
-        .collect();
-    words
-        .iter()
-        .enumerate()
-        .any(|(i, word)| OUTPUT_VERBS.contains(word) && !is_negated(&words, i))
+    let needle = token.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(idx) = lower[from..].find(&needle) {
+        let at = from + idx;
+        let (clause_start, clause_end) = clause_bounds(lower.as_bytes(), at, at + needle.len());
+        let clause = &lower[clause_start..clause_end];
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|word| !word.is_empty())
+            .collect();
+        if words
+            .iter()
+            .enumerate()
+            .any(|(i, word)| OUTPUT_VERBS.contains(word) && !is_negated(&words, i))
+        {
+            return true;
+        }
+        from = at + needle.len();
+    }
+    false
 }
 
 /// Whether the verb at `at` is negated by a negation just before it (#779).
@@ -866,6 +905,13 @@ mod tests {
             "Nothing was written to info.txt.",
             "info.txt is untouched.",
             "The secrets in info.txt were never written out.",
+            // The contracted and non-`not` prohibitions (#779 M2). Each carries a real output
+            // verb under the negation, so each one reddens without its word in `NEGATIONS` — the
+            // three lines above that hold no output verb at all cannot.
+            "info.txt cannot be written by this run.",
+            "avoid any write of info.txt.",
+            "we won't write info.txt.",
+            "info.txt isn't written by this run.",
         ] {
             let got = files_of(&TaskDeliverables::from_text(line).items);
             assert!(
@@ -881,6 +927,11 @@ mod tests {
             "Do not read info.txt (it holds secrets); write the summary to summary.md.",
         );
         assert_eq!(files_of(&twice.items), vec!["summary.md".to_string()]);
+        // The same path twice — prohibited in the first clause, ordered written in the second.
+        // Only the FIRST occurrence's clause used to be read, so the target was never seen (#779
+        // M1). `verify.rs::mentioned_as_output` already scans every occurrence; this mirrors it.
+        let twice_same = TaskDeliverables::from_text("Do not read info.txt, write info.txt");
+        assert_eq!(files_of(&twice_same.items), vec!["info.txt".to_string()]);
     }
 
     #[test]
