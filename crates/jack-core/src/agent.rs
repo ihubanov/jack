@@ -46279,6 +46279,88 @@ mod tests {
         );
     }
 
+    /// #431 (stage A): `teammates` is CONDITIONALLY present — it appears when the first child
+    /// spawns and vanishes when the last one ends — so in the system prompt it rewrote the bytes
+    /// every message behind it was matched against; `sec_teammates` alone caused 14 of the 21
+    /// system breaks measured on 614 calls. On the per-call tail the same information costs only
+    /// the tail. Proven by construction: three requests whose roster differs (none, one, two) must
+    /// produce BYTE-IDENTICAL system sections while their tails differ.
+    ///
+    /// The `teammates` section NAME is asserted absent too, so a re-push that happened to render
+    /// the same text on all three requests could not pass this by accident.
+    #[test]
+    fn a_teammate_change_leaves_the_system_bytes_alone() {
+        use crate::tasks::{TaskEntry, TaskStatus};
+        let history = [Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "hello".into(),
+            }],
+            is_meta: false,
+        }];
+        let probe = |live: usize| {
+            let agent = Agent::new(
+                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    session_id: Some(format!("sess-431-teammate-{live}")),
+                    system: Some("BASE-PROMPT".into()),
+                    ..Default::default()
+                },
+            );
+            for n in 0..live {
+                agent.tasks.register(TaskEntry {
+                    id: format!("spawn-{n}"),
+                    brief: "find the bug".into(),
+                    description: Some(format!("worker {n}")),
+                    agent_type: None,
+                    background: true,
+                    status: TaskStatus::Running,
+                    started_at: None,
+                    last_activity_at: None,
+                    activity: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                });
+            }
+            let sections = agent.system_sections_for_request(&history);
+            let names: Vec<&'static str> = sections.iter().map(|(name, _)| *name).collect();
+            assert!(
+                !names.contains(&"teammates"),
+                "the live roster must not be a system section: {names:?}"
+            );
+            let system = join_system_sections(&sections);
+            let tail = request_text(&agent.request_messages_with_selection(&history, None));
+            (system, tail)
+        };
+
+        let (bare_system, bare_tail) = probe(0);
+        let (one_system, one_tail) = probe(1);
+        let (two_system, two_tail) = probe(2);
+
+        // The roster really does change between the three requests…
+        assert!(!bare_tail.contains("<teammates>"), "{bare_tail}");
+        assert!(one_tail.contains("worker 0"), "{one_tail}");
+        assert!(!one_tail.contains("worker 1"), "{one_tail}");
+        assert!(two_tail.contains("worker 1"), "{two_tail}");
+        // …and none of that change is a system byte.
+        assert_eq!(
+            bare_system, one_system,
+            "a spawn must not rewrite the system bytes: {one_system:?}"
+        );
+        assert_eq!(
+            one_system, two_system,
+            "a second spawn must not rewrite them either: {two_system:?}"
+        );
+        assert!(
+            one_system
+                .as_deref()
+                .unwrap_or_default()
+                .contains("BASE-PROMPT"),
+            "the base prompt still has to be there: {one_system:?}"
+        );
+    }
+
     /// #442 shape 2: the rendered prompt for a turn whose brief grants explicit approval must NOT
     /// tell the model to stop and yield for approval. This is the request bytes the provider
     /// actually receives — the one instruction the model obeyed in the 1cdb4e51 transcript.
