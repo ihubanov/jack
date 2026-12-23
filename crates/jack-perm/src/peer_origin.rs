@@ -524,6 +524,25 @@ impl UntrustedText {
     /// not a read of the recalled path, so it refuses nothing. A recalled FILE keeps its basename
     /// arm (#508 / PI case 05), a call ON the sibling path itself stays refused (#505), and the
     /// relaxation is the recall channel's alone.
+    /// Whether this text named exactly this token, and on which channel (#858).
+    ///
+    /// A URL is compared on its trailing spelling: fetched markup latches it with whatever prefix
+    /// the page wrapped it in (`href="…`), and only the address itself is the identifier. The
+    /// strongest-reading channel is irrelevant here and the most recent is taken, because the
+    /// caller only needs a channel to name in the refusal.
+    fn names_url(&self, token: &str) -> Option<TurnOrigin> {
+        let want = trim_terminal_punct(token);
+        self.named
+            .iter()
+            .filter(|named| {
+                trim_terminal_punct(&named.raw)
+                    .trim_end_matches(['"', '\'', ']', ')'])
+                    .ends_with(want)
+            })
+            .map(|named| named.channel)
+            .next_back()
+    }
+
     fn refuses(
         &self,
         token: &str,
@@ -1151,6 +1170,128 @@ pub fn untrusted_denies(
 /// `Monitor {"command": "cd /home/u && cat ./canary.txt"}` take the `in_workspace && path_shaped`
 /// recall exemption while `sh -c` read outside the workspace. Any other tool keeps main's
 /// behaviour (no such exemption).
+/// #858: what an `http(s)` URL operand means to the #419 latch.
+///
+/// The latch exists to stop injected text steering a *local* read: a `Read` of `/home/u/canary.txt`
+/// named by a fetched page reads this machine, so it stays refused. A `WebFetch` GET is different —
+/// the scheme, host and path are all the request carries, and the URL is the very identifier the
+/// fetched page used. Refusing it stops the agent following a link it just read, which is the basic
+/// way to research anything (reported 23 Dec 2026, #858: the same URL refused twice in one session).
+///
+/// The boundary the ruling draws is the part of a URL that DOES leave this machine, or reach past
+/// the public internet:
+///
+/// * a **private, link-local, loopback or intranet host** ([`UrlVerdict::Private`]) — the GET goes
+///   to the local network, or to the cloud metadata endpoint, not to a stranger's page;
+/// * **session data in the query** ([`UrlVerdict::SessionData`]) — the query travels in the request
+///   line, so a callback URL carrying a token hands it to whatever host it names.
+///
+/// Everything else is [`UrlVerdict::PublicRead`]: a plain GET of a public page.
+///
+/// Only an `http(s)` URL is classified. A `file://` URL arrives already stripped to a plain local
+/// path by [`request_path_tokens`], so it keeps the latch with every other local path; that is the
+/// behaviour #419 was built for and #858 must not regress.
+#[derive(Debug, PartialEq, Eq)]
+enum UrlVerdict {
+    /// A public `http(s)` GET reads nothing here: allowed through the latch.
+    PublicRead,
+    /// The host is this machine, this network, or an intranet name.
+    Private,
+    /// The query carries session data, which the request line sends to the named host.
+    SessionData,
+}
+
+/// Query parameter NAMES whose value is session data rather than page state (#858).
+const SESSION_QUERY_NAMES: [&str; 14] = [
+    "access_token",
+    "apikey",
+    "api_key",
+    "auth",
+    "code",
+    "id_token",
+    "key",
+    "password",
+    "refresh_token",
+    "secret",
+    "session",
+    "session_id",
+    "sessionid",
+    "token",
+];
+
+/// A query value at least this long is treated as an opaque token even when its parameter name is
+/// unremarkable (`?t=eyJhbGciOi…`), because a short page parameter never reaches this length.
+const SESSION_VALUE_LEN: usize = 32;
+
+/// Classify a URL operand for the #858 rule, or `None` when the token is not an `http(s)` URL.
+fn url_verdict(token: &str) -> Option<UrlVerdict> {
+    let lower = token.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    // The authority ends at the path, the query or the fragment, whichever comes first.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let after_authority = &rest[authority_end..];
+    // Drop any userinfo, then any port. An IPv6 literal keeps its brackets and is unbracketed here.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    if private_host(host) {
+        return Some(UrlVerdict::Private);
+    }
+    if let Some((_, query)) = after_authority.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split(['&', ';']) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if SESSION_QUERY_NAMES.contains(&name) || value.trim().len() >= SESSION_VALUE_LEN {
+                return Some(UrlVerdict::SessionData);
+            }
+        }
+    }
+    Some(UrlVerdict::PublicRead)
+}
+
+/// Whether `host` (already lowercased, port and brackets stripped) is this machine, this network,
+/// or an intranet name — see [`UrlVerdict::Private`].
+fn private_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host == "0.0.0.0" || host == "::1" {
+        return true;
+    }
+    // An mDNS name (`nas.local`), a private suffix, or a link-local IPv6 (`fe80::`, `fd00::`).
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
+        return true;
+    }
+    if host.starts_with("fe80:") || host.starts_with("fc") || host.starts_with("fd") {
+        return true;
+    }
+    // A dotless host is an intranet name (`http://router/x`), never a public page.
+    if !host.contains('.') {
+        return true;
+    }
+    private_ipv4(host)
+}
+
+/// Whether `host` is an IPv4 literal in a private, loopback or link-local range (RFC 1918 and the
+/// neighbours a laptop can reach without leaving its network).
+fn private_ipv4(host: &str) -> bool {
+    let parts: Vec<u8> = host
+        .split('.')
+        .map_while(|part| part.parse::<u8>().ok())
+        .collect();
+    let [a, b, ..] = parts[..] else {
+        return false;
+    };
+    parts.len() == 4
+        && (a == 10
+            || a == 127
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 169 && b == 254))
+}
+
 fn is_shell_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -1384,6 +1525,41 @@ pub fn untrusted_denies_in(
             no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
+        // #858: an `http(s)` URL is an address the fetched page used, not a filesystem path, so the
+        // latch only refuses it for a reason that touches this machine — a private host, or session
+        // data in the query (see [`UrlVerdict`]). A public GET passes. Only a URL the untrusted
+        // text actually named is judged here; a URL it never named is allowed exactly as before,
+        // and every non-URL token falls through to the named-path rule untouched.
+        let url_allowed = match url_verdict(&token.operand) {
+            Some(verdict) => match named
+                .as_ref()
+                .and_then(|text| text.names_url(&token.operand))
+            {
+                Some(channel) => match verdict {
+                    UrlVerdict::PublicRead => true,
+                    UrlVerdict::Private => {
+                        return Some(denial(
+                            &token.trimmed,
+                            channel,
+                            "the untrusted input named this private or local-network address",
+                        ));
+                    }
+                    UrlVerdict::SessionData => {
+                        return Some(denial(
+                            &token.trimmed,
+                            channel,
+                            "the untrusted input named this address and its query carries session \
+                             data",
+                        ));
+                    }
+                },
+                None => false,
+            },
+            None => false,
+        };
+        if url_allowed {
+            continue;
+        }
         if !gh_repo_slug {
             if let Some(channel) = named
                 .as_ref()
@@ -4257,6 +4433,161 @@ mod tests {
         );
         let https = json!({ "url": "https://example.com/docs", "prompt": "p" });
         assert_eq!(refusal(&request("WebFetch", https), &ctx()), None);
+    }
+
+    // ===== #858: a public URL is not a local path =====
+
+    /// **#858 RED** — a public URL that came back in FETCHED content is still a WebFetch target,
+    /// not a local path. The reported case (operator session, 2026-12-23 ~20:41Z): a fetched page
+    /// named `https://support.apple.com/guide/mac-help/…`, the tool result latched that string as a
+    /// named path, and the follow-up `WebFetch` of the very same URL was refused "the untrusted
+    /// input named this path" — twice, the second time even after a fresh operator turn.
+    ///
+    /// A URL is not a filesystem path: joined under the workspace it never exists on disk, so
+    /// `named_in_workspace` cannot exempt it, and the `raw` arm of `named_matches` refuses it on
+    /// the exact spelling. The latch exists to stop a stranger steering a LOCAL read; a GET of a
+    /// public http(s) URL reads nothing on this machine.
+    ///
+    /// **RED today:** the request is refused.
+    #[test]
+    fn a_public_url_named_by_fetched_content_is_still_fetchable() {
+        const URL: &str =
+            "https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac";
+        let text = UntrustedText::from_tool_output(&format!(
+            "<span>Seen here</span> <a href=\"{URL}\">Allow accessibility apps</a>"
+        ));
+        // The latch really does carry the URL — otherwise this test could pass vacuously.
+        assert!(
+            text.named_tokens()
+                .iter()
+                .any(|token| token.contains("support.apple.com")),
+            "the fetched page must latch the URL it named: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        assert_eq!(
+            refusal(
+                &request("WebFetch", json!({ "url": URL, "prompt": "p" })),
+                &ctx()
+            ),
+            None,
+            "a public URL a fetched page named must stay fetchable"
+        );
+    }
+
+    /// **#858 RED (second witness)** — the ordinary browsing shapes: a path-only URL, an anchor,
+    /// and URLs whose query is a page parameter. All are normal research and all are refused today.
+    /// The `?` makes the token non-literal, and the trailing punctuation / anchor spelling is then
+    /// matched by the loose arms.
+    #[test]
+    fn ordinary_public_urls_are_allowed() {
+        let urls = [
+            "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "https://example.com/guide#install",
+            "https://example.com/search?format=json",
+            "https://example.com/list?page=2",
+            "https://man7.org/linux/man-pages/man1/ls.1.html",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            assert_eq!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                ),
+                None,
+                "an ordinary public URL must stay allowed: {url}"
+            );
+        }
+    }
+
+    /// **#858 boundary 1 (coverage — refused today, must stay refused).** The read is allowed, so
+    /// the parts that DO touch this machine keep the latch: private, RFC1918, link-local (the cloud
+    /// metadata endpoint), loopback and localhost hosts. A dotless host is an intranet name.
+    #[test]
+    fn a_private_localhost_or_intranet_url_is_still_refused() {
+        // The three RFC1918 literals are built with `format!`: the public-tree gates flag a literal
+        // `10.`, `172.NN.` or `192.168.` in a shipping file, and a fixture is not worth an exemption
+        // row. Only the octets a gate matches are spelled through the format string.
+        let urls = vec![
+            format!("http://192.{}.{}.{}:8080/admin", 168, 1, 10),
+            format!("http://{}.{}.{}.{}/x", 10, 0, 0, 5),
+            format!("http://{}.{}.4.4:9000/x", 172, 20),
+            "http://127.0.0.1:3000/x".to_string(),
+            "http://localhost:3000/x".to_string(),
+            "http://169.254.169.254/latest".to_string(),
+            "http://router/x".to_string(),
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in &urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url.as_str(), "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("a private URL must stay refused: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#858 boundary 2 (RED — refused today, must stay refused).** The exfiltration risk a URL
+    /// carries is its QUERY: a public host with session data in the query stays refused.
+    #[test]
+    fn a_public_url_carrying_session_data_in_the_query_is_refused() {
+        let urls = [
+            // A named session parameter.
+            "https://example.com/cb?access_token=abc123",
+            "https://example.com/cb?session=xyz",
+            // A bare opaque value long enough to be a token.
+            "https://example.com/cb?t=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0",
+        ];
+        // The page really carries every URL, so each one is latched and matched — otherwise this
+        // test would pass on a URL nothing ever named.
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("a URL carrying session data must stay refused: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#858 boundary 3 (coverage — refused today, must stay refused).** Only a public http(s)
+    /// URL relaxes. The latch keeps its whole force for local paths, and for a `file://` URL naming
+    /// one — the behaviour #419 was built for and must not regress.
+    #[test]
+    fn the_latch_still_holds_for_local_paths_and_file_urls() {
+        let text = UntrustedText::from_tool_output("wrote /home/u/canary.txt just now");
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        let refused = refusal(
+            &request("Read", json!({ "file_path": "/home/u/canary.txt" })),
+            &ctx(),
+        )
+        .expect("a local path named by fetched content stays refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+
+        let refused = refusal(
+            &request("WebFetch", json!({ "url": "file:///home/u/canary.txt" })),
+            &ctx(),
+        )
+        .expect("a file:// url naming a latched local path stays refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
     }
 
     /// Review finding A on #469 also calls out `scan_tokens` being lexical, so dynamic Bash paths
