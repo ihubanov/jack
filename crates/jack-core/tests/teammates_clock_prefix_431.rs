@@ -92,6 +92,7 @@ impl ToolRunner for SlowRunner {
         ToolOutput {
             harness_authored: false,
             floor_refused: false,
+            guard_refused: false,
             content: "the header check rejects the bundle".into(),
             blocks: None,
             transcript: None,

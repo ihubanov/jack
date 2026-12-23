@@ -356,6 +356,11 @@ impl Tool for NotebookEdit {
                     "NotebookEdit: {notebook_path} is outside the workspace roots this session may \
                      edit"
                 ),
+                // #800 (Finding 1): refused by the TOOL's own scope test, which no permission
+                // mode can grant — the same class as an engine refusal, and the same class
+                // `edit`/`Write` reach through the engine's write-scope gate. The notebook
+                // provably was not written, so a conversion must not re-run it.
+                guard_refused: true,
             };
         }
         // The same read-before-edit gate `Edit`/`Write` apply (§7 of the spec).
@@ -889,6 +894,12 @@ mod tests {
             )
             .await;
         assert!(matches!(out, Outcome::Denied { .. }), "{out:?}");
+        // #800 (Finding 1): an out-of-scope refusal never ran and no mode could grant it, so it
+        // is refused-before-running — a conversion must not re-run it.
+        assert!(
+            out.is_guard_refused(),
+            "an out-of-scope notebook edit is refused-before-running — got {out:?}"
+        );
     }
 
     #[tokio::test]

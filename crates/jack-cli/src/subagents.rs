@@ -1682,6 +1682,7 @@ impl jack_core::ToolRunner for WriteSetRunner {
                 // call — harness-authored, so it must not taint the turn.
                 harness_authored: true,
                 floor_refused: false,
+                guard_refused: false,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -3442,6 +3443,7 @@ mod tests {
                 jack_core::ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -5090,6 +5092,7 @@ mod tests {
             jack_core::ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -5463,6 +5466,7 @@ mod tests {
             jack_core::ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: "saw cancel".into(),
                 blocks: None,
                 transcript: None,

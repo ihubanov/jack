@@ -365,6 +365,25 @@ pub enum Outcome {
     Denied {
         /// Why it was denied, fed back to the model.
         reason: String,
+        /// #800: whether a refusal came from a guard that no permission mode could have granted —
+        /// the #426 SSH egress guard, the #419 untrusted-origin guard, or ANY refusal from the
+        /// permission engine itself (which includes the two floors no mode bypasses, the local
+        /// build floor #823 and the credential-store floor #438/#750).
+        ///
+        /// The distinction is what wait-convert needs. Such a refusal proves the command never
+        /// ran, so a `sleep`-shaped command it refused has nothing to wait for and must not be
+        /// armed as a watcher — the conversion path re-executes the command text by calling the
+        /// tool directly, never re-entering the engine. Set at the producers in [`crate::runtime`],
+        /// never derived from the text.
+        ///
+        /// So this is every refusal a permission MODE cannot grant: both guards, every engine
+        /// refusal including an unapproved ask (which fails closed and does not run), the tools'
+        /// own scope refusals, and a human declining over the HITL channel (which reports through
+        /// `Decision::Deny` too). A decline deliberately IS covered: the conversion path runs the
+        /// text without re-consulting the engine, so a declined command would otherwise execute
+        /// without ever being approved.
+        #[serde(default)]
+        guard_refused: bool,
     },
 }
 
@@ -429,7 +448,32 @@ impl Outcome {
     pub fn denied(reason: impl Into<String>) -> Self {
         Outcome::Denied {
             reason: reason.into(),
+            guard_refused: false,
         }
+    }
+
+    /// #800: a denied outcome a HARD GUARD wrote — the #426 SSH egress guard, the #419
+    /// untrusted-origin guard.
+    ///
+    /// The only way to set [`Outcome::Denied::guard_refused`]; see that field for what reads it.
+    #[must_use]
+    pub fn guard_denied(reason: impl Into<String>) -> Self {
+        Outcome::Denied {
+            reason: reason.into(),
+            guard_refused: true,
+        }
+    }
+
+    /// #800: whether a hard guard wrote this denial (see [`Outcome::guard_denied`]).
+    #[must_use]
+    pub fn is_guard_refused(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Denied {
+                guard_refused: true,
+                ..
+            }
+        )
     }
 
     /// Whether this outcome was a success.

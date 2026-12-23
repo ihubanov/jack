@@ -480,6 +480,7 @@ impl ToolRunner for TeamToolRunner {
             None => ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,
                 transcript: None,
@@ -511,6 +512,7 @@ impl TeamToolRunner {
             Ok(config) => ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: json!({
                     "success": true,
                     "message": format!("Created team {team}"),
@@ -545,6 +547,7 @@ impl TeamToolRunner {
             Ok(outcome) => ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
+                guard_refused: false,
                 content: json!({
                     "success": true,
                     "message": if outcome.terminated.is_empty() {
@@ -609,6 +612,7 @@ fn failure(message: &str) -> ToolOutput {
     ToolOutput {
         harness_authored: false,
         floor_refused: false,
+        guard_refused: false,
         content: message.to_owned(),
         blocks: None,
         transcript: None,
@@ -942,6 +946,7 @@ mod tests {
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
+                    guard_refused: false,
                     content: format!("inner:{tool}"),
                     blocks: None,
                     transcript: None,

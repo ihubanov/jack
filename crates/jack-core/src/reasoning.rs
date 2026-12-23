@@ -1170,6 +1170,9 @@ pub fn recovery_situation_for(failure_tag: &str) -> &'static str {
         | crate::tool_failure::TAG_CONFINEMENT
         | crate::tool_failure::TAG_HOOK_BLOCKED
         | crate::tool_failure::TAG_DISPATCH_REFUSED
+        // #800: the two hard guards. Like every other fence in this arm, the refusal is the
+        // model's CALL being wrong here — not a result that was judged and came up short.
+        | crate::tool_failure::TAG_GUARD_REFUSED
         | crate::tool_failure::TAG_UNAVAILABLE => SITUATION_INVALID_TOOL_CALL,
         crate::tool_failure::TAG_TIMEOUT
         | crate::tool_failure::TAG_CANCELLED
@@ -1262,6 +1265,13 @@ pub fn is_refusal_tag(failure_tag: &str) -> bool {
                 | "child-bound"
                 | "read-budget"
                 | "verification-budget"
+                // #800: refusals that provably never ran the call and that no permission mode
+                // could have granted — the two hard guards (#419 untrusted origin, #426 SSH
+                // egress) and every permission-engine refusal (the local-build and
+                // credential-store floors bypass `bypassPermissions` too). Before this tag they
+                // classified `other`, so this gate missed them and a `sleep`-shaped command they
+                // stopped was converted into a watcher that re-ran the refused text.
+                | crate::tool_failure::TAG_GUARD_REFUSED
         )
 }
 
@@ -21943,6 +21953,7 @@ mod tests {
             crate::tool_failure::TAG_FILE_STALE,
             crate::tool_failure::TAG_FILE_OUT_OF_SCOPE,
             crate::tool_failure::TAG_EDIT_NO_MATCH,
+            crate::tool_failure::TAG_GUARD_REFUSED,
             "",
         ] {
             let situation = recovery_situation_for(tag);
@@ -22344,6 +22355,10 @@ mod tests {
             "child-bound",
             "read-budget",
             "verification-budget",
+            // #800: a hard guard (#419 untrusted origin, #426 SSH egress) refused the call before
+            // it ran. It never judged the call, so it is a refusal on exactly these terms — and it
+            // is the tag that keeps a guard-refused `sleep` from being converted into a watcher.
+            "guard-refused",
         ] {
             assert!(is_refusal_tag(refused), "{refused} is a refusal");
             assert!(is_refusal_tag(&format!(" {refused} ")), "{refused} trims");

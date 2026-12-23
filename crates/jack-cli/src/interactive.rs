@@ -11630,6 +11630,7 @@ impl ToolRunner for SessionRunner {
                     Err(message) => ToolOutput {
                         harness_authored: false,
                         floor_refused: false,
+                        guard_refused: false,
                         content: message,
                         blocks: None,
                         transcript: None,

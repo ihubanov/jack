@@ -337,7 +337,7 @@ pub fn result_rows(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<ToolRow> {
         ToolOutcome::Error { message } => {
             vec![ToolRow::detail(format!("error: {message}"), Tone::Error)]
         }
-        ToolOutcome::Denied { reason } => {
+        ToolOutcome::Denied { reason, .. } => {
             vec![ToolRow::detail(format!("denied: {reason}"), Tone::Warning)]
         }
     }
@@ -353,7 +353,7 @@ pub fn result_rows(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<ToolRow> {
 pub fn headless_summary(tool: Option<&str>, outcome: &ToolOutcome) -> String {
     match outcome {
         ToolOutcome::Error { message } => format!("error: {message}"),
-        ToolOutcome::Denied { reason } => format!("denied: {reason}"),
+        ToolOutcome::Denied { reason, .. } => format!("denied: {reason}"),
         ToolOutcome::Ok { content, data } => match ToolKind::from_name(tool) {
             ToolKind::Grep
             | ToolKind::Glob
@@ -1154,7 +1154,7 @@ pub fn card_output(outcome: &ToolOutcome) -> String {
     match outcome {
         ToolOutcome::Ok { content, .. } => content.clone(),
         ToolOutcome::Error { message } => message.clone(),
-        ToolOutcome::Denied { reason } => format!("denied: {reason}"),
+        ToolOutcome::Denied { reason, .. } => format!("denied: {reason}"),
     }
 }
 
@@ -1201,7 +1201,7 @@ pub fn card_body(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<String> {
             }
         },
         ToolOutcome::Error { message } => message.lines().map(str::to_string).collect(),
-        ToolOutcome::Denied { reason } => vec![format!("denied: {reason}")],
+        ToolOutcome::Denied { reason, .. } => vec![format!("denied: {reason}")],
     }
 }
 

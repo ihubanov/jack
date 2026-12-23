@@ -572,7 +572,7 @@ fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Ok { content, .. } => content.clone(),
         Outcome::Error { message, .. } => message.clone(),
-        Outcome::Denied { reason } => reason.clone(),
+        Outcome::Denied { reason, .. } => reason.clone(),
     }
 }
 

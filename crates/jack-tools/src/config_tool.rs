@@ -421,7 +421,7 @@ mod tests {
         let ask = json!({"layer": "user"});
         let out = runtime.invoke("Config", ask, &ctx()).await;
         match out {
-            Outcome::Denied { reason } => assert!(
+            Outcome::Denied { reason, .. } => assert!(
                 reason.contains("settings are not for the model"),
                 "the deny reason reaches the model: {reason}"
             ),
