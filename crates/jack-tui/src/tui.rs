@@ -302,6 +302,30 @@ fn is_table_row(line: &Line<'static>) -> bool {
     matches!(first, '\u{2502}' | '\u{250c}' | '\u{251c}' | '\u{2514}')
         && matches!(last, '\u{2502}' | '\u{2510}' | '\u{2524}' | '\u{2518}')
 }
+
+/// Whether a row is one of a FRAMED CODE BLOCK's own rows (#838) — a rule (`┌─…─┐`, `└─…┘`) or a
+/// body row (`│ … │`).
+///
+/// Such a row must keep the exact columns [`frame_code_block`] gave it: the box is laid out at ONE
+/// width, so folding it again at the prose budget (or prepending the answer gutter inside it) is
+/// what broke the right border off its edge and wrapped the lid onto a row of its own. It is the
+/// mirror of [`is_table_row`], which carries the same exemption for the same reason, and is found by
+/// the frame's own outside glyphs rather than by shape, because a body row's inner text is the
+/// model's and can look like anything.
+fn is_box_row(line: &Line<'static>) -> bool {
+    let mut glyphs = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .filter(|c| !c.is_whitespace());
+    if !matches!(glyphs.next(), Some('\u{2502}' | '\u{250c}' | '\u{2514}')) {
+        return false;
+    }
+    matches!(
+        glyphs.next_back(),
+        Some('\u{2502}' | '\u{2510}' | '\u{2518}')
+    )
+}
 /// A one-glyph marker for the exchange rule above a user turn; [`decorate_row`] expands it to the
 /// pane width at draw time, so the transcript stores a single-row line rather than a
 /// width-dependent run of glyphs.
@@ -327,12 +351,43 @@ const THINKING_CONT: &str = "    ";
 /// gutter.
 const CODE_INDENT: &str = "  ";
 
+/// #845 L1: the most body lines an UNTERMINATED fence may claim before the rest renders as prose.
+/// The body walk otherwise stops at EOF, so a model that opens a fence and never closes it makes
+/// `[copy]` hand back the tail of the answer — prose, other blocks and all — from a block that
+/// looks three lines tall. Bounded generously: a real snippet is far under this, while the tail of
+/// a reply it swallows is the defect. The count in the ack stays honest, but it can no longer be
+/// honest and enormous at once.
+const UNTERMINATED_FENCE_MAX_LINES: usize = 40;
+
 /// The left/right edge of a framed code block (#788). The body sits between the two, so the frame
 /// is unmistakably chrome and a drag that grabs it is visibly grabbing a border, not code.
 const FRAME_SIDE: char = '\u{2502}';
 
+/// The rule glyph of a framed block's top and bottom edges. Every body row is padded out to this
+/// same run's length (#838), so the box is ONE rectangle instead of a ragged right side.
+const FRAME_RULE: char = '\u{2500}';
+
+/// The frame's four corners (#838). The top rule and the bottom rule both open and close on the
+/// known right border, and the body rows' two bars land on the same columns — a corner that did not
+/// join would leave the wall visibly broken at the lid and floor.
+const FRAME_TOP_LEFT: char = '\u{250c}';
+const FRAME_TOP_RIGHT: char = '\u{2510}';
+const FRAME_BOTTOM_LEFT: char = '\u{2514}';
+const FRAME_BOTTOM_RIGHT: char = '\u{2518}';
+
 /// The `[copy]` control drawn at the top-right of a framed block (#788), and its filler.
 const COPY_LABEL: &str = "[copy]";
+
+/// What the control reads back as for a moment after a copy that WORKED (#838/B). Exactly
+/// [`COPY_LABEL`]'s six cells — no brackets — so the confirmation overwrites the control in place
+/// without moving the frame's right border, and the lid cannot grow by a cell on a paused copy.
+const COPIED_LABEL: &str = "copied";
+
+/// How long the control keeps saying [`COPIED_LABEL`] (#838/B). Long enough to be read after a
+/// click that lands on a busy screen, short enough that the box is not left advertising a stale
+/// press — the point is that the feedback exists at all, since before it the label was the only
+/// thing the operator pressed and it never changed.
+const COPY_FLASH: Duration = Duration::from_secs(2);
 
 /// The clickable `[copy]` control of one code block (#788): the screen cells the last frame painted
 /// it in, plus the block it copies.
@@ -907,6 +962,40 @@ fn sanitize_output_line(line: &str) -> String {
     out
 }
 
+/// #845 H1: strip the control characters out of a rendered markdown block.
+///
+/// The same rule as #460, applied to the MODEL's text instead of a job's: ratatui paints a cell's
+/// symbol verbatim, so a raw OSC 52 or CSI left in a fence body executes when the block is DRAWN —
+/// rewriting the operator's clipboard with bytes they never saw, or swallowing the rest of the
+/// frame until a BEL.
+///
+/// Unlike [`sanitize_output_line`] this drops the control characters but KEEPS the sequence's
+/// payload as text (`ESC ]52;c;<b64> BEL` draws as `]52;c;<b64>`). That is the shape #845 wants:
+/// the cells carry no ESC, and the text `[copy]` hands back is the source minus its control
+/// characters — the payload itself is already Base64 (see `osc52`), so leaving it readable is
+/// harmless while consuming it would silently shorten the code the operator asked for.
+fn sanitize_block_text(text: &str) -> String {
+    // `\n` and `\t` are themselves control characters, so both are kept explicitly: dropping the
+    // newlines would weld the whole block onto one line.
+    text.chars()
+        .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect()
+}
+
+/// #845 L3: fit the copy ack into the row it rides.
+///
+/// `copy failed: {why}` carries an OS error verbatim and is unbounded. The ack is placed AHEAD of
+/// the counter, so an over-long one runs the row past its width and the tail — the counter, the
+/// `failed` label — is what gets clipped. Cut it and mark the cut: a shortened hint still answers.
+fn fit_hint(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// Which conversation the transcript pane shows (#387). An **agent id, not an index**: the agent
 /// list is append-only and a row may vanish, so toggling on an index would silently retarget the
 /// view. A vanished id degrades to main.
@@ -1057,7 +1146,7 @@ impl AgentTranscript {
             // #549: a table row is exempt from the fold here for the same reason it is on main's
             // path — `render_table` already laid it out to the pane, and folding it at the reading
             // cap would re-squeeze the grid the fix just widened.
-            let rows = if is_table_row(&line) {
+            let rows = if is_table_row(&line) || is_box_row(&line) {
                 vec![(line.spans.clone(), FoldKind::Line)]
             } else {
                 fold_answer_spans(&line.spans, fold_budget)
@@ -2067,6 +2156,10 @@ pub struct TuiUi<B: Backend> {
     selection_view: Mutex<Option<SelectionView>>,
     /// The `copied N chars` footer hint and when it was set (#343) — dropped once stale.
     copy_hint: Mutex<Option<(String, Instant)>>,
+    /// #838/B: what a block's `[copy]` control says for a moment after a copy that WORKED — the
+    /// block number and when. The control is the only thing the operator pressed, so the frame has
+    /// to answer on it: a copy that only flicked a status line elsewhere read as a dead button.
+    copy_flash: Mutex<Option<(usize, Instant)>>,
     /// #771: how many lines the bottom bar draws — `1` (the default) or `2`. Resolved once at
     /// launch from `ui.status_lines`; `1` must stay byte-identical to the footer without it.
     status_lines: Mutex<u8>,
@@ -2369,6 +2462,7 @@ impl<B: Backend> TuiUi<B> {
             selection: Mutex::new(None),
             selection_view: Mutex::new(None),
             copy_hint: Mutex::new(None),
+            copy_flash: Mutex::new(None),
             status_lines: Mutex::new(1),
             tips_shown: Mutex::new(Vec::new()),
             tip_slot: Mutex::new(None),
@@ -3728,9 +3822,11 @@ impl<B: Backend> TuiUi<B> {
         if text.trim().is_empty() {
             return false;
         }
-        self.copy_to_clipboard(&text);
         let chars = text.chars().count();
-        *self.copy_hint.lock().unwrap() = Some((format!("copied {chars} chars"), Instant::now()));
+        *self.copy_hint.lock().unwrap() = Some(match self.copy_to_clipboard(&text) {
+            Ok(()) => (format!("copied {chars} chars"), Instant::now()),
+            Err(why) => (format!("copy failed: {why}"), Instant::now()),
+        });
         self.draw();
         true
     }
@@ -3754,12 +3850,32 @@ impl<B: Backend> TuiUi<B> {
             self.draw();
             return false;
         };
-        self.copy_to_clipboard(&source);
-        let lines = source.lines().count();
-        *self.copy_hint.lock().unwrap() = Some((
-            format!("copied block {number} ({lines} lines)"),
-            Instant::now(),
-        ));
+        match self.copy_to_clipboard(&source) {
+            Ok(()) => {
+                let lines = source.lines().count();
+                // #838/B: answer on the control the operator actually pressed — it reads
+                // `copied` for a moment, and the status line carries the count for the ones who
+                // click because they wanted to know what happened, not because they saw a hint.
+                *self.copy_flash.lock().unwrap() = Some((number, Instant::now()));
+                // #788: the hint NAMES the block as well as the count. Resolution is by number and a
+                // wrong resolution is the bug that numbering exists to fix, so the one line that
+                // says what happened has to carry the number it happened for.
+                *self.copy_hint.lock().unwrap() = Some((
+                    format!("copied {lines} lines from block {number}"),
+                    Instant::now(),
+                ));
+            }
+            Err(why) => {
+                // No flash: the label has nowhere to put a reason, and the failure is the part
+                // that must not be missed. The block NUMBER stays in the reason for the same
+                // purpose as on the success path (#788): resolution is by number, so a copy that
+                // fails must still say which block it failed for.
+                *self.copy_hint.lock().unwrap() = Some((
+                    format!("copy failed on block {number}: {why}"),
+                    Instant::now(),
+                ));
+            }
+        }
         self.draw();
         true
     }
@@ -3887,10 +4003,11 @@ impl<B: Backend> TuiUi<B> {
             _ => String::new(),
         };
         if !text.is_empty() {
-            self.copy_to_clipboard(&text);
             let chars = text.chars().count();
-            *self.copy_hint.lock().unwrap() =
-                Some((format!("copied {chars} chars"), Instant::now()));
+            *self.copy_hint.lock().unwrap() = Some(match self.copy_to_clipboard(&text) {
+                Ok(()) => (format!("copied {chars} chars"), Instant::now()),
+                Err(why) => (format!("copy failed: {why}"), Instant::now()),
+            });
         }
         // No new output arrived while the drag was held: the frame is still at the tail, so go
         // live again rather than leaving the user pinned at the bottom of the history.
@@ -4005,20 +4122,42 @@ impl<B: Backend> TuiUi<B> {
 
     /// Copy `text` to the user's clipboard (#343): emit OSC 52 to the terminal, and — when a
     /// display server and a clipboard tool are present — also feed that tool, so a terminal that
-    /// drops OSC 52 still copies. Both are best-effort; neither failure is surfaced.
-    fn copy_to_clipboard(&self, text: &str) {
+    /// drops OSC 52 still copies. Both are best-effort — but #838/B makes the OUTCOME visible:
+    /// `Err` carries the reason when there was no channel at all, so the caller can say
+    /// `copy failed: …` instead of claiming a copy into nowhere. A pty is a channel (OSC 52 travels
+    /// it, which is the only thing there is over SSH); with no pty the clipboard tools need a
+    /// display, and with neither there is nowhere for the bytes to go.
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
         use std::io::Write as _;
+        // #838/B: a headless pty has a tty, so the failure arm below is unreachable there and the
+        // `copy failed:` path could only be witnessed by luck. This makes it forcible, with the
+        // caller's own reason, so a gate can prove the message instead of assuming it.
+        if let Some(why) = std::env::var_os("JACK_CLIPBOARD_FAIL") {
+            return Err(why.to_string_lossy().into_owned());
+        }
         let mut out = std::io::stdout();
-        if crossterm::tty::IsTty::is_tty(&out) {
-            let _ = out.write_all(&osc52(text));
-            let _ = out.flush();
+        let on_tty = crossterm::tty::IsTty::is_tty(&out);
+        if on_tty {
+            out.write_all(&osc52(text))
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("osc 52 write: {e}"))?;
         }
         // Clipboard tools need a display to talk to; a bare pty session has none.
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return;
+        let on_display =
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !on_display {
+            return if on_tty {
+                Ok(())
+            } else {
+                Err("no tty for OSC 52 and no DISPLAY".to_string())
+            };
         }
         let Some((cmd, args)) = clipboard_tool() else {
-            return;
+            return if on_tty {
+                Ok(())
+            } else {
+                Err("no tty for OSC 52 and no clipboard tool (wl-copy/xclip/xsel)".to_string())
+            };
         };
         let payload = text.to_owned();
         let _ = std::thread::spawn(move || {
@@ -4037,6 +4176,7 @@ impl<B: Backend> TuiUi<B> {
             }
             let _ = child.wait();
         });
+        Ok(())
     }
 
     /// Toggle the full-screen transcript scrollback view (**T-44**) and redraw. The interactive key
@@ -5378,6 +5518,12 @@ impl<B: Backend> TuiUi<B> {
         bar_width: u16,
         waiting_for_you: bool,
     ) -> Vec<Span<'static>> {
+        // #845 L3+L4: the hint is shaped ONCE, for BOTH bar arms, before either one places it:
+        // sanitized (a `JACK_CLIPBOARD_FAIL` is operator text and can carry an ESC) and fitted to
+        // the row (a formatted IO error is unbounded, and the ack sits ahead of the counter, so an
+        // over-long reason is what pushes the tail off the bar).
+        let copy_hint =
+            copy_hint.map(|hint| fit_hint(&sanitize_output_line(&hint), bar_width as usize));
         if theme.is_irc() {
             // #738: the irc bar is a colour block with its own field set; its `status` already
             // rides the end of the row.
@@ -5388,19 +5534,34 @@ impl<B: Backend> TuiUi<B> {
             // with it and the `…` landed on a bracket. The fields are still built first and are
             // higher priority — the status only claims `STATUS_FLOOR` cells before one gives way —
             // but the cut now always lands in the notice, which is the shape the issue promises.
-            return self.irc_status_spans(theme, status, working, bar_width as usize);
+            // #838/B: the irc bar has no acknowledgement of its own — before this the `copied N
+            // lines` was built and then dropped on the floor for every irc frame, which is the
+            // theme in the operator's screenshot. The hint rides the notice slot instead.
+            //
+            // #845 L2: the hint OUTRANKS a status here, matching the normal bar below. Ranking
+            // `status` first made every ack silent on this theme whenever anything was up — and the
+            // irc frame is exactly where #838/B was filed from, so the two bars disagreed on the
+            // one rule that fix exists for. A stale status (`■ stopped`, an error already read)
+            // returns by itself when the hint goes stale.
+            let notice = copy_hint.unwrap_or_else(|| status.to_string());
+            return self.irc_status_spans(theme, &notice, working, bar_width as usize);
         }
         let two_line = self.status_lines() >= 2;
         // The precedence the row has always had: a stop label, then the `copied` ack. A live notice
         // only exists while a turn runs, where neither of those is up.
-        let head: Vec<Span<'static>> = if !status.is_empty() {
-            vec![Span::styled(
-                status.to_string(),
-                Style::default().fg(theme.resolve(Token::StatusText)),
-            )]
-        } else if let Some(hint) = copy_hint {
+        //
+        // #838/B: the ack now OUTRANKS the stop label. A copy is a direct answer to a press the
+        // operator made a moment ago; `■ stopped` sits there indefinitely, so ranking it first
+        // meant that copying just after an interrupt said nothing at all. The label returns by
+        // itself when the ack goes stale.
+        let head: Vec<Span<'static>> = if let Some(hint) = copy_hint {
             vec![Span::styled(
                 hint,
+                Style::default().fg(theme.resolve(Token::StatusText)),
+            )]
+        } else if !status.is_empty() {
+            vec![Span::styled(
+                status.to_string(),
                 Style::default().fg(theme.resolve(Token::StatusText)),
             )]
         } else {
@@ -6349,7 +6510,11 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 cont_budget
             };
-            let rows = if is_table_row(&line) {
+            let rows = if is_table_row(&line) || is_box_row(&line) {
+                // #838: a framed block's rows are exempt too. `frame_code_block` already laid the
+                // box out at ONE width and folded its own body to fit between the bars, so folding
+                // it again here would re-break rows the box had padded and push the right border
+                // off its column.
                 vec![(line.spans.clone(), FoldKind::Line)]
             } else {
                 fold_answer_spans_with_first(&line.spans, first, cont_budget)
@@ -9609,11 +9774,24 @@ impl<B: Backend> TuiUi<B> {
             // buffer rather than recomputed, so a label the fit clipped away has no target and a
             // scrolled one tracks its row. Cleared first: a label that scrolled off screen must not
             // keep a dead cell that swallows the next press.
+            // #838/B: the block whose control just copied, while the flash lasts. It is read here,
+            // per frame, and painted OVER the drawn cells below — never baked into the transcript
+            // line, because a committed line is never re-rendered, so a baked `copied` would never
+            // appear and never revert. Painting it here also leaves the pane cache holding the plain
+            // `[copy]`, which is exactly what the flash expires back to.
+            let flash = self
+                .copy_flash
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < COPY_FLASH)
+                .map(|(number, _)| *number);
             {
                 let mut labels = self.copy_labels.lock().unwrap();
                 labels.clear();
                 for dy in 0..pane_area.height {
                     let y = pane_area.y + dy;
+                    // Drain rather than read: the confirmed cells are written to the same buffer.
                     let mut row = String::new();
                     for x in pane_area.x..pane_area.x + pane_area.width {
                         row.push_str(f.buffer_mut()[(x, y)].symbol());
@@ -9633,13 +9811,30 @@ impl<B: Backend> TuiUi<B> {
                     // `find` is a BYTE offset; the row may hold a multi-byte code symbol before the
                     // label, so the column must be counted in cells.
                     let col = text_width(&row[..at]);
-                    if col + COPY_LABEL.len() > pane_area.width as usize {
+                    if col + COPIED_LABEL.len() > pane_area.width as usize {
                         continue;
                     }
+                    // The confirmation is the same six cells as the control, so it overwrites it in
+                    // place — the lid's right border and the box's one width do not budge.
+                    let word = if flash == Some(number) {
+                        let x = pane_area.x + col as u16;
+                        let style = Style::default()
+                            .fg(theme.resolve(Token::Success))
+                            .add_modifier(Modifier::BOLD);
+                        for (i, ch) in COPIED_LABEL.chars().enumerate() {
+                            if let Some(cell) = f.buffer_mut().cell_mut((x + i as u16, y)) {
+                                cell.set_symbol(&ch.to_string());
+                                cell.set_style(style);
+                            }
+                        }
+                        COPIED_LABEL
+                    } else {
+                        COPY_LABEL
+                    };
                     labels.push(CopyLabel {
                         x: pane_area.x + col as u16,
                         y,
-                        width: COPY_LABEL.len() as u16,
+                        width: word.len() as u16,
                         number,
                     });
                 }
@@ -11174,16 +11369,51 @@ fn leading_gutter(cells: &[char]) -> usize {
 /// dashes-only fence line and a blank separator line in the copy.
 fn is_frame_rule(cells: &[char]) -> bool {
     let text: String = cells.iter().filter(|c| **c != CELL_CONTINUATION).collect();
-    if text.contains(COPY_LABEL) && text.contains('\u{2500}') {
-        return true;
-    }
     let trimmed = text.trim();
-    !trimmed.is_empty()
-        && trimmed.chars().any(|c| c == '\u{2500}')
-        && !trimmed.ends_with(FRAME_SIDE)
-        && trimmed
-            .chars()
-            .all(|c| c == '\u{2500}' || c == FRAME_SIDE || c == ' ')
+    // #845: the frame sits BEHIND the answer's gutter, so both rules arrive as `│ └───…┘` — a bar,
+    // then the corner. Testing the corner at index 0 saw a bar, decided the row was a body row, and
+    // a drag across the block pasted the whole ruled floor (`21723`). Skip that gutter run first, so
+    // what the test looks at is the frame's own shape.
+    let frame = trimmed.trim_start_matches([' ', FRAME_SIDE]);
+    // #838: both rules now open on a corner and the lid closes on one too, so the shape test is
+    // "a corner, then a run of rule glyphs" — the cell right after a corner is ALWAYS a rule. A
+    // body row opens on the bar and has a space there instead, and a body line of the author's own
+    // `─` characters is still a body row because its second cell is a space.
+    let cornered = frame
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, FRAME_TOP_LEFT | FRAME_BOTTOM_LEFT));
+    if !cornered || frame.chars().nth(1) != Some(FRAME_RULE) {
+        // The pre-#838 lid (`│ ─── …`) is still a rule if it carries the label.
+        return trimmed.contains(COPY_LABEL) && trimmed.contains(FRAME_RULE);
+    }
+    // #845: the lid carries the `[copy]` label BETWEEN its own glyphs, and the block's own ordinal
+    // (`[1]`) beside it. Neither is a frame glyph, so the all-glyph test has to run on the row with
+    // both taken out. Before this the cornered lid could never satisfy it, the lid was no longer a
+    // rule at all, and `join_rows` stopped skipping it — a drag across the block (`21723`) pasted
+    // the ruled lid into the code above the body.
+    let mut bare = String::with_capacity(frame.len());
+    let mut bracketed = false;
+    for ch in frame.chars() {
+        match ch {
+            '[' => bracketed = true,
+            ']' if bracketed => bracketed = false,
+            c if !bracketed => bare.push(c),
+            _ => {}
+        }
+    }
+    bare.chars().all(|c| {
+        matches!(
+            c,
+            FRAME_RULE
+                | FRAME_SIDE
+                | FRAME_TOP_LEFT
+                | FRAME_TOP_RIGHT
+                | FRAME_BOTTOM_LEFT
+                | FRAME_BOTTOM_RIGHT
+                | ' '
+        )
+    })
 }
 
 /// The text a row span covers (#343): the cells between the endpoints, joined as the screen was
@@ -12149,6 +12379,11 @@ fn render_markdown_blocks(
     // STREAMING frame, because `clip_streaming_tail` keeps the trailing newline (#478): without
     // this the blank row would flicker in on every delta and vanish at commit.
     let text = &normalise_block_text(text);
+    // #845 H1: sanitize ONCE here, before any block is lexed. Both the drawn cells and the
+    // `RenderedBlock::source` below come from `lines`, so this single call keeps what the operator
+    // sees and what `[copy]` puts on the clipboard the same string — and it covers prose and fence
+    // bodies alike, which a per-`code_line` fix would not.
+    let text = &sanitize_block_text(text);
     // T-28 (spec §6.1 `hasMarkdownSyntax`): a fast path that skips the block lexer and the inline
     // scanner entirely for plain text — no heading/list/quote/fence/table marker and no inline
     // `**`/`` ` ``/link. The output is byte-identical to the general path over `inline_spans`
@@ -12185,12 +12420,28 @@ fn render_markdown_blocks(
             while i < lines.len() && !is_fence(lines[i]) {
                 i += 1;
             }
+            // #845 L1: an UNTERMINATED fence otherwise swallows every remaining line of the
+            // message — the prose after it, other blocks' text — so `[copy]` on what looks like a
+            // three-line snippet hands back the tail of the answer. Bound the body at the cap: the
+            // walk stops there, and the rest renders as ordinary prose, so the drawn block and its
+            // source stay bounded and still agree.
+            // #845 v2 M1: the clamp must not deduct a line it has already left for prose. At EOF
+            // `i == lines.len()` and the line below only claims one when a CLOSING fence exists, so
+            // the body stops at the cap itself and the first dropped line is re-read as prose;
+            // `- 1` here made the body 39 lines and stepped over the 40th, which then drew nowhere.
+            let unterminated = i >= lines.len();
+            if unterminated && i > body_start + UNTERMINATED_FENCE_MAX_LINES {
+                i = body_start + UNTERMINATED_FENCE_MAX_LINES;
+            }
             // #788: a fence is FRAMED now, and the frame's row count depends on nothing but the
             // body, so the block — with its language, its number and the pane width — is still the
             // cache unit (T-29). The width is in the key because the top rule fits to it, so a
             // resize re-frames instead of replaying a rule built for the old pane.
             let body = lines[body_start..i].join("\n");
             let number = base + blocks.len() + 1;
+            // #838/B: the control's flash is NOT in this key. It is painted over the drawn cells
+            // after the pane is captured, so a flash neither re-renders the block nor lands in the
+            // frame cache — the cached cells keep `[copy]`, which is what the overlay reverts to.
             let key = format!("frame\u{1f}{available}\u{1f}{number}\u{1f}{lang}\u{1f}{body}");
             let top = out.len();
             let framed = cache.get_or_render(key, || {
@@ -12212,7 +12463,12 @@ fn render_markdown_blocks(
                 lang: lang.clone(),
                 number,
             });
-            i += 1; // the closing fence, or one past EOF when unterminated
+            // #845 v2 M1: only a real closing fence is stepped over. Unterminated, `i` already
+            // points at the first line the clamp dropped, so leaving it there re-reads that line as
+            // prose instead of skipping it into neither the block nor the prose.
+            if !unterminated {
+                i += 1; // the closing fence
+            }
             continue;
         }
         // A GFM table: a `|`-row immediately followed by a delimiter row.
@@ -12267,43 +12523,108 @@ fn frame_code_block(
 ) -> Vec<Line<'static>> {
     let side = Style::default().fg(theme.resolve(Token::Rule));
     let dim = Style::default().fg(theme.resolve(Token::DimDetail));
-    // The control is labelled with the number the chord takes, so the keyboard path is discoverable
-    // from the block itself rather than only from the docs.
-    let label = format!("[{number}] {COPY_LABEL}");
     let rule_style = Style::default().fg(theme.resolve(Token::Rule));
-    let mut top: Vec<Span<'static>> = Vec::new();
-    if lang.is_empty() {
-        top.push(Span::styled(format!("{FRAME_SIDE} "), side));
+    // The control is labelled with the number the chord takes, so the keyboard path is discoverable
+    // from the block itself rather than only from the docs. #838/B: the confirmation is NOT rendered
+    // here — a copied transcript line is never re-rendered, so a label baked in at render time would
+    // never appear and never revert. The frame always draws `[copy]` and the draw path overlays
+    // `copied` on the cells it finds, which is also what makes the flash expire on its own.
+    let label = format!("[{number}] {COPY_LABEL}");
+    let label_style = dim;
+
+    // #838: the box is ONE width, `available` — the sum of the two bars and `inner` cells between
+    // them. The top rule fills `inner` and right-aligns the control on it, every body row pads out
+    // to `inner`, and the bottom rule fills `inner`, so the right border lands on one column for
+    // every row instead of following each row's own content length. `content_cols` is what a body
+    // row may spend on code once its bar, indent and closing bar are paid for; the bodies are folded
+    // to it HERE, so a wrapped row is padded like any other instead of overflowing.
+    let inner = available.saturating_sub(2);
+    // The body's own spans already open with `CODE_INDENT`, and it is INSIDE this budget, so what
+    // the content may spend is the bars and the single space that separates them from it, less than
+    // `inner`: the left `FRAME_SIDE " "` and the right `" " FRAME_SIDE` cost two each and sit
+    // OUTSIDE the code. Budgeting `inner - 4` (that is, counting those four against `inner` too)
+    // drew every body row two cells short of a lid that is `inner + 2`, which is what left the right
+    // border one column to the left of the corners (#838/A).
+    let content_cols = inner.saturating_sub(2);
+
+    // Body styling (#838/C): code stands apart from the prose around it. Emphasis is ITALIC, which
+    // degrades to the plain foreground on a terminal without it; the mono theme already separates
+    // everything with glyphs and a modifier would fight its own palette, so it keeps the colour.
+    // The body's tokens are untouched — this only adds the emphasis over the highlighter's colours.
+    let emphasise = if theme.is_mono() {
+        Modifier::empty()
     } else {
-        top.push(Span::styled(format!("{FRAME_SIDE} {lang} "), dim));
+        Modifier::ITALIC
+    };
+    let body_style = |base: Style| base.add_modifier(emphasise);
+
+    // The top rule: a corner, a rule, the language, the rule again, then the control flush against
+    // the right corner. The corners join the rule at both ends, so the lid is part of the box. What
+    // sits BETWEEN the corners is laid out to exactly `inner`, so the lid closes on the same column
+    // as every body row and the floor.
+    let label_w = text_width(&label);
+    // A pane too narrow for the control keeps the plain ruled lid; the chord still copies it.
+    let keep_label = inner >= label_w + 6;
+    let label_part = if keep_label { label_w } else { 0 };
+    let lang_part = if lang.is_empty() {
+        String::new()
+    } else {
+        let room = inner.saturating_sub(3);
+        let mut word = format!(" {lang} ");
+        while text_width(&word) > room && word.chars().count() > 2 {
+            word.remove(1);
+        }
+        word
+    };
+    // `1` for the leading rule, plus the trailing ` ` before a control that is actually drawn.
+    let fill =
+        inner.saturating_sub(1 + text_width(&lang_part) + label_part + usize::from(keep_label));
+    let mut top: Vec<Span<'static>> = vec![Span::styled(FRAME_TOP_LEFT.to_string(), side)];
+    top.push(Span::styled(FRAME_RULE.to_string(), rule_style));
+    if !lang_part.is_empty() {
+        top.push(Span::styled(lang_part, dim));
     }
-    // The rule runs to the pane and carries the control at its right end, so `[copy]` sits in the
-    // same column for every block. A pane too narrow for both keeps the control (it is the useful
-    // half) and drops the run.
-    let used: usize = top.iter().map(|s| s.width()).sum::<usize>() + 1 + text_width(&label) + 2;
-    let fill = available.saturating_sub(used).max(2);
-    top.push(Span::styled("\u{2500}".repeat(fill), rule_style));
-    top.push(Span::styled(" ", side));
-    top.push(Span::styled(label, dim));
-    top.push(Span::styled(format!(" {FRAME_SIDE}"), side));
+    top.push(Span::styled(
+        FRAME_RULE.to_string().repeat(fill),
+        rule_style,
+    ));
+    if label_part > 0 {
+        top.push(Span::styled(" ".to_string(), side));
+        top.push(Span::styled(label, label_style));
+    }
+    top.push(Span::styled(FRAME_TOP_RIGHT.to_string(), side));
 
     let mut out = vec![Line::from(top)];
     for line in body {
-        // The highlighted row already opens with `CODE_INDENT`; adding the bar inside that indent
-        // keeps the highlight spans' own columns intact.
-        let mut inner = code_line(lang, line, theme);
-        let mut spans = vec![Span::styled(format!("{FRAME_SIDE} "), side)];
-        spans.append(&mut inner.spans);
-        spans.push(Span::styled(format!(" {FRAME_SIDE}"), side));
-        out.push(Line::from(spans));
+        // The highlighted row already opens with `CODE_INDENT`; adding the bar outside it keeps the
+        // highlight spans' own columns intact. Folding the CODE spans alone at `content_cols` gives
+        // every wrapped piece the same indent the first one carries.
+        let inner_line = code_line(lang, line, theme);
+        for (row, _kind) in fold_answer_spans(&inner_line.spans, content_cols.max(1)) {
+            let used: usize = row.iter().map(|s| s.width()).sum();
+            let pad = content_cols.saturating_sub(used);
+            let mut spans = vec![Span::styled(format!("{FRAME_SIDE} "), side)];
+            spans.extend(row.into_iter().map(|mut s| {
+                s.style = body_style(s.style);
+                s
+            }));
+            if pad > 0 {
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    body_style(Style::default().fg(theme.resolve(Token::StatusText))),
+                ));
+            }
+            spans.push(Span::styled(format!(" {FRAME_SIDE}"), side));
+            out.push(Line::from(spans));
+        }
     }
-    out.push(Line::from(Span::styled(
-        format!(
-            "{FRAME_SIDE}{}",
-            "\u{2500}".repeat(available.saturating_sub(2))
-        ),
+    let mut bottom: Vec<Span<'static>> = vec![Span::styled(FRAME_BOTTOM_LEFT.to_string(), side)];
+    bottom.push(Span::styled(
+        FRAME_RULE.to_string().repeat(inner),
         rule_style,
-    )));
+    ));
+    bottom.push(Span::styled(FRAME_BOTTOM_RIGHT.to_string(), side));
+    out.push(Line::from(bottom));
     out
 }
 
@@ -12589,7 +12910,12 @@ fn thinking_lines(
     }
     // #790: same rule as a reply — a trailing newline must not leave a bare `⋯` row, and a
     // paragraph break inside the block keeps exactly one.
-    normalise_block_text(text)
+    // #845 v2 N1: a thought is MODEL text on the same draw path a reply takes but it never reaches
+    // `render_markdown_blocks`, so H1's choke point missed it: a raw OSC 52 in reasoning still
+    // executed at DRAW time and rewrote the clipboard behind text only ever read as code. Sanitized
+    // to the same rule here, so both renderers read one source of truth and no call site remembers.
+    let text = sanitize_block_text(text);
+    normalise_block_text(text.as_str())
         .lines()
         .flat_map(|line| {
             let row = format!("{THINKING_PREFIX}{line}");
@@ -14663,6 +14989,45 @@ mod tests {
         );
     }
 
+    /// #845 v2 N1: an OSC 52 inside model REASONING must not reach a cell either.
+    ///
+    /// H1 sanitised the markdown choke point, but a thought is a different draw path — it reaches
+    /// cells through `thought_rows` and never through `render_markdown_blocks` — so a raw sequence in
+    /// reasoning still executed at DRAW time and could rewrite the clipboard behind text the operator
+    /// only ever read as code.
+    #[test]
+    fn a_raw_osc52_in_a_thought_never_reaches_the_tty_845() {
+        let theme = Theme::dark();
+        let text = "here is the escape \u{1b}]52;c;aGk=\u{7} and done\nsecond thought";
+        let rows = thinking_lines(text, false, &theme, None);
+        let drawn: String = rows
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+            .collect();
+        assert!(
+            !drawn.contains('\u{1b}'),
+            "no ESC may survive into a drawn thought cell, got {drawn:?}"
+        );
+        assert!(
+            !drawn.contains('\u{7}'),
+            "no BEL may survive into a drawn thought cell, got {drawn:?}"
+        );
+        assert!(
+            drawn.contains("]52;c;aGk="),
+            "the OSC 52 payload must stay readable, got {drawn:?}"
+        );
+        assert!(
+            drawn.contains("here is the escape") && drawn.contains("and done"),
+            "the text around the sequence must survive, got {drawn:?}"
+        );
+        // The load-bearing one: a naive control-character filter drops the newline and welds the
+        // block onto a single row. The helper keeps `\n`, so both thoughts still draw separately.
+        assert!(
+            drawn.contains("second thought"),
+            "the second thought line must survive, got {drawn:?}"
+        );
+    }
+
     /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
     #[test]
     fn base64_encode_matches_the_rfc4648_vectors() {
@@ -14856,6 +15221,94 @@ mod tests {
             base64_decode(std::str::from_utf8(interior).unwrap()).as_deref(),
             Some(source),
             "the payload must decode to the block's own text, ESC and BEL intact"
+        );
+    }
+
+    /// #845 H1: a raw OSC 52 sequence inside a fenced block must never reach the tty.
+    ///
+    /// Ratatui paints a cell's symbol verbatim, so before this the sequence EXECUTED when the block
+    /// was drawn — rewriting the operator's clipboard with bytes they never saw, while `[copy]`
+    /// told them, in the strongest available way, that the clipboard held this code. The body must
+    /// draw with no ESC or BEL in any cell; the copy stays the source minus those control
+    /// characters, with the (already Base64) payload readable rather than consumed.
+    #[test]
+    fn a_raw_osc52_in_a_code_block_never_reaches_the_tty_845() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::default();
+        let doc = "```sh\nprintf '\u{1b}]52;c;aGk=\u{7}'\n```\n";
+        let (rendered, blocks) =
+            render_markdown_blocks(doc, &theme, tool_render::ROW_WRAP, &mut cache, 0);
+        let drawn: String = rendered
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+            .collect();
+        assert!(
+            !drawn.contains('\u{1b}'),
+            "no ESC may survive into a drawn cell, got {drawn:?}"
+        );
+        assert!(
+            !drawn.contains('\u{7}'),
+            "no BEL may survive into a drawn cell, got {drawn:?}"
+        );
+        assert!(
+            drawn.contains("]52;c;aGk="),
+            "the OSC 52 payload must stay readable after its introducer, got {drawn:?}"
+        );
+        assert_eq!(blocks.len(), 1, "the fence must register exactly one block");
+        assert_eq!(
+            blocks[0].source, "printf ']52;c;aGk='\n",
+            "the copied text is the source minus its control characters"
+        );
+    }
+
+    /// #845 L1: an unterminated fence must not make `[copy]` hand back the tail of the answer.
+    ///
+    /// The body walk stops at a closing fence or EOF, so a model that opens one and never closes it
+    /// registered every remaining line — prose, other blocks and all — from a block that looks three
+    /// lines tall. The body is bounded, and the rest renders as ordinary prose.
+    /// #845 v2 M1: `<=` alone let a clamp that lost a line pass, so the count is pinned EXACTLY and
+    /// the boundary is asserted from both sides — the last kept line is in the block, the first
+    /// dropped line is drawn as prose. Every body line must render somewhere.
+    #[test]
+    fn an_unterminated_fence_does_not_swallow_the_rest_of_the_message_845() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::default();
+        let mut doc = String::from("```sh\necho one\n");
+        for n in 0..UNTERMINATED_FENCE_MAX_LINES + 20 {
+            doc.push_str(&format!("filler {n}\n"));
+        }
+        doc.push_str("closing prose\n");
+        let (rendered, blocks) =
+            render_markdown_blocks(&doc, &theme, tool_render::ROW_WRAP, &mut cache, 0);
+        assert_eq!(blocks.len(), 1, "the fence must register exactly one block");
+        let copied = blocks[0].source.lines().count();
+        assert_eq!(
+            copied, UNTERMINATED_FENCE_MAX_LINES,
+            "the block must claim the cap EXACTLY, not one short and not more, claimed {copied}"
+        );
+        // The last line inside the cap is the cap's own boundary: dropping it is invisible to a
+        // `<=` test but loses a body line, which is what M1 was.
+        let last_kept = UNTERMINATED_FENCE_MAX_LINES - 2; // `echo one` is body line 0
+        assert!(
+            blocks[0].source.contains(&format!("filler {last_kept}")),
+            "the last body line must stay in the block, got {:?}",
+            blocks[0].source
+        );
+        // The first line past the cap must not vanish: it is prose, and it must still be drawn.
+        let first_dropped = last_kept + 1;
+        let drawn: String = rendered.iter().map(|l| l.to_string()).collect();
+        assert!(
+            drawn.contains(&format!("filler {first_dropped}")),
+            "the first line past the cap must render as prose, not vanish; drawn {drawn:?}"
+        );
+        assert!(
+            !blocks[0].source.contains("closing prose"),
+            "the trailing prose must fall outside the block, got {:?}",
+            blocks[0].source
+        );
+        assert!(
+            drawn.contains("closing prose"),
+            "the trailing prose must still be drawn, got {drawn:?}"
         );
     }
 
@@ -21529,13 +21982,18 @@ mod tests {
             .iter()
             .position(|r| r.contains(COPY_LABEL))
             .expect("the block must be framed (#790)");
-        // The bottom rule: the last row whose text, past any leading bar, is nothing but the rule
-        // glyph. (The top rule carries the label; the bottom one is a bare run behind the bar.)
+        // The bottom rule: the last row that is nothing but rule glyphs and the corners they join.
+        // #838 closed the box on corners, so this row reads `└───┘` and no longer opens on a bar —
+        // the old detector stripped a leading `│` and then demanded pure `─`, which the closing
+        // corner breaks. The lid above it opens on `┌` AND carries the label, so the two rules stay
+        // distinct and `rposition` cannot pick the lid.
         let bottom_i = drawn
             .iter()
             .rposition(|r| {
                 let t = r.trim().trim_start_matches(FRAME_SIDE).trim();
-                !t.is_empty() && t.chars().all(|c| c == '\u{2500}')
+                !t.is_empty()
+                    && t.chars()
+                        .all(|c| matches!(c, FRAME_RULE | FRAME_BOTTOM_LEFT | FRAME_BOTTOM_RIGHT))
             })
             .expect("the frame's bottom rule must be drawn");
         assert!(
