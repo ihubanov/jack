@@ -1182,20 +1182,97 @@ pub(crate) fn plugin_mcp_servers(
         .collect()
 }
 
-/// The `mcpServers` map of `<root>/.mcp.json` — the plugin's MCP declaration (§4.4).
+/// The `mcpServers` declared by a plugin root, merged from BOTH places a root can declare them.
 ///
-/// A root without the file, or with an unreadable/malformed one, contributes nothing: the same
-/// fail-open posture as [`plugin_hooks`], and the one the session's own bridging already takes for
-/// a plugin whose declaration will not parse (spec §8.5: skipped, never fatal).
+/// 1. `<root>/.claude-plugin/plugin.json`'s `mcpServers` — the portable manifest field. It is
+///    either an inline `{ name → entry }` object or a string path to a JSON file carrying that
+///    object (resolved relative to the root).
+/// 2. `<root>/.mcp.json` — Jack's established plugin-server location (§4.4).
 ///
-/// The parse is `jack_config::read_mcp_servers` — the SAME leaf the settings/`.mcp.json` discovery
-/// path uses, so this adds a discovery point and not a second parser of the `mcpServers` shape.
-fn read_mcp_servers(
+/// `.mcp.json` is merged LAST, so it WINS on a name collision: every plugin that declared a server
+/// there keeps the exact entry it declared, and adding the manifest field can only ADD servers, never
+/// silently displace one. A server declared in both places is therefore registered exactly once.
+///
+/// A root without either file, or with an unreadable/malformed one, contributes nothing: the same
+/// fail-open posture as [`plugin_hooks`], and the one the session's own bridging already takes for a
+/// plugin whose declaration will not parse (spec §8.5: skipped, never fatal).
+///
+/// `${user_config.*}` placeholders are NOT resolved — Jack has no keychain here. A server whose
+/// entry references one is DROPPED rather than registered with a literal placeholder (a literal
+/// would spawn a bogus command and fail confusingly, where dropping plus a named warning is what the
+/// operator can act on). The warning names the plugin, the server, and the variable.
+pub(crate) fn read_mcp_servers(
     root: &std::path::Path,
 ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-    jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
-        .ok()
-        .flatten()
+    let mut servers = manifest_mcp_servers(root).unwrap_or_default();
+    if let Ok(Some(from_file)) =
+        jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
+    {
+        // `.mcp.json` wins on a collision; BTreeMap::extend replaces existing keys.
+        servers.extend(from_file);
+    }
+
+    let plugin = plugin_name(root).unwrap_or_else(|| root.display().to_string());
+    let mut kept = std::collections::BTreeMap::new();
+    for (name, config) in servers {
+        if let Some(var) = first_user_config_var(&config) {
+            let line = format!(
+                "jack: plugin `{plugin}` MCP server `{name}` references \
+                 `${{user_config.{var}}}`, which Jack does not resolve — server skipped"
+            );
+            jack_provider::debug::log(&line);
+            eprintln!("{line}");
+            continue;
+        }
+        kept.insert(name, config);
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The `mcpServers` object inside `<root>/.claude-plugin/plugin.json`, when it declares one.
+///
+/// `mcpServers` is either an inline object or a string path to a JSON file with that object. A
+/// missing manifest, a malformed one, or a value of any other shape contributes nothing.
+fn manifest_mcp_servers(
+    root: &std::path::Path,
+) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match manifest.get("mcpServers")? {
+        serde_json::Value::Object(map) => Some(
+            map.iter()
+                .map(|(name, config)| (name.clone(), config.clone()))
+                .collect(),
+        ),
+        serde_json::Value::String(rel) => {
+            let path = root.join(rel.trim_start_matches("./"));
+            jack_config::read_mcp_servers(&path).ok().flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The first `${user_config.<var>}` variable referenced anywhere in a server entry, if any.
+fn first_user_config_var(config: &serde_json::Value) -> Option<String> {
+    match config {
+        serde_json::Value::String(text) => user_config_var(text),
+        serde_json::Value::Array(items) => items.iter().find_map(first_user_config_var),
+        serde_json::Value::Object(map) => map.values().find_map(first_user_config_var),
+        _ => None,
+    }
+}
+
+/// Extract `<var>` from the first `${user_config.<var>}` token in `text`.
+fn user_config_var(text: &str) -> Option<String> {
+    const PREFIX: &str = "${user_config.";
+    let start = text.find(PREFIX)? + PREFIX.len();
+    let rest = &text[start..];
+    let end = rest.find('}')?;
+    Some(rest[..end].to_string())
 }
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
@@ -2048,6 +2125,147 @@ pub(crate) mod tests {
                 .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
             "a root that declares servers is still a CONSUMED root: {:?}",
             payloads.unconsumed
+        );
+    }
+
+    /// The portable manifest field (`plugin.json#mcpServers`, an inline object) registers a server
+    /// exactly like a `.mcp.json` one — the gap this issue reports.
+    #[test]
+    fn plugin_json_mcp_servers_register() {
+        let root = ScratchRoot::new("plugin-json-mcp");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"manifestplug","mcpServers":{"pgsql":{"command":"python3","args":["s.py"]}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "one declaring root: {found:?}");
+        let (plugin, servers) = &found[0];
+        assert_eq!(plugin, "manifestplug");
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["pgsql".to_string()],
+            "the manifest-declared server is discovered"
+        );
+        assert_eq!(servers["pgsql"]["command"], "python3");
+    }
+
+    /// `plugin.json#mcpServers` may also be a string path to a JSON file; it is resolved relative to
+    /// the root, exactly like the inline object.
+    #[test]
+    fn plugin_json_mcp_servers_accept_a_path() {
+        let root = ScratchRoot::new("plugin-json-mcp-path");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"pathplug","mcpServers":"./servers.json"}"#,
+        );
+        root.write(
+            "servers.json",
+            r#"{"mcpServers":{"api":{"command":"api-server"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].1["api"]["command"], "api-server");
+    }
+
+    /// A malformed or absent `mcpServers` field contributes nothing and never aborts.
+    #[test]
+    fn malformed_or_absent_manifest_mcp_servers_are_harmless() {
+        let absent = ScratchRoot::new("mcp-absent");
+        absent.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"plain"}"#,
+        );
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&absent.0)).is_empty(),
+            "no `mcpServers` field → no servers"
+        );
+
+        let malformed = ScratchRoot::new("mcp-malformed");
+        malformed.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"bad","mcpServers":42}"#,
+        );
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&malformed.0)).is_empty(),
+            "a non-object/string `mcpServers` is ignored, not fatal"
+        );
+    }
+
+    /// A server declared in BOTH places is registered ONCE, and `.mcp.json` wins on the collision so
+    /// adding the manifest field can never displace an existing declaration.
+    #[test]
+    fn manifest_and_mcp_file_do_not_duplicate_and_mcp_file_wins() {
+        let root = ScratchRoot::new("mcp-no-dup");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"both","mcpServers":{"shared":{"command":"from-manifest"},"only-manifest":{"command":"m"}}}"#,
+        );
+        root.write(
+            crate::plugin_ident::MCP_FILE,
+            r#"{"mcpServers":{"shared":{"command":"from-mcp-file"},"only-file":{"command":"f"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let servers = &found[0].1;
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "only-file".to_string(),
+                "only-manifest".to_string(),
+                "shared".to_string()
+            ],
+            "both files contribute, but the shared name appears exactly once"
+        );
+        assert_eq!(
+            servers["shared"]["command"], "from-mcp-file",
+            "`.mcp.json` wins the collision, preserving existing plugin behaviour"
+        );
+    }
+
+    /// An unresolved `${user_config.*}` placeholder drops the server (with a named warning) rather
+    /// than registering a bogus command or inventing a secret store.
+    #[test]
+    fn user_config_servers_are_skipped_not_registered() {
+        let root = ScratchRoot::new("mcp-user-config");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"cfgplug","mcpServers":{"needs-key":{"command":"${user_config.api_key}","args":["--key","${user_config.api_key}"]},"plain":{"command":"ok"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let servers = &found[0].1;
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["plain".to_string()],
+            "only the resolvable server is registered: {servers:?}"
         );
     }
 

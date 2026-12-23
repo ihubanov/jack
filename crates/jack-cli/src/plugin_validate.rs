@@ -294,8 +294,10 @@ fn check_secrets(root: &Path, out: &mut Validation) {
 
 /// Every MCP server's command resolves, and a server-bearing plugin declares its scope.
 fn check_mcp(root: &Path, manifest: Option<&serde_json::Value>, out: &mut Validation) {
-    let path = root.join(MCP_FILE);
-    let Ok(Some(servers)) = jack_config::read_mcp_servers(&path) else {
+    // Read through the merged leaf so a plugin that declares its servers in
+    // `.claude-plugin/plugin.json#mcpServers` (the portable format) is validated exactly like one
+    // that uses `.mcp.json` — same scope check, same command resolution, no drift.
+    let Some(servers) = crate::plugin_cmd::read_mcp_servers(root) else {
         return;
     };
     if servers.is_empty() {
@@ -307,9 +309,8 @@ fn check_mcp(root: &Path, manifest: Option<&serde_json::Value>, out: &mut Valida
         .map(str::trim);
     match scope {
         None => out.findings.push(format!(
-            "mcp: {} declares {} server(s) but the manifest declares no `scope` — the default is \
+            "mcp: declares {} server(s) but the manifest declares no `scope` — the default is \
              user-wide, so a server that only serves one project would fire in every tree",
-            MCP_FILE,
             servers.len()
         )),
         Some(other) if !matches!(other, "project" | "user") => out.findings.push(format!(

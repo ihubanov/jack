@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+#[cfg(test)]
 use crate::plugin_ident::MCP_FILE;
 
 /// One component kind a payload may carry, and what was found.
@@ -322,21 +323,14 @@ fn unset_variables(command: &str) -> Vec<String> {
     names
 }
 
-/// The `mcpServers` keys in `<root>/.mcp.json` (spec §4.4). Absence is not an error: most plugins
-/// ship no server, and reading a root stays side-effect free — nothing is spawned or approved here.
+/// The names of a root's declared MCP servers (spec §4.4), read through the SAME merged leaf the
+/// discovery path uses so this report cannot disagree with what a session registers. That leaf reads
+/// both `<root>/.mcp.json` and `<root>/.claude-plugin/plugin.json#mcpServers`. Absence is not an
+/// error: most plugins ship no server, and reading a root stays side-effect free — nothing is
+/// spawned or approved here.
 fn mcp_servers(root: &Path) -> Vec<String> {
-    let path = root.join(MCP_FILE);
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
-        // A `.mcp.json` that will not parse contributes nothing and does not abort (spec §8.5).
-        return Vec::new();
-    };
-    let mut names: Vec<String> = doc
-        .get("mcpServers")
-        .and_then(serde_json::Value::as_object)
-        .map(|servers| servers.keys().cloned().collect())
+    let mut names: Vec<String> = crate::plugin_cmd::read_mcp_servers(root)
+        .map(|servers| servers.into_keys().collect())
         .unwrap_or_default();
     names.sort();
     names
