@@ -1789,8 +1789,11 @@ async fn run(mut cli: Cli) -> ExitCode {
             }
         }
         // #628: the roster is a dump OF the roots, so its unsupported kinds are refused too.
-        plugin_cmd::report_unconsumed(&cli.plugin_dir);
-        return dump::agent_roster(&cli.plugin_dir);
+        // #160 parity: read the SAME roots a session loads — not only `--plugin-dir`, which would
+        // hide every installed plugin's agents.
+        let roots = session_plugin_roots(&cli.plugin_dir);
+        plugin_cmd::report_unconsumed(&roots);
+        return dump::agent_roster(&roots);
     }
     // #739: the same posture as `agents` above — these listings ACT, they CONSUME `--plugin-dir`
     // (a plugin root is one of the layers they report, so refusing the flag would hide the answer),
@@ -1804,9 +1807,12 @@ async fn run(mut cli: Cli) -> ExitCode {
     if let Some((kind, json)) = listing {
         // #628: these listings dump the roots too, so an unsupported kind is reported rather than
         // silently absent — the same sentence `agents` emits, for the same reason.
-        plugin_cmd::report_unconsumed(&cli.plugin_dir);
+        // #160 parity: these read the SAME roots a session loads, so an installed plugin's
+        // skills/commands/hooks appear here exactly as the session would load them.
+        let roots = session_plugin_roots(&cli.plugin_dir);
+        plugin_cmd::report_unconsumed(&roots);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let rows = assets::rows_for(kind, &config_home(), &cwd, &cli.plugin_dir);
+        let rows = assets::rows_for(kind, &config_home(), &cwd, &roots);
         if json {
             println!("{}", assets::json_document(kind, &rows));
         } else {
@@ -1847,75 +1853,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     // explicit `--plugin-dir` first, then the project `.jack/plugin`, then the installed cache.
     // The closer scope therefore wins under `dedupe_by_name`'s first-sighting rule, and the flag's
     // own order is otherwise untouched.
-    let roots: Vec<std::path::PathBuf> = {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
-        // The project root normally arrives through the flag (a launch wrapper passes it), so
-        // split it back out to place it at its own tier rather than the flag's.
-        let (project, explicit): (Vec<_>, Vec<_>) = cli
-            .plugin_dir
-            .clone()
-            .into_iter()
-            .partition(|root| *root == project_root);
-        let mut roots = explicit;
-        if project_root.is_dir() && project.is_empty() {
-            // Not passed by the wrapper, but present in the tree: still the project tier, and
-            // still closer than the cache.
-            roots.push(project_root);
-        } else {
-            roots.extend(project);
-        }
-        // #329: another project cannot enlist this session, and this project's installs are not
-        // inert. `<cwd>/.jack/plugins` is a second store beside the user one; an ENABLED pin in it
-        // is a root at the project tier, appended ahead of the user cache. The store is resolved
-        // from the cwd exactly as `plugin_cmd::scoped_store` writes it, so the writer and this
-        // reader cannot disagree about where "project" is.
-        //
-        // Behind the flag-derived roots on purpose: `--plugin-dir` is the session's own explicit
-        // input and stays first under `dedupe_by_name`'s first-sighting rule, which is the same
-        // precedence #122 already applies to the `.jack/plugin` pointer.
-        let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
-        roots.extend(plugin_install::installed_roots(&project_store));
-        let config_home_dir = config_home();
-        let user_store = plugin_install::Store::at(&config_home_dir);
-        roots.extend(plugin_install::installed_roots(&user_store));
-        // #356: a pin the operator DISABLED user-wide is not in `installed_roots`, but a `+<name>`
-        // record in this project's `exclude-plugins` loads it here. The record never installs
-        // anything: only a pin the user store already holds is eligible, and only when its cache
-        // directory exists — the same rule `installed_roots` applies. The root is derived the way
-        // `plugin_install::installed_roots` derives it: `<config-home>/plugins/<install_path>`
-        // (plugin_install's `plugins_dir`, spec §2).
-        let positively_enabled = plugin_exclude::project_enabled(&cwd);
-        if !positively_enabled.is_empty() {
-            if let Ok(installed) = user_store.installed() {
-                for entry in installed.values() {
-                    if entry.enabled || !positively_enabled.contains(&entry.name) {
-                        continue;
-                    }
-                    let root = config_home_dir.join("plugins").join(&entry.install_path);
-                    if root.is_dir() {
-                        roots.push(root);
-                    }
-                }
-            }
-        }
-        plugin_cmd::dedupe_roots(&mut roots);
-        plugin_cmd::dedupe_by_name(&mut roots);
-        // #356: this project's `exclude-plugins` bare-name lines drop those plugins from the
-        // filtered set every consumer reads. Exclusion wins as the safe state: a name that is
-        // both excluded and project-enabled is dropped (the setters never write both, but a
-        // hand-edited file could). A root with no readable manifest has no name to match, so it
-        // always survives.
-        let excluded_here = plugin_exclude::excluded(&cwd);
-        if !excluded_here.is_empty() {
-            roots.retain(|root| {
-                plugin_cmd::plugin_name(root)
-                    .map(|name| !excluded_here.contains(&name))
-                    .unwrap_or(true)
-            });
-        }
-        roots
-    };
+    let roots: Vec<std::path::PathBuf> = session_plugin_roots(&cli.plugin_dir);
     // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The
     // sentences go to stderr (stdout stays the dump/JSON contract) and the exit status is untouched
     // — the root's supported payloads still loaded.
@@ -2460,7 +2398,9 @@ async fn run(mut cli: Cli) -> ExitCode {
         .await;
     }
     if cli.dump_agents {
-        return dump::dump_agents(cli.json, &cli.plugin_dir);
+        // #160 parity: read the SAME `roots` the other `--dump-*` surfaces do, so an installed
+        // plugin's agents appear here as they do in the session.
+        return dump::dump_agents(cli.json, &roots);
     }
     // #206 MR2: the provider adapter surfaces. Placed before the session plan so they need no
     // model, no transport, and no socket — they exercise the adapter's encode/decode directly.
@@ -3081,6 +3021,77 @@ pub(crate) fn config_home() -> PathBuf {
             .as_deref(),
         &home,
     )
+}
+
+/// The plugin roots a SESSION loads: an explicit `--plugin-dir` first, then the project
+/// `.jack/plugin` tier, then this project's store pins, then the user store's enabled pins (#160).
+///
+/// Extracted from `run` so the inspection subcommands (`agents`, `skills`, `commands`, `hooks`) and
+/// the `--dump-*` surfaces read the SAME roots a session does. Reading only `--plugin-dir` (the old
+/// behaviour) denied every installed plugin: with one installed, `jack hooks` said `0 (none)`
+/// while the session fired its hooks — the listing disagreed with what actually loads.
+///
+/// Precedence: `--plugin-dir` stays first, so under [`plugin_cmd::dedupe_roots`] (by canonical
+/// path) and [`plugin_cmd::dedupe_by_name`] (by manifest name) an explicit root wins over the
+/// installed copy of the same plugin and a root reached two ways is listed once.
+fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
+    // The project root normally arrives through the flag (a launch wrapper passes it), so split it
+    // back out to place it at its own tier rather than the flag's.
+    let (project, explicit): (Vec<_>, Vec<_>) =
+        plugin_dir.iter().cloned().partition(|root| *root == project_root);
+    let mut roots = explicit;
+    if project_root.is_dir() && project.is_empty() {
+        // Not passed by the wrapper, but present in the tree: still the project tier, and still
+        // closer than the cache.
+        roots.push(project_root);
+    } else {
+        roots.extend(project);
+    }
+    // #329: another project cannot enlist this session, and this project's installs are not inert.
+    // `<cwd>/.jack/plugins` is a second store beside the user one; an ENABLED pin in it is a root
+    // at the project tier, appended ahead of the user cache.
+    //
+    // Behind the flag-derived roots on purpose: `--plugin-dir` is the session's own explicit input
+    // and stays first under `dedupe_by_name`'s first-sighting rule (#122).
+    let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+    roots.extend(plugin_install::installed_roots(&project_store));
+    let config_home_dir = config_home();
+    let user_store = plugin_install::Store::at(&config_home_dir);
+    roots.extend(plugin_install::installed_roots(&user_store));
+    // #356: a pin the operator DISABLED user-wide is not in `installed_roots`, but a `+<name>`
+    // record in this project's `exclude-plugins` loads it here. The record never installs anything:
+    // only a pin the user store already holds is eligible, and only when its cache directory
+    // exists — the same rule `installed_roots` applies.
+    let positively_enabled = plugin_exclude::project_enabled(&cwd);
+    if !positively_enabled.is_empty() {
+        if let Ok(installed) = user_store.installed() {
+            for entry in installed.values() {
+                if entry.enabled || !positively_enabled.contains(&entry.name) {
+                    continue;
+                }
+                let root = config_home_dir.join("plugins").join(&entry.install_path);
+                if root.is_dir() {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    plugin_cmd::dedupe_roots(&mut roots);
+    plugin_cmd::dedupe_by_name(&mut roots);
+    // #356: this project's `exclude-plugins` bare-name lines drop those plugins from the filtered
+    // set every consumer reads. A root with no readable manifest has no name to match, so it always
+    // survives.
+    let excluded_here = plugin_exclude::excluded(&cwd);
+    if !excluded_here.is_empty() {
+        roots.retain(|root| {
+            plugin_cmd::plugin_name(root)
+                .map(|name| !excluded_here.contains(&name))
+                .unwrap_or(true)
+        });
+    }
+    roots
 }
 
 /// Non-refusing trust query for the inspection surfaces (#382): true only when the cwd is
