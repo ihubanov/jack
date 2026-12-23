@@ -961,11 +961,16 @@ struct Grid {
     w: usize,
     h: usize,
     cells: Vec<char>,
-    /// Per-cell reverse-video bit (#363): the mouse selection is drawn as `REVERSED` cells, so the
-    /// tints visible *now* are readable from the grid instead of from renderer state. 1 = reverse.
+    /// Per-cell attribute bits, so the attributes visible *now* are readable from the grid instead
+    /// of from renderer state. Bit 0 = reverse video (#363: the mouse selection is drawn
+    /// `REVERSED`); bit 1 = emphasis (SGR 1 bold or SGR 3 italic), which #838 uses to witness that a
+    /// code body is marked apart from prose without pinning WHICH of the two an operator's terminal
+    /// renders.
     attrs: Vec<u8>,
     /// The SGR state the byte stream is currently in; applied to each cell as it is written.
     rev: bool,
+    /// The SGR emphasis state (bold or italic) the stream is currently in, per the same reasoning.
+    emph: bool,
     row: usize,
     col: usize,
     /// Bytes of a control sequence that was split across two `feed` calls — carried so the tail of
@@ -989,6 +994,7 @@ impl Grid {
             cells: vec![' '; cols as usize * rows as usize],
             attrs: vec![0; cols as usize * rows as usize],
             rev: false,
+            emph: false,
             row: 0,
             col: 0,
             hold: Vec::new(),
@@ -1007,14 +1013,14 @@ impl Grid {
         if self.row < self.h && self.col < self.w {
             let at = self.row * self.w + self.col;
             self.cells[at] = ch;
-            self.attrs[at] = u8::from(self.rev);
+            self.attrs[at] = u8::from(self.rev) | u8::from(self.emph) << 1;
             // #365/#354: a wide glyph (`〄` U+3004) occupies TWO terminal cells. Mark its
             // continuation cell `\0` so `text()` reads `user〄host` instead of inserting a
             // phantom space, and advance the cursor by the real cell width.
             for k in 1..w {
                 if self.col + k < self.w {
                     self.cells[at + k] = '\0';
-                    self.attrs[at + k] = u8::from(self.rev);
+                    self.attrs[at + k] = u8::from(self.rev) | u8::from(self.emph) << 1;
                 }
             }
         }
@@ -1024,9 +1030,21 @@ impl Grid {
     /// The 0-based rows that hold at least one reverse-video cell (#363) — where the selection's
     /// tint is right now. A pty cannot read the renderer's selection, but a real terminal shows the
     /// tint, so this is the screen-level witness that a highlight is present or gone.
+    ///
+    /// #838: masked to bit 0. The emphasis bit is set on every code-body cell by default, so an
+    /// unmasked `!= 0` would report every block row as a selection tint.
     fn reversed_rows(&self) -> Vec<usize> {
         (0..self.h)
-            .filter(|y| (0..self.w).any(|x| self.attrs[y * self.w + x] != 0))
+            .filter(|y| (0..self.w).any(|x| self.attrs[y * self.w + x] & 1 != 0))
+            .collect()
+    }
+
+    /// The 0-based rows holding at least one EMPHASISED cell (bit 1, #838) — where the renderer
+    /// marked code apart from prose. A pty cannot read a modifier back out of the renderer, so this
+    /// is the screen-level witness.
+    fn emphasised_rows(&self) -> Vec<usize> {
+        (0..self.h)
+            .filter(|y| (0..self.w).any(|x| self.attrs[y * self.w + x] & 2 != 0))
             .collect()
     }
 
@@ -1134,9 +1152,17 @@ impl Grid {
                             let mut k = 0;
                             while k < params.len() {
                                 match params[k] {
-                                    0 => self.rev = false,
+                                    0 => {
+                                        self.rev = false;
+                                        self.emph = false;
+                                    }
                                     7 => self.rev = true,
                                     27 => self.rev = false,
+                                    // #838: any emphasis the code body is drawn with — an italic
+                                    // where the terminal has one, a bold where it does not. Either
+                                    // is the same "this is code, not prose" bit for this grid.
+                                    1 | 3 => self.emph = true,
+                                    22 | 23 => self.emph = false,
                                     38 | 48 => {
                                         // The introducer and its operands are consumed together:
                                         // `38;5;<index>` (3 params) or `38;2;<r>;<g>;<b>` (5).
@@ -1308,6 +1334,18 @@ impl Session {
     /// (#202) is what greets the session. Used to drive the dialog itself (T-38).
     fn start_untrusted(base_url: &str, home: &std::path::Path) -> Self {
         Self::start_full(base_url, home, &[], true, &[], false, None)
+    }
+
+    /// #838: as [`Session::start`] with extra child env at the DEFAULT viewport — the clipboard
+    /// failure gate needs `JACK_CLIPBOARD_FAIL` (or its absence) in the forked child without
+    /// changing the geometry every other box gate measures.
+    fn start_sized_env(
+        base_url: &str,
+        home: &std::path::Path,
+        child_env: &[(&str, &str)],
+        rows: u16,
+    ) -> Self {
+        Self::start_sized(base_url, home, &[], true, child_env, true, None, rows)
     }
 
     /// #431: fork the shipped `jack` with `dir` as the child's **working directory** — the gates
@@ -1817,6 +1855,13 @@ impl Session {
     /// as the screen shows it. Empty means no highlight is drawn anywhere.
     fn reversed_rows(&self) -> Vec<usize> {
         self.grid.lock().unwrap().reversed_rows()
+    }
+
+    /// The 0-based grid rows holding at least one EMPHASISED cell (#838) — where code was marked
+    /// apart from prose. Empty means nothing is emphasised anywhere. The screen-level twin of
+    /// [`Grid::emphasised_rows`].
+    fn emphasised_rows(&self) -> Vec<usize> {
+        self.grid.lock().unwrap().emphasised_rows()
     }
 
     /// The 0-based grid row carrying the composer prompt, if drawn — the BOTTOM-most row whose own
@@ -27365,5 +27410,302 @@ fn gate789_the_chord_then_the_number_copies_the_same_bytes() {
         "the chord copy is not the fenced source byte for byte\n  got: {copied:?}\n want: {GATE788_BODY:?}"
     );
     witness("the chord + `1` carried the same fenced bytes as the label");
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// #838 — the framed code block is a BOX: one straight right border, and the
+// `[copy]` control says whether it did anything.
+// ---------------------------------------------------------------------------
+
+/// The body of #838's box gate: six lines of DELIBERATELY different lengths, one of them long
+/// enough to need a wrap inside the pane. Ragged content is what makes a per-line right border
+/// visible — with equal-length lines a border that follows the text still looks straight.
+const GATE838_BODY_LINES: [&str; 6] = [
+    "a",
+    "bbbb bbbb bbbb",
+    "cccccccccccccccccccccccccccccccc",
+    "d",
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "fffff",
+];
+
+/// The reply that renders as ONE framed block carrying [`GATE838_BODY_LINES`].
+fn ragged_block_reply() -> String {
+    let body: String = GATE838_BODY_LINES
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    format!("Here is the script:\n\n```sh\n{body}```\n")
+}
+
+/// Every row of the framed block on screen, as `(grid row, the row's raw text)`, top rule first.
+///
+/// The block is located by its `[copy]` control, which sits on the TOP rule, and then walked
+/// downward while the rows still open on a frame glyph — so a following prose row, the composer and
+/// the status bar cannot leak in.
+///
+/// Every answer row is prefixed by the transcript's own `│ ` gutter, so a frame glyph is at cell 2,
+/// not cell 0: testing the gutter cell instead would match every row of the reply and run off the
+/// bottom of the block.
+fn block_rows(sess: &Session) -> Vec<(usize, String)> {
+    const GUTTER: &str = "│ ";
+    let rows = sess.grid_rows();
+    let Some(top) = rows.iter().position(|r| r.contains("[copy]")) else {
+        fail_blocked(&format!(
+            "no block drew its `[copy]` control; grid:\n{}",
+            sess.grid_text()
+        ))
+    };
+    rows.iter()
+        .enumerate()
+        .skip(top)
+        .take_while(|(_, r)| {
+            r.strip_prefix(GUTTER)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| matches!(c, '\u{250c}' | '\u{2502}' | '\u{2514}'))
+        })
+        .map(|(i, r)| (i, r.clone()))
+        .collect()
+}
+
+/// The grid row holding the prose line above the block, so a gate can prove the styling stopped at
+/// the frame instead of washing over the reply.
+fn prose_row_above(sess: &Session) -> usize {
+    let rows = sess.grid_rows();
+    rows.iter()
+        .position(|r| r.contains(PROSE_BEFORE_BLOCK))
+        .unwrap_or_else(|| {
+            fail_blocked(&format!(
+                "the prose line above the block is not on screen; grid:\n{}",
+                sess.grid_text()
+            ))
+        })
+}
+
+/// The sentence [`ragged_block_reply`] and [`copy_block_reply`] put above the fence.
+const PROSE_BEFORE_BLOCK: &str = "Here is the script:";
+
+/// The column of the block's RIGHT border on `row`: the last frame glyph the row closes on.
+///
+/// `│`, `┐` and `┘` are all a right border at a column; which one it is is the corner check's
+/// business, not this one's. `max` rather than `next_back`: `Chars` is not double-ended, so
+/// `Filter<Enumerate<Chars>>` has no `next_back`.
+fn right_border_col(row: &str) -> Option<usize> {
+    row.chars()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, '\u{2502}' | '\u{2510}' | '\u{2518}'))
+        .map(|(i, _)| i)
+        .max()
+}
+
+/// **#838 (A):** a fenced block is ONE box — every row, including a row a long line wraps onto,
+/// closes its right border at the SAME column, and the top and bottom rules join that column with
+/// corners.
+///
+/// Shown failing first: the renderer padded no row, so each `│` sat right after that row's own text
+/// and the right side was ragged while the bottom rule ran the full width; the top rule opened on a
+/// bare `│` with no left corner.
+#[test]
+fn gate838a_the_code_box_has_one_straight_right_border() {
+    let _serial = pty_lock();
+    let sess = boot_reply(&ragged_block_reply());
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("bbbb")),
+        "the framed block never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let rows = block_rows(&sess);
+    assert!(
+        rows.len() >= GATE838_BODY_LINES.len(),
+        "the block must have a rule, six body rows and a rule — a too-short block could bound the \
+         equal-column assertion vacuously; got {} rows:\n{}",
+        rows.len(),
+        sess.grid_text()
+    );
+
+    let cols: Vec<(usize, usize)> = rows
+        .iter()
+        .map(|(row, text)| match right_border_col(text) {
+            Some(col) => (*row, col),
+            None => fail_blocked(&format!(
+                "grid row {row} of the box has no right border at all — {text:?}:\n{}",
+                sess.grid_text()
+            )),
+        })
+        .collect();
+    let first = cols[0].1;
+    let ragged: Vec<(usize, usize)> = cols.iter().copied().filter(|(_, c)| *c != first).collect();
+    assert!(
+        ragged.is_empty(),
+        "the right border is ragged: row {} closes it at column {first}, but {ragged:?} close it \
+         elsewhere (row, column). Every row must close at one column:\n{}",
+        cols[0].0,
+        sess.grid_text()
+    );
+
+    // The corners join: the top rule opens `┌` and closes `┐`, the bottom rule `└` / `┘`, and both
+    // rules start at the same column as every body row's opening bar.
+    let body_of = |text: &str| text.chars().skip(2).collect::<String>();
+    let top = body_of(&rows[0].1);
+    let bottom = body_of(&rows[rows.len() - 1].1);
+    assert!(
+        top.starts_with('\u{250c}') && top.trim_end().ends_with('\u{2510}'),
+        "the top rule must join its corners (`┌…┐`), got {:?}:\n{}",
+        top.trim_end(),
+        sess.grid_text()
+    );
+    assert!(
+        bottom.starts_with('\u{2514}') && bottom.trim_end().ends_with('\u{2518}'),
+        "the bottom rule must join its corners (`└…┘`), got {:?}:\n{}",
+        bottom.trim_end(),
+        sess.grid_text()
+    );
+    witness(&format!(
+        "the box closes at column {first} on all {} rows, corners joining",
+        rows.len()
+    ));
+    sess.quit();
+}
+
+/// **#838 (C):** code stands apart from prose by its STYLE, and the copy stays plain text.
+///
+/// The body is drawn with an emphasis the grid can see (an italic where the terminal has one), the
+/// prose row above the box is not, and the payload the `[copy]` control writes carries no escape
+/// sequences — a paste is the fence's own bytes, not a styled rendition of them.
+///
+/// Shown failing first: the body was drawn in the same plain style as the prose beside it.
+#[test]
+fn gate938_the_code_body_is_styled_apart_and_copies_plain() {
+    let _serial = pty_lock();
+    let (sess, col, row) = copy_block_boot();
+
+    let rows = block_rows(&sess);
+    // Row 0 is the top rule, so the emphasised rows must be the BODY rows — a rule is chrome.
+    let body_rows: Vec<usize> = rows.iter().skip(1).map(|(r, _)| *r).collect();
+    let emph = sess.emphasised_rows();
+    assert!(
+        body_rows.iter().any(|r| emph.contains(r)),
+        "the code body is not styled apart from prose (no emphasis on rows {body_rows:?}; grid):\n{}",
+        sess.grid_text()
+    );
+    // The PROSE row itself, not merely "something above the box": the answer's `Jack <time>`
+    // speaker header sits up there and is already bold, so `any(above)` passes even when the prose
+    // is emphasised too.
+    let prose = prose_row_above(&sess);
+    assert!(
+        !emph.contains(&prose),
+        "the prose row {prose} above the box must stay plain; emphasised rows = {emph:?}:\n{}",
+        sess.grid_text()
+    );
+
+    let before = copy_count(&sess);
+    send_mouse(&sess, 0, col, row, true);
+    tick(60);
+    send_mouse(&sess, 0, col, row, false);
+    let copied = await_copy_text(&sess, before);
+    assert_eq!(
+        copied, GATE788_BODY,
+        "the copy must stay plain text, byte for byte\n  got: {copied:?}\n want: {GATE788_BODY:?}"
+    );
+    assert!(
+        !copied.contains('\u{1b}'),
+        "an escape sequence leaked into the pasted text: {copied:?}"
+    );
+    witness("the styled body copied as plain bytes");
+    sess.quit();
+}
+
+/// **#838 (B):** clicking `[copy]` SAYS it copied — the status row carries `copied N lines`.
+///
+/// Shown failing first: the status row branched to the `irc` field bar (the default theme), which
+/// was never handed the copy acknowledgement, so the click wrote the clipboard in silence and the
+/// operator could not tell whether anything had happened.
+#[test]
+fn gate939_the_copy_control_confirms_in_the_status_row() {
+    let _serial = pty_lock();
+    let (sess, col, row) = copy_block_boot();
+
+    let before = copy_count(&sess);
+    send_mouse(&sess, 0, col, row, true);
+    tick(60);
+    send_mouse(&sess, 0, col, row, false);
+
+    // The write must still happen — the confirmation is not a substitute for it.
+    let copied = await_copy_text(&sess, before);
+    assert_eq!(copied, GATE788_BODY);
+    let lines = GATE788_BODY.lines().count();
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("copied")),
+        "the copy control gave no confirmation at all; grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains(&format!("copied {lines} lines")),
+        "the confirmation must name what was copied (`copied {lines} lines`); grid:\n{grid}"
+    );
+    witness(&format!("the copy confirmed `copied {lines} lines`"));
+    sess.quit();
+}
+
+/// **#838 (B, failure arm):** a clipboard write that FAILS is reported with its reason — the block
+/// path words it `copy failed on block N: <reason>` — rather than passing in silence, so a dropped
+/// OSC 52 over ssh is visible. The gate pins the reason and not that sentence, so the wording is
+/// free to change under it.
+///
+/// The failure is forced through `JACK_CLIPBOARD_FAIL`, which makes the writer error with that text
+/// — the same arm an un-writable tty takes headlessly.
+#[test]
+fn gate940_a_failed_copy_reports_the_reason() {
+    let _serial = pty_lock();
+    const REASON: &str = "no clipboard here";
+    let base_url = serve_sse(&copy_block_reply());
+    let home = temp_home();
+    let sess = Session::start_sized_env(&base_url, &home, &[("JACK_CLIPBOARD_FAIL", REASON)], ROWS);
+    let sess = sess.keeping_home(home);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked(&format!(
+            "the composer never appeared; {}",
+            sess.boot_probe()
+        ));
+    }
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("hello world")),
+        "the framed block never rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("esc to interrupt")),
+        "the turn never went idle; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let (row, col) = copy_label_cell(&sess);
+    send_mouse(&sess, 0, col, row, true);
+    tick(60);
+    send_mouse(&sess, 0, col, row, false);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("copy failed")),
+        "a failed write was not reported; grid:\n{}",
+        sess.grid_text()
+    );
+    // The ack names the block — `copy failed on block N: <why>` — which is the more informative of
+    // the two wordings the copy paths use. Pin the REASON and leave the block phrasing free, so this
+    // gate is about the failure naming why, not about its own sentence.
+    assert!(
+        sess.grid_text().contains(REASON),
+        "the failure must name its reason (`{REASON}`); grid:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!("a failed copy reported the reason `{REASON}`"));
     sess.quit();
 }
