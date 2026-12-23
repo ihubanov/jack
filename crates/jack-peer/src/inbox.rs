@@ -26,6 +26,44 @@ use std::thread::JoinHandle;
 
 use std::io;
 
+/// How long a connection is kept open, after a reply has gone out, with nothing more to read.
+///
+/// The release must key on the sender going **quiet**, not on it closing (#775). Every test the
+/// earlier #775 work added closes the write side, so every one of them releases on a FIN — but a
+/// sender is under no obligation to ever send one: a Remote Control sender holds the connection
+/// open outright, and the official runtime can read its receipt and close whenever it likes.
+/// Against such a sender the read loop parks in `read_line` for the life of the connection, the
+/// caller's connection thread is held with it, and the sender sees no EOF to wait on.
+///
+/// Measured against a live session with the write side held open: no EOF in 8 s, on both wires
+/// (`ops/775-concurrent.py --eof`); with a half-close, 0.5–0.8 ms. So the wait here is the only
+/// thing between a quiet sender and its release.
+///
+/// 250 ms is chosen to be far inside the sender's own [`crate::client::RECEIPT_TIMEOUT`] (5 s) —
+/// the sender bills its timeout on the linger, so this must be much shorter than it — while still
+/// being generous for a client that means to send another frame on the same connection. Idle time
+/// is only ever paid once, at the end of a connection that has gone quiet.
+#[cfg(unix)]
+const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether `stream` has a byte to read within `wait`, or already has one buffered in `reader`.
+#[cfg(unix)]
+fn readable_within(reader: &BufReader<UnixStream>, wait: std::time::Duration) -> bool {
+    // Buffered bytes short-circuit to "live" without touching the fd: a sender that has already
+    // sent its next frame must not be cut off just because it beat the poll by a hair.
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let mut raw = libc::pollfd {
+        fd: reader.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `raw` is one initialized `pollfd` for a live fd owned by `reader`, and the count is
+    // its length. `poll` only reads/writes the descriptors it is given.
+    unsafe { libc::poll(&mut raw, 1, wait.as_millis() as libc::c_int) > 0 }
+}
+
 /// The transport does not exist on this target yet: an explicit refusal, never a silent no-op.
 #[cfg(windows)]
 fn unsupported() -> io::Error {
@@ -518,6 +556,14 @@ impl PeerInbox {
             // fails if that thread has gone, and the `join` below surfaces that.
             if let Some(frame) = deliver {
                 let _ = deliver_tx.send(frame);
+            }
+            // #775: a reply has gone out, so from here the connection is only worth holding while
+            // the sender still has something to say. Wait a bounded idle on THIS thread — it does
+            // not sit behind `on_message`, which is why a busy turn cannot delay it — and end the
+            // connection if it expires. A sender that sends another frame or a FIN is picked up at
+            // once, so this is not a cap on a live multi-frame sender.
+            if !readable_within(reader, IDLE_RELEASE) {
+                break;
             }
         }
         // The sender reached EOF, so there is nothing more to read and the caller's thread may
@@ -1249,6 +1295,184 @@ mod tests {
         );
 
         drop(gate);
+        let _ = handle.join();
+    }
+
+    /// **#775, third time**: the release must not depend on the sender ever CLOSING.
+    ///
+    /// Every release test above half-closes its write side, so every one of them releases on a
+    /// FIN. A sender is not obliged to send one. A Remote Control sender holds the connection
+    /// open outright, and an official sender is free to read its receipt and close whenever it
+    /// likes. Measured against a live session with the write side HELD OPEN: no EOF at all inside
+    /// 8 s, on both wires (`ops/775-concurrent.py --eof`), against 0.5–0.8 ms when the same probe
+    /// half-closes. The connection thread is held for the life of the connection, so the sender
+    /// bills its whole receipt timeout for a message that landed — the reported symptom exactly.
+    ///
+    /// This test therefore holds the write side open for the WHOLE measurement — there is no
+    /// `shutdown` anywhere in it — and requires the EOF inside 500 ms of the receipt while the
+    /// callback is gated. On the pre-fix tree the read loop parks in `read_line` and the EOF never
+    /// comes.
+    #[test]
+    fn a_sender_that_never_closes_is_still_released_after_the_receipt() {
+        let path = tmp_socket("eof-open");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        // Closed only when the test drops it: the callback outlasts the whole send.
+        let (gate, gate_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    seen_tx.send(f).unwrap();
+                    // Stands in for the turn holding the lock delivery needs.
+                    let _ = gate_rx.recv();
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        // The official envelope, verbatim (the same capture the other official tests use).
+        let wire = concat!(
+            r#"{"msgV":1,"msg_id":"m-775-open","type":"user","message":{"role":"user","content":"#,
+            r#""<cross-session-message from=\"uds:/run/user/1000/cc-socks/<official-pid>.sock\""#,
+            r#" from-name=\"<official-runtime>\" from-mode=\"bypass\">\n"#,
+            r#"JACK-#775-OPEN: inert fixture. No action requested.\n\n"#,
+            r#"</cross-session-message>"}"#,
+            r#","priority":"next","from":"uds:/run/user/1000/cc-socks/<official-pid>.sock"}"#,
+            "\n"
+        );
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer.write_all(wire.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        // NO half-close here: `writer` is only dropped at the end of the test, so the only thing
+        // that can release this connection is the receiver deciding it has gone quiet.
+
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .unwrap_or_else(|err| panic!("no receipt came back to an official envelope: {err}"));
+        assert_eq!(
+            crate::official::parse_receipt(&line),
+            Some(crate::official::OfficialReceipt::Queued),
+            "the receipt must still be in the sender's own dialect, got {line:?}"
+        );
+        let receipt_at = std::time::Instant::now();
+
+        // The read is bounded well inside the sender's receipt timeout, so a regression fails with
+        // the elapsed number rather than a bare block.
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .unwrap();
+        let mut tail = String::new();
+        match reader.read_line(&mut tail) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF after the receipt, got {n} more bytes: {tail:?}"),
+            Err(err) => panic!(
+                "Jack kept the connection open for a sender that never closes — the EOF waited on \
+                 a FIN that never came ({:?}), which is the receipt-timeout linger (#775)",
+                err.kind()
+            ),
+        }
+        let waited = receipt_at.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the EOF must follow the receipt promptly, not the sender's close: {waited:?}"
+        );
+
+        // Delivery still happened, and still reached the callback.
+        assert!(
+            matches!(
+                seen_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Frame::Message { .. })
+            ),
+            "the message must still be delivered to the callback"
+        );
+
+        drop(gate);
+        drop(writer);
+        let _ = handle.join();
+    }
+
+    /// The control the idle release needs: a LIVE multi-frame sender must not be cut off.
+    ///
+    /// The release now fires on silence, so a sender that is between frames is the case most at
+    /// risk of being shut down early. Three frames on one connection, 100 ms apart — well inside
+    /// [`IDLE_RELEASE`] — must all be receipted on the same connection, and only then does the
+    /// EOF come. Order is asserted, because the FIFO channel is what makes it meaningful.
+    #[test]
+    fn a_sender_that_keeps_sending_is_not_cut_off_between_frames() {
+        let path = tmp_socket("eof-live");
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<Frame>();
+        let handle = {
+            let listener = inbox.listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let on_message = move |f: Frame| seen_tx.send(f).unwrap();
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            })
+        };
+
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+
+        for n in 0..3 {
+            writer
+                .write_all(
+                    Frame::message("peer-live", format!("M-{n}"), "uds:/tmp/x.sock")
+                        .to_wire()
+                        .as_slice(),
+                )
+                .unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .unwrap_or_else(|err| panic!("frame {n} was cut off before its receipt: {err}"));
+            assert!(
+                Frame::parse(&line).is_ok_and(|f| f.is_delivered()),
+                "frame {n} must be receipted on the same connection, got {line:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // And the connection is released once it does go quiet.
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut tail = String::new();
+        reader
+            .read_line(&mut tail)
+            .unwrap_or_else(|err| panic!("no EOF after the last frame: {err}"));
+
+        let got: Vec<String> = (0..3)
+            .map(|_| {
+                match seen_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                {
+                    Frame::Message { text, .. } => text,
+                    other => panic!("expected a message, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            got,
+            ["M-0", "M-1", "M-2"],
+            "all three must be delivered, in order"
+        );
+
         let _ = handle.join();
     }
 

@@ -281,22 +281,6 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, None) => child.run(messages).await,
             };
-            // #803 review H3(b): the child's OWN queued-steer marks are retired here, on the
-            // child's teardown, and nobody else's. A steer this child folded in but never got out
-            // (cancelled before its request answered) must not be discarded by the lead's settle,
-            // or neither model ever sees it. Only the child can answer that, so the mark is keyed
-            // by this agent and read back through its own owner key.
-            if let Some(queue) = child.prompt_queue() {
-                let owner = child.prompt_owner();
-                if matches!(outcome, Ok(ref r) if r.outcome != jack_core::TurnOutcome::Aborted) {
-                    // Settled with an answer: the steer reached a model inside this child.
-                    queue.discard_delivered_by(owner);
-                } else {
-                    // Cancelled / errored / aborted: it may never have arrived — leave the prompt
-                    // queued for a later turn by forgetting the mark.
-                    queue.clear_delivered_by(owner);
-                }
-            }
             // #577: read the child's typed result HERE, while the run's own `Agent` is still in
             // scope — `Completion` takes the job apart, and `RunResult` carries only messages.
             let brief = child.brief();
@@ -807,16 +791,6 @@ struct ChildFactory {
     /// so the lead's existing relay surfaces it without a prompt. The same channel the background
     /// dispatcher reports into (`report_wake` / the interactive idle loop both drain it).
     reports: jack_core::NotificationChannel,
-    /// #797: the session's queued-prompt channel, armed on every child so a steer typed while the
-    /// lead is blocked inside an `Agent` call still reaches a model.
-    ///
-    /// Before this the queue was the lead's alone, and the lead's own peek only runs at a tool
-    /// round of ITS turn — so a foreground `Agent` call in flight covered the whole delivery seam
-    /// and the operator's message reached nothing (2026-12-22: 2 h 23 min, one call, pane promising
-    /// "the model sees it at the next tool call" throughout). A child runs tool rounds of its own
-    /// inside that call, so arming it here restores the promise to the nearest actual tool call.
-    prompts: jack_core::PromptQueue,
-
     /// #491: the session's `Monitor` sink, shared with every child this factory builds.
     ///
     /// A child's `default_set()` advertises `Monitor` UNWIRED, so before #491 a spawned child (and
@@ -1290,14 +1264,7 @@ impl ChildAgentFactory for ChildFactory {
             .with_tools(definitions, runner)
             // #445: the same transport the lead uses. The gate switch and its options ride in
             // `config`; without the transport here the gate would be armed but unjudgeable.
-            .with_verify_judge(self.verify_judge.clone())
-            // #797: the session's queued-prompt channel. A child's tool round is the nearest one
-            // while its lead is blocked inside the `Agent` call that spawned it, so arming it here
-            // is what keeps the pane's "the model sees it at the next tool call" promise true
-            // through a long foreground call. `peek_undelivered` means only the first agent to
-            // reach a round delivers a given prompt: the lead and a child sharing this queue can
-            // never put one steer on the grid twice.
-            .with_queued_prompts(self.prompts.clone());
+            .with_verify_judge(self.verify_judge.clone());
         // #469 security review (high): a child spawned INSIDE its parent's untrusted scope inherits
         // that origin (and the paths the untrusted text named), rather than starting clean.
         // Without this an untrusted turn that calls the `Agent` tool ran the child's Read/Bash/
@@ -1800,11 +1767,6 @@ pub fn agent_tool_runner(
     // caller has no session sink at all.
     monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
     channel: NotificationChannel,
-    // #797: the session's queued-prompt channel, so a steer typed while the lead is blocked inside
-    // an `Agent` call reaches a model at the child's next tool round instead of waiting for the
-    // call to return. The lead and the child share ONE queue; `PromptQueue::peek_undelivered`
-    // keeps a prompt from being delivered by both.
-    prompts: jack_core::PromptQueue,
     // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
     // always arms it, because a seam that is never constructed is the same dead code this issue
     // exists to remove.
@@ -1881,8 +1843,6 @@ pub fn agent_tool_runner(
         // #466: the same report channel the dispatcher deposits into, so a child's mid-run
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
-        // #797: the session's queued-prompt channel, armed on every child (see the field docs).
-        prompts,
         // #674: unprimed — the catalogue is fetched at the first spawn that names a model.
         models: tokio::sync::OnceCell::new(),
     };
@@ -2032,8 +1992,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued in these wiring tests; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -2411,8 +2369,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -2682,8 +2638,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -3148,8 +3102,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -3339,8 +3291,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -4245,8 +4195,6 @@ mod tests {
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
             reports: jack_core::NotificationChannel::new(),
-            // #797: no steer is queued here; the child's own empty queue is inert.
-            prompts: jack_core::PromptQueue::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
@@ -4589,8 +4537,6 @@ mod tests {
                 local_build_allow: None,
                 verify_judge: None,
                 reports: reports.clone(),
-                // #797: no steer is queued here; the child's own empty queue is inert.
-                prompts: jack_core::PromptQueue::new(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
                 api_ms: Arc::new(AtomicU64::new(0)),
@@ -4718,8 +4664,6 @@ mod tests {
                 local_build_allow: None,
                 verify_judge: None,
                 reports: jack_core::NotificationChannel::new(),
-                // #797: no steer is queued here; the child's own empty queue is inert.
-                prompts: jack_core::PromptQueue::new(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
                 api_ms: Arc::new(AtomicU64::new(0)),
@@ -4870,8 +4814,6 @@ mod tests {
                 local_build_allow: None,
                 verify_judge: None,
                 reports: jack_core::NotificationChannel::new(),
-                // #797: no steer is queued here; the child's own empty queue is inert.
-                prompts: jack_core::PromptQueue::new(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
                 api_ms: Arc::new(AtomicU64::new(0)),
@@ -5022,8 +4964,6 @@ mod tests {
                 local_build_allow: None,
                 verify_judge: None,
                 reports: jack_core::NotificationChannel::new(),
-                // #797: no steer is queued here; the child's own empty queue is inert.
-                prompts: jack_core::PromptQueue::new(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
                 api_ms: Arc::new(AtomicU64::new(0)),

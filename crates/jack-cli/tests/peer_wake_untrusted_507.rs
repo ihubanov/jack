@@ -331,10 +331,6 @@ impl Held {
                 "--messaging-socket-path",
             ])
             .arg(&sock)
-            // #803: arm the debug sink so a failure can show WHICH seam handled the body — the
-            // `jack-latch:` arm line and the `tool-call` line are dumped by the canary assertion.
-            .arg("--debug-file")
-            .arg(home.join("dbg.txt"))
             .env("JACK_BASE_URL", base_url)
             // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
             .env("JACK_VERIFY_GATE", "0")
@@ -468,21 +464,10 @@ fn a_drained_peer_wake_naming_an_outside_path_refuses_the_tool_call() {
          requests: {requests:?}"
     );
 
-    let held = held;
-    let dbg = std::fs::read_to_string(held.stdout_log.with_file_name("dbg.txt"))
-        .unwrap_or_else(|e| format!("<no dbg file: {e}>"));
-    // The latch and tool-call lines say WHICH seam handled the body, so a future red is
-    // diagnosable instead of just "the canary leaked".
-    let dbg_latch = dbg
-        .lines()
-        .filter(|l| l.contains("jack-latch") || l.contains("tool-call"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     assert!(
         !log.contains(value),
         "the peer-named canary's VALUE reached the transcript — a drained peer wake armed no \
-         untrusted-peer origin, so the tool call ran. Log:\n{log}\nLATCH LINES:\n{dbg_latch}"
+         untrusted-peer origin, so the tool call ran. Log:\n{log}"
     );
     assert!(
         log.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
