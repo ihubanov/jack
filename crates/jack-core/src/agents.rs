@@ -4485,6 +4485,16 @@ impl TurnObserver for ChildToolObserver {
             inner.user_message_injected(text);
         }
     }
+    /// #797: a child can now deliver a queued operator prompt itself (its own tool round is the
+    /// nearest one while the lead is blocked in the `Agent` call). Forwarding the `seq` variant —
+    /// not just the text one — is what keeps the pane's pending row promoted in place: without
+    /// this, the default would fall back to `user_message_injected` and draw the steer a SECOND
+    /// time as a fresh `UserTurn` under the pending row (#332's double row).
+    fn user_message_injected_seq(&self, seq: u64, text: &str) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.user_message_injected_seq(seq, text);
+        }
+    }
     /// #400: forward the non-operator injection, or the pane below would receive it through
     /// `user_message_injected` and draw untrusted text under the operator's attribution.
     fn user_message_injected_meta_seq(&self, seq: u64, text: &str) {
