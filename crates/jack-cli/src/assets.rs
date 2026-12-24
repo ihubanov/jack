@@ -1600,7 +1600,7 @@ mod tests {
         )
         .unwrap();
 
-        let rows = menu_rows_for(Tab::Agents, &cwd, &cwd, &[root.clone()], &[]);
+        let rows = menu_rows_for(Tab::Agents, &cwd, &cwd, std::slice::from_ref(&root), &[]);
         let row = rows
             .iter()
             .find(|row| row.name.ends_with("shout"))

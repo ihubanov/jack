@@ -1666,7 +1666,7 @@ impl SituationStats {
     /// The withheld share of every candidate voted on, or `None` when nothing was voted on yet.
     #[must_use]
     pub fn withheld_share(self) -> Option<f64> {
-        (self.total > 0).then(|| self.withheld as f64 / self.total as f64)
+        (self.total > 0).then_some(self.withheld as f64 / self.total as f64)
     }
 
     /// The counters in one greppable `key=value` run, the same shape the sibling live rows publish.
