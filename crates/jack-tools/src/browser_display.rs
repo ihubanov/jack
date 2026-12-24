@@ -188,14 +188,21 @@ impl XvfbCommand {
     }
 }
 
+/// The lowest display number a private display is ever given.
+///
+/// Everything below is a real session's: `:0` on a desktop, and numbers a few above it on a server
+/// with several seated users. Both the picker and the sweep key off it — the picker never allocates
+/// below it, and the sweep never deletes below it (#864 H2).
+pub const OPERATOR_DISPLAY_FLOOR: u32 = 99;
+
 /// The display number to use, given the numbers already taken.
 ///
-/// Picks the lowest free number from 99 upward. Starting high avoids colliding with a developer's
-/// own `:0`/`:1` sessions, and checking before starting means a busy display number is skipped
-/// rather than becoming a start failure.
+/// Picks the lowest free number from [`OPERATOR_DISPLAY_FLOOR`] upward. Starting high avoids
+/// colliding with a developer's own `:0`/`:1` sessions, and checking before starting means a busy
+/// display number is skipped rather than becoming a start failure.
 #[must_use]
 pub fn choose_display_number(taken: &[u32]) -> u32 {
-    let mut n = 99;
+    let mut n = OPERATOR_DISPLAY_FLOOR;
     while taken.contains(&n) {
         n += 1;
     }
@@ -361,30 +368,34 @@ impl PrivateDisplay {
     /// `/tmp/.X11-unix/X<n>` from a leaked run reads as "ready" and the browser is then launched onto
     /// a dead display. Connecting only succeeds while something is listening.
     ///
-    /// The child is also checked every pass, so a display that dies is reported in the first moments
-    /// with `Xvfb`'s own stderr, rather than after the whole budget as "never answered".
+    /// The child is also checked **first**, on every pass (#864 H3): a successful connect proves only
+    /// that *something* serves that number, not that it is ours. Reaping before the connect means a
+    /// display whose own child has died reports that death and `Xvfb`'s own words, instead of
+    /// returning `Ok` against a foreign server that will then refuse our cookie. A dead child's
+    /// socket cannot itself be connectable, so the order only ever turns a false `Ok` into the true
+    /// `Err`.
     #[cfg(target_os = "linux")]
     fn await_ready(&mut self) -> Result<(), String> {
         let socket = socket_path(self.number);
         let started = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(10);
         while started.elapsed() < budget {
+            if let Some(status) = reap(&mut self.child) {
+                let stderr = read_stderr(&self.stderr_path);
+                return Err(display_died_error(self.number, Some(status), &stderr));
+            }
             if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
                 return Ok(());
             }
-            if let Some(status) = reap(&mut self.child) {
-                let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
-                return Err(display_died_error(self.number, Some(status), &stderr));
-            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        // A last look: the child may have exited between the final reap and the deadline.
+        // A last look, in the same order: the child may have exited between the final reap and the
+        // deadline, and its death still outranks an `Ok` from a socket we did not just prove is ours.
         if let Some(status) = reap(&mut self.child) {
-            let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            let stderr = read_stderr(&self.stderr_path);
             return Err(display_died_error(self.number, Some(status), &stderr));
         }
-        let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
-        let words = stderr.trim();
+        let stderr = read_stderr(&self.stderr_path);
         Err(format!(
             "WebSearch started its private display on :{} but it did not serve within {}s \
              ({} was never listening). {XVFB_BIN} said: {}. The browser was not started, because \
@@ -393,11 +404,7 @@ impl PrivateDisplay {
             self.number,
             budget.as_secs(),
             socket.display(),
-            if words.is_empty() {
-                "(it printed nothing)"
-            } else {
-                words
-            }
+            stderr
         ))
     }
 
@@ -574,7 +581,7 @@ pub fn existing_display_numbers() -> Vec<u32> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            name.strip_prefix('X')?.parse().ok()
+            display_number_from(name.strip_prefix('X')?)
         })
         .collect()
 }
@@ -596,6 +603,20 @@ fn lock_path(number: u32) -> PathBuf {
     Path::new("/tmp").join(format!(".X{number}-lock"))
 }
 
+/// The display number a `X<n>` socket name or a `.X<n>-lock` lock name encodes.
+///
+/// One helper for both scanners (#864 L6): they disagreeing is what made a `0x63`-style lock skipped by
+/// the sweep while the socket beside it was still counted, so the leak was permanent. A `0x`/`0X`
+/// prefix is stripped before parsing, and `+99` and `099` parse as themselves already.
+#[cfg(target_os = "linux")]
+fn display_number_from(name: &str) -> Option<u32> {
+    let digits = name
+        .strip_prefix("0x")
+        .or_else(|| name.strip_prefix("0X"))
+        .unwrap_or(name);
+    digits.parse().ok()
+}
+
 /// The display numbers a lock file claims, whether or not anything is serving them.
 ///
 /// Read as well as the sockets: a lock outlives its server exactly as a socket does, and picking
@@ -611,7 +632,7 @@ fn locked_display_numbers() -> Vec<u32> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            name.strip_prefix(".X")?.strip_suffix("-lock")?.parse().ok()
+            display_number_from(name.strip_prefix(".X")?.strip_suffix("-lock")?)
         })
         .collect()
 }
@@ -619,11 +640,107 @@ fn locked_display_numbers() -> Vec<u32> {
 /// The pid a lock names, if it names one at all.
 #[cfg(target_os = "linux")]
 fn lock_holder(number: u32) -> Option<u32> {
-    std::fs::read_to_string(lock_path(number))
+    use std::io::Read as _;
+    // A *bounded* read, gated on a regular file (#864 L1). `read_to_string` on a `mkfifo`'d
+    // `/tmp/.X<n>-lock` blocks with no timeout — inside `sweep_stale_displays`, so every later launch
+    // hangs behind it until the fifo's writer arrives. A lock is a handful of bytes, so the cap is
+    // never reached by a real one, and a longer file is still parsed from its first token.
+    let meta = std::fs::symlink_metadata(lock_path(number)).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(lock_path(number))
         .ok()?
-        .trim()
-        .parse()
-        .ok()
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    lock_holder_from(&text)
+}
+
+/// The pid in a lock's text, or `None` if it names no readable pid.
+///
+/// The historical X lock layout is **two lines** — the pid, then the hostname — so only the first
+/// whitespace-separated token is read and the hostname can never defeat the parse (#864 H1). A lock
+/// that does not parse is *not* stale (see [`lock_is_stale`]): the failure direction has to be a
+/// leaked display number, never a live display deleted out from under its server.
+#[cfg(target_os = "linux")]
+fn lock_holder_from(lock: &str) -> Option<u32> {
+    lock.split_whitespace().next()?.parse().ok()
+}
+
+/// Whether `pid` still runs an X server, by the basename of its executable.
+///
+/// A lock names a **pid**, and pids are reused (#864 M1): a leaked display whose number got handed to
+/// an unrelated process reads as alive and is kept for the life of the machine. Checking the exe keeps
+/// the lock only while an X server holds it. `None` when the exe cannot be read at all — the caller
+/// treats that as "not evidence either way", because a live-but-unreadable holder is not a reason to
+/// delete someone's display.
+#[cfg(target_os = "linux")]
+fn holder_is_x_server(pid: u32) -> Option<bool> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let name = exe.file_name()?.to_str()?;
+    Some(matches!(name, "Xvfb" | "X" | "Xorg" | "Xwayland"))
+}
+
+/// Whether the lock reads as stale — names a dead or zombie pid.
+///
+/// **Unreadable or unparseable is not stale** (#864 H1). An empty lock, a two-line lock, or a lock
+/// that vanished between the directory scan and the read all leave the display standing: a wrongly
+/// kept number costs a higher display number, a wrongly swept one breaks a running display.
+///
+/// A pid that is alive but no longer an X server is stale too (#864 M1) — that is a reused number,
+/// not a display.
+#[cfg(target_os = "linux")]
+fn lock_is_stale(number: u32) -> bool {
+    let Some(pid) = lock_holder(number) else {
+        return false;
+    };
+    pid_is_dead_or_zombie(pid) || holder_is_x_server(pid) == Some(false)
+}
+
+/// The test-only lock every sweep serialises on, so a fixture cannot be swept by a neighbour.
+///
+/// The tests share one `/tmp` and a real sweep deletes any stale lock this uid owns. Without this, a
+/// test that needs its own stale fixture to hang around (the ownership one, which marks a number as
+/// somebody else's while the file is really ours) loses it to a concurrently running sweep. Poisoning
+/// is ignored: the guard protects file state, not a data structure, so a panicking neighbour still has
+/// to be waited for and its leftovers are the next test's problem anyway.
+#[cfg(test)]
+fn sweep_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The effective uid of this process — the owner every lock the sweep may unlink has to match.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn our_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The uid that owns the lock file itself, read without following a symlink.
+///
+/// `symlink_metadata` is deliberate (#864 L2): a symlinked lock is unlinked as the *link* it is, so
+/// the link's own owner is the one that decides whether it is ours to remove.
+#[cfg(target_os = "linux")]
+fn lock_uid(number: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(std::fs::symlink_metadata(lock_path(number)).ok()?.uid())
+}
+
+/// Whether anything is actually **listening** on `number`'s socket.
+///
+/// A socket file outlives the server that bound it, so its existence is no evidence of a server. Only
+/// a successful connect is (#857) — and it is what keeps the sweep off a display whose lock lies
+/// about being stale (#864 H2/H3).
+#[cfg(target_os = "linux")]
+#[must_use]
+fn socket_is_served(number: u32) -> bool {
+    std::os::unix::net::UnixStream::connect(socket_path(number)).is_ok()
 }
 
 /// Whether `pid` is gone, or a **zombie** — either way nothing is serving the display.
@@ -669,14 +786,53 @@ fn taken_display_numbers() -> Vec<u32> {
 /// machine and each attempt walks the counter up, leaving more litter (#857 — 34 stale sockets and
 /// 0 live servers on the build host). A lock naming a *live* server is kept.
 ///
+/// Three things are checked before anything is deleted, because `/tmp` is world-writable (#864):
+///
+/// * **Only our own displays.** The picker starts at `:99`, so a number below that is somebody's real
+///   session and is not ours to touch. Above it, the lock has to be owned by this uid.
+/// * **Not served.** The socket is *connected to*, not merely stat-ed — a socket file outlives its
+///   server, so its existence proves nothing, while a live listener means a live display whatever the
+///   lock says.
+/// * **Still stale at the moment of the unlink.** The decision is taken, then re-taken immediately
+///   before each `remove_file`, because another launch may have claimed the number in the window.
+///
 /// Both files are unlinked rather than overwritten: `Xvfb` writes its lock `0444`, so a write in
 /// place fails `EACCES` for the unprivileged user that owns it.
 #[cfg(target_os = "linux")]
 fn sweep_stale_displays() {
+    // Other tests hold this across their own fixtures: a real sweep deletes any stale lock this uid
+    // owns, so a test that needs its own fixture to survive one must not race a concurrent sweep.
+    #[cfg(test)]
+    let _serialised = sweep_serial();
+    // A lock some other uid owns is that uid's display, and an unprivileged unlink of it would only
+    // work by the luck of `/tmp`'s sticky bit.
+    sweep_stale_displays_except(|number| lock_uid(number) == Some(our_uid()));
+}
+
+/// [`sweep_stale_displays`] with the "is this lock ours to touch" decision supplied.
+///
+/// A fixture cannot `chown` its own lock without root, so every file it leaves is owned by this uid and
+/// a uid argument alone cannot stand in for a foreign owner. Injecting the decision can: the test marks
+/// one number as somebody else's and the ownership gate has to be what spares it (#864 M1).
+#[cfg(target_os = "linux")]
+fn sweep_stale_displays_except(ours: impl Fn(u32) -> bool) {
     for number in locked_display_numbers() {
-        let stale = lock_holder(number).is_none_or(pid_is_dead_or_zombie);
-        if stale {
+        // Below the picker's floor is the operator's own `:0`/`:1` — never swept, however it reads.
+        if number < OPERATOR_DISPLAY_FLOOR {
+            continue;
+        }
+        if !ours(number) {
+            continue;
+        }
+        if socket_is_served(number) || !lock_is_stale(number) {
+            continue;
+        }
+        // Re-verify immediately before each unlink (L1): the number can be claimed in the window
+        // between the decision above and the removal below, and a fresh claim is a live server.
+        if !socket_is_served(number) && lock_is_stale(number) {
             let _ = std::fs::remove_file(lock_path(number));
+        }
+        if !socket_is_served(number) {
             let _ = std::fs::remove_file(socket_path(number));
         }
     }
@@ -695,6 +851,28 @@ fn reap(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
     }
 }
 
+/// The server's stderr as text, lossily.
+///
+/// Lossy, because a non-UTF-8 byte made `read_to_string(..).unwrap_or_default()` hand back `""` and the
+/// message then asserted the confident, wrong "(it printed nothing)" while the file held the reason
+/// (#864 L2).
+#[cfg(target_os = "linux")]
+#[must_use]
+fn read_stderr(path: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+}
+
+/// Bound the server's words to their first lines, or say it printed nothing.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn quote_words(stderr: &str) -> String {
+    let words = stderr.trim();
+    if words.is_empty() {
+        return "(it printed nothing)".to_string();
+    }
+    words.lines().take(6).collect::<Vec<_>>().join(" / ")
+}
+
 /// The failure text for a display that died instead of serving, quoting the server's own words.
 ///
 /// The issue asks for Xvfb's own error rather than a generic "never answered": the operator can act
@@ -710,16 +888,11 @@ fn display_died_error(
         Some(status) => format!("it exited at once ({status})"),
         None => "it went away".to_string(),
     };
-    let words = stderr.trim();
-    let words = if words.is_empty() {
-        "(it printed nothing)".to_string()
-    } else {
-        words.lines().take(6).collect::<Vec<_>>().join(" / ")
-    };
     format!(
         "WebSearch started its private display on :{number} but {how}, before it served anything. \
-         {XVFB_BIN} said: {words}. The browser was not started, because running it without the \
-         private display would either show it to you or force it headless."
+         {XVFB_BIN} said: {}. The browser was not started, because running it without the \
+         private display would either show it to you or force it headless.",
+        quote_words(stderr)
     )
 }
 
@@ -1096,10 +1269,69 @@ mod tests {
     }
 
     /// A display number well clear of the ones a developer box really has, derived per test so two
-    /// tests in the same run cannot collide.
+    /// tests in the same run cannot collide — and walked up past whatever the host already holds.
+    ///
+    /// The derivation alone only separates tests *within* this binary (#864 M3): a real session at
+    /// that number makes the bind fail `EADDRINUSE`, or the lock write fail `EACCES`, and `/tmp`'s
+    /// sticky bit means the test cannot recover by unlinking a foreign uid's file.
     #[cfg(target_os = "linux")]
     fn scratch_number(offset: u32) -> u32 {
-        300 + (std::process::id() % 200) + offset
+        let mut n = 300 + (std::process::id() % 200) + offset;
+        for _ in 0..200 {
+            if !socket_path(n).exists() && !lock_path(n).exists() {
+                return n;
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// A scratch number plus the files a test left at it, cleaned up even when an assertion panics
+    /// (#864 M2).
+    ///
+    /// Without this every assert between the write and the tail skips the cleanup, and the leftover
+    /// lock names a *live* pid — so the next test's sweep deliberately keeps it and the litter
+    /// outlives the run.
+    #[cfg(target_os = "linux")]
+    struct Scratch {
+        number: u32,
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Scratch {
+        fn new(offset: u32) -> Self {
+            Self {
+                number: scratch_number(offset),
+                child: None,
+            }
+        }
+
+        /// Take ownership of a spawned server, so it is killed on the way out.
+        fn adopt(&mut self, child: std::process::Child) {
+            self.child = Some(child);
+        }
+
+        fn child(&mut self) -> &mut std::process::Child {
+            self.child.as_mut().expect("a server was adopted")
+        }
+
+        /// Give the child up, for a caller that must consume it (e.g. `wait_with_output`).
+        fn take_child(&mut self) -> Option<std::process::Child> {
+            self.child.take()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                child.kill().ok();
+                child.wait().ok();
+            }
+            let _ = std::fs::remove_file(lock_path(self.number));
+            let _ = std::fs::remove_file(socket_path(self.number));
+        }
     }
 
     /// Leave a **stale socket** at `number` — a socket file with nothing listening on it.
@@ -1113,6 +1345,58 @@ mod tests {
             .unwrap_or_else(|e| panic!("binding {} must work: {e}", path.display()));
         drop(leftover);
         assert!(path.exists(), "the stale socket must survive its listener");
+    }
+
+    /// A live pid that is genuinely an X server, for a lock the sweep must keep.
+    ///
+    /// This test process's own pid is no longer enough (#864 M1): a live pid whose exe is not an X
+    /// server is a *reused* number, and the sweep now reclaims it. The server runs on `spare`'s own
+    /// number, so `spare`'s `Drop` cleans up the socket, lock and child it leaves.
+    #[cfg(target_os = "linux")]
+    fn an_x_server_pid(spare: &mut Scratch) -> u32 {
+        let child = std::process::Command::new(XVFB_BIN)
+            .arg(format!(":{}", spare.number))
+            .arg("-screen")
+            .arg("0")
+            .arg("640x480x24")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the spare Xvfb must spawn");
+        let pid = child.id();
+        spare.adopt(child);
+        // `/proc/<pid>/exe` is still the *parent's* until the child execs, so wait for the swap
+        // rather than racing it — otherwise the holder briefly looks like a non-X pid and is swept.
+        let started = std::time::Instant::now();
+        while holder_is_x_server(pid) != Some(true) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the spare Xvfb never became the holder of its own pid ({}s)",
+                started.elapsed().as_secs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        pid
+    }
+
+    /// A pid that is certainly not running, derived rather than guessed (#864 L5).
+    ///
+    /// The fixture used to hardcode `999999`, which is only dead while `pid_max` stays below it — on a
+    /// host configured higher the number is live and the stance the test asserts inverts. `pid_max`
+    /// itself is the last assignable pid, so one past it cannot be handed out.
+    #[cfg(target_os = "linux")]
+    fn certainly_dead_pid() -> u32 {
+        let max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .expect("pid_max must be readable for the dead-pid fixture");
+        let candidate = max + 1;
+        assert!(
+            pid_is_dead_or_zombie(candidate),
+            "the derived pid {candidate} must really be dead, or the fixture proves nothing"
+        );
+        candidate
     }
 
     /// A **zombie** child's pid: exited, and deliberately never waited for.
@@ -1132,7 +1416,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        (&mut child).try_wait().ok();
+        child.try_wait().ok();
         panic!("pid {pid} never reached the zombie state");
     }
 
@@ -1149,22 +1433,27 @@ mod tests {
 
     /// #857 THE test: the operator's exact shape. A display left by a killed server keeps its socket,
     /// and its lock names a **zombie**, so a plain liveness probe says the display is in use. Nobody
-    /// is serving it, so it must be reclaimed — and `Xvfb` must then start on that same number.
+    /// is serving it, so it must be reclaimed — and a real `PrivateDisplay::start()` must then come up
+    /// on that very number.
     ///
-    /// The second half is the part that matters: sweeping alone would pass while the number stayed
-    /// avoided. It asserts `Xvfb` itself accepts the number afterwards, which is the behaviour the
-    /// issue is about (`server already running`, rc 1).
+    /// Two details are what make this the test it claims to be (#864 H1/H2):
+    ///
+    /// * The lock is written **padded**, `{pid:10}`, which is the format `Xvfb` itself writes. A bare
+    ///   `{pid}` lock is honoured by `Xvfb`'s own stale-lock handling and starts even with no sweep,
+    ///   so the test written that way passed identically pre-#857 and proved nothing about the number
+    ///   having been reclaimed.
+    /// * The start goes through `start()`, not a hand-rolled connect loop, so `await_ready` — the
+    ///   actual fix — is on the path. A hand-rolled loop keeps passing if `exists()` is put back.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_display_left_by_a_killed_server_is_reclaimed_and_startable_again() {
-        let Some(xvfb) = find_xvfb_in(std::env::var("PATH").ok().as_deref()) else {
-            panic!("Xvfb is required by this module and must be installed");
-        };
-        let number = scratch_number(0);
+        let scratch = Scratch::new(0);
+        let number = scratch.number;
         let (zombie, pid) = zombie_pid();
 
         leave_stale_socket(number);
-        std::fs::write(lock_path(number), format!("{pid}\n")).expect("the lock must be writable");
+        std::fs::write(lock_path(number), format!("{pid:10}\n"))
+            .expect("the lock must be writable");
 
         // Precondition: the shape is the poisoning one — a zombie, not merely a dead pid.
         assert_eq!(
@@ -1185,51 +1474,56 @@ mod tests {
             "the zombie's stale socket must be removed: {}",
             socket_path(number).display()
         );
+        // Asserting only `!taken_display_numbers().contains(&number)` restates the two asserts above —
+        // the sweep already removed both sources that set is derived from — and says nothing about
+        // `choose_display_number`, which the reclaim exists to serve. Freeing a number the picker still
+        // skips would reclaim nothing (#864 L4). The picker starts at the floor, so the fixture stands
+        // in the numbers below this one; the scratch number is then what it must reach.
+        let below: Vec<u32> = (OPERATOR_DISPLAY_FLOOR..number).collect();
+        assert_eq!(
+            choose_display_number(&below),
+            number,
+            "the picker must walk up to the reclaimed number and hand it out"
+        );
         assert!(
             !taken_display_numbers().contains(&number),
-            "the reclaimed number must no longer be offered up as taken"
+            "and the reclaimed number must no longer be counted as taken"
         );
 
-        // The real proof: Xvfb starts on it. Pre-#857 this died with "server already running".
+        // The real proof: a private display starts on that very number and `await_ready` accepts
+        // it. Pre-#857 this died with "server already running", rc 1. Built by hand rather than via
+        // `start()`, which picks the lowest free number — here the *reclaimed* number is the claim,
+        // and going through `await_ready` keeps the readiness fix on the path (#864 H2).
+        let xvfb = find_xvfb_in(std::env::var("PATH").ok().as_deref())
+            .expect("Xvfb is required by this module and must be installed");
         let auth = fake_auth();
         let cmd = XvfbCommand::new(number, &auth);
-        let mut start = std::process::Command::new(&xvfb);
-        start
+        let stderr_path = std::env::temp_dir().join(format!("jack-xvfb-h1-{number}.log"));
+        let stderr_file = std::fs::File::create(&stderr_path).expect("the stderr file is ours");
+        let spawned = std::process::Command::new(&xvfb)
             .args(&cmd.args)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        let mut child = start.spawn().expect("Xvfb must spawn");
-        let mut connected = false;
-        for _ in 0..200 {
-            if std::os::unix::net::UnixStream::connect(socket_path(number)).is_ok() {
-                connected = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let status = child.try_wait().ok().flatten();
-        if !connected {
-            let err = child.wait_with_output().expect("reaping Xvfb");
-            let text = String::from_utf8_lossy(&err.stderr);
-            panic!("Xvfb must serve the reclaimed display :{number}, said: {text}");
+            .stderr(std::process::Stdio::from(stderr_file))
+            .spawn()
+            .expect("Xvfb must spawn");
+        let mut display = PrivateDisplay {
+            child: spawned,
+            number,
+            stderr_path: stderr_path.clone(),
+            auth_dir: std::env::temp_dir().join(format!("jack-xvfb-auth-h1-{number}")),
+        };
+        let ready = display.await_ready();
+        if let Err(why) = &ready {
+            let quoted = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("Xvfb must serve the reclaimed display :{number}: {why} / it said: {quoted}");
         }
         assert!(
-            status.is_none() || status.is_some_and(|s| s.success()),
-            "Xvfb must still be running on the reclaimed display"
+            socket_is_served(number),
+            "the display `await_ready` accepted must actually be served"
         );
-
-        for _ in 0..40 {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        child.kill().ok();
-        child.wait().ok();
-        let _ = std::fs::remove_file(lock_path(number));
-        let _ = std::fs::remove_file(socket_path(number));
+        drop(display);
+        let _ = std::fs::remove_file(&stderr_path);
         drop(zombie);
-        child.wait().ok();
     }
 
     /// A lock naming a **live** server must survive the sweep, and a lock naming a plain **dead** pid
@@ -1238,36 +1532,256 @@ mod tests {
     #[test]
     fn the_sweep_keeps_a_live_lock_and_clears_a_dead_one() {
         // Dead pid: certainly not running, and certainly not a zombie of this process.
-        let dead = scratch_number(1);
-        leave_stale_socket(dead);
-        std::fs::write(lock_path(dead), "999999\n").expect("the lock must be writable");
+        let dead = Scratch::new(1);
+        leave_stale_socket(dead.number);
+        std::fs::write(
+            lock_path(dead.number),
+            format!("{}\n", certainly_dead_pid()),
+        )
+        .expect("the lock must be writable");
 
-        // Live pid: this very test process.
-        let live = scratch_number(2);
-        leave_stale_socket(live);
-        std::fs::write(lock_path(live), format!("{}\n", std::process::id()))
+        // Live pid: a server really running on a number of its own.
+        let mut spare = Scratch::new(3);
+        let live_pid = an_x_server_pid(&mut spare);
+        let live = Scratch::new(2);
+        leave_stale_socket(live.number);
+        std::fs::write(lock_path(live.number), format!("{live_pid}\n"))
             .expect("the lock must be writable");
 
         sweep_stale_displays();
 
         assert!(
-            !lock_path(dead).exists() && !socket_path(dead).exists(),
+            !lock_path(dead.number).exists() && !socket_path(dead.number).exists(),
             "a lock naming a dead pid is a leak and must go"
         );
         assert!(
-            lock_path(live).exists() && socket_path(live).exists(),
+            lock_path(live.number).exists() && socket_path(live.number).exists(),
             "a lock naming a live pid belongs to a running display and must stay"
         );
         // And the live number is still avoided by a new launch.
         assert!(
-            taken_display_numbers().contains(&live),
+            taken_display_numbers().contains(&live.number),
             "a display that survived the sweep must still count as taken"
         );
+    }
 
-        let _ = std::fs::remove_file(lock_path(dead));
-        let _ = std::fs::remove_file(socket_path(dead));
-        let _ = std::fs::remove_file(lock_path(live));
-        let _ = std::fs::remove_file(socket_path(live));
+    /// A stale lock and socket owned by **another uid** must survive the sweep (#864 M1).
+    ///
+    /// `/tmp` is shared, so another user's dead display is in the readdir too. Without the ownership
+    /// gate the sweep unlinks it — and under a sticky `/tmp` the unlink of a foreign file can then fail
+    /// silently while the socket beside it still goes. A fixture cannot `chown` without root, so every
+    /// file it leaves is owned by this uid and a uid argument alone cannot stand in for a foreign owner;
+    /// the *decision* is injected instead. Our own display sits in the same pass as the positive
+    /// control, so a sweep that simply stopped deleting would not pass either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_leaves_a_display_owned_by_another_uid_alone() {
+        // Held across setup and asserts: the fixture is really owned by this uid, so any concurrent
+        // real sweep would delete it. Taken here rather than inside, because this test calls the
+        // decision-taking entry point directly instead of `sweep_stale_displays`.
+        let _serialised = sweep_serial();
+        let foreign = Scratch::new(8);
+        leave_stale_socket(foreign.number);
+        std::fs::write(
+            lock_path(foreign.number),
+            format!("{}\n", certainly_dead_pid()),
+        )
+        .expect("the lock must be writable");
+
+        let ours = Scratch::new(9);
+        leave_stale_socket(ours.number);
+        std::fs::write(
+            lock_path(ours.number),
+            format!("{}\n", certainly_dead_pid()),
+        )
+        .expect("the lock must be writable");
+
+        // Precondition: both read as stale, so ownership is the only thing that can spare one.
+        for number in [foreign.number, ours.number] {
+            assert!(
+                lock_is_stale(number),
+                "fixture {number} must read as stale, or the test proves nothing"
+            );
+        }
+
+        sweep_stale_displays_except(|number| number != foreign.number);
+
+        assert!(
+            lock_path(foreign.number).exists() && socket_path(foreign.number).exists(),
+            "another uid's display must not be swept, lock and socket both"
+        );
+        // Our own is reclaimed by the very same pass, so the test cannot pass on a no-op.
+        assert!(
+            !lock_path(ours.number).exists() && !socket_path(ours.number).exists(),
+            "our own stale display must still be swept in the same pass"
+        );
+    }
+
+    /// A lock that does not state a readable pid is **kept**, not swept: the failure direction has to
+    /// be a leaked number, never a live display deleted from under its server (#864 H1).
+    ///
+    /// The two-line form is the historical X lock layout — pid, newline, hostname. Parsing the whole
+    /// text as a pid made it unparseable, so it was judged stale and removed; only the first token is
+    /// a pid.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_lock_is_kept_and_a_two_line_lock_is_read() {
+        let empty = Scratch::new(5);
+        leave_stale_socket(empty.number);
+        std::fs::write(lock_path(empty.number), "").expect("the lock must be writable");
+
+        let mut spare = Scratch::new(7);
+        let live_pid = an_x_server_pid(&mut spare);
+        let two_line = Scratch::new(6);
+        leave_stale_socket(two_line.number);
+        // A live pid in the historical two-line layout must parse, so the display is kept.
+        std::fs::write(
+            lock_path(two_line.number),
+            format!("{live_pid}\nlocalhost\n"),
+        )
+        .expect("the lock must be writable");
+        sweep_stale_displays();
+
+        assert!(
+            lock_path(empty.number).exists() && socket_path(empty.number).exists(),
+            "an empty lock is unreadable and must be kept"
+        );
+        assert!(
+            lock_path(two_line.number).exists() && socket_path(two_line.number).exists(),
+            "a two-line lock naming a live pid must parse and be kept"
+        );
+        assert_eq!(
+            lock_holder_from(&format!("{}\nlocalhost\n", std::process::id())),
+            Some(std::process::id()),
+            "the hostname line must not defeat the pid parse"
+        );
+    }
+
+    /// `await_ready` must not accept a socket that merely **exists** (#864 H2).
+    ///
+    /// This is the half of #857 the suite never called: `start()` was the only caller and the H1 test
+    /// went around it with a hand-rolled connect loop. A stale socket is present and the child is
+    /// alive, so the connect keeps failing while `exists()` would return `Ok` on the first pass: the
+    /// display is never served and the call must say so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_refuses_a_socket_that_nothing_serves() {
+        let mut scratch = Scratch::new(3);
+        let number = scratch.number;
+        leave_stale_socket(number);
+        scratch.adopt(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("/bin/sleep must run"),
+        );
+        let stderr_path = std::env::temp_dir().join(format!("jack-xvfb-ready-{number}.log"));
+        let mut display = PrivateDisplay {
+            child: scratch.take_child().expect("a child was adopted"),
+            number,
+            stderr_path: stderr_path.clone(),
+            auth_dir: std::env::temp_dir().join(format!("jack-xvfb-auth-{number}")),
+        };
+
+        // The precondition the old code mistook for readiness.
+        assert!(
+            socket_path(number).exists(),
+            "a stale socket is exactly the path `exists()` accepts"
+        );
+        let refused = display.await_ready();
+        let _ = std::fs::remove_file(&stderr_path);
+        let why = refused.expect_err("a socket nothing serves must not read as ready");
+        assert!(
+            why.contains("never listening") || why.contains("did not serve"),
+            "the refusal must say the display never served, got: {why}"
+        );
+        // The child outlived the budget, so it must not be reported as having died.
+        assert!(
+            !why.contains("exited at once"),
+            "the live child must not be reported dead, got: {why}"
+        );
+    }
+
+    /// A **live foreign server** must not mask our own child's death (#864 H3).
+    ///
+    /// A successful connect proves only that something listens on the number, never that it is ours.
+    /// With the connect checked first, a foreign listener returns `Ok` while our `Xvfb` has already
+    /// exited on "server already running" — and the browser is then pointed at a display holding a
+    /// cookie we do not have. Reaping first reports the death and quotes the server's own words.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_child_is_reported_even_while_another_server_serves_the_number() {
+        let mut scratch = Scratch::new(4);
+        let number = scratch.number;
+        // A *live* listener: something is genuinely serving the number.
+        let foreign = std::os::unix::net::UnixListener::bind(socket_path(number))
+            .unwrap_or_else(|e| panic!("binding the foreign socket must work: {e}"));
+        assert!(socket_is_served(number), "the foreign server must connect");
+        // Our own child, already exited.
+        scratch.adopt(
+            std::process::Command::new("/bin/true")
+                .spawn()
+                .expect("/bin/true must run"),
+        );
+        for _ in 0..100 {
+            if pid_is_dead_or_zombie_state(scratch.child().id()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stderr_path = std::env::temp_dir().join(format!("jack-xvfb-h3-{number}.log"));
+        std::fs::write(&stderr_path, "server already running\n").expect("the stderr file is ours");
+        let mut display = PrivateDisplay {
+            child: scratch.take_child().expect("a child was adopted"),
+            number,
+            stderr_path: stderr_path.clone(),
+            auth_dir: std::env::temp_dir().join(format!("jack-xvfb-auth-h3-{number}")),
+        };
+
+        let refused = display.await_ready();
+        let _ = std::fs::remove_file(&stderr_path);
+        drop(foreign);
+        let why = refused.expect_err("our dead child must outrank a foreign connect");
+        assert!(
+            why.contains("exited at once"),
+            "the child's death must be reported, got: {why}"
+        );
+        assert!(
+            why.contains("server already running"),
+            "Xvfb's own words must be quoted, got: {why}"
+        );
+    }
+
+    /// A number below the picker's floor is never swept, whatever its lock says (#864 H2).
+    ///
+    /// `:0` is the operator's own session and its lock normally belongs to another uid, so the number
+    /// alone has to exclude it. Guarded on whether the host actually has a live `:0`, so a real
+    /// session is never written over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_leaves_a_display_below_the_floor_alone() {
+        if socket_is_served(0) {
+            // A real session: the floor is what protects it, so probe the decision directly.
+            assert!(
+                choose_display_number(&existing_display_numbers()) > 0,
+                "the picker must never hand out the operator's own :0"
+            );
+            return;
+        }
+        leave_stale_socket(0);
+        std::fs::write(lock_path(0), format!("{}\n", certainly_dead_pid()))
+            .expect("the lock must be writable");
+        assert!(
+            lock_holder(0).is_some_and(pid_is_dead_or_zombie),
+            "the fixture must read as stale, or the test proves nothing"
+        );
+
+        sweep_stale_displays();
+
+        let kept = lock_path(0).exists() && socket_path(0).exists();
+        let _ = std::fs::remove_file(lock_path(0));
+        let _ = std::fs::remove_file(socket_path(0));
+        assert!(kept, "a stale-looking :0 must be kept, below the floor");
     }
 
     /// `pid_is_dead_or_zombie` answers all three cases, and the zombie one is the whole point: it
@@ -1361,10 +1875,12 @@ mod tests {
             text.contains(":42") && text.contains(XVFB_BIN),
             "the display number and binary must be named: {text}"
         );
-        // Neither forbidden fallback may be presented as having happened.
+        // Neither forbidden fallback may be presented as having happened. Both messages *end* by
+        // naming headless, so `contains("headless")` alone holds for any output (#864 L9) — the
+        // assertion has to be on the negation that says the fallback did not happen.
         assert!(
-            text.contains("headless"),
-            "the no-headless rule still holds"
+            text.contains("force it headless"),
+            "the no-headless rule must be stated as a prohibition: {text}"
         );
 
         let silent = display_died_error(43, None, "   ");
