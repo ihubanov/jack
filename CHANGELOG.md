@@ -157,6 +157,25 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Fixed
 
+- **A skill's or a plugin command's name and description no longer carry terminal escape sequences
+  into the UI (#879).** A skill file and a `commands/*.md` are data an agent can write — anything
+  under `.jack/skills` or a `--plugin-dir` — and a terminal paints a cell's symbol verbatim. So
+  `description: Ship it <ESC>]52;c;<b64><BEL>` reached the operator's tty intact and an OSC 52
+  rewrote their **clipboard** the instant the row was merely highlighted: no keypress, no click.
+  The name was never sanitised at all, and collapsing only the control *characters* left the
+  sequence's payload behind as printable text, which pushed the words actually being read out of
+  the cell. Both fields are now stripped **at ingestion**, consuming the whole CSI/OSC sequence
+  with its payload, so every surface gets clean text at once — the `/` menu, the `/skills` listing,
+  the agent-facing `## Skills` catalogue and `find_skills`. The draw-site strip stays as a second
+  layer. Text with no sequence in it is byte-for-byte unchanged.
+  The strip now sits on the **frontmatter parse itself**, so every key an agent file can write
+  (`name`, `description`, `argument-hint`, `when_to_use`) is cleaned once for every caller instead
+  of each one remembering, and a double-quoted `\e`/`\xNN` escape — which YAML decodes into a real
+  control byte after the value is already built — cannot slip past. The menu **registration** seam
+  (`set_session_skills`, `set_plugin_commands`) strips name, description and usage hint, and the
+  listing's name column strips where it is drawn, so a row that reached either by another route is
+  still clean and its width is measured on what is actually painted.
+
 - **The inspection subcommands list installed plugins instead of contradicting the session
   (thanks @grudev, #503).** `jack agents`, `skills`, `commands` and `hooks` (and `--dump-agents`) read
   only the explicit `--plugin-dir`, which is empty unless a launch wrapper passes it, so an

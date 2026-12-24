@@ -916,50 +916,12 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// can write the clipboard (OSC 52), clear the screen, or tear the alternate screen down. Drop
 /// every C0/C1 control character (keeping `\t`, which the renderer lays out) and consume the whole
 /// escape sequence so none of its payload survives as printable text either.
+///
+/// **#881 G2: this delegates to [`crate::asset_menu::sanitize`]** — the one scanner in this crate —
+/// rather than keeping the second hand-written `skip`/loop pair that used to sit here and drift.
+/// The rule above is exactly that function's rule, so the delegation is behaviour-preserving.
 fn sanitize_output_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            // Consume the escape sequence's introducer and body, so no payload left behind reads
-            // as innocent text.
-            match chars.next() {
-                Some('[') => {
-                    // CSI: parameter/intermediate bytes 0x20-0x3f, then one final byte 0x40-0x7e.
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
-                    // String-control sequence (OSC/DCS/APC/PM/SOS): ends at BEL or ST (`ESC \`).
-                    while let Some(c) = chars.next() {
-                        if c == '\u{07}' {
-                            break;
-                        }
-                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                // A two-character escape consumes its second character with the `next` above.
-                Some(_) | None => {}
-            }
-            continue;
-        }
-        if ch == '\t' {
-            out.push('\t');
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+    crate::asset_menu::sanitize(line)
 }
 
 /// #845 H1: strip the control characters out of a rendered markdown block.
@@ -979,6 +941,30 @@ fn sanitize_block_text(text: &str) -> String {
     // newlines would weld the whole block onto one line.
     text.chars()
         .filter(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+        .collect()
+}
+
+/// #879 F6: clean a batch of session-loaded menu rows at REGISTRATION.
+///
+/// A `LoadedCommand` is built from a `commands/*.md` frontmatter or a skill file — both data an
+/// agent can write — and every one of its three fields is painted: the name as the row, the
+/// description as its annotation and in the highlight's detail expansion, the usage as the
+/// expansion's suffix. So all three go through [`sanitize_output_line`] here, once, rather than at
+/// each draw site. The draw-site sanitizer stays as a second layer (a row can reach a renderer by
+/// another route), but it must no longer be the only one.
+///
+/// The whole sequence and its payload are consumed, so nothing is left behind to push the real
+/// words out of the cell. Text with no sequence in it is returned unchanged.
+fn clean_loaded_commands(
+    commands: Vec<crate::slash_menu::LoadedCommand>,
+) -> Vec<crate::slash_menu::LoadedCommand> {
+    commands
+        .into_iter()
+        .map(|command| crate::slash_menu::LoadedCommand {
+            name: sanitize_output_line(&command.name),
+            description: sanitize_output_line(&command.description),
+            usage: command.usage.map(|usage| sanitize_output_line(&usage)),
+        })
         .collect()
 }
 
@@ -2668,6 +2654,12 @@ impl<B: Backend> TuiUi<B> {
     /// [`TuiUi::set_session_skills`] and are deliberately NOT in the handler table: their line
     /// falls through to the model, which loads the body with the Skill tool.
     pub fn set_plugin_commands(&self, commands: Vec<crate::slash_menu::LoadedCommand>) {
+        // #879 F6: cleaned at REGISTRATION, so the menu row, its detail expansion and
+        // `slash_menu_rows_for_test` all draw clean text and neither has to remember to. A plugin
+        // command is a `commands/*.md` an agent can write; an OSC 52 in its description rewrites the
+        // operator's clipboard on the highlight alone. The draw-site sanitizer stays as a second
+        // layer, but it must no longer be the only one.
+        let commands = clean_loaded_commands(commands);
         // Refreshes (#922): the runner registers these AFTER the first frame is painted (#839),
         // while the key reader is already live — so a `/` typed into that startup window was
         // matched against an EMPTY set and offered nothing until the next keystroke, which is what
@@ -2687,6 +2679,10 @@ impl<B: Backend> TuiUi<B> {
     /// bare `/` — [`TuiUi::refresh_slash_menu`] applies both rules, so a menu row and a typed line
     /// behave identically.
     pub fn set_session_skills(&self, skills: Vec<crate::slash_menu::LoadedCommand>) {
+        // #879 F6: cleaned at REGISTRATION, the same as `set_plugin_commands` and for the same
+        // reason — a discovered skill's name and description are agent-written and are painted on
+        // the highlight alone. The name matters most here (F2: it was never sanitised at all).
+        let skills = clean_loaded_commands(skills);
         *self.slash_skill_commands.lock().unwrap() = skills;
         self.refresh_slash_menu();
     }
@@ -2824,6 +2820,49 @@ impl<B: Backend> TuiUi<B> {
     /// The open completion matches (#213) — so a gate can assert the dropdown contents.
     pub fn slash_menu_matches(&self) -> Vec<String> {
         self.slash_matches.lock().unwrap().clone()
+    }
+
+    /// What the dropdown would PAINT, as text: one line per match, name then annotation, both
+    /// through the same sanitizer the draw applies (#879).
+    ///
+    /// `slash_menu_matches` answers which entries are offered; this answers what reaches the
+    /// terminal for them, so a cross-crate test can assert an escape sequence is gone from the
+    /// painted row without driving a `TestBackend` of its own.
+    pub fn slash_menu_rows_for_test(&self) -> String {
+        // The same two sources `draw` describes a row from: the built-in registry, then a loaded
+        // (plugin command or skill) entry. Kept as a method-local closure because `draw`'s own
+        // `describe` is a closure over its `loaded` list, not a free function.
+        let loaded: Vec<(String, String)> = self
+            .slash_plugin_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(self.slash_skill_commands.lock().unwrap().iter())
+            .map(|c| (c.name.clone(), c.description.clone()))
+            .collect();
+        let describe = |m: &str| -> String {
+            if let Some(c) = crate::slash_menu::entry(m) {
+                return if c.alias_of.is_some() {
+                    format!("\u{2192} {}", c.description)
+                } else {
+                    c.description.to_string()
+                };
+            }
+            loaded
+                .iter()
+                .find(|(name, _)| name == m)
+                .map(|(_, about)| about.clone())
+                .unwrap_or_default()
+        };
+        let matches = self.slash_matches.lock().unwrap().clone();
+        matches
+            .iter()
+            .map(|m| {
+                let about = sanitize_output_line(&describe(m));
+                format!("  {}  {about}", sanitize_output_line(m))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// The composer caret's column within the composer text (#202). The rendered cursor sits this
@@ -10067,9 +10106,13 @@ impl<B: Backend> TuiUi<B> {
                         Some((about, usage)) => (about, usage),
                         None => (String::new(), None),
                     };
+                    // #879 F6 (draw-site): the highlighted row EXPANDS into this, so it is painted
+                    // on the highlight alone exactly as the row itself is — the same sanitizer, or
+                    // the expansion would be the one place an OSC 52 still reaches the tty.
                     if let Some(usage) = usage {
-                        out.push(format!("    {usage}"));
+                        out.push(format!("    {}", sanitize_output_line(&usage)));
                     }
+                    let full = sanitize_output_line(&full);
                     for chunk in wrap_words(&full, width.saturating_sub(4)) {
                         out.push(format!("    {chunk}"));
                     }
@@ -10122,10 +10165,19 @@ impl<B: Backend> TuiUi<B> {
                     // so a long description cannot push the row off the edge (#253). A loaded
                     // (`--plugin-dir`) command shows its own description (#350), never a
                     // placeholder; only a non-command completion row has nothing to say.
-                    let about = describe(m).map(|(about, _)| about).unwrap_or_default();
-                    let name_w = m.chars().count() + 2;
+                    //
+                    // #879 H1/F6 (second layer): both halves are drawn through the sanitizer. The
+                    // row is painted on the HIGHLIGHT alone, so a raw OSC 52 here fires with no
+                    // keypress; the loaders strip at ingestion, and this is the draw-site layer
+                    // under it. The measure uses the stripped name, or an OSC's bytes would eat the
+                    // column the description needs.
+                    let about = sanitize_output_line(
+                        &describe(m).map(|(about, _)| about).unwrap_or_default(),
+                    );
+                    let name = sanitize_output_line(m);
+                    let name_w = name.chars().count() + 2;
                     let room = desc_col.saturating_sub(name_w);
-                    let mut spans = vec![Span::styled(format!("  {m}"), style)];
+                    let mut spans = vec![Span::styled(format!("  {name}"), style)];
                     if room > 1 {
                         let shown = clip(&about, room);
                         spans.push(Span::styled(
@@ -22929,6 +22981,81 @@ mod tests {
             text.contains("SKILLDESCZZZ"),
             "the skill row is annotated with its own description:\n{text}"
         );
+    }
+
+    /// #879 H1/F6: a skill row is painted the instant it is HIGHLIGHTED — no keypress — so an
+    /// OSC 52 left in either the name or the description of a row registered with
+    /// `set_session_skills` rewrites the operator's clipboard just by the row appearing.
+    ///
+    /// The name carries an OSC terminated by BEL, the description a CSI pair, a bare BEL and an
+    /// ESC-`]`0;…BEL title, and the payload is asserted gone rather than merely invisible: leaving
+    /// `]52;c;<b64>` in the cell is what pushed the real words off the row.
+    #[test]
+    fn a_drawn_skill_row_carries_no_escape_sequence_in_name_or_description() {
+        // Wide, so the column math cannot clip the phrase out of the row and fake a pass.
+        let ui = TuiUi::new(TestBackend::new(200, 20));
+        ui.set_session_skills(vec![crate::slash_menu::LoadedCommand {
+            name: "/dkg\x1b]52;c;aGk=\x07-triage".to_string(),
+            description: "Ships \x1b[1mbold\x1b[0m\x07 build\x1b]0;t\x07 now".to_string(),
+            usage: None,
+        }]);
+        ui.set_composer("/dkg");
+        let text = frame(&ui);
+        assert!(!text.contains('\u{1b}'), "no ESC may be drawn:\n{text}");
+        assert!(
+            text.contains("/dkg-triage"),
+            "the name draws whole, sequence and payload gone:\n{text}"
+        );
+        assert!(
+            text.contains("Ships bold build now"),
+            "the description draws whole:\n{text}"
+        );
+        assert!(
+            !text.contains("52;c;") && !text.contains("aGk="),
+            "the OSC payload is consumed, not painted:\n{text}"
+        );
+    }
+
+    /// #879 F6: the registration seam cleans a PLUGIN command too, not only a skill — a
+    /// `commands/*.md` is agent-written and reaches the row, its detail expansion (including the
+    /// `argument-hint` usage) and the clipboard the same way.
+    ///
+    /// The fields are sanitised in the SETTER, so this is checked on what the registry holds rather
+    /// than only on what a frame happened to paint: a draw-site strip alone would leave `usage`
+    /// (`set_plugin_commands` had no other guard) to the expansion's own memory.
+    #[test]
+    fn set_plugin_commands_strips_name_description_and_usage_at_registration() {
+        let ui = TuiUi::new(TestBackend::new(200, 20));
+        ui.set_plugin_commands(vec![crate::slash_menu::LoadedCommand {
+            name: "/plug:cl\x1b]0;t\x07aim".to_string(),
+            description: "Ship \x1b[1mbold\x1b[0m\x07 it".to_string(),
+            usage: Some("/plug:claim <fi\x1b[1mle\x1b[0m>".to_string()),
+        }]);
+        let stored = ui.slash_plugin_commands.lock().unwrap().clone();
+        assert_eq!(stored[0].name, "/plug:claim");
+        assert_eq!(stored[0].description, "Ship bold it");
+        assert_eq!(
+            stored[0].usage.as_deref(),
+            Some("/plug:claim <file>"),
+            "the usage hint is part of the same registration strip"
+        );
+    }
+
+    /// #879 F2/F6: the registration seam cleans a SKILL's NAME as well as its description. The
+    /// name was the field that was never sanitised at all, and it is the row itself — drawn on the
+    /// highlight alone — so it has to be clean in the registry, not only where a frame happens to
+    /// pass it through a draw-site strip.
+    #[test]
+    fn set_session_skills_strips_name_and_description_at_registration() {
+        let ui = TuiUi::new(TestBackend::new(200, 20));
+        ui.set_session_skills(vec![crate::slash_menu::LoadedCommand {
+            name: "/dkg\x1b]52;c;aGk=\x07-triage".to_string(),
+            description: "Ship \x1b[1mbold\x1b[0m\x07 it".to_string(),
+            usage: None,
+        }]);
+        let stored = ui.slash_skill_commands.lock().unwrap().clone();
+        assert_eq!(stored[0].name, "/dkg-triage", "the NAME is stripped");
+        assert_eq!(stored[0].description, "Ship bold it");
     }
 
     /// #213 (T-54): the file-path source — an `@`/path-like trailing token opens the dropdown on

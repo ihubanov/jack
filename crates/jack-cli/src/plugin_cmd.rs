@@ -893,6 +893,9 @@ impl PluginCommandDef {
     ///
     /// Fallback order from the issue: the frontmatter `description:`, then the first non-empty
     /// body line, then `command from <plugin>` — never a generic placeholder.
+    ///
+    /// #879 F6: the description is stripped when the file is read, so it is already clean for the
+    /// menu; the strip here covers the body-line fallback and is the second layer.
     #[must_use]
     pub fn menu_description(&self) -> String {
         if let Some(line) = self
@@ -904,7 +907,7 @@ impl PluginCommandDef {
             return line.to_string();
         }
         if let Some(line) = self.body.lines().map(str::trim).find(|l| !l.is_empty()) {
-            return line.to_string();
+            return jack_skills::strip_control_sequences(line);
         }
         let plugin = self.name.split_once(':').map_or("plugin", |(p, _)| p);
         format!("command from {plugin}")
@@ -943,11 +946,20 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
                 continue;
             };
             out.push(PluginCommandDef {
-                name: format!("{plugin}:{stem}"),
+                // #879 F2/F6: the NAME is stripped too. It is the invocation spelling, but it is
+                // also what the menu row and `/help` print, and neither sanitises on the way out.
+                name: format!("{plugin}:{}", jack_skills::strip_control_sequences(&stem)),
                 body,
+                // #879 F6: `md_description` strips at the parse, so both the menu and the
+                // `/commands` listing get clean text and neither has to remember to.
                 description: md_description(&path),
+                // #881 G1: the hint is drawn as the usage suffix, so it is stripped HERE at the
+                // call site as well as in the parse — `PluginCommandDef::argument_hint` must not
+                // hold raw bytes for a consumer that draws it.
                 #[cfg(any(test, feature = "tui"))]
-                argument_hint: md_frontmatter(&path, "argument-hint").unwrap_or_default(),
+                argument_hint: jack_skills::strip_control_sequences(
+                    &md_frontmatter(&path, "argument-hint").unwrap_or_default(),
+                ),
             });
         }
     }
@@ -1293,6 +1305,10 @@ fn md_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 /// A markdown file's frontmatter `name:`, else `fallback`. The same tolerant read the skill loader
 /// uses (§3): no fence means no frontmatter, never an error.
+///
+/// #879 F2: the value is stripped inside [`md_frontmatter`] itself (both readers), so a frontmatter
+/// `name:` — agent-authored text every roster row and menu row prints verbatim — arrives clean here
+/// without a second wrap. Only the `fallback` (a file stem, not agent text) is left as-is.
 fn md_name(path: &std::path::Path, fallback: &str) -> String {
     md_frontmatter(path, "name").unwrap_or_else(|| fallback.to_string())
 }
@@ -1343,9 +1359,13 @@ fn md_frontmatter(path: &std::path::Path, want: &str) -> Option<String> {
     // Empty is absent (#796): a bare `description:` — or a block scalar that came back blank —
     // annotates nothing, and the `/commands` listing draws a bare name rather than a blank column.
     // An empty `name:` likewise falls back.
+    //
+    // #879: stripped HERE so BOTH readers (the YAML one and the malformed-YAML line fallback) and
+    // every key a caller reads come out clean. The `block` path already strips its values; this
+    // covers the fallback, which `split_once(':')`-s the raw line and would smuggle an ESC through.
     value
         .filter(|value| !value.is_empty())
-        .map(|value| value.trim_end_matches('\n').to_string())
+        .map(|value| jack_skills::strip_control_sequences(value.trim_end_matches('\n')))
 }
 
 /// Parse one agent file: frontmatter `name`/`model`/`description`/`tools` and the body after the
@@ -1406,12 +1426,16 @@ fn parse_agent_file(path: &std::path::Path) -> Option<AgentFile> {
         path.file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
     })?;
+    // #879 F6: an `agents/*.md` is data a cloned repository can supply, exactly as a SKILL.md is,
+    // and this loader has its own frontmatter reader — so it strips here too rather than trusting
+    // the renderers downstream to remember. The name matters most (it was never sanitised at all);
+    // the description rides a menu row that is drawn on the highlight alone.
     Some(AgentFile {
-        name,
+        name: jack_skills::strip_control_sequences(&name),
         model: model
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| "inherit".to_string()),
-        description: description.unwrap_or_default(),
+        description: jack_skills::strip_control_sequences(&description.unwrap_or_default()),
         tools,
         system: body.trim().to_string(),
     })
@@ -2338,19 +2362,42 @@ pub(crate) mod tests {
             "commands/ship.md",
             "---\ndescription: Ship it.\nargument-hint: \"[--fix]\"\n---\nBody.\n",
         );
+        // #881 G4: the hint is agent-writable and is drawn as the usage suffix, so a sequence in it
+        // is stripped on the way in. BEL-terminated OSC 52 (a clipboard write) and a CSI, which are
+        // the two that reach a cell as text if the strip is dropped.
+        root.write(
+            "commands/hostile.md",
+            "---\ndescription: Hostile.\nargument-hint: \"\x1b]52;c;SGk=\x07\x1b[1m[--now]\x1b[0m\"\n---\nBody.\n",
+        );
         root.write(
             "commands/bare.md",
             "---\ndescription: No hint.\n---\nBody.\n",
         );
 
         let commands = plugin_commands(std::slice::from_ref(&root.0));
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 3);
         let ship = commands
             .iter()
             .find(|c| c.name == "review:ship")
             .expect("ship");
         assert_eq!(ship.argument_hint, "[--fix]");
         assert_eq!(ship.menu_usage().as_deref(), Some("/review:ship [--fix]"));
+        // #881 G1/G4: nothing of either sequence survives, and neither reaches the usage line.
+        let hostile = commands
+            .iter()
+            .find(|c| c.name == "review:hostile")
+            .expect("hostile");
+        assert_eq!(hostile.argument_hint, "[--now]");
+        assert_eq!(hostile.argument_hint.matches('\u{1b}').count(), 0);
+        assert!(
+            !hostile.argument_hint.contains("52;c;"),
+            "the OSC payload is consumed: {:?}",
+            hostile.argument_hint
+        );
+        assert_eq!(
+            hostile.menu_usage().as_deref(),
+            Some("/review:hostile [--now]")
+        );
         let bare = commands
             .iter()
             .find(|c| c.name == "review:bare")
