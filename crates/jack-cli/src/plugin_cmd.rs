@@ -91,8 +91,13 @@ pub enum PluginCommand {
         rest: Vec<String>,
     },
     // #301: ACTS — the pre-flight a finished plugin root is checked against.
+    // #502: validation EXECUTES the root's hook scripts, so `--no-run` is the consent for a root the
+    // operator has not read: it keeps every static check and skips only the sample execution.
     /// Validate a plugin root.
     Validate {
+        /// Skip the sample hook run; keep every static check.
+        #[arg(long = "no-run")]
+        no_run: bool,
         /// The plugin root to check.
         #[arg(value_name = "dir")]
         rest: Vec<String>,
@@ -218,7 +223,7 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
              is nothing to update — {WHAT_JACK_DOES}{}",
             requested(rest)
         ),
-        PluginCommand::Validate { rest } => format!(
+        PluginCommand::Validate { rest, .. } => format!(
             "jack: `plugin validate` names no root: expected `jack plugin validate <dir>` where \
              <dir> is a plugin root carrying `{dir}/{file}` — {WHAT_JACK_DOES}{}",
             requested(rest),
@@ -482,21 +487,8 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
             MarketplaceCommand::Update { rest } => marketplace_update(rest, &store),
         },
         // #301: the one leaf that takes a PATH rather than a store verb — it reads a root that may
-        // not be installed anywhere yet, which is the whole point of checking it first. An empty
-        // argument list takes the crafted message in `refusal`, not `one_argument`'s generic one.
-        PluginCommand::Validate { rest } if rest.is_empty() => Err(refusal(Some(cmd))),
-        PluginCommand::Validate { rest } => one_argument(rest, "plugin root").and_then(|root| {
-            let report = crate::plugin_validate::validate(std::path::Path::new(&root));
-            if report.ok() {
-                Ok(format!("{root}: valid"))
-            } else {
-                Err(format!(
-                    "`{root}` did not validate:\n{}\n{} finding(s)",
-                    report.render(),
-                    report.findings.len()
-                ))
-            }
-        }),
+        // not be installed anywhere yet, which is the whole point of checking it first.
+        PluginCommand::Validate { rest, no_run } => validate_verb(rest, *no_run, cmd),
     };
     match outcome {
         Ok(message) => {
@@ -520,6 +512,38 @@ fn one_argument(rest: &[String], what: &str) -> Result<String, String> {
             "expected one {what}, got {}: quote the name if it contains spaces",
             rest.join(" ")
         )),
+    }
+}
+
+/// `plugin validate [--no-run] <dir>` (#301, #502).
+///
+/// A validation EXECUTES the root's hooks, so `--no-run` is the consent an untrusted root wants: it
+/// keeps the static half (manifest, load, file, mode, secret, mcp, frontmatter) and skips only the
+/// sample run. Arguments go through [`split_flags`] rather than [`one_argument`] so a flag is not
+/// read as the root.
+///
+/// No root at all — with or without `--no-run` — takes the crafted message in [`refusal`], not
+/// `one_argument`'s store-verb wording.
+fn validate_verb(rest: &[String], no_run: bool, cmd: &PluginCommand) -> Result<String, String> {
+    let (positional, flags) = split_flags(rest, &["no-run"])?;
+    if positional.is_empty() {
+        return Err(refusal(Some(cmd)));
+    }
+    let root = one_argument(&positional, "plugin root")?;
+    let sample = if no_run || flags.iter().any(|flag| flag == "no-run") {
+        crate::plugin_validate::Sample::Skip
+    } else {
+        crate::plugin_validate::Sample::Run
+    };
+    let report = crate::plugin_validate::validate_with(std::path::Path::new(&root), sample);
+    if report.ok() {
+        Ok(format!("{root}: valid"))
+    } else {
+        Err(format!(
+            "`{root}` did not validate:\n{}\n{} finding(s)",
+            report.render(),
+            report.findings.len()
+        ))
     }
 }
 
@@ -1989,7 +2013,10 @@ pub(crate) mod tests {
             "`plugin update`",
         );
         assert_names(
-            Some(&PluginCommand::Validate { rest: vec![] }),
+            Some(&PluginCommand::Validate {
+                no_run: false,
+                rest: vec![],
+            }),
             "`plugin validate`",
         );
     }
@@ -2016,6 +2043,98 @@ pub(crate) mod tests {
         ] {
             assert_names(Some(&PluginCommand::Marketplace { cmd: Some(cmd) }), needle);
         }
+    }
+
+    /// #502: `--no-run` is a REAL `#[arg]`, not a token swept into `rest` and ignored. The parse is
+    /// the gate: it must set the flag and leave the positional alone, in either order, and the flag
+    /// must not swallow the root.
+    ///
+    /// The wrapper exists because `PluginCommand` derives `Subcommand`, not `Parser` — a
+    /// `Parser` over the SAME leaf is the real grammar, not a stand-in that could drift from it.
+    #[derive(clap::Parser)]
+    struct Wrapper {
+        #[command(subcommand)]
+        cmd: PluginCommand,
+    }
+
+    #[test]
+    fn no_run_parses_as_a_flag_in_either_order_and_never_as_the_root() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["jack"];
+            full.extend_from_slice(argv);
+            Wrapper::try_parse_from(full)
+                .unwrap_or_else(|err| panic!("{argv:?}: {err}"))
+                .cmd
+        };
+        match parse(&["validate", "--no-run", "some/root"]) {
+            PluginCommand::Validate { no_run, rest } => {
+                assert!(no_run, "--no-run must set the flag");
+                assert_eq!(
+                    rest,
+                    vec!["some/root".to_string()],
+                    "the root is the positional"
+                );
+            }
+            other => panic!("not a validate: {other:?}"),
+        }
+        match parse(&["validate", "some/root", "--no-run"]) {
+            PluginCommand::Validate { no_run, rest } => {
+                assert!(no_run, "the flag is order-independent");
+                assert_eq!(rest, vec!["some/root".to_string()]);
+            }
+            other => panic!("not a validate: {other:?}"),
+        }
+        match parse(&["validate", "some/root"]) {
+            PluginCommand::Validate { no_run, .. } => assert!(!no_run, "default is to run"),
+            other => panic!("not a validate: {other:?}"),
+        }
+    }
+
+    /// #502 end to end: validation EXECUTES the root's hooks, so `--no-run` is what lets an
+    /// unread root be checked. The same root whose hook exits 1 is refused without the flag and
+    /// clean with it — and `--no-run` with no root takes the crafted refusal, not the run.
+    #[test]
+    fn no_run_skips_the_hook_and_the_same_root_fails_without_it() {
+        let root = ScratchRoot::new("no-run-verb");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(
+            &manifest,
+            r#"{"name": "demo", "version": "1.0.0", "description": "d", "scope": "project"}"#,
+        );
+        root.write(
+            "hooks/hooks.json",
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"exit 1"}]}]}}"#,
+        );
+        let rest = vec![root.0.to_string_lossy().into_owned()];
+        assert_eq!(
+            run(Some(&PluginCommand::Validate {
+                no_run: true,
+                rest: rest.clone(),
+            })),
+            ExitCode::SUCCESS,
+            "--no-run must keep the static, valid half"
+        );
+        assert_eq!(
+            run(Some(&PluginCommand::Validate {
+                no_run: false,
+                rest: rest.clone(),
+            })),
+            ExitCode::from(1),
+            "without the flag the failing hook is a finding"
+        );
+        assert_eq!(
+            run(Some(&PluginCommand::Validate {
+                no_run: true,
+                rest: vec![],
+            })),
+            ExitCode::from(1),
+            "`--no-run` alone names no root"
+        );
     }
 
     /// The tokens the operator supplied must reach the message, so a refusal reports what was asked.
