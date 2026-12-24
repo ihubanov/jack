@@ -5249,6 +5249,24 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript_append();
     }
 
+    /// Answer something the operator typed or picked: one Info notice row.
+    ///
+    /// This is the whole of the `ui.emit(UiEvent::Notice { level: Info, message }).await`
+    /// boilerplate a slash handler used to spell out at every reply — the seal either side of the
+    /// row and the repaint included, exactly as the `UiEvent::Notice` arm orders them. A reply is
+    /// drawn like a notice because to the renderer it IS one: dimming, shortening and grouping all
+    /// apply, and the caller no longer has to know that. `Info` is the level this verb stands for;
+    /// a site that means `Warn` or `Error` still spells the event out.
+    ///
+    /// Synchronous, like [`Self::push_notice`] and for the same reason: the key reader and the
+    /// slash handlers are plain contexts that must reach the pane without `Ui::emit`.
+    pub fn reply(&self, message: String) {
+        self.seal_thinking_block();
+        self.push_notice(&message);
+        self.seal_assistant_block();
+        self.draw();
+    }
+
     /// #685: a notice is a report **about** the session, never part of the answer.
     ///
     /// Every notice used to land as `[note] <message>` verbatim — a full transcript row, in the

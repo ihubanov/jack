@@ -1561,7 +1561,8 @@ impl Session {
             libc::forkpty(
                 &mut master,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                // `*mut` on apple, `*const` elsewhere; this coerces to both.
+                std::ptr::null_mut(),
                 &mut ws as *mut libc::winsize,
             )
         };
