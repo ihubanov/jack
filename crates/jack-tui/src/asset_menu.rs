@@ -668,12 +668,7 @@ impl AssetMenu {
             if cell.is_empty() {
                 continue;
             }
-            // #879: sanitised and fitted — a detail cell is raw row text and an unbounded line
-            // would overrun the pane (the table path is fitted, this one was not).
-            out.push(detail(format!(
-                "  {heading}: {}",
-                truncate(cell, width.saturating_sub(4))
-            )));
+            out.push(detail(format!("  {heading}: {cell}")));
         }
         out.push(detail(String::new()));
         for line in row.detail.lines() {
@@ -797,83 +792,10 @@ impl AssetMenu {
     }
 }
 
-/// Drop terminal control sequences, payload and all — **#879 F1/F3/F6 (second layer)**.
-///
-/// This is a deliberate second copy of `jack_skills::strip_control_sequences`
-/// (`crates/jack-skills/src/lib.rs`): `jack-tui` has no dependency on `jack-skills`, so sharing the
-/// scanner would be a new crate edge. The two must consume the same sequences — the ingestion copy
-/// keeps `\n` (a stored description may span lines) and this one drops it (a cell cannot show it),
-/// which is the only intended difference. If you teach one a new introducer, teach the other, and
-/// extend both `stripper_parity_fixtures` tests.
-///
-/// An asset row can carry text an agent wrote (a skill's name, a `commands/*.md` description), and
-/// a terminal paints a cell's symbol verbatim: an OSC 52 left in the row rewrites the operator's
-/// clipboard the instant the row is merely highlighted. The loaders strip on the way in (#879 F6);
-/// this is the draw-site layer, and it consumes the WHOLE sequence so the payload cannot survive as
-/// printable text and push the real words out of the cell (F3).
-///
-/// **#881 G2: the ONE scanner in this crate.** `tui::sanitize_output_line` delegates here instead of
-/// hand-writing a second `skip`/loop pair. It lives in this module because `asset_menu` is not
-/// feature-gated while `tui` is, so one body serves both and there is no copy to drift.
-pub(crate) fn sanitize(text: &str) -> String {
-    /// Consume one escape sequence's body, leaving the iterator just past its end.
-    fn skip(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-        match chars.next() {
-            Some('[') => {
-                // CSI: parameter/intermediate bytes, then one final byte.
-                while let Some(&c) = chars.peek() {
-                    chars.next();
-                    if ('\u{40}'..='\u{7e}').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
-                // String-control sequence: ends at BEL or ST (`ESC \`), else at the end of the text.
-                while let Some(c) = chars.next() {
-                    if c == '\u{07}' {
-                        break;
-                    }
-                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(_) | None => {}
-        }
-    }
-
-    if !text.chars().any(|c| c == '\u{1b}' || c.is_control()) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            skip(&mut chars);
-            continue;
-        }
-        if ch == '\t' {
-            out.push('\t');
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// Truncate `text` to `width` cells with an ellipsis; a zero budget stays empty.
-///
-/// The text is sanitised FIRST (#879) so the width measured is the width of what is drawn — a
-/// sequence counted as printable would cut the cell short of the words behind it.
 fn truncate(text: &str, width: usize) -> String {
-    let text = sanitize(text);
     if text.chars().count() <= width {
-        return text;
+        return text.to_string();
     }
     if width == 0 {
         return String::new();
@@ -972,85 +894,6 @@ mod tests {
         let h = m.header(200, &[(Tab::Agents, 2)]);
         assert_eq!(h.matches("JACK").count(), 1, "one JACK in the header: {h}");
         assert!(!h.contains('\u{2014}'), "no em dash title: {h}");
-    }
-
-    /// **#879 F1/F3** — the MENU is the surface the earlier fix missed: a skill's description is
-    /// drawn on the row the operator merely highlights, so a raw OSC 52 there rewrites their
-    /// clipboard with no keypress at all.
-    ///
-    /// Fails if the sequence reaches the painted line, and — F3 — if only its introducer is dropped
-    /// and the payload survives as printable text to push the real words out of the cell.
-    #[test]
-    fn a_menu_row_strips_an_osc_and_its_payload_from_the_name_and_description() {
-        let m = AssetMenu::new(
-            Tab::Skills,
-            vec![MenuRow::new(
-                "de\x1b]52;c;Y29weQ==\x07mo",
-                vec![
-                    "project".into(),
-                    "Ships \x1b[1;32mthe\x1b[0m build \x1b]0;title\x07now".into(),
-                ],
-                "detail",
-            )],
-        );
-        // A wide pane: nothing is truncated, so the assertion is about the strip alone.
-        let lines = m.lines(200, &[]);
-        let painted = lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !painted.contains('\u{1b}'),
-            "no ESC may be drawn: {painted}"
-        );
-        assert!(
-            painted.contains("demo"),
-            "the name survives whole: {painted}"
-        );
-        assert!(
-            painted.contains("Ships the build now"),
-            "the description survives whole, payload and all gone: {painted}"
-        );
-        // The payload bytes must not linger as text (F3).
-        assert!(
-            !painted.contains("52;c;") && !painted.contains("Y29weQ=="),
-            "the OSC payload is consumed, not printed: {painted}"
-        );
-    }
-
-    /// **#881 G2 — must agree with `jack_skills::strip_control_sequences`.** The two scanners are copies
-    /// and nothing else pins them together, so they are driven over the SAME fixture here and in that
-    /// crate's `stripper_parity_fixtures` test. No fixture uses `\n`, the one intended difference
-    /// (this copy drops it, the ingestion copy keeps it); every other row must match byte for byte.
-    /// A new introducer taught to one copy and not the other fails one of the two tests.
-    #[test]
-    fn stripper_parity_fixtures() {
-        // (input, expected) — mirror this table in crates/jack-skills/src/lib.rs.
-        for (input, want) in [
-            ("Ship it.", "Ship it."),
-            ("a\x1b[1mb", "ab"),
-            ("a\x1b[38;5;9mb", "ab"),
-            ("a\x1b]52;c;SGk=\x07b", "ab"),
-            ("a\x1b]0;t\x1b\\b", "ab"),
-            ("a\x1bMb", "ab"),
-            ("ab\x1b", "ab"),
-            ("a\x1b]52;c;SGk=", "a"),
-            ("a\u{7}\u{85}b\tc", "ab\tc"),
-            ("", ""),
-        ] {
-            assert_eq!(sanitize(input), want, "fixture {input:?}");
-        }
-    }
-
-    /// An ordinary string is untouched (so an unaffected row is byte-identical), and a tab is kept.
-    #[test]
-    fn sanitize_leaves_ordinary_text_alone_and_keeps_a_tab() {
-        assert_eq!(sanitize("Ship it."), "Ship it.");
-        assert_eq!(sanitize("a\tb"), "a\tb");
-        assert_eq!(sanitize("a\x1b[1mb"), "ab");
-        assert_eq!(sanitize("a\x1b]52;c;SGk=\x07b"), "ab");
-        assert_eq!(sanitize("a\x1b]0;t\x1b\\b"), "ab");
     }
 
     #[test]

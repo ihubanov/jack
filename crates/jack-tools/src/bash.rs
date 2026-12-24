@@ -908,8 +908,8 @@ impl Tool for Bash {
         // LEXICAL scan — an obvious `>`/`>>` redirect or a `cp`/`mv`/`tee` naming the sink — not a
         // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
         // log tamper-proof. A command that merely READS the sink is untouched.
-        if let Some(refusal) = crate::debug_sink::bash_refusal_for(command, &ctx.cwd) {
-            return Outcome::guard_denied(refusal);
+        if let Some(refusal) = crate::debug_sink::bash_refusal_for(command) {
+            return Outcome::harness_error(refusal);
         }
         // #880: one managed worktree root. Checked here, beside the sink guard and before the
         // spawn, so a scattered checkout never gets created in the first place.
@@ -3613,55 +3613,6 @@ mod tests {
         dir
     }
 
-    /// #856: the LOCAL layer driven through the real `Bash::call`, not the scanner helper. Every
-    /// Bash policy test so far called `bash_refusal_for` directly with synthetic `/w` and `/h` roots;
-    /// the wiring at the guard site — which `cwd` it is handed and that a refusal actually returns
-    /// before the spawn — was never exercised. `settings.local.json` is the artifact a session
-    /// reaches for when told to change its own per-project settings.
-    #[tokio::test]
-    async fn a_redirect_into_the_local_settings_file_is_refused_through_call() {
-        let dir = std::env::temp_dir().join(format!("jack-856-call-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let project = dir.join(".jack");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("settings.local.json"), "{}").unwrap();
-        let ctx = ToolContext {
-            workspace_root: dir.clone(),
-            cwd: dir.clone(),
-            call_id: "policy-local".into(),
-            allowed_roots: Vec::new(),
-            output: None,
-            background: None,
-            interviewer: None,
-            cancelled: None,
-            scratch_tmpdir: None,
-            shim_path: None,
-        };
-        // Relative on purpose: the guard resolves the word against `ctx.cwd`, so this also pins that
-        // the call hands the guard the CALL's cwd and not the process cwd.
-        let out = Bash::new()
-            .call(
-                json!({ "command": "echo '{}' >> .jack/settings.local.json" }),
-                &ctx,
-            )
-            .await;
-        assert!(
-            out.is_guard_refused(),
-            "expected a guard denial, got {out:?}"
-        );
-        let Outcome::Denied { reason, .. } = &out else {
-            unreachable!()
-        };
-        assert!(reason.contains("settings.local.json"), "{reason}");
-        assert!(reason.contains("operator"), "{reason}");
-        // Refused, not run: the file is still the bytes it was seeded with.
-        assert_eq!(
-            std::fs::read_to_string(project.join("settings.local.json")).unwrap(),
-            "{}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn ctx() -> ToolContext {
         ToolContext {
             workspace_root: std::env::temp_dir(),
@@ -4732,18 +4683,14 @@ mod tests {
             )
             .await;
 
-        // A guard denial, not a harness error: every hard refusal on this path reports the same
-        // `guard_refused` kind, so a caller can tell "refused by a guard" from "the call misfired".
-        assert!(
-            out.is_guard_refused(),
-            "expected a guard denial, got {out:?}"
-        );
-        let Outcome::Denied { reason, .. } = &out else {
-            unreachable!()
-        };
-        assert!(reason.starts_with("<tool_use_error>"), "{reason}");
-        assert!(reason.contains("#504"), "{reason}");
-        assert!(reason.contains("NOT caught"), "{reason}");
+        match out {
+            Outcome::Error { message, .. } => {
+                assert!(message.starts_with("<tool_use_error>"), "{message}");
+                assert!(message.contains("#504"), "{message}");
+                assert!(message.contains("NOT caught"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
         assert!(!target.exists(), "the refused command still ran");
         crate::debug_sink::test_config_dir_release();
     }

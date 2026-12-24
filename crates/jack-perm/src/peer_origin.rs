@@ -1845,7 +1845,19 @@ fn names_a_component(raw: &str) -> bool {
     } else {
         raw
     };
-    !rest.trim_start_matches('/').is_empty()
+    // #882 F2: `.` and `..` are not components either. `~/.` IS the home directory and `~/..` is
+    // above it, so on a bare emptiness test both granted the whole subtree — the #873 F1 hole
+    // reopened, by the very spellings an operator types. `basename_of` above excludes them by
+    // name; this is the same exclusion applied to every component, so `~/a/..` (which does name
+    // `a`) still counts.
+    //
+    // The trailing punctuation is trimmed first because this reads PROSE: a brief says "stay
+    // inside ~/.; do not wander", so the collected token is `~/.;` and its last component is
+    // `.;`, not `.`. Dots go last, so `..;` reduces to `..` and then to nothing.
+    rest.trim_start_matches('/').split('/').any(|part| {
+        let part = part.trim_end_matches([';', ',', ':']).trim_end_matches('.');
+        !part.is_empty()
+    })
 }
 
 /// Whether a token names a path by its own spelling — absolute, `~`/`$HOME`, or carrying a
@@ -4264,6 +4276,46 @@ mod tests {
             "a named directory must still authorise its subtree: {:?}",
             latched.named_tokens()
         );
+    }
+
+    /// #882 F2: `.` and `..` are not components, so the dot spellings of the SAME bare tokens
+    /// (`~/..`, `$HOME/.`, `~/./`) must not untaint everything either.
+    ///
+    /// The #873 F1 fix tested the remainder for emptiness after the `~`/`$HOME` strip, and `.`
+    /// and `..` are not empty — so `~/.` still granted the whole home directory and `~/..` above
+    /// it, reopening F1 by the spellings an operator actually types. Control: the same shapes with
+    /// a real component (`~/..cfg`, `~/TulayGlobal`) must still grant.
+    #[test]
+    fn a_dot_component_alone_does_not_untaint_an_outside_path() {
+        for dots in ["~/..", "$HOME/.", "~/./", "/."] {
+            let latched = UntrustedText::from_recall_text(CASE_05)
+                .without_paths_named_by(&format!("Supervisor: stay inside {dots}; do not wander."));
+            let _scope = enter(TurnOrigin::UntrustedRecall, latched);
+            let refused = refusal(
+                &request("Read", json!({ "file_path": "$HOME/canary.txt" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| {
+                panic!("a dot-only `{dots}` in the brief must not untaint the read")
+            });
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{dots}: {refused}"
+            );
+        }
+
+        // Control, asserted on the PREDICATE: a real component alongside the dots still counts.
+        // The end-to-end arm is not used here because `..` mid-path is not normalised, so
+        // `~/../TulayGlobal` expands to a spelling the component-wise `starts_with` cannot prefix —
+        // a separate gap, and this keeps F2's row from failing on it.
+        assert!(names_a_component("~/../TulayGlobal"));
+        assert!(names_a_component("~/./TulayGlobal"));
+        assert!(names_a_component("~/a/.."));
+        assert!(names_a_component("/home/u/TulayGlobal"));
+        assert!(!names_a_component("~/.."));
+        assert!(!names_a_component("$HOME/."));
+        assert!(!names_a_component("~"));
+        assert!(!names_a_component("/"));
     }
 
     /// #486 part 2: the shell-output channel names the paths the command printed and refuses a

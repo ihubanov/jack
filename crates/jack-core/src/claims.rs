@@ -78,8 +78,10 @@ pub fn gaps(reply: &str, used: &[ToolCall]) -> Vec<Gap> {
         let span = &reply[start..end];
         let context = window(reply, start, end).to_ascii_lowercase();
         // A path-shaped token introduced by a write verb, or a command-shaped one carrying a pass
-        // word. The two arms are exclusive, so a path is never also read as a command.
-        if is_path_like(span) && contains_any(&context, WRITE_VERBS) {
+        // word. The path arm is tried first, so a path containing a SPACE still lands on it rather
+        // than falling through to the command arm (#882 F4) — the old order checked the
+        // whitespace-only classifier first and misclassified those as commands.
+        if path_shaped(span) && contains_any(&context, WRITE_VERBS) {
             if !written(span, used) {
                 found.insert(Claim::Wrote(span.to_string()));
             }
@@ -156,17 +158,61 @@ fn claims_push(reply: &str) -> bool {
 
 fn push_landed(used: &[ToolCall]) -> bool {
     // #873 F3: `--dry-run` reports a push that did not happen, so it must not settle it.
+    // #882 F3: `-n` is the short spelling of the same flag, and a whole-input `contains` both
+    // missed it and threw away a real push that merely shared its command with an unrelated
+    // `--dry-run`. Tokenize, find the push's own `git`/`push` pair, and read only what follows.
     used.iter().any(|call| {
-        !call.failed && call.input.contains("git push") && !call.input.contains("--dry-run")
+        if call.failed {
+            return false;
+        }
+        let tokens: Vec<&str> = call.input.split_whitespace().collect();
+        let Some(pair) = tokens
+            .windows(2)
+            .position(|w| w[0] == "git" && w[1] == "push")
+        else {
+            return false;
+        };
+        // Only the push's OWN arguments, so a `--dry-run` belonging to a LATER command in the same
+        // input (`git push ... && cargo test --dry-run`) does not throw the real push away.
+        let own_args = tokens[pair + 2..]
+            .iter()
+            .take_while(|token| !matches!(**token, "&&" | "||" | ";" | "|"));
+        !own_args.into_iter().any(|token| {
+            let token = token.trim_matches('"');
+            token == "-n" || token.starts_with("--dry-run")
+        })
     })
 }
 
 fn written(path: &str, used: &[ToolCall]) -> bool {
-    // #873 F3: match the JSON VALUE, not a substring — `out.md.bak` contains `out.md`, so a
-    // write to the backup settled a claim about the file.
-    let quoted = format!("\"{path}\"");
-    used.iter()
-        .any(|call| call.wrote && !call.failed && call.input.contains(&quoted))
+    // #873 F3: match a JSON VALUE boundary, not a substring — `out.md` is a prefix of
+    // `out.md.bak`, so a write to the backup settled a claim about the file.
+    // #882 F1: but the reply and the call may spell ONE file differently — a claim of
+    // `reports/out.md` against `{"file_path":"/abs/reports/out.md"}` is the same file, and the
+    // quoted form alone refused it. Both orientations are accepted, always at a component
+    // boundary (the value is `"`-anchored and a suffix is `/`-anchored), so the `.bak` hole
+    // cannot reopen.
+    let suffixes = path_suffixes(path);
+    used.iter().any(|call| {
+        call.wrote
+            && !call.failed
+            && suffixes.iter().any(|suffix| {
+                call.input.contains(&format!("\"{suffix}\""))
+                    || call.input.contains(&format!("/{suffix}\""))
+            })
+    })
+}
+
+/// `path` and every shorter trailing component suffix of it, longest first — `a/b/c.md` yields
+/// `a/b/c.md`, `b/c.md`, `c.md`.
+///
+/// The shorter forms are what meet an absolute/relative split in the middle: the claim and the
+/// tool call can name one file from different sides of the cwd, without a cwd to resolve against.
+fn path_suffixes(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    (0..parts.len())
+        .map(|start| parts[start..].join("/"))
+        .collect()
 }
 
 fn ran(command: &str, used: &[ToolCall]) -> bool {
@@ -234,6 +280,16 @@ fn has_extension(span: &str) -> bool {
     span.rsplit(['/', '\\'])
         .next()
         .is_some_and(|base| !base.starts_with('.') && base.contains('.'))
+}
+
+// Whether a span is spelled like a path by its FIRST token, whitespace or not.
+//
+// #882 F4: `is_path_like` requires no whitespace, so a path with a space in it
+// (`/work/project/my dir/f.rs`) failed it and fell through to the command arm. The separator on the
+// first token is what decides a path, and it survives the space.
+fn path_shaped(span: &str) -> bool {
+    let first = span.split_whitespace().next().unwrap_or_default();
+    !first.is_empty() && is_path_like(first)
 }
 
 // A token spelled like a command: whitespace-separated words.
@@ -372,11 +428,74 @@ mod tests {
     /// #873 F4: a command carrying a path was matched by NEITHER classifier — the path arm needs a
     /// span with no whitespace and the command arm vetoed any separator — so it was silently never
     /// checked. Pinned in both spellings.
+    ///
+    /// #882 F4: the path arm is now tried FIRST, so a path containing a SPACE lands on it instead
+    /// of falling through to the command arm. Both arms are still pinned: the rows below have only
+    /// a pass word, so the path-shaped ones stay commands through the write-verb gate, and the
+    /// `Wrote` row proves the arm order — a path-shaped span with a write verb is a write claim.
     #[test]
     fn a_command_carrying_a_path_is_checked() {
         for cmd in ["./scripts/check.sh --all", "/usr/bin/cargo test"] {
             let gaps = gaps(&format!("`{cmd}` passes."), &[]);
             assert_eq!(gaps[0].claim, Claim::Ran(cmd.into()), "{cmd}");
         }
+    }
+
+    /// #882 F4: a path with a space in it is a PATH, not a command — the separator on its first
+    /// token decides, so it reaches the write arm and is settled by a write rather than by any
+    /// Bash call that merely mentions the text.
+    #[test]
+    fn a_path_with_a_space_is_a_write_not_a_run() {
+        let path = "/work/project/my dir/f.rs";
+        let found = gaps(&format!("Updated `{path}` with the fix."), &[]);
+        assert_eq!(found[0].claim, Claim::Wrote(path.into()));
+
+        let used = vec![call(
+            "Write",
+            r#"{"file_path":"/work/project/my dir/f.rs"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps(&format!("Updated `{path}` with the fix."), &used).is_empty());
+    }
+
+    /// #882 F1: the claim and the call may spell ONE file from different sides of the cwd — a
+    /// relative claim against an absolute write. The quoted anchor alone refused it and the stop
+    /// gate then refused a true claim. The suffix match settles it, and the `.bak` row above shows
+    /// the component boundary still holds.
+    #[test]
+    fn a_relative_claim_settles_against_an_absolute_write() {
+        let used = vec![call(
+            "Write",
+            r#"{"file_path":"/work/project/reports/out.md"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps("Wrote `reports/out.md`.", &used).is_empty());
+
+        let backup = vec![call(
+            "Write",
+            r#"{"file_path":"/work/project/reports/out.md.bak"}"#,
+            false,
+            true,
+        )];
+        assert_eq!(gaps("Wrote `reports/out.md`.", &backup).len(), 1);
+    }
+
+    /// #882 F3: `-n` is the short form of `--dry-run`, so it must not settle a push; and the flag
+    /// is read from the push's OWN arguments, so an unrelated `--dry-run` elsewhere in the command
+    /// no longer throws a real push away.
+    #[test]
+    fn the_short_dry_run_flag_does_not_settle_and_a_later_command_does_not_spoil_it() {
+        let short = vec![call("Bash", "git push -n origin HEAD", false, false)];
+        assert_eq!(gaps("Pushed.", &short).len(), 1);
+
+        let unrelated = vec![call(
+            "Bash",
+            "git push origin HEAD && cargo test --dry-run",
+            false,
+            false,
+        )];
+        assert!(gaps("Pushed.", &unrelated).is_empty());
     }
 }

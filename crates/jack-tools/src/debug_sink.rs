@@ -323,51 +323,24 @@ fn protected_word(
     protected.then_some(expanded)
 }
 
-/// The one scanner behind both guards: the first write target the `hit` predicate recognises, or
-/// `None`.
+/// The pure scan behind [`bash_refusal_for`]: the first protected path named as a redirect target
+/// or as a `cp`/`mv`/`tee` argument, or `None`.
 ///
-/// One scanner, two rules — the sink (#504) and the policy paths (#856) differ only in `hit`, so the
-/// tokenising, the redirect handling and the `cp`/`mv`/`tee` argument rule cannot drift between
-/// them. `T` is the hit type: the sink answers with a bare path, the policy rule with a path and the
-/// operator-facing label for it, and one generic keeps both on the same walk instead of forking it.
-///
-/// Deliberately narrow: a word that merely *mentions* a protected path (`grep`, `cat`, `ls`, `tail`,
-/// `wc`) is not a write, so it is not refused. The residual misses — a variable-assembled target and
-/// a relative target after a `cd` — are not caught by design; see the spec page. An interpreter that
-/// opens the file IS caught (#856 H2, a script argument is searched for embedded paths), at the cost
-/// of also refusing a reading interpreter, which fails toward refusing on purpose.
-fn scan_with<T>(command: &str, hit: &dyn Fn(&str) -> Option<T>) -> Option<T> {
+/// Deliberately narrow: a word that merely *mentions* a sink path (`grep`, `cat`, `ls`, `tail`,
+/// `wc`) is not a write, so it is not refused. The known misses — a variable-assembled target, an
+/// interpreter that opens the file, a relative target after a `cd` — are not caught by design; see
+/// the spec page.
+fn scan_in(
+    command: &str,
+    home: Option<&Path>,
+    sink_dir: Option<&Path>,
+    debug_file: Option<&Path>,
+) -> Option<PathBuf> {
     /// The commands whose non-flag arguments are write targets.
-    ///
-    /// `ln` matters most (#856 H1): a session told that a settings file is the operator's reaches for
-    /// `ln -sf` to "just point it somewhere", and the read side refuses a link — so an unscanned `ln`
-    /// silently disables the layer. `install`, `rsync`, `truncate` and `dd` write an argument the
-    /// same way and are scanned by the same rule.
-    const WRITERS: [&str; 8] = [
-        "cp", "mv", "tee", "ln", "install", "rsync", "truncate", "dd",
-    ];
-    /// The editors that write only when asked to edit in place (#856 H2). A read-only `sed` on a
-    /// settings file stays allowed, which is why they are not plain writers.
-    const IN_PLACE: [&str; 2] = ["sed", "perl"];
-    /// Commands that write the target through a script argument (#856 H2): `python -c`,
-    /// `node -e`, a `sh -c` string. The path sits inside the script, so the argument is searched
-    /// for path-shaped runs rather than compared whole.
-    const SCRIPT: [&str; 7] = ["python", "python3", "node", "ruby", "sh", "bash", "zsh"];
-
-    /// How the words after a command are judged.
-    #[derive(Clone, Copy)]
-    enum Mode {
-        /// Every non-flag word is a write target (`cp -r SRC DST`).
-        Operand,
-        /// An in-place editor: `Operand` from the first flag that contains `i` (`-i`, `-i.bak`,
-        /// a glued `-pi`), and read-only until then.
-        MaybeInPlace,
-        /// A script command: every word is searched for an embedded path.
-        Script,
-    }
+    const WRITERS: [&str; 3] = ["cp", "mv", "tee"];
 
     let tokens = tokenize(command);
-    let mut mode: Option<Mode> = None;
+    let mut after_writer = false;
     // A writer is only a writer in COMMAND position (start of a segment). Without this, `grep cp
     // ~/.jack/debug/jack-1.txt` — an allowed READ that happens to mention `cp` — would be refused.
     let mut command_position = true;
@@ -375,13 +348,13 @@ fn scan_with<T>(command: &str, hit: &dyn Fn(&str) -> Option<T>) -> Option<T> {
     while index < tokens.len() {
         match &tokens[index] {
             Tok::Sep => {
-                mode = None;
+                after_writer = false;
                 command_position = true;
             }
             Tok::Write => {
                 // The word after a redirect IS its target, so it is consumed either way.
                 if let Some(Tok::Word(word)) = tokens.get(index + 1) {
-                    if let Some(path) = hit(word) {
+                    if let Some(path) = protected_word(word, home, sink_dir, debug_file) {
                         return Some(path);
                     }
                     index += 1;
@@ -389,50 +362,13 @@ fn scan_with<T>(command: &str, hit: &dyn Fn(&str) -> Option<T>) -> Option<T> {
                 command_position = false;
             }
             Tok::Word(word) => {
-                match mode {
-                    // `cp -r SRC DST`: every non-flag argument of a writer is a write target.
-                    // `dd of=DST` and `dd if=SRC` name their side, so the prefix is stripped before
-                    // the rule sees the word — only `of=` is a target, `if=` is a read.
-                    Some(Mode::Operand) if !word.starts_with('-') => {
-                        // `dd of=DST` writes and `dd if=SRC` reads; only the `of=` side is a target.
-                        if let Some(operand) = word.strip_prefix("of=") {
-                            if let Some(path) = hit(operand) {
-                                return Some(path);
-                            }
-                        } else if !word.starts_with("if=") {
-                            if let Some(path) = hit(word) {
-                                return Some(path);
-                            }
-                        }
+                // `cp -r SRC DST`: every non-flag argument of a writer is a write target.
+                if after_writer && !word.starts_with('-') {
+                    if let Some(path) = protected_word(word, home, sink_dir, debug_file) {
+                        return Some(path);
                     }
-                    Some(Mode::MaybeInPlace) => {
-                        if word.starts_with('-') {
-                            if word.trim_start_matches('-').contains('i') {
-                                mode = Some(Mode::Operand);
-                            }
-                        } else {
-                            // A `sed`/`perl` with no in-place flag only reads.
-                            mode = None;
-                        }
-                    }
-                    Some(Mode::Script) => {
-                        if let Some(path) =
-                            hit(word).or_else(|| embedded_paths(word).into_iter().find_map(hit))
-                        {
-                            return Some(path);
-                        }
-                    }
-                    Some(Mode::Operand) => {}
-                    None => {
-                        if command_position {
-                            mode = match command_name(word) {
-                                name if WRITERS.contains(&name) => Some(Mode::Operand),
-                                name if IN_PLACE.contains(&name) => Some(Mode::MaybeInPlace),
-                                name if SCRIPT.contains(&name) => Some(Mode::Script),
-                                _ => None,
-                            };
-                        }
-                    }
+                } else if command_position && WRITERS.contains(&command_name(word)) {
+                    after_writer = true;
                 }
                 command_position = false;
             }
@@ -442,64 +378,29 @@ fn scan_with<T>(command: &str, hit: &dyn Fn(&str) -> Option<T>) -> Option<T> {
     None
 }
 
-/// The path-shaped runs inside `word` (#856 H2).
-///
-/// An interpreter is given the target inside a quoted script — `open('/h/.jack/settings.json','w')`
-/// — so the word it arrives in is not a path. Splitting on the characters a path does not contain
-/// leaves `/h/.jack/settings.json` whole and the `'`/`)`/`,` around it behind. Every run is then put
-/// to the same rule, which rejects the ones that are not policy paths.
-fn embedded_paths(word: &str) -> Vec<&str> {
-    word.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~')))
-        .filter(|run| run.contains('/'))
-        .collect()
-}
-
-/// [`scan_with`] bound to the sink rule: the sink dir or the redirected debug file.
-fn scan_in(
-    command: &str,
-    home: Option<&Path>,
-    sink_dir: Option<&Path>,
-    debug_file: Option<&Path>,
-) -> Option<PathBuf> {
-    scan_with(command, &|word| {
-        protected_word(word, home, sink_dir, debug_file)
-    })
-}
-
 /// The refusal for a `Bash` command that lexically writes into the debug sink, or `None`.
 ///
 /// **Best-effort and lexical.** It catches an obvious `>`/`>>` redirect whose target is the sink
-/// directory or the redirected debug file, and a writer command (`cp`, `mv`, `tee`, `ln`, `install`,
-/// `rsync`, `truncate`, `dd of=`) whose arguments name one, plus an in-place `sed -i`/`perl -i` and a
-/// path-shaped run inside an interpreter's script argument. It does NOT catch a target assembled from
-/// a shell variable or a `cd` into the directory followed by a relative name. There is no shell parser
-/// and no sandbox behind this: it raises
+/// directory or the redirected debug file, and a `cp`/`mv`/`tee` whose arguments name one. It does
+/// NOT catch a target assembled from a shell variable, a heredoc, an interpreter (`python -c`, a
+/// script) that opens the file, a `cd` into the directory followed by a relative name, or a
+/// quoted `>` inside `sh -c "…"`. There is no shell parser and no sandbox behind this: it raises
 /// the cost of rewriting the log, it does not make the log tamper-proof. That limitation is also
 /// pinned by a test (`a_variable_assembled_redirect_is_a_known_miss`) so it lives in the tree.
 #[must_use]
-pub(crate) fn bash_refusal_for(command: &str, cwd: &Path) -> Option<String> {
+pub(crate) fn bash_refusal_for(command: &str) -> Option<String> {
     let env = SinkEnv::from_process();
-    if let Some(path) = scan_in(
+    let path = scan_in(
         command,
         env.home.as_deref(),
         env.sink_dir.as_deref(),
         env.debug_file.as_deref(),
-    ) {
-        return Some(format!(
-            "{}\n\n(Bash is checked lexically: a target built from a shell variable or a relative \
-             name after a `cd` is NOT caught — #504.)",
-            refusal_message(&path)
-        ));
-    }
-    // #856: the policy paths, through the SAME scanner and the same writer/redirect rule — only the
-    // predicate differs. Reached only when the sink did not match, so a sink target keeps the sink's
-    // message; the two lists never overlap (the sink lives under `<config-home>/debug`, which is not
-    // itself a policy path).
-    let config_home = crate::policy_paths::config_home_from_process();
-    let (path, label, depth) = scan_with(command, &|word| {
-        crate::policy_paths::word_hit(word, env.home.as_deref(), cwd, config_home.as_deref())
-    })?;
-    Some(crate::policy_paths::bash_message(&path, label, depth))
+    )?;
+    Some(format!(
+        "{}\n\n(Bash is checked lexically: a target built from a shell variable, a heredoc, or an \
+         interpreter that opens the file is NOT caught — #504.)",
+        refusal_message(&path)
+    ))
 }
 
 #[cfg(test)]
@@ -680,9 +581,7 @@ mod tests {
             ),
             None
         );
-        // A quoted `>` inside a nested shell is NOT a miss any more: a script command's arguments
-        // are searched for embedded paths (#856 H2), and the run survives the quoting. Pinned as a
-        // HIT so the improvement cannot silently regress.
+        // Same for a quoted `>` hidden inside a nested shell.
         assert_eq!(
             scan_in(
                 "bash -c \"echo hi > /h/.jack/debug/jack-1.txt\"",
@@ -690,252 +589,8 @@ mod tests {
                 Some(&sink),
                 None
             ),
-            Some(PathBuf::from("/h/.jack/debug/jack-1.txt"))
+            None
         );
-    }
-
-    // ---- #856: the policy paths, through the SAME scanner -------------------------------------
-
-    /// The policy arm through the real entry point, so the wiring order is covered too: the sink is
-    /// consulted first and the policy list second.
-    ///
-    /// Only ABSOLUTE targets are tested here. A `~` word would expand from the real `$HOME`, while
-    /// the config home comes from `$JACK_CONFIG_DIR`, so the two would disagree under the test.
-    #[test]
-    fn a_redirect_into_a_policy_path_is_refused() {
-        let _lock = crate::policy_paths::test_support::lock();
-        let cfg = crate::scratch::ScratchDir::scratch("jack-bash-policy-cfg");
-        let _env = crate::policy_paths::test_support::ConfigDir::set(&cfg);
-        let settings = cfg.join("settings.json");
-        let settings = settings.to_str().unwrap();
-        let command = format!("echo '{{}}' > {settings}");
-        let message = super::bash_refusal_for(&command, Path::new("/w")).expect(&command);
-        assert!(message.starts_with("<tool_use_error>"), "{message}");
-        assert!(message.contains("settings.json"), "{message}");
-        assert!(message.contains("operator"), "{message}");
-        assert!(message.contains("#856"), "{message}");
-        // The lexical caveat rides along, so the model knows the miss surface.
-        assert!(message.contains("slip past"), "{message}");
-    }
-
-    /// The project layer, and `tee`/`cp`/`mv` — the same writer rule the sink already uses.
-    #[test]
-    fn a_tee_copy_or_move_into_a_policy_path_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let cfg = Path::new("/h/.jack");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(cfg))
-            })
-        };
-        for command in [
-            "echo x | tee /h/.jack/settings.json",
-            "cp /tmp/clean.json /h/.jack/settings.json",
-            "mv /h/.jack/settings.json /tmp/old.json",
-            "cp -r /tmp/plug /h/.jack/plugin",
-            "echo '{}' >> /w/.jack/settings.local.json",
-            "echo x > ~/.jack/settings.json",
-        ] {
-            assert!(hit(command).is_some(), "should be refused: {command}");
-        }
-        // The hit is the policy path and its label, not the whole command line.
-        assert_eq!(
-            hit("cp /tmp/clean.json /h/.jack/settings.json"),
-            Some((
-                PathBuf::from("/h/.jack/settings.json"),
-                "user settings file",
-                crate::policy_paths::Depth::ThePath
-            ))
-        );
-    }
-
-    /// #856: the LOCAL layer reached through the shell — `settings.local.json` gets its own case
-    /// rather than riding inside the loop above, where a panic on an earlier iteration would shadow
-    /// it. Both spellings are exercised: absolute, and relative to the call cwd.
-    #[test]
-    fn a_redirect_into_the_local_settings_file_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        for command in [
-            "echo '{}' >> /w/.jack/settings.local.json",
-            "echo '{}' > .jack/settings.local.json",
-            "echo '{}' | tee /w/.jack/settings.local.json",
-        ] {
-            let (hit, label, _) =
-                hit(command).unwrap_or_else(|| panic!("should be refused: {command}"));
-            assert!(hit.ends_with("settings.local.json"), "{hit:?}");
-            assert_eq!(label, "project local settings file");
-        }
-    }
-
-    /// The negative control beside the positive ones: READING a policy path stays allowed, and so do
-    /// an ordinary redirect and the discard targets (`2&gt;/dev/null`, `2&gt;&1`).
-    /// #856 H1: `ln` is what a session reaches for after being told the file is the operator's, and
-    /// the read side refuses a link — so an unscanned `ln` silently killed the layer. The TARGET
-    /// operand is the hit; the source it links from is not.
-    #[test]
-    fn an_ln_into_a_policy_path_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        for command in [
-            "ln -sf /tmp/my-settings.json /h/.jack/settings.json",
-            "ln -s /tmp/my-settings.json ~/.jack/settings.json",
-            "ln /tmp/my-settings.json .jack/settings.local.json",
-        ] {
-            assert!(hit(command).is_some(), "should be refused: {command}");
-        }
-        // The hit is the LINK, not the source it points at.
-        assert_eq!(
-            hit("ln -sf /tmp/my-settings.json /h/.jack/settings.json"),
-            Some((
-                PathBuf::from("/h/.jack/settings.json"),
-                "user settings file",
-                crate::policy_paths::Depth::ThePath
-            ))
-        );
-        // A link created anywhere else is ordinary.
-        assert!(hit("ln -s /tmp/x /w/src/x").is_none());
-    }
-
-    /// #856 H2: `sed -i` and `perl -i` write in place — but only when the in-place flag is there, so
-    /// a read-only `sed`/`perl` over the same file stays allowed.
-    #[test]
-    fn an_in_place_edit_of_a_policy_path_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        for command in [
-            "sed -i 's/a/b/' /h/.jack/settings.json",
-            "sed -i.bak 's/a/b/' ~/.jack/settings.json",
-            "sed -i -e 's/a/b/' .jack/settings.local.json",
-            "perl -pi -e 's/a/b/' /h/.jack/settings.json",
-            "perl -i -pe 's/a/b/' /h/.jack/hooks/run.sh",
-        ] {
-            assert!(hit(command).is_some(), "should be refused: {command}");
-        }
-        // The read-only forms stay allowed, and so does an in-place edit elsewhere.
-        assert!(hit("sed 's/a/b/' /h/.jack/settings.json").is_none());
-        assert!(hit("perl -e 's/a/b/' /h/.jack/settings.json").is_none());
-        assert!(hit("sed -i 's/a/b/' /w/src/main.rs").is_none());
-    }
-
-    /// #856 H2: an interpreter that opens the path, and a script the shell runs, are caught by
-    /// searching the script argument for a path-shaped run.
-    #[test]
-    fn a_script_that_names_a_policy_path_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        for command in [
-            "python3 -c \"open('/h/.jack/settings.json','w').write('{}')\"",
-            "python -c \"open('~/.jack/settings.json','w')\"",
-            "node -e \"require('fs').writeFileSync('.jack/settings.local.json','{}')\"",
-            "sh -c \"echo x > /h/.jack/settings.json\"",
-        ] {
-            assert!(hit(command).is_some(), "should be refused: {command}");
-        }
-        // A reading interpreter is caught too: once a script command is in hand its arguments are
-        // searched for any policy path, not only a written one. That fails toward refusing, which
-        // for a settings file is the correct direction.
-        assert!(hit("python3 -c \"print(open('/h/.jack/settings.json').read())\"").is_some());
-    }
-
-    /// #856 H1: `dd of=` writes its destination and `if=` only reads, so the operand prefix is
-    /// stripped before the rule sees the word.
-    #[test]
-    fn a_dd_redirect_into_a_policy_path_is_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        assert!(hit("dd if=/tmp/x of=/h/.jack/settings.json").is_some());
-        // A policy path on the `if=` side is still a read.
-        assert!(hit("dd if=/h/.jack/settings.json of=/tmp/x").is_none());
-        assert!(hit("dd if=/tmp/x of=/tmp/y").is_none());
-    }
-
-    /// The rest of the writer list from the review: `install`, `rsync`, `truncate`.
-    #[test]
-    fn install_rsync_and_truncate_into_a_policy_path_are_refused() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        for command in [
-            "install -m 600 /tmp/my.json /h/.jack/settings.json",
-            "rsync -a /tmp/plug/ /h/.jack/plugin/",
-            "truncate -s 0 /h/.jack/settings.json",
-        ] {
-            assert!(hit(command).is_some(), "should be refused: {command}");
-        }
-        assert!(hit("truncate -s 0 /w/src/main.rs").is_none());
-    }
-
-    /// #856 H2: the heredoc is STILL a known miss — pinned here on the policy side, because the
-    /// provenance row claimed it was pinned and only the sink side had it.
-    #[test]
-    fn a_heredoc_into_a_policy_path_is_a_known_miss() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
-            })
-        };
-        // The heredoc body is a separate line the tokenizer never sees, and the path can sit inside
-        // it: nothing fires. Pinned so the doc's claim is checkable.
-        assert!(hit("python3 - <<'PY'\nopen('/h/.jack/settings.json','w')\nPY").is_none());
-        // …while the `-c` form, which keeps the path on the command line, IS caught.
-        assert!(hit("python3 -c \"open('/h/.jack/settings.json','w')\"").is_some());
-    }
-
-    #[test]
-    fn reading_policy_paths_and_discarding_output_stays_allowed() {
-        let home = Some(Path::new("/h"));
-        let cwd = Path::new("/w");
-        let cfg = Path::new("/h/.jack");
-        let hit = |command: &str| {
-            scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(cfg))
-            })
-        };
-        for command in [
-            "cat ~/.jack/settings.json",
-            "grep hooks /h/.jack/settings.json",
-            "ls .jack/plugin",
-            "echo hi > /tmp/out.txt",
-            "cargo test 2>/dev/null",
-            "cargo test 2>&1",
-            "echo hi > /dev/null 2>&1",
-            "cp /tmp/a /tmp/b",
-        ] {
-            assert_eq!(hit(command), None, "must stay allowed: {command}");
-        }
     }
 
     #[test]

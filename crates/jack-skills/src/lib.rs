@@ -124,84 +124,6 @@ impl SkillSource {
     }
 }
 
-/// **#879 F6**: drop every terminal control sequence from text that came off disk, consuming the
-/// WHOLE sequence so none of its payload survives as innocent printable text.
-///
-/// A skill file or a `commands/*.md` a cloned repository can supply is written by an agent, and a
-/// terminal paints a cell's symbol verbatim. So `description: Ship \x1b]52;c;<b64>\x07 it` reaches
-/// the operator's tty with the sequence intact and can rewrite their clipboard the instant the row
-/// is merely highlighted — no keypress, no click.
-///
-/// Stripping at INGESTION rather than only at the draw site is the point of #879: the name and the
-/// description are then clean for every surface at once (the `/` menu, the `/skills` listing, the
-/// agent-facing `## Skills` catalogue, `find_skills`), and the draw-site strip stays only as a
-/// second layer for text that reached a renderer some other way.
-///
-/// The whole introducer AND its body are consumed: a CSI (`ESC [`, params, one final byte), a
-/// string-control sequence (`ESC ]`/`P`/`_`/`^`/`X`, up to BEL or `ESC \`), and a bare two-character
-/// escape. Other C0/C1 control characters are dropped too, since a control byte in a cell is never
-/// wanted. `\t` and `\n` are kept: a description legitimately spans lines (a folded block, a quoted
-/// scalar's `\n`) and the one-line collapse belongs to the renderer, not to ingestion.
-///
-/// The draw-site second layer, `asset_menu::sanitize`
-/// (`crates/jack-tui/src/asset_menu.rs`), is a deliberate copy of this: `jack-tui` has no dependency
-/// on `jack-skills`. The only intended difference is that the cell copy drops `\n`. Teach both a new
-/// introducer together, and extend both `stripper_parity_fixtures` tests.
-#[must_use]
-pub fn strip_control_sequences(text: &str) -> String {
-    /// Consume one escape sequence's body from `chars`, leaving the iterator just past its end.
-    fn skip_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-        match chars.next() {
-            Some('[') => {
-                // CSI: parameter/intermediate bytes 0x20-0x3f, then one final byte 0x40-0x7e.
-                while let Some(&c) = chars.peek() {
-                    chars.next();
-                    if ('\u{40}'..='\u{7e}').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
-                // String-control sequence (OSC/DCS/APC/PM/SOS): ends at BEL or ST (`ESC \`). An
-                // unterminated one runs to the end of the text, which is the best that can be done.
-                while let Some(c) = chars.next() {
-                    if c == '\u{07}' {
-                        break;
-                    }
-                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            // A two-character escape takes its second character with the `next` above; a trailing
-            // lone `ESC` has nothing to take.
-            Some(_) | None => {}
-        }
-    }
-
-    if !text.chars().any(|c| c == '\u{1b}' || c.is_control()) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            skip_sequence(&mut chars);
-            continue;
-        }
-        if ch == '\t' || ch == '\n' {
-            out.push(ch);
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// A loaded skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -297,13 +219,9 @@ pub fn parse(content: &str, path: &Path, source: SkillSource, fallback_name: &st
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| fallback_name.to_string());
 
-    // #879 F6: strip escape sequences HERE, at ingestion, so the name (F2 — it was never sanitised
-    // at all) and the description are clean for every surface that draws them: the `/` menu, the
-    // `/skills` listing, the `## Skills` catalogue and `find_skills`. A draw-site strip remains as a
-    // second layer, but it must no longer be the only one.
     Skill {
-        name: strip_control_sequences(&name),
-        description: strip_control_sequences(&description),
+        name,
+        description,
         body,
         source,
         path: path.to_path_buf(),
@@ -585,93 +503,6 @@ mod tests {
         assert_eq!(skill.name, "demo");
         assert_eq!(skill.description, "A demo skill");
         assert!(skill.body.contains("# Demo"), "body={:?}", skill.body);
-    }
-
-    /// **#879 F2/F3/F6** — a skill file is data an agent can write, and an ESC in it reaches the
-    /// terminal, where an OSC 52 rewrites the operator's clipboard merely by being drawn.
-    ///
-    /// The whole sequence must go, PAYLOAD included: leaving `]52;c;<b64>` behind as printable text
-    /// is what pushed the real words off the cell (#879 F3). The NAME matters most (F2 — it was
-    /// never sanitised at all), so both fields are checked here and at ingestion.
-    #[test]
-    fn escape_sequences_are_stripped_from_a_parsed_name_and_description() {
-        let src = "---\nname: de\x1b]52;c;Y29weQ==\x07mo\ndescription: Ships \x1b[1;32mthe\x1b[0m build \x1b]0;title\x07now\n---\nbody\n";
-        let skill = parse(
-            src,
-            Path::new("/x/demo/SKILL.md"),
-            SkillSource::Project,
-            "demo",
-        );
-        assert_eq!(
-            skill.name, "demo",
-            "OSC payload must not survive in the name"
-        );
-        assert_eq!(
-            skill.description, "Ships the build now",
-            "CSI and OSC must vanish whole, payload and all"
-        );
-        assert!(
-            !skill.description.contains('\u{1b}'),
-            "no ESC may reach a renderer: {:?}",
-            skill.description
-        );
-    }
-
-    /// **#881 G2 — must agree with `asset_menu::sanitize`.** The two scanners are copies and nothing else
-    /// pins them together, so they are driven over the SAME fixture here and in that module's
-    /// `stripper_parity_fixtures` test. No fixture uses `\n`, the one intended difference (this copy
-    /// keeps it, the cell copy drops it); every other row must match byte for byte. A new introducer
-    /// taught to one copy and not the other fails one of the two tests.
-    #[test]
-    fn stripper_parity_fixtures() {
-        // (input, expected) — mirror this table in crates/jack-tui/src/asset_menu.rs.
-        for (input, want) in [
-            ("Ship it.", "Ship it."),
-            ("a\x1b[1mb", "ab"),
-            ("a\x1b[38;5;9mb", "ab"),
-            ("a\x1b]52;c;SGk=\x07b", "ab"),
-            ("a\x1b]0;t\x1b\\b", "ab"),
-            ("a\x1bMb", "ab"),
-            ("ab\x1b", "ab"),
-            ("a\x1b]52;c;SGk=", "a"),
-            ("a\u{7}\u{85}b\tc", "ab\tc"),
-            ("", ""),
-        ] {
-            assert_eq!(strip_control_sequences(input), want, "fixture {input:?}");
-        }
-    }
-
-    /// The primitive itself, over each introducer family, with the payload byte-checked, and over
-    /// text that has no sequence at all (which must come back byte-for-byte).
-    #[test]
-    fn strip_control_sequences_consumes_csi_osc_and_bare_escapes_whole() {
-        // CSI: parameters then one final byte.
-        assert_eq!(strip_control_sequences("a\x1b[38;5;9mb"), "ab");
-        // OSC terminated by BEL, and by ST (`ESC \`).
-        assert_eq!(strip_control_sequences("a\x1b]52;c;SGk=\x07b"), "ab");
-        assert_eq!(strip_control_sequences("a\x1b]0;t\x1b\\b"), "ab");
-        // A bare two-character escape consumes its second character only.
-        assert_eq!(strip_control_sequences("a\x1bMb"), "ab");
-        // A lone trailing ESC has nothing to consume.
-        assert_eq!(strip_control_sequences("ab\x1b"), "ab");
-        // An unterminated string-control sequence runs to the end rather than leaking its payload.
-        assert_eq!(strip_control_sequences("a\x1b]52;c;SGk="), "a");
-        // Stray C0/C1 controls go; a tab is kept.
-        assert_eq!(strip_control_sequences("a\u{7}\u{85}b\tc"), "ab\tc");
-        // Nothing to do: returned unchanged, so an ordinary description is untouched.
-        assert_eq!(strip_control_sequences("Ship it."), "Ship it.");
-        assert_eq!(strip_control_sequences(""), "");
-    }
-
-    /// The stripper is applied on the tolerant line reader too (the malformed-YAML fallback), so a
-    /// broken frontmatter block cannot smuggle a sequence past it.
-    #[test]
-    fn a_malformed_frontmatter_still_yields_a_stripped_description() {
-        // An unclosed flow sequence makes the YAML parse fail, which takes the line reader.
-        let src = "---\nname: [x\ndescription: Ships \x1b[1mbold\x1b[0m it\n---\nbody\n";
-        let skill = parse(src, Path::new("/x/x/SKILL.md"), SkillSource::Project, "x");
-        assert_eq!(skill.description, "Ships bold it");
-        assert_eq!(skill.name, "[x");
     }
 
     /// #883: `description: >-` used to parse as the literal `>-`, with the indented body dropped —

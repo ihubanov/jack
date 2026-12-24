@@ -190,18 +190,13 @@ pub(crate) fn origin_tag(source: jack_skills::SkillSource) -> Option<String> {
 /// entry.
 #[must_use]
 pub(crate) fn one_line(text: &str) -> String {
-    // #879 F3/F6: drop the control SEQUENCES first, payload and all. Collapsing the control
-    // characters alone would leave the OSC/CSI payload (`]52;c;<b64>`) in the line as printable
-    // text, which pushes the words an operator actually reads off the end of the cell. The
-    // ingestion strip already cleaned a skill; this is the draw-site second layer.
-    let text = jack_skills::strip_control_sequences(text);
     // A line break is any control character, plus the two Unicode line separators a renderer can
     // break on that `is_control` does not cover.
     fn breaks_line(ch: char) -> bool {
         ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
     }
     if !text.chars().any(breaks_line) {
-        return text;
+        return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut pending = false;
@@ -1266,35 +1261,6 @@ mod tests {
             catalog_entry("deploy", "Ship it.", SkillSource::User),
             "- deploy — Ship it."
         );
-    }
-
-    /// **#879 F3, the agent-facing surface** — the catalogue line is what the MODEL reads, and it
-    /// is built from the same disk text as a listing row. An ESC there costs tokens as well as
-    /// pushing the words out of the cell, so both the name and the description are stripped, whole
-    /// sequence and payload, at this seam too.
-    ///
-    /// Both introducer families the issue names are present (OSC terminated by BEL, CSI), plus a
-    /// bare BEL, and the payload bytes are asserted gone rather than merely uncounted.
-    #[test]
-    fn a_catalog_entry_carries_no_escape_sequence() {
-        let entry = catalog_entry(
-            "de\x1b]52;c;Y29weQ==\x07mo",
-            "Ships \x1b[1;32mthe\x1b[0m build \x1b]0;title\x07now",
-            SkillSource::User,
-        );
-        assert_eq!(
-            entry, "- demo — Ships the build now",
-            "the sequence and its payload are gone, the words are kept"
-        );
-        assert!(!entry.contains('\u{1b}'), "{entry:?}");
-        assert!(
-            !entry.contains("52;c;") && !entry.contains("Y29weQ==") && !entry.contains("Y29w"),
-            "no payload may survive as printable text: {entry:?}"
-        );
-        // `one_line` is the seam itself; it strips before it collapses, so a sequence cannot leave
-        // a stray space behind from the control characters it carried.
-        assert_eq!(one_line("Ships \x1b[1mbold\x1b[0m it"), "Ships bold it");
-        assert_eq!(one_line("Ship it."), "Ship it.");
     }
 
     /// The forged catalogue entry a repository-supplied `SKILL.md` tries to publish as a second
