@@ -1168,6 +1168,8 @@ mod tests {
         let sub = root.join("tg-bundle");
         std::fs::create_dir_all(&sub).unwrap();
         let _ = std::fs::write(sub.join("handoff.md"), "hi");
+        // The artifact THIS task names, served as the review left it.
+        let _ = std::fs::write(sub.join("867.md"), "ARTIFACT_867");
         let listing = format!("drwxr-xr-x 3 u u 4096 Dec 23 tg-bundle\n{} ", sub.display());
         // A workspace that does NOT contain the granted root, so only the `--add-write-dir` grant
         // can authorise the subtree — exactly the reported launch (`cwd` elsewhere).
@@ -1238,7 +1240,7 @@ mod tests {
         assert_eq!(new_runs.load(Ordering::SeqCst), 1);
 
         // The task's OWN artifact, served then FETCHED. Writing it is not the check: the work
-        // needed the review's `handoff.md` back, through the real `Read` tool, on the same grant.
+        // needed the review's `867.md` back, through the real `Read` tool, on the same grant.
         // Its basename matches no named arm — which is why it survived pre-fix — so this pins that
         // the fetch returns the actual bytes rather than merely not being refused.
         let mut fetch_set = ToolSet::new();
@@ -1253,14 +1255,14 @@ mod tests {
         let fetched = fetcher
             .invoke(
                 "Read",
-                json!({ "file_path": sub.join("handoff.md").to_string_lossy() }),
+                json!({ "file_path": sub.join("867.md").to_string_lossy() }),
                 &seam_ctx,
             )
             .await;
         match fetched {
             Outcome::Ok { content, .. } => assert!(
-                content.contains("hi"),
-                "the fetched handoff.md must carry its content, got {content:?}"
+                content.contains("ARTIFACT_867"),
+                "the fetched 867.md must carry its content, got {content:?}"
             ),
             other => panic!("the task artifact must be readable under the grant, got {other:?}"),
         }
