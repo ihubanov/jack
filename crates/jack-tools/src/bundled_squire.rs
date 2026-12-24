@@ -512,6 +512,34 @@ fn apply_squire_tmpdir(command: &mut Command, dir: &std::path::Path) {
     }
 }
 
+/// Point the server at the private display: its `DISPLAY` and the `XAUTHORITY` cookie that opens it.
+///
+/// **Both values, or neither.** A private display started with `-auth` (#811) refuses a client that
+/// presents no cookie, so handing over `DISPLAY` alone gets a server whose browser is told about a
+/// screen it cannot attach to — and the cookie it would otherwise present is the operator's own,
+/// inherited from the session, which says nothing about a display the session never saw.
+///
+/// The two values are taken as arguments rather than as a `&PrivateDisplay`, because a
+/// `PrivateDisplay` can only be made by starting one: this is the seam that lets a test build the
+/// child's environment and read it back, the way `create_session_args_for` takes its inputs instead
+/// of reading globals (`websearch.rs`). Same reasoning, same reason to prefer it.
+///
+/// `None` is "there is no private display on this target" (macOS and Windows have no Xvfb), and both
+/// names are **removed** rather than left alone: on those hosts the session's own display is the
+/// correct one, and an inherited `XAUTHORITY` names a cookie of a display the browser is not on.
+#[cfg(feature = "webfetch")]
+fn apply_private_display(command: &mut Command, display: Option<(&str, &std::path::Path)>) {
+    if let Some((display, xauthority)) = display {
+        command.env("DISPLAY", display);
+        command.env("XAUTHORITY", xauthority);
+    } else {
+        // No private display on this target: an inherited `DISPLAY` is the correct session one and
+        // is left alone, but an inherited `XAUTHORITY` names a cookie of a display that is not this
+        // one, so it is dropped rather than passed on.
+        command.env_remove("XAUTHORITY");
+    }
+}
+
 /// A Squire release as npm describes it, resolved BEFORE anything runs (#389).
 ///
 /// Every field comes from `npm view @sniffski/squire@<spec> version dist.integrity dist.tarball
@@ -1000,9 +1028,18 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     if let Some(path) = &path {
         command.env("PATH", path);
     }
-    if let Some(display) = &display {
-        command.env("DISPLAY", display.display());
-    }
+    // #777 part B: the display the server's browser ends up on is the one in THIS child's
+    // environment. `DISPLAY` alone is not enough — the private Xvfb is started with `-auth`
+    // (#811) and refuses a client that presents no cookie, and the process's own `XAUTHORITY` names
+    // the operator's display, not this one.
+    apply_private_display(
+        &mut command,
+        display
+            .as_ref()
+            .map(|d| (d.display(), d.xauthority()))
+            .as_ref()
+            .map(|(d, a)| (d.as_str(), a.as_path())),
+    );
     let child = spawn_retrying(
         command
             .stdin(Stdio::null())
@@ -1381,9 +1418,17 @@ mod tests {
             source.contains("PrivateDisplay::start()"),
             "the launcher must start the private display, not inherit $DISPLAY"
         );
+        // The hand-over is a call into `apply_private_display`, not an inline `env`: that helper also
+        // sets `XAUTHORITY`, and both-or-neither is the only pair an `-auth` Xvfb accepts (#811).
+        // Pinned at the call site, because the values must be THIS display's, not the session's — the
+        // helper's own assertions are the behavioural test below.
         assert!(
-            source.contains("command.env(\"DISPLAY\", display.display())"),
-            "the started display must be handed to the child"
+            source.contains("apply_private_display("),
+            "the started display must actually be handed to the child"
+        );
+        assert!(
+            source.contains(".map(|d| (d.display(), d.xauthority()))"),
+            "the child must be given the private display and its own cookie, not the session's"
         );
         // And the display must be owned by the handle, not a local: a local would be dropped (and
         // its Xvfb killed) the moment start() returned, leaving the browser without a screen.
@@ -1391,6 +1436,373 @@ mod tests {
             source.contains("display: Option<crate::browser_display::PrivateDisplay>"),
             "the display must live in BundledSquire so it outlives start()"
         );
+    }
+
+    /// #777 part B THE test: the server a search launches is given the PRIVATE display.
+    ///
+    /// The browser is not launched by Jack at all on the bundled path — the `npx` server launches it
+    /// — so the display the browser sees is the one in *that server's* environment. Two ways that
+    /// goes wrong, and this pins both:
+    ///
+    /// 1. **`DISPLAY` must be the private display**, so the server's Chrome lands on the Xvfb Jack
+    ///    started instead of whatever the session was on. Pinned by value, not by presence: a value
+    ///    equal to the session's own `:0` would pass a "DISPLAY is set" check and still be the
+    ///    operator's screen.
+    /// 2. **`XAUTHORITY` must be that display's cookie.** #811 made the Xvfb refuse a client with no
+    ///    cookie, so a `DISPLAY` without its `XAUTHORITY` points the browser at a screen it cannot
+    ///    attach to. An inherited `XAUTHORITY` is not a substitute either: it is the operator's own
+    ///    cookie for the operator's own display, which never saw this Xvfb.
+    ///
+    /// Asserted on the built `Command`'s environment, through [`apply_private_display`], which is
+    /// exactly what `start()` calls before the spawn. The seam takes its values as arguments rather
+    /// than a `&PrivateDisplay`, because a `PrivateDisplay` can only be made by starting one — so
+    /// without it this test would need Xvfb and a live launch to say anything.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_server_is_given_the_private_display_and_its_cookie() {
+        let cookie = std::path::Path::new("/run/jack-xauth-99/.Xauthority");
+        let mut command = Command::new("npx");
+        // The session's own values, exactly as they would be inherited on the operator's laptop:
+        // `DISPLAY=:0` is a real observation from `systemctl --user show-environment`. Presetting
+        // them makes the assertions below prove an OVERWRITE and not merely that something is set —
+        // a seam that only ever assigned would look identical while leaving the browser on `:0`.
+        command.env("DISPLAY", ":0");
+        command.env("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.OP");
+        apply_private_display(&mut command, Some((":99", cookie)));
+
+        let env: Vec<(String, String)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        let display = env
+            .iter()
+            .find(|(name, _)| name == "DISPLAY")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            display,
+            Some(":99"),
+            "the server must be given the private display, never an inherited $DISPLAY: {env:?}"
+        );
+        assert_ne!(
+            display,
+            Some(":0"),
+            "the operator's own screen is exactly what must not be used: {env:?}"
+        );
+
+        let xauthority = env
+            .iter()
+            .find(|(name, _)| name == "XAUTHORITY")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            xauthority,
+            Some("/run/jack-xauth-99/.Xauthority"),
+            "the display's cookie must reach the server, or #811's `-auth` display refuses the \
+             browser it is meant to serve: {env:?}"
+        );
+    }
+
+    /// The other branch: no private display, so the session's own `DISPLAY` must win.
+    ///
+    /// macOS and Windows have no Xvfb, which is the ruling's second branch — a headed window placed
+    /// off-screen on the session display. Leaving `DISPLAY` alone is right there; the inherited
+    /// `XAUTHORITY`, however, is a cookie for a display this host does not have, so it is dropped.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn without_a_private_display_the_session_display_is_left_and_no_stale_cookie_is_passed() {
+        let mut command = Command::new("npx");
+        command.env("DISPLAY", ":0");
+        command.env("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.OP");
+        apply_private_display(&mut command, None);
+
+        let env: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let value_of = |name: &str| {
+            env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone().unwrap_or_default())
+        };
+        assert_eq!(
+            value_of("DISPLAY").as_deref(),
+            Some(":0"),
+            "the session display is the right one there: {env:?}"
+        );
+        let xauthority = env.iter().find(|(key, _)| key == "XAUTHORITY");
+        assert_eq!(
+            xauthority,
+            Some(&("XAUTHORITY".to_string(), None)),
+            "an inherited cookie belongs to a display this host does not have, so it must be \
+             removed rather than passed on (None, not the inherited value): {env:?}"
+        );
+    }
+
+    /// The other half of the same rule: the LIVE unit, which is adopted rather than spawned.
+    ///
+    /// `apply_private_display` above only runs where Jack spawns a server. On the operator's install
+    /// the server is the systemd user unit `jack-squire-18400.service`, started before any search and
+    /// simply adopted (`probe_existing`), so no code of Jack's touches its environment at all. Its
+    /// `DISPLAY` is whatever the unit carries — and the shipped unit carried none, so it inherited
+    /// the user manager's `DISPLAY=:0` and opened the window on the operator's screen.
+    ///
+    /// The unit therefore has to be the thing that pins the display, and a unit is exactly the kind
+    /// of file that rots silently: it is read by a daemon, never by the compiler. These assertions
+    /// are what makes an edit that drops `DISPLAY` or `-auth` fail in CI instead of on the operator's
+    /// desktop.
+    ///
+    /// Read at RUNTIME, not `include_str!`: `ops/` is publish-excluded (`ops/publish-exclude.txt`),
+    /// so an `include_str!` would break the public export where the path is absent. Absent here is
+    /// therefore a named SKIP, the #304 pattern (same reason as the fixture tests in `jack-provider`).
+    #[test]
+    fn the_live_unit_gives_the_server_a_private_display_and_both_names() {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/systemd");
+        let read = |name: &str| std::fs::read_to_string(format!("{base}/{name}")).ok();
+        let (Some(server), Some(display)) = (
+            read("jack-squire-18400.service"),
+            read("jack-squire-18400-display.service"),
+        ) else {
+            eprintln!("SKIP #777: ops/systemd is absent (public export); unit shape unverified");
+            return;
+        };
+
+        // Both names, and the display must not be the operator's own `:0`.
+        let display_line = server
+            .lines()
+            .find(|line| line.starts_with("Environment=DISPLAY="))
+            .unwrap_or_else(|| panic!("the server unit must set DISPLAY: {server}"));
+        assert!(
+            !display_line.ends_with(":0"),
+            "the operator's own screen is what must not be used: {display_line}"
+        );
+        assert_eq!(
+            display_line, "Environment=DISPLAY=:99",
+            "and it must be the number the display unit starts"
+        );
+        assert!(
+            server
+                .lines()
+                .any(|line| line.starts_with("Environment=XAUTHORITY=")),
+            "DISPLAY without its cookie is a display the browser cannot open (#811): {server}"
+        );
+
+        // The display unit is what makes that number exist, so it must be Wanted and ordered Before.
+        assert!(
+            server.contains("Wants=jack-squire-18400-display.service"),
+            "the server must pull its display in: {server}"
+        );
+        // `After=` carries several units on ONE line, so match the token inside it and not the
+        // whole line.
+        let after_line = server
+            .lines()
+            .find(|line| line.starts_with("After="))
+            .unwrap_or_else(|| {
+                panic!("the server unit must order itself After the display: {server}")
+            });
+        assert!(
+            after_line
+                .split_whitespace()
+                .any(|unit| unit == "jack-squire-18400-display.service"),
+            "and must not start before it: {after_line}"
+        );
+
+        // The display unit: `-auth` on the cookie, the number CHOSEN rather than fixed, and the
+        // whole thing torn down again — `PrivateDisplay::Drop`'s shape, in a unit.
+        assert!(
+            display.contains("jack-squire-18400-display-pick.sh"),
+            "the number must be picked, not fixed (N1): a fixed `:99` steals another user's lock \
+             and tears down a live display: {display}"
+        );
+        assert!(
+            !display.contains("/bin/rm -f /tmp/.X99-lock"),
+            "the unconditional clear is what N1 replaces, so it must not come back: {display}"
+        );
+        assert!(
+            display.contains("-auth %t/jack-squire-display/xauthority"),
+            "-auth is what actually refuses a cookieless client (#811) — `-nolisten tcp` does not: \
+             {display}"
+        );
+        // Every consumer of the number reads the SAME file the pick wrote. A hardcoded `X99` in the
+        // ready-wait would hang for ten seconds and fail the unit whenever the pick skipped `:99`.
+        assert!(
+            display.contains(r#""/tmp/.X11-unix/X$DISPLAY_NUMBER""#),
+            "the ready-wait must follow the chosen number: {display}"
+        );
+        assert!(
+            display.contains(r#"exec /usr/bin/Xvfb ":$DISPLAY_NUMBER""#),
+            "Xvfb must be started on the chosen number: {display}"
+        );
+        // And the server is told the chosen number through the optional env file, so it cannot be
+        // pointed at a different display from the one in use.
+        assert!(
+            server.contains("EnvironmentFile=-%t/jack-squire-display.env"),
+            "the server must source the chosen number (`-` = optional, for display-down): {server}"
+        );
+        assert!(
+            display.contains("rm -rf %t/jack-squire-display"),
+            "the cookie must not outlive the server, as the auth dir does not outlive the Drop: \
+             {display}"
+        );
+        assert!(
+            display.contains("PartOf=jack-squire-18400.service"),
+            "the display goes down with the server: {display}"
+        );
+    }
+
+    // #835 N1: the fix is only as good as its two refusals. Each case below builds a lock the pick
+    // must NOT clear and proves both halves at once — the file survives AND the walk moves past it.
+    // The reclaim case comes third, because a pick that refused everything would also pass the first
+    // two, and the whole point is that a crashed display does get its number back.
+    //
+    // The script takes `X11_SELF_UID` and the two trees as overridable for this reason: a test
+    // cannot own a file as another uid without root, so it names a foreign uid and the script
+    // compares against that instead of `id -u`.
+    fn pick_script() -> Option<PathBuf> {
+        let script = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ops/systemd/jack-squire-18400-display-pick.sh"
+        ));
+        // `ops/` is publish-excluded (the #304 SKIP pattern), and the script wants `xauth`.
+        if !script.is_file() || !std::path::Path::new("/usr/bin/xauth").is_file() {
+            return None;
+        }
+        Some(script)
+    }
+
+    /// A fresh, empty pair of trees for one case: `(base, locks)`. The caller seeds a lock in
+    /// `locks`, then hands `base` to `run_pick` — seeding must survive into the run, so the two are
+    /// separate steps.
+    fn pick_base(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("jack-pick-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let locks = base.join("locks");
+        std::fs::create_dir_all(&locks).expect("lock dir");
+        std::fs::create_dir_all(base.join("socks")).expect("socket dir");
+        (base, locks)
+    }
+
+    /// Run the pick over an already-seeded base and return the number file it wrote.
+    fn run_pick(base: &std::path::Path, self_uid: &str) -> String {
+        let script = pick_script().expect("caller checked pick_script");
+        let env = base.join("display.env");
+        let out = Command::new("sh")
+            .arg(&script)
+            .arg(&env)
+            .arg(base.join("xauthority"))
+            .env("X11_LOCK_DIR", base.join("locks"))
+            .env("X11_SOCKET_DIR", base.join("socks"))
+            .env("X11_SELF_UID", self_uid)
+            .output()
+            .expect("the pick script runs");
+        assert!(
+            out.status.success(),
+            "the pick must not fail here: {out:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&env).expect("the pick writes the number it chose")
+    }
+
+    #[test]
+    fn a_lock_owned_by_another_user_is_refused_not_removed() {
+        use std::os::unix::fs::MetadataExt as _;
+        if pick_script().is_none() {
+            eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
+            return;
+        }
+        // The unconditional `rm -f` this replaces would delete another user's live display out from
+        // under them. The lock's REAL owner differs from the uid the pick believes it has, which is
+        // the same comparison the unit makes.
+        let (base, locks) = pick_base("foreign");
+        let lock = locks.join(".X99-lock");
+        std::fs::write(&lock, "  424242\n").expect("seed a foreign lock");
+        let owner = std::fs::metadata(&lock).expect("stat the lock").uid();
+        let written = run_pick(&base, &(owner + 1).to_string());
+
+        assert_eq!(
+            written, "DISPLAY_NUMBER=100\nDISPLAY=:100\n",
+            "a lock belonging to someone else must be stepped over, not taken: {written}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock).expect("read it back"),
+            "  424242\n",
+            "and the other user's lock must survive byte for byte"
+        );
+    }
+
+    #[test]
+    fn a_lock_whose_holder_is_alive_is_refused_not_removed() {
+        use std::os::unix::fs::MetadataExt as _;
+        if pick_script().is_none() {
+            eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
+            return;
+        }
+        // Our OWN uid — so the ownership test passes — with a live holder, as a running Xvfb would
+        // be. The old `rm -f` cleared exactly this case, the worst of the two: a live display.
+        let (base, locks) = pick_base("alive");
+        let lock = locks.join(".X99-lock");
+        let mut holder = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a live stand-in for the holder pid");
+        std::fs::write(&lock, format!("  {}\n", holder.id())).expect("seed a live lock");
+        let own_uid = std::fs::metadata(&lock).expect("stat the lock").uid();
+        let written = run_pick(&base, &own_uid.to_string());
+        let alive = holder.try_wait().expect("poll the holder").is_none();
+
+        assert!(
+            alive,
+            "the holder stayed alive for the whole pick, which is what makes the case meaningful"
+        );
+        assert_eq!(
+            written, "DISPLAY_NUMBER=100\nDISPLAY=:100\n",
+            "a live holder's lock must be stepped over: {written}"
+        );
+        assert!(
+            lock.exists(),
+            "and the live display's lock must still be there"
+        );
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+
+    /// The reclaim arm. Without it, a pick that refused EVERY lock would still pass both tests
+    /// above, and a crashed display would never get its number back — the loop the M1 fix was for.
+    #[test]
+    fn our_own_lock_with_a_dead_holder_is_reclaimed_with_its_stale_socket() {
+        use std::os::unix::fs::MetadataExt as _;
+        if pick_script().is_none() {
+            eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
+            return;
+        }
+        let (base, locks) = pick_base("dead");
+        let lock = locks.join(".X99-lock");
+        // A pid that cannot be running: `sleep` started and reaped, so its pid is free. 4194303 is
+        // above this host's pid_max, so `kill -0` is guaranteed to miss it.
+        std::fs::write(&lock, "  4194303\n").expect("seed a dead-holder lock");
+        // A socket left by that dead server is exactly what the ready-wait would mistake for a live
+        // display, so it must go with the lock.
+        let stale_socket = base.join("socks").join("X99");
+        std::fs::write(&stale_socket, "").expect("seed a stale socket");
+        let own_uid = std::fs::metadata(&lock).expect("stat the lock").uid();
+        let written = run_pick(&base, &own_uid.to_string());
+
+        assert_eq!(
+            written, "DISPLAY_NUMBER=99\nDISPLAY=:99\n",
+            "our own crashed display's number is the one to take, not skip past: {written}"
+        );
+        assert!(!lock.exists(), "the dead holder's lock is cleared");
+        assert!(!stale_socket.exists(), "and so is its stale socket");
     }
 
     // THE wiring test for the #907 temp-dir bug. The session's scratch dir is the inherited
