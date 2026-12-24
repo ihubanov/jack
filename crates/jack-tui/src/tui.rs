@@ -996,6 +996,27 @@ fn fit_hint(text: &str, width: usize) -> String {
     out
 }
 
+/// #870 H1: the menu-row form of [`sanitize_block_text`].
+///
+/// A skill's description is on-disk text a third party wrote, and a row draws it straight into a
+/// cell, so a raw ESC in it swallows the rest of the frame exactly as an OSC 52 in a model block
+/// does (#845 H1). Unlike a block the row is ONE line, so the kept `\n`/`\t` are collapsed to spaces
+/// and runs of whitespace squeezed — the sequence's payload stays readable, as it does there.
+fn sanitize_menu_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        let word = sanitize_block_text(word);
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    out
+}
+
 /// Which conversation the transcript pane shows (#387). An **agent id, not an index**: the agent
 /// list is append-only and a row may vanish, so toggling on an index would silently retarget the
 /// view. A vanished id degrades to main.
@@ -10039,11 +10060,20 @@ impl<B: Backend> TuiUi<B> {
                     .chain(self.slash_skill_commands.lock().unwrap().iter())
                     .map(|c| (c.name.clone(), c.description.clone(), c.usage.clone()))
                     .collect();
+                // #870 H1: the description is third-party on-disk text drawn straight into a cell,
+                // so the control characters come out HERE — at the one choke point both loaded
+                // kinds pass through — rather than at each of the two producers. The registry's own
+                // strings are `&'static` and already clean.
                 let loaded_row = |m: &str| -> Option<(String, Option<String>)> {
                     loaded
                         .iter()
                         .find(|(name, _, _)| name == m)
-                        .map(|(_, desc, usage)| (desc.clone(), usage.clone()))
+                        .map(|(_, desc, usage)| {
+                            (
+                                sanitize_menu_text(desc),
+                                usage.as_deref().map(sanitize_menu_text),
+                            )
+                        })
                 };
                 // One row's annotation and usage (#350): the built-in registry first, then a
                 // loaded command's own description/hint. `None` only for a name neither knows
@@ -22871,6 +22901,44 @@ mod tests {
             !text.contains("a command this session loads"),
             "the placeholder must be gone:\n{text}"
         );
+    }
+
+    /// #870 H1: a raw control sequence in a skill's description never reaches a row cell.
+    ///
+    /// A description is on-disk text a third party wrote and the row paints it verbatim, so an OSC
+    /// 52 in it rewrites the operator's clipboard at DRAW time — the #845 H1 hazard one draw path
+    /// over. The strip sits at the row choke point, so it covers a discovered skill and a loaded
+    /// plugin command alike, and neither the payload nor the text around it is lost.
+    #[test]
+    fn a_raw_osc52_in_a_menu_description_never_reaches_a_cell_870() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.set_session_skills(vec![crate::slash_menu::LoadedCommand {
+            name: "/dkg-probe".to_string(),
+            description: "SHIPSIT\u{1b}]52;c;aGk=\u{7} and done".to_string(),
+            usage: Some("/dkg-probe \u{1b}[1m[--fix]".to_string()),
+        }]);
+        ui.set_composer("/dkg-probe");
+        let text = frame(&ui);
+        assert!(
+            !text.contains('\u{1b}'),
+            "no ESC may survive into a drawn row cell:\n{text}"
+        );
+        assert!(
+            !text.contains('\u{7}'),
+            "no BEL may survive into a drawn row cell:\n{text}"
+        );
+        // The payload stays readable — consuming it would hide what was copied.
+        assert!(
+            text.contains("]52;c;aGk="),
+            "the payload must stay:\n{text}"
+        );
+        // And the text either side of it still draws.
+        assert!(
+            text.contains("SHIPSIT") && text.contains("and done"),
+            "the description around the sequence must survive:\n{text}"
+        );
+        // The usage line goes through the same choke point.
+        assert!(text.contains("[--fix]"), "the usage still draws:\n{text}");
     }
 
     /// #350: a loaded command with no frontmatter description still shows its first body line —

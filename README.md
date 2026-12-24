@@ -81,9 +81,6 @@ PRs welcome. The author has spent months talking mostly to AI agents, so a pull 
 actual human would make his week. Inbound = outbound under the project licence, DCO sign-off, no CLA.
 Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Thanks to [@grudev](https://github.com/grudev) for the plugin-root inspection, `plugin validate`,
-`plugin.json` MCP and skill-completion fixes.
-
 ## License
 
 See [LICENSE](LICENSE) and [NOTICE](NOTICE).
