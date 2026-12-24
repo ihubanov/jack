@@ -125,7 +125,7 @@ mod tests {
     fn the_first_poll_of_an_adopted_task_is_logged_with_its_spawn_id() {
         prime_sink();
         let spawn_id = "aa5b42a2-c500-4e58-a72d-2202b4650e0b";
-        let mut probe = std::pin::pin!(AdoptProbe::new(spawn_id, std::future::pending::<()>()));
+        let mut probe = Box::pin(AdoptProbe::new(spawn_id, std::future::pending::<()>()));
         let waker = futures_util::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(probe.as_mut().poll(&mut cx).is_pending());

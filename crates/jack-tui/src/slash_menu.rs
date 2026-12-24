@@ -140,6 +140,25 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: Some("/status"),
     },
+    // #860: widen THIS session's readable scope without a relaunch. Only an operator's own slash
+    // line reaches the handler — it is intercepted before the turn exists, so the model cannot add
+    // a directory on its own behalf.
+    Command {
+        name: "/add-dir",
+        description:
+            "add an existing directory to this session's readable scope, without a relaunch",
+        usage: Some("/add-dir <path>"),
+        alias_of: None,
+    },
+    // #860: the write half, deliberately a SEPARATE command from `/add-dir` above — `--add-dir` is
+    // readable only and `--add-write-dir` is the write grant, and the flags are separate for the
+    // same reason.
+    Command {
+        name: "/add-write-dir",
+        description: "grant writes into an existing directory for this session, without a relaunch",
+        usage: Some("/add-write-dir <path>"),
+        alias_of: None,
+    },
     // #737: the full identity of the session this terminal is in — the whole id and the
     // transcript path, which the one-row header cannot carry. #546: also the RUNNING build stamp.
     Command {
@@ -495,6 +514,9 @@ mod tests {
             "/schedules",
             "/plugin-builder",
             "/plugins",
+            // #860: both read the one path argument they name.
+            "/add-dir",
+            "/add-write-dir",
         ];
         for command in COMMANDS {
             assert!(

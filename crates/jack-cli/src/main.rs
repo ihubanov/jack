@@ -238,6 +238,10 @@ mod herdr_launch;
 // caller, so a default build compiles it nowhere.
 #[cfg(feature = "live-transport")]
 mod adopt_probe;
+// #860: the live session's added roots (`/add-dir`, `/add-write-dir`), shared by the slash
+// handlers and every reader that has to honour them.
+#[cfg(feature = "live-transport")]
+mod added_dirs;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]

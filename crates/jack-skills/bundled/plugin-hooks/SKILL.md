@@ -32,9 +32,7 @@ do not hang behaviour off it.
   all, not a `main` value (#310).
 - Reference the root as `$JACK_PLUGIN_ROOT`, in `${…}` or `$…` form. The variable is set in the
   hook's own environment (`PLUGIN_ROOT_ENVS`, `crates/jack-core/src/hooks.rs`).
-- Answer inside the hook's own time limit: **10 seconds** by default (`HOOK_BUDGET`), or the
-  timeout the entry declares in its `"timeout"` field - the same value the runtime and
-  `plugin validate` both hold it to (`crates/jack-cli/src/plugin_validate.rs`). A slower
+- Answer inside **10 seconds** (`HOOK_BUDGET`, `crates/jack-cli/src/plugin_validate.rs`). A slower
   hook is killed and reported.
 
 ## Two ways to answer

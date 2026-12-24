@@ -63,7 +63,11 @@ pub struct ToolRuntime {
     /// guard, alongside `workspace_root`. This is deliberately NOT `ToolContext::allowed_roots`:
     /// that cell is the READ scope and also carries `worktree_family` sibling checkouts and
     /// `EnterWorktree`-widened roots, which are not the workspace for either untrusted channel.
-    workspace_roots: Vec<PathBuf>,
+    ///
+    /// A cell (#860): `/add-dir` and `/add-write-dir` widen the session mid-turn with no relaunch,
+    /// and the latch must honour an operator-added root from the very next call. A `Vec` frozen at
+    /// build time would keep refusing it until a restart — the thing #860 exists to remove.
+    workspace_roots: Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
 
 impl ToolRuntime {
@@ -82,7 +86,7 @@ impl ToolRuntime {
             // #782: NOT resolved here — `None` re-resolves on every call, so a settings edit
             // applies to the next command instead of needing a restart.
             ssh_policy: None,
-            workspace_roots: Vec::new(),
+            workspace_roots: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -90,8 +94,29 @@ impl ToolRuntime {
     /// untrusted-origin guard alongside `workspace_root`.
     #[must_use]
     pub fn with_workspace_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.workspace_roots = Arc::new(std::sync::Mutex::new(roots));
+        self
+    }
+
+    /// Share the session's root cell instead of copying it (#860).
+    ///
+    /// The `/add-dir` / `/add-write-dir` handlers push into this same cell and the latch reads it
+    /// per call, so an added directory is operator-authorised on the next call without a rebuild.
+    #[must_use]
+    pub fn with_shared_workspace_roots(
+        mut self,
+        roots: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    ) -> Self {
         self.workspace_roots = roots;
         self
+    }
+
+    /// The latch roots for one call, snapshotted so no guard is held across the check.
+    fn latch_roots(&self) -> Vec<PathBuf> {
+        self.workspace_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Override the SSH-guard policy for this runtime (#426).
@@ -141,7 +166,7 @@ impl ToolRuntime {
             trust,
             // #782: re-resolved per call, see `ToolRuntime::new`.
             ssh_policy: None,
-            workspace_roots: Vec::new(),
+            workspace_roots: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -190,8 +215,10 @@ impl ToolRuntime {
         // explicit `--add-dir` roots, which is `self.workspace_roots`, NOT `ctx.allowed_roots`:
         // the latter is the read scope and also carries `worktree_family` siblings and
         // `EnterWorktree`-widened roots, which stay refused for both channels.
-        if let Some(reason) =
-            jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &self.workspace_roots)
+        // #860: the roots are read through the shared cell, so a directory the operator just added
+        // with `/add-dir` counts as authorised from the very next call.
+        let latch_roots = self.latch_roots();
+        if let Some(reason) = jack_perm::peer_origin::refusal_in(&request, &perm_ctx, &latch_roots)
         {
             return Outcome::guard_denied(reason);
         }

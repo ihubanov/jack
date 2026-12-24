@@ -3289,8 +3289,36 @@ pub async fn run_interactive(
     let allowed_roots = {
         let mut roots = jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir);
         roots.extend(crate::subagents::worktree_family(&cwd));
+        // The cell the `/add-dir` handler pushes into (#860). `EnterWorktree` above widens the same
+        // cell, which is why this is one shared handle and not a per-feature list.
         Arc::new(std::sync::Mutex::new(roots))
     };
+    // #860: the LATCH roots — the workspace definition for the untrusted channels, which is narrower
+    // than the read scope above by design (#502): `worktree_family` siblings and `EnterWorktree`
+    // widenings do not authorise an untrusted name. A path the operator adds DOES, so the handler
+    // pushes here as well as into the read scope.
+    let latch_roots = Arc::new(std::sync::Mutex::new(
+        jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
+    ));
+    // #860: the write-grant roots `WriteScopeEngine` reads. `cwd` is in it (it always was, see the
+    // gate below) and is immutable, so it is seeded here and `/add-write-dir` pushes only the
+    // operator's grants. Separate from the read scope for the reason the launch flags are separate:
+    // an added read dir is not a write grant.
+    let write_scope_roots = Arc::new(std::sync::Mutex::new({
+        let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+        roots.push(cwd.clone());
+        roots.extend(add_write_dir.iter().cloned());
+        roots
+    }));
+    // #860: the session's added roots, in ONE store for the whole turn loop. The store holds the
+    // three cells above, so a `/add-dir` typed at the prompt reaches the read scope, the write gate
+    // and the #419 latch on the very next call — no turn boundary and no reader left holding a stale
+    // copy.
+    let added = Arc::new(crate::added_dirs::AddedDirs::new(
+        Arc::clone(&allowed_roots),
+        Arc::clone(&latch_roots),
+        Arc::clone(&write_scope_roots),
+    ));
     // #431: the worktree pair, registered HERE — before the `--disallowed-tools` removal below,
     // for the reason the `Monitor` registration gives: a register after the removal would put a
     // removed tool straight back (#348). This host is the only path with a cwd cell to re-root,
@@ -3408,16 +3436,21 @@ pub async fn run_interactive(
     // no-refusal ruling keeps (PR #574 review M5). `--add-dir` roots are NOT consulted here —
     // reading is not writing; `--add-write-dir` is the write grant.
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
-        inner: Arc::new(jack_perm::WriteScopeEngine::new(policy, {
-            // #381 (PR #574 review M4): the gate's root list carries `cwd` as well, matching
-            // `Bash`'s `allow_write` (`write_roots_of(workspace_root, &[cwd])`); here `cwd` is
-            // the runtime's workspace root too, so the duplicate is folded by
-            // `write_roots_of`, and the two lists cannot drift if the two ever diverge.
-            let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
-            roots.push(cwd.clone());
-            roots.extend(add_write_dir.iter().cloned());
-            roots
-        })),
+        inner: Arc::new(
+            jack_perm::WriteScopeEngine::new(policy, {
+                // #381 (PR #574 review M4): the gate's root list carries `cwd` as well, matching
+                // `Bash`'s `allow_write` (`write_roots_of(workspace_root, &[cwd])`); here `cwd` is
+                // the runtime's workspace root too, so the duplicate is folded by
+                // `write_roots_of`, and the two lists cannot drift if the two ever diverge.
+                let mut roots = Vec::with_capacity(add_write_dir.len() + 1);
+                roots.push(cwd.clone());
+                roots.extend(add_write_dir.iter().cloned());
+                roots
+            })
+            // #860: the gate reads its roots through the cell the `/add-write-dir` handler pushes
+            // into, so a grant made mid-session is in force on the very next write.
+            .with_shared_roots(Arc::clone(&write_scope_roots)),
+        ),
         asks: ask_tx,
     });
     let gated: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
@@ -4309,10 +4342,7 @@ pub async fn run_interactive(
         cwd.clone(),
         trust,
     )
-    .with_workspace_roots(jack_perm::peer_origin::authorised_roots(
-        add_dir,
-        add_write_dir,
-    ));
+    .with_shared_workspace_roots(Arc::clone(&latch_roots));
 
     let mut agent_config = AgentConfig {
         // Cloned, not moved: the `prompt` hook transport below names this same resolved model
@@ -5050,6 +5080,26 @@ pub async fn run_interactive(
         "end",
         Some(transcript_step.elapsed()),
     );
+    // #860 (4): replay the roots this session added before it was last left, so a `--continue` or
+    // `--resume` comes back with the same scope it went away with — the requirement that makes the
+    // command worth having, since a folder added and then lost on restart would still need the
+    // relaunch it exists to replace.
+    //
+    // Read back from the transcript's own `added-dir` records (`Session::added_dirs`), which is the
+    // same route `/rename` uses for a name and needs no second store. A root deleted since is
+    // SKIPPED rather than refused: the record is still true, it just cannot be canonicalised, and a
+    // resume that failed over one missing folder would be worse than one that quietly has fewer
+    // roots. This runs before the loop, so every reader sees the restored scope from the first call
+    // — the three cells are shared, so seeding them here needs no rebuild of anything above.
+    if let Some(session) = session.as_ref() {
+        for (root, grant) in session.lock_ok().added_dirs().unwrap_or_default() {
+            if grant {
+                let _ = added.add_write(&root);
+            } else {
+                let _ = added.add_read(&root);
+            }
+        }
+    }
     // #825: the lesson write's graph handle and the ending carrier. The batch drivers keep both on
     // `Prepared` and hand them to `write_task_end_lessons` at their own tail; this host builds the
     // agent inline, so it keeps its own copies of the same two things and calls the bare
@@ -6884,6 +6934,86 @@ pub async fn run_interactive(
                                 }
                                 None
                             }
+                            // #860: `/add-dir <path>` and `/add-write-dir <path>` widen THIS live
+                            // session without a relaunch, mirroring the two launch flags (read
+                            // only, and the write grant — kept separate for the flags' reason).
+                            //
+                            // WHY THIS LOCATION IS THE SAFETY ARGUMENT: a built-in slash line is
+                            // intercepted HERE, before a turn is built, and its text is never sent
+                            // to the model. So the only principal that can reach `added` is the
+                            // one typing at the prompt. The model can ask for a folder but cannot
+                            // add one, a tool call cannot (there is no `AddDir` tool), and a peer
+                            // message arrives as model-bound text, so it cannot either.
+                            "add-dir" | "add-write-dir" => {
+                                let grant = coded == "add-write-dir";
+                                let usage = if grant {
+                                    "/add-write-dir <path>"
+                                } else {
+                                    "/add-dir <path>"
+                                };
+                                let arg = slash_arg(&cmd, word);
+                                if arg.is_empty() {
+                                    ui.emit(UiEvent::Error {
+                                        message: format!("{usage} — an existing directory"),
+                                    })
+                                    .await;
+                                } else {
+                                    // A relative path is taken from the session's cwd (the cell
+                                    // `EnterWorktree` re-roots), so the line behaves like the
+                                    // `cd`-relative path the operator is reading the tree with.
+                                    let typed = std::path::Path::new(arg);
+                                    let target = if typed.is_absolute() {
+                                        typed.to_path_buf()
+                                    } else {
+                                        session_cwd.lock_ok().join(typed)
+                                    };
+                                    // MUTATING bytes happen only on the operator path above; the
+                                    // store canonicalises and refuses a missing path by name.
+                                    let outcome = if grant {
+                                        added.add_write(&target)
+                                    } else {
+                                        added.add_read(&target)
+                                    };
+                                    match outcome {
+                                        Ok(message) => {
+                                            // #860 (4): the add is a fact about this session, so
+                                            // it rides the transcript as its own record — the
+                                            // same append-only route `/rename` takes — and a
+                                            // `--continue`/resume replays it into the scope.
+                                            if let Some(session) = session.as_ref() {
+                                                let real = std::fs::canonicalize(&target)
+                                                    .unwrap_or_else(|_| target.clone());
+                                                // Bound before the `if let`, so the guard is
+                                                // dropped at the end of this statement rather
+                                                // than being held across the `emit().await` in
+                                                // the arm below.
+                                                let recorded = session
+                                                    .lock_ok()
+                                                    .record_added_dir(&real, grant);
+                                                if let Err(err) = recorded {
+                                                    ui.emit(UiEvent::Error {
+                                                        message: format!(
+                                                            "added, but could not record it for a \
+                                                             resume: {err}"
+                                                        ),
+                                                    })
+                                                    .await;
+                                                }
+                                            }
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message,
+                                            })
+                                            .await;
+                                        }
+                                        // The refusal names the path AND the rule that refused it.
+                                        Err(message) => {
+                                            ui.emit(UiEvent::Error { message }).await;
+                                        }
+                                    }
+                                }
+                                None
+                            }
                             // #737: `/status` answers "which session is this, exactly?" with the
                             // two facts the header cannot fit: the FULL id and the transcript
                             // path. A `Report`, not a `Notice`: `notice::shorten` rewrites a uuid
@@ -6899,8 +7029,11 @@ pub async fn run_interactive(
                                     None => store.transcript_path(&plan.id).display().to_string(),
                                 };
                                 let shown = session_display_name(name, session.as_ref(), &history);
+                                // #860: the roots this session added, one per row. Listed here
+                                // rather than on the header because the header is one line and a
+                                // session can add several.
                                 ui.emit(UiEvent::Report {
-                                    text: status_report(&shown, &sid, &path),
+                                    text: status_report(&shown, &sid, &path, &added.added()),
                                 })
                                 .await;
                                 None
@@ -9660,11 +9793,19 @@ fn short_id(id: &str) -> &str {
 /// checkout, and it is the same string the start banner and `--version` carry: nothing is
 /// re-derived here. The lines are one `key: value` per row so a further row (the installed-binary
 /// check, a separate piece) appends without touching the ones above.
-fn status_report(shown: &str, sid: &str, path: &str) -> String {
-    format!(
+/// #860: `added` are the roots this session has added with `/add-dir` / `/add-write-dir`, one
+/// `added:` row each. They are listed because they widen the session past its launch scope, so
+/// "which folders can this session actually reach?" is exactly what `/status` has to answer; a
+/// session that added none prints no extra row at all.
+fn status_report(shown: &str, sid: &str, path: &str, added: &[String]) -> String {
+    let mut body = format!(
         "session: {shown}\nid: {sid}\ntranscript: {path}\nbuild: {}",
         jack_tui::build_stamp::build_stamp()
-    )
+    );
+    for root in added {
+        body.push_str(&format!("\nadded: {root}"));
+    }
+    body
 }
 
 /// #737: the display name of the session this terminal is in.
@@ -11998,7 +12139,7 @@ mod tests {
     /// before the change the report carried only session/id/transcript and this assertion failed.
     #[test]
     fn status_report_carries_the_running_build_stamp() {
-        let report = status_report("demo", "abc", "/tmp/t.jsonl");
+        let report = status_report("demo", "abc", "/tmp/t.jsonl", &[]);
         assert!(
             report.contains(jack_tui::build_stamp::version()),
             "the report must name the running version: {report:?}"

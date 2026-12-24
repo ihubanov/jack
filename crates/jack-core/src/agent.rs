@@ -16408,7 +16408,7 @@ impl Agent {
                 if thread.is_main() && gate_verdict.is_none() {
                     // #679 MEDIUM-2: same fallback as the other two sites — on the reuse arm the
                     // cached prefix carries items the local `prefix_ids` binding no longer describes.
-                    let recalled_n = counts.map_or(saved_prefix_count, |c| c.0);
+                    let recalled_n = counts.map_or_else(|| saved_prefix_count, |c| c.0);
                     self.judge_sufficiency(thread, cue, &prefix, recalled_n);
                 }
                 // #807: rendered HERE, on the emitted copy, not in the cache — the cached prefix

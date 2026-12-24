@@ -7968,7 +7968,7 @@ impl<B: Backend> TuiUi<B> {
         let from = ring
             .iter()
             .position(|v| *v == current)
-            .map_or(if delta > 0 { -1 } else { n }, |i| i as isize);
+            .map_or_else(|| if delta > 0 { -1 } else { n }, |i| i as isize);
         let at = from + delta.signum();
         let next = if (0..n).contains(&at) {
             ring[at as usize].clone()

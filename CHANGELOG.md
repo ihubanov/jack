@@ -11,19 +11,33 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Added
 
-- **`jack plugin validate --no-run <dir>` validates without executing anything (#502).** Validate
-  runs a root's hook commands through the shell with the ambient environment and no sandbox, which
-  is what makes a passing hook a real signal — but it is also arbitrary plugin code. `--no-run` is
-  the consent for a root you have not read: every static check (manifest, load, missing file, exec
-  bit, secret, mcp, frontmatter, components) still runs, and only the sample hook run is skipped.
-  It is a real flag on the leaf, so it parses in any position and is never swallowed as the root.
-
 - **Skills on disk now complete in the `/` menu.** Only built-in commands were offered, so a skill
   the session discovered was invisible unless you already knew its name and typed it. Discovered
   skills are now offered from the completion menu with their own description, ranked below a
   built-in of the same name, and de-duplicated against each other by discovery order. Discovery is
   skipped for a bare `/` so the menu stays short until you type: the rows appear once the prefix can
   match them. (thanks @grudev, #506)
+
+- **`/add-dir` and `/add-write-dir` widen the session without a relaunch (#860).** Relaunching was
+  the only way to reach a folder noticed mid-task, and `--add-dir`/`--add-write-dir` are read once
+  at start. The same two grants now exist as slash commands: `/add-dir` makes an existing directory
+  readable, `/add-write-dir` grants writes into it (and reads it too, since an edit has to fetch the
+  file first). Only an operator-typed line can do it — a slash command is read at the prompt, before
+  any turn exists, so a model turn, a peer message or a recalled block writes no root. The path is
+  canonicalised and a missing one is refused by name rather than created. The root is shown in
+  `/status` and recorded in the transcript, so `--continue` restores it.
+
+### Changed
+
+- **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
+  bit only where it matters (#502).** A real hook reads `cat "${JACK_PLUGIN_ROOT}/x.md"`; the first
+  token is a program, not a path in the root, so validate called `cat`, `sh` and `node` "not a file in
+  the plugin" and refused every ordinary hook. The command is now expanded through the same reader the
+  runtime uses and only the files its `${…}` references actually name are checked — a reference to the
+  root directory itself is allowed, and only a genuinely absent path is a defect. The exec check is
+  restored where it bites: when the command word is itself a reference the shell exec's that file and a
+  non-`+x` script fails with 126, so that case is flagged; when an interpreter only reads the script
+  its mode is irrelevant and it stays quiet. (thanks @grudev, #502)
 
 - **A plugin can now declare MCP servers in its own manifest, under `plugin.json`'s `mcpServers`
   field (#504).** No manifest could declare a server before, so this is a new place one can be
@@ -60,26 +74,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   A/B gate still has a line to grade. `TaskDeliverables` and axis (E) are unchanged.
 
 ### Changed
-
-- **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
-  bit only where it matters (#502).** A real hook reads `cat "${JACK_PLUGIN_ROOT}/x.md"`; the first
-  token is a program, not a path in the root, so validate called `cat`, `sh` and `node` "not a file in
-  the plugin" and refused every ordinary hook. The command is now expanded through the same reader the
-  runtime uses and only the files its `${…}`/`$…` references actually name are checked — a reference
-  to the root directory itself is allowed, and only a genuinely absent path is a defect. A reference
-  to a directory anywhere else is now a finding: nothing exec's a directory, and `/bin/sh` on a text
-  file answers `2`, which reads as a deliberate deny — so a hook that cannot execute its own script
-  used to validate clean and then read as an intentional block for ever. The exec check is restored
-  where it bites: when the command word is itself a reference the shell exec's that file and a
-  non-`+x` script fails with 126, so that case is flagged; when an interpreter only reads the script
-  its mode is irrelevant and it stays quiet. The check is not total: a command word the reader cannot
-  resolve (`$SOME_OTHER_VAR/x.sh`) and a root-relative path spelled without the variable
-  (`./hooks/run.sh` is caught, a bare `run.sh` is not) leave it to the sample run, so they surface as
-  a plain non-zero exit rather than as a mode finding. **Validating a root now EXECUTES its hooks** — each
-  command runs through `/bin/sh -c` with a sample payload of its own event, in its own session so a
-  kill reaches anything it left running, with the operator's ambient environment and no sandbox.
-  `jack plugin validate --no-run <dir>` keeps the static half for a root you have not read.
-  (thanks @grudev, #502)
 
 - **Jack no longer writes its own policy files, and says so (#856).** The settings files at every
   layer, the managed settings, both MCP configs, and the `plugin` / `hooks` / `guards` directories are
@@ -191,18 +185,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   `cargo build` reports `unknown`, which is the honest answer for it.
 
 ### Fixed
-
-- **plugin validate judged an assignment or a wrapper as the command word, so `FOO=1 "$ROOT/run.sh"` skipped the exec check entirely (#868 H1).** The check keyed on a leading `$` in the first token, but `FOO=1` carries no `$`, so the word read as absent and the whole block was skipped - for `FOO=1`, `env`, `exec`, `time`, `nohup` and a bare `./run.sh`. For the quoted-root form that block is the only unmaskable layer, since the command is never executed, so the remaining judge was a shell status the plugin author controls: `"$ROOT/run.sh" || true` was caught and `FOO=1 "$ROOT/run.sh" || true` was not, one assignment apart. The first token that is not an assignment is now the word, and a `./` word is resolved against the root.
-
-- **The exec probe was taken from the first probe rather than the command word's own, so the mode check landed on an argument (#868 M1).** `$HOME/guard.sh "${JACK_PLUGIN_ROOT}/data.json"` stats `data.json`, finds no exec bit and refuses a plugin that runs clean. The probe is now indexed by the word's own offset.
-
-- **A relative root broke the plugin it was judging (#868 M2).** `jack plugin validate ./demo` gave a relative cwd and a relative value for both exported root names, so any root-addressing hook compounded to `./demo/.../x` from inside `demo/` - while the static probe, resolved against Jack's own cwd, passed and proved the file existed. The root is canonicalised once and everything derives from it.
-
-- **126 and 127 were reported naming no cause (#868 M3).** Every hook is a `/bin/sh -c` child, so the wrapper answers 127 for a program word absent from `PATH` and 126 for a word it cannot execute; the bare code sent the reader hunting a fault in the plugin. Both now name the word and say where to look.
-
-- **plugin validate holds a hook to the limit its own entry declares instead of a flat 10s (#868 M4).** It ran every hook under a fixed HOOK_BUDGET while its own doc claimed that matched the product ceiling. The runtime default is 600 s and an entry may declare a timeout of its own, so a legitimately slow hook was declined at 10 s here and passed at runtime. The entry limit is now the limit, HOOK_BUDGET only the floor when it declares none, and the finding names the value that actually bit.
-
-- **plugin validate reads the hooks file through the reader the session reads it with, so a file the runtime drops whole is a finding instead of a clean report of hooks that never fire (#868 M5).** Validate walked the raw JSON itself and accepted far more than the runtime does: a command or a cmd alias, an untyped entry, a bare string under the event. The runtime takes none of those - from_value fails, the layer is dropped whole at the merge, and nothing fires - so the check ran a hook the session never holds, saw 0 and went green over a dead file. It now reads through the same reader and keeps only the entries that run a command; a file that will not load is named with the reason, because no findings over a file nobody loads reads as green.
 
 - **A skill's or a plugin command's name and description no longer carry terminal escape sequences
   into the UI (#879).** A skill file and a `commands/*.md` are data an agent can write — anything

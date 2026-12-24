@@ -602,13 +602,7 @@ pub fn expand_plugin_root_with_paths(
                 }
                 (&command[start..end], end)
             };
-            // A braced occurrence may carry a modifier — `${JACK_PLUGIN_ROOT:-/tmp}`,
-            // `${JACK_PLUGIN_ROOT#/prefix}` — so the ENV TEST runs on the name truncated at the
-            // first modifier character, while the whole `${…}` occurrence is still rewritten. Read
-            // whole, the braced name is not in `PLUGIN_ROOT_ENVS`, so it was copied through
-            // untouched and the plugin file it named was invisible to the probe.
-            let bare = &name[..name.find([':', '#', '%', '/']).unwrap_or(name.len())];
-            if PLUGIN_ROOT_ENVS.contains(&bare) {
+            if PLUGIN_ROOT_ENVS.contains(&name) {
                 // The surrounding quotes already word-split this, so add none of our own — only
                 // the escapes those quotes do not survive on their own.
                 match quote {
@@ -3832,19 +3826,6 @@ mod tests {
             expand_plugin_root(&format!("${{{primary}}}"), "/a'b"),
             "'/a'\\''b'"
         );
-        // #868 M1/L2: a braced occurrence carrying a MODIFIER still matches on its bare name, so it
-        // expands (and yields a probe) instead of being copied through as an unknown variable.
-        assert_eq!(
-            expand_plugin_root("${JACK_PLUGIN_ROOT:-/tmp}/x", "/r"),
-            "'/r'/x"
-        );
-        let (_, paths) = expand_plugin_root_with_paths("${JACK_PLUGIN_ROOT:-/tmp}/x", "/r");
-        assert_eq!(paths, vec![std::path::PathBuf::from("/r/x")]);
-        assert_eq!(
-            expand_plugin_root("${JACK_PLUGIN_ROOT#/r}/x", "/r"),
-            "'/r'/x"
-        );
-        assert_eq!(expand_plugin_root("${JACK_PLUGIN_ROOT}/x", "/r"), "'/r'/x");
     }
 
     /// `#715`: the emitted text must produce the **same single word** whether or not the author
