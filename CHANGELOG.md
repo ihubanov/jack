@@ -69,6 +69,25 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **A folder you have not trusted no longer contributes plugins to `agents`, `skills`, `commands` or
+  `hooks` (#866).** Settings and hooks already followed workspace trust, but the plugin tier and the
+  project's own plugin store did not, so opening a fresh clone listed whatever plugins it carried
+  before you had agreed to anything — and a `+name` record in it could pull a user-disabled plugin
+  back on. Both are now hidden until the folder is trusted, on the same rule the settings and hook
+  layers follow. Your own user store is never affected. To trust a folder, run
+  `jack --trust-workspace` in it (or answer yes at the prompt); the plugins come back on the next
+  listing. A bare-name line in the project's `exclude-plugins` still applies while untrusted, since
+  excluding only ever narrows what you already had. (thanks @grudev, #866)
+
+- **A plugin a trust gate withholds is still named as skipped, not silently dropped (#883).** The
+  gate above hid an untrusted folder's plugins from the listings, but it also stopped `--dump-tools`
+  and `--dump-system-prompt` from saying the plugin's MCP server had been held back, so a report read
+  as though the plugin simply carried no server. The report now names the withheld server and marks it
+  skipped in an untrusted workspace, while the gate itself is unchanged: the server is named and never
+  spawned until you trust the folder. A withheld plugin passed by `--plugin-dir` out of a store lives
+  outside the folder, so it is marked withheld on the root it came from rather than on its path, and is
+  reported the same way. (thanks @grudev, #883)
+
 - **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
   bit only where it matters (#502).** A real hook reads `cat "${JACK_PLUGIN_ROOT}/x.md"`; the first
   token is a program, not a path in the root, so validate called `cat`, `sh` and `node` "not a file in

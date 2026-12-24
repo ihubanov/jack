@@ -1316,6 +1316,7 @@ name = "jack-peer"
 version = "0.2.0"
 dependencies = [
  "jack-config",
+ "jack-provider",
  "libc",
  "serde",
  "serde_json",
@@ -1329,6 +1330,8 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "jack-config",
+ "jack-provider",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
@@ -1423,6 +1426,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

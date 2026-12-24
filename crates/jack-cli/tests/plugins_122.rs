@@ -102,6 +102,19 @@ fn jack(home: &Path, args: &[String]) -> Output {
     cmd.output().expect("run jack")
 }
 
+/// Record `home` as a TRUSTED workspace in the shape a real operator's record has — a JSON array of
+/// canonical paths under the config home.
+///
+/// Needed since #866 gated the cwd's own plugin stores on workspace trust. Every fixture here runs
+/// with the scratch root as its cwd and expects the project `.jack/plugin` to load, which only
+/// happens once that tree is trusted — the posture an operator reaches by answering the prompt.
+fn trust_workspace(home: &Path) {
+    let canonical = fs::canonicalize(home).expect("canonicalise the scratch cwd");
+    let body = serde_json::to_string(&vec![canonical.to_string_lossy().into_owned()])
+        .expect("trust record is JSON");
+    fs::write(home.join(jack_config::TRUST_RECORD_NAME), body).expect("write trust record");
+}
+
 /// The `plugin` array from one `--dump-skills --json` launch — the surface the duplicate shows on.
 fn dumped_plugin_skills(home: &Path, dirs: &[&Path]) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
@@ -134,6 +147,7 @@ fn dumped_plugin_skills(home: &Path, dirs: &[&Path]) -> Vec<String> {
 #[test]
 fn the_project_copy_wins_over_the_installed_copy_of_the_same_name() {
     let home = Scratch::new("project-wins");
+    trust_workspace(&home.path);
     let project = home.path.join(".jack").join("plugin");
     plugin_root(&project, "dup", "2.0.0");
     pin_installed(&home.path, "cache/local/dup/1.0.0", "dup", "1.0.0");
@@ -150,6 +164,7 @@ fn the_project_copy_wins_over_the_installed_copy_of_the_same_name() {
 #[test]
 fn an_explicit_plugin_dir_wins_over_the_project_copy() {
     let home = Scratch::new("flag-wins");
+    trust_workspace(&home.path);
     let explicit = home.path.join("elsewhere");
     plugin_root(&explicit, "dup", "3.0.0");
     let project = home.path.join(".jack").join("plugin");
@@ -191,6 +206,7 @@ fn two_different_plugin_names_both_load() {
 #[test]
 fn one_debug_line_names_the_dropped_root_and_the_winning_version() {
     let home = Scratch::new("notice");
+    trust_workspace(&home.path);
     let project = home.path.join(".jack").join("plugin");
     plugin_root(&project, "dup", "2.0.0");
     let cache = pin_installed(&home.path, "cache/local/dup/1.0.0", "dup", "1.0.0");
