@@ -453,6 +453,27 @@ impl LessonStorage for NodeLessonStore {
         }
     }
 
+    /// #880 H1: without this the cold-start borrow never fired in a live session.
+    ///
+    /// The trait default is `Ok(vec![])` — "this store cannot enumerate" — and it is the default
+    /// this store inherited, so `borrowed_lessons` saw no candidates and a live first attempt stayed
+    /// bare however many lessons other projects held. The file store overrides it; a session with a
+    /// SAGE node is handed THIS store instead and silently lost the feature entirely.
+    ///
+    /// Mirror only, because the wire has no listing route: `LessonNode` exposes `write_memory` and
+    /// `list_memories(domain)` and nothing that names the domains that exist, so the only index of
+    /// which `jack-lessons/...` domains exist is the local mirror, which every node write maintains
+    /// best-effort for exactly this offline read. Unlike `generations` and `pointer` it does not ask
+    /// the node first — it cannot, and so it also cannot fail because of the node.
+    ///
+    /// The limit that follows: `put_generation` swallows its mirror write (`let _ = …`), so a scope
+    /// whose mirror write failed sits on the node and is never offered here, and a scope written on
+    /// another machine stays invisible until this one writes or migrates it. A short candidate list
+    /// still beats no candidate list.
+    fn scopes(&self) -> Result<Vec<LessonScope>, StoreError> {
+        self.fallback.scopes()
+    }
+
     fn put_generation(
         &self,
         scope: &LessonScope,
@@ -1015,6 +1036,65 @@ mod tests {
         // Second run finds the pointer already on the node and does nothing.
         assert_eq!(store.migrate_from_file(&scope).unwrap(), 0);
         assert_eq!(store.generations(&scope).unwrap(), migrated);
+    }
+
+    /// **#880 H1: the cold-start borrow never fired in a live session.**
+    ///
+    /// `borrowed_lessons` asks the store to enumerate its scopes, and the trait default for that is
+    /// `Ok(vec![])`. A file store overrides it; this node store — the one a live session with a SAGE
+    /// node actually gets — did not, so every live cold start saw an empty candidate list and
+    /// borrowed nothing. The benchmark could not reach the feature at all.
+    ///
+    /// Named for the MIRROR because that is the only path it crosses: `scopes` is mirror-only (the
+    /// wire has no listing route), so this passes with the node holding nothing and says nothing
+    /// about a node-only scope. That scope is the known limit — `put_generation` swallows its mirror
+    /// write, so one whose mirror step failed is on the node and never offered. The offline twin
+    /// below is what pins the node being down without breaking the enumeration.
+    #[test]
+    fn a_node_store_enumerates_the_scopes_the_mirror_holds() {
+        let dir = tempdir::TempDir::new("lessons-node-scopes").unwrap();
+        let node = Arc::new(MemoryLessonNode::new());
+        let store = store(Arc::clone(&node), dir.path());
+        let donor = LessonScope {
+            project: "elsewhere".into(),
+            role: "dev".into(),
+            domain: "recovery".into(),
+        };
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        store.put_generation(&donor, &generation).unwrap();
+
+        assert_eq!(
+            store.scopes().expect("a reachable node store enumerates"),
+            vec![donor],
+            "a scope the mirror holds must be offered to the borrow"
+        );
+    }
+
+    /// #880 H1, the offline half: an unreachable node must not turn a cold start into an error.
+    ///
+    /// The enumeration must answer from the file mirror when the node fails, exactly as
+    /// `generations` and `pointer` already do.
+    #[test]
+    fn a_node_store_enumerates_from_the_mirror_when_the_node_is_down() {
+        let dir = tempdir::TempDir::new("lessons-node-scopes-offline").unwrap();
+        let donor = LessonScope {
+            project: "elsewhere".into(),
+            role: "dev".into(),
+            domain: "recovery".into(),
+        };
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        // Seed the mirror as an offline run would have left it.
+        LessonFileStore::open(dir.path().to_path_buf())
+            .put_generation(&donor, &generation)
+            .unwrap();
+
+        // Every write on this node fails, so it is down for the whole test.
+        let store = store_flaky(Arc::new(FlakyNode::new(1)), dir.path());
+        assert!(
+            store.put_generation(&donor, &generation).is_err(),
+            "the node must really be down, or this test proves nothing"
+        );
+        assert_eq!(store.scopes().unwrap(), vec![donor]);
     }
 
     #[test]
