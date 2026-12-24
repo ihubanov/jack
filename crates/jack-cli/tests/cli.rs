@@ -7,6 +7,13 @@
 
 use std::process::Command;
 
+// jack-cli is bin-only, so a test cannot reach `plugin_ident` by crate path; `#[path]` is how
+// the other plugin fixtures reach it too. This file reads only `MANIFEST_DIR`, so the module's
+// other consts are dead code here.
+#[allow(dead_code)]
+#[path = "../src/plugin_ident.rs"]
+mod plugin_ident;
+
 fn jack() -> Command {
     Command::new(env!("CARGO_BIN_EXE_jack"))
 }
@@ -1214,6 +1221,40 @@ fn plugin_root_mcp_servers_are_discovered_572() {
         !stdout.contains("plugin_srvplug_probe"),
         "--strict-mcp-config must drop the plugin source too: {stdout}"
     );
+}
+
+#[test]
+fn plugin_json_manifest_mcp_servers_are_discovered() {
+    // A plugin normally declares servers the portable way — `mcpServers` INSIDE
+    // the manifest directory's `plugin.json`. Jack read only a root-level `.mcp.json`, so a manifest-declared
+    // server was invisible to every listing surface and never registered. It must now be discovered
+    // under the SAME plugin-qualified spelling and source label as the `.mcp.json` path.
+    let root = scratch("mcp-plugin-manifest");
+    plugin_payload_root(&root, "manifestplug", &[]);
+    std::fs::write(
+        root.join(plugin_ident::MANIFEST_DIR).join("plugin.json"),
+        r#"{"name":"manifestplug","version":"0.0.1","mcpServers":{"pgsql":{"command":"python3","args":["s.py"]}}}"#,
+    )
+    .unwrap();
+    let r = root.to_str().unwrap();
+
+    let (code, stdout, err) = run_isolated(&["--plugin-dir", r, "--dump-mcp", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(
+        err, "",
+        "no unresolved-variable warning for a plain server: {err:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-mcp is JSON");
+    let servers = parsed.as_array().expect("an array of servers");
+    assert_eq!(
+        servers.len(),
+        1,
+        "the manifest-declared server is discovered exactly once: {stdout}"
+    );
+    assert_eq!(servers[0]["name"], "plugin_manifestplug_pgsql", "{stdout}");
+    assert_eq!(servers[0]["source"], "plugin-mcp-file", "{stdout}");
+    assert_eq!(servers[0]["command"], "python3", "{stdout}");
+    assert_eq!(servers[0]["args"][0], "s.py", "{stdout}");
 }
 
 #[test]

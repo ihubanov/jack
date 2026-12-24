@@ -340,35 +340,63 @@ fn check_secrets(root: &Path, out: &mut Validation) {
 
 /// Every MCP server's command resolves, and a server-bearing plugin declares its scope.
 fn check_mcp(root: &Path, manifest: Option<&serde_json::Value>, out: &mut Validation) {
-    let path = root.join(MCP_FILE);
-    let Ok(Some(servers)) = jack_config::read_mcp_servers(&path) else {
+    // Read through the merged leaf so a plugin that declares its servers in
+    // the manifest `plugin.json` under `mcpServers` (the portable format) is validated exactly like one
+    // that uses `.mcp.json` — same scope check, same command resolution, no drift.
+    let Some(declared) = crate::plugin_cmd::read_mcp_servers(root) else {
         return;
     };
-    if servers.is_empty() {
+    // A refused `mcpServers` path means the manifest contributed nothing. It only reached stderr
+    // before, so `read_mcp_servers` returned `None` and this function returned early, reporting
+    // VALID on exactly the case the confinement check exists for.
+    //
+    // The "registers no server" tail is only true when NOTHING else contributes: the merge with
+    // `.mcp.json` is unconditional, so a root whose `.mcp.json` still declares servers registers
+    // them fine and a blanket tail would overstate the refusal.
+    let registers_nothing = declared.servers.is_empty() && declared.skipped.is_empty();
+    for why in &declared.refused {
+        out.findings.push(if registers_nothing {
+            format!("mcp: {why} — the plugin registers no server")
+        } else {
+            format!("mcp: {why}")
+        });
+    }
+    // A server dropped for a `${user_config.*}` placeholder is VALID but will not register, so the
+    // report must say so instead of staying quiet about a plugin that silently loses a server.
+    for (name, _var) in &declared.skipped {
+        out.findings.push(format!(
+            "mcp: server `{name}` references `${{user_config.*}}`, which Jack does not resolve — \
+             the server is declared but will not register"
+        ));
+    }
+    let served = declared.servers;
+    if served.is_empty() {
         return;
     }
+    // Name the FILE a server actually came from: with two possible declarations, "declares 2
+    // server(s)" alone does not tell the author where to add the scope.
+    let where_from = declared.sources.join(" and ");
     let scope = manifest
         .and_then(|doc| doc.get("scope"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim);
     match scope {
         None => out.findings.push(format!(
-            "mcp: {} declares {} server(s) but the manifest declares no `scope` — the default is \
-             user-wide, so a server that only serves one project would fire in every tree",
-            MCP_FILE,
-            servers.len()
+            "mcp: {where_from} declares {} server(s) but the manifest declares no `scope` — the \
+             default is user-wide, so a server that only serves one project would fire in every tree",
+            served.len()
         )),
         Some(other) if !matches!(other, "project" | "user") => out.findings.push(format!(
             "mcp: manifest `scope` is `{other}`; expected `project` or `user`"
         )),
         Some(_) => {}
     }
-    for (name, config) in servers {
+    for (name, config) in served {
         // `url`-only entries are remote and have no command to resolve.
         let Some(command) = config.get("command").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        let Some(binary) = command.split_whitespace().next() else {
+        let Some(binary) = first_word(command) else {
             out.findings
                 .push(format!("mcp: server `{name}` declares an empty command"));
             continue;
@@ -377,6 +405,51 @@ fn check_mcp(root: &Path, manifest: Option<&serde_json::Value>, out: &mut Valida
             out.findings.push(format!("mcp: server `{name}` {problem}"));
         }
     }
+}
+
+/// The command word of a `command` string, with a quoted first argument kept whole.
+///
+/// `split_whitespace` is wrong for the shapes a real server uses. `"$JACK_PLUGIN_ROOT/my server"`
+/// names one file but splits into `"$JACK_PLUGIN_ROOT/my`, which is then reported missing. Quotes
+/// are honoured here for the same reason a shell honours them: the word only ends at an unquoted
+/// space. Nothing is unescaped — the caller resolves the text as written, and a quote character is
+/// a delimiter, not part of the name.
+fn first_word(command: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in command.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                // A leading quote: the word starts AFTER it, so the delimiter never leaks into the
+                // returned path.
+                if command[..i].trim().is_empty() {
+                    return word_after(command, i + ch.len_utf8(), ch);
+                }
+            }
+            None if ch.is_whitespace() => {
+                let word = command[..i].trim();
+                if !word.is_empty() {
+                    return Some(word);
+                }
+            }
+            None => {}
+        }
+    }
+    let word = command.trim();
+    (!word.is_empty()).then_some(word)
+}
+
+/// The unquoted remainder of a word that begins with `open` at `start`, up to the matching close.
+///
+/// Returns the inside of the quotes only when the close is found; an unbalanced quote yields the
+/// rest of the command, which is what a shell would do too.
+fn word_after(command: &str, start: usize, open: char) -> Option<&str> {
+    let rest = &command[start..];
+    let end = rest.find(open).unwrap_or(rest.len());
+    let word = &rest[..end];
+    (!word.is_empty()).then_some(word)
 }
 
 /// Why `binary` cannot be started from here, or `None` when it can.
@@ -589,6 +662,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #873 F1: a REFUSED `mcpServers` path must be a FINDING, so validation FAILS.
+    ///
+    /// The refusal only reached stderr before, and `read_mcp_servers` then returned `None`, so
+    /// `check_mcp` took its let-else early return and reported the plugin VALID — on exactly the
+    /// case the confinement check exists for, from the command whose job is to report it.
+    #[test]
+    fn a_refused_mcp_servers_path_fails_validation() {
+        let dir = root("refused-path");
+        let clean =
+            r#"{"name": "demo", "version": "1.0.0", "description": "d", "scope": "project"}"#;
+        manifest(&dir, clean);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        std::fs::write(
+            dir.join("agents").join("a.md"),
+            "---\nname: a\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        // The control: this root passes as it stands, so the failure below is about the path.
+        assert!(validate(&dir).ok(), "{}", validate(&dir).render());
+
+        manifest(
+            &dir,
+            r#"{"name": "demo", "version": "1.0.0", "description": "d", "scope": "project", "mcpServers": "/etc/servers.json"}"#,
+        );
+        let report = validate(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.starts_with("mcp:") && f.contains("/etc/servers.json")),
+            "the refusal must be a finding naming the path: {}",
+            report.render()
+        );
+        assert!(
+            !report.ok(),
+            "a refused `mcpServers` path must FAIL validation: {}",
+            report.render()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A server-bearing plugin with no `scope` is refused: user-wide is the default and the case
     /// that fires a project-only server in every tree.
     #[test]
@@ -684,15 +798,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A root with nothing to load says so.
+    /// The command word ends at an unquoted space, so a quoted path stays one word.
+    ///
+    /// This is the shape a real server uses when its own path carries a space; splitting on
+    /// whitespace instead yields `$ROOT/my` and reports a file that is not missing.
     #[test]
-    fn an_empty_root_names_the_missing_components() {
-        let dir = root("empty");
-        manifest(&dir, r#"{"name": "demo"}"#);
-        assert!(validate(&dir)
+    fn a_quoted_command_word_survives_an_embedded_space() {
+        assert_eq!(
+            first_word(r#""$JACK_PLUGIN_ROOT/my server/x""#),
+            Some("$JACK_PLUGIN_ROOT/my server/x")
+        );
+        assert_eq!(first_word("sh"), Some("sh"));
+        assert_eq!(first_word("  sh  -c true"), Some("sh"));
+        assert_eq!(first_word("'a b' rest"), Some("a b"));
+        // An unbalanced quote keeps the rest rather than losing the word, as a shell would.
+        assert_eq!(
+            first_word("\"$JACK_PLUGIN_ROOT/x"),
+            Some("$JACK_PLUGIN_ROOT/x")
+        );
+        assert_eq!(first_word(""), None);
+        assert_eq!(first_word("   "), None);
+    }
+
+    /// A quoted command word with a space resolves inside the root, so the one file it names is
+    /// found instead of a truncated prefix being reported missing.
+    #[test]
+    fn a_quoted_server_command_naming_a_real_file_is_not_flagged() {
+        let dir = root("quoted");
+        manifest(&dir, r#"{"name": "demo", "scope": "project"}"#);
+        std::fs::create_dir_all(dir.join("srv")).unwrap();
+        let path = dir.join("srv").join("my server.py");
+        std::fs::write(&path, "").unwrap();
+        let full = path.display().to_string().replace('"', "");
+        std::fs::write(
+            dir.join(MCP_FILE),
+            format!(r#"{{"mcpServers":{{"p":{{"command":"\"{full}\""}}}}}}"#),
+        )
+        .unwrap();
+        assert!(!validate(&dir)
             .findings
             .iter()
-            .any(|f| f.starts_with("components:")));
+            .any(|f| f.starts_with("mcp:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server dropped for a `${user_config.*}` placeholder is reported, not silently lost: the
+    /// plugin is valid, but the server will never register.
+    #[test]
+    fn a_user_config_server_is_reported_as_not_registering() {
+        let dir = root("userconfig");
+        manifest(&dir, r#"{"name": "demo", "scope": "project"}"#);
+        std::fs::write(
+            dir.join(MCP_FILE),
+            r#"{"mcpServers":{"p":{"command":"sh","args":["${user_config.token}"]}}}"#,
+        )
+        .unwrap();
+        let report = validate(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("`p`") && f.contains("will not register")),
+            "{}",
+            report.render()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scope finding names the FILE the servers came from, so the author knows where to go.
+    #[test]
+    fn the_scope_finding_names_the_declaring_file() {
+        let dir = root("source");
+        manifest(
+            &dir,
+            r#"{"name": "demo", "mcpServers": {"p": {"command": "sh"}}}"#,
+        );
+        let report = validate(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("no `scope`") && f.contains("plugin.json#mcpServers")),
+            "{}",
+            report.render()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1188,26 +1188,219 @@ pub(crate) fn plugin_mcp_servers(
         .iter()
         .filter_map(|root| {
             let plugin = plugin_name(root)?;
-            Some((plugin, read_mcp_servers(root)?))
+            Some((plugin, read_mcp_servers(root)?.servers))
         })
         .filter(|(_, servers)| !servers.is_empty())
         .collect()
 }
 
-/// The `mcpServers` map of `<root>/.mcp.json` — the plugin's MCP declaration (§4.4).
+/// The manifest field a `mcpServers` entry can come from, as a reader can search for it.
 ///
-/// A root without the file, or with an unreadable/malformed one, contributes nothing: the same
+/// Built from the identity consts rather than spelled, so the on-disk directory name stays
+/// defined in one place and needs no allowlist pin. It is a function, not a `const`: the label
+/// is a full path and `format!` is not const.
+fn manifest_mcp_source() -> String {
+    format!(
+        "{}/{}#mcpServers",
+        crate::plugin_ident::MANIFEST_DIR,
+        crate::plugin_ident::PLUGIN_FILE
+    )
+}
+
+/// The servers a root declares, which declarations contributed them, and what had to be skipped.
+///
+/// `sources` exists so a caller can name the FILE in a finding: with two possible declarations
+/// (`.mcp.json` and the manifest field) a finding that says only "declares 2 servers" no longer
+/// tells the author where to go and fix it. `skipped` is carried rather than only printed, because
+/// a dropped `${user_config.*}` server is exactly the case a validation report must not stay quiet
+/// about.
+pub(crate) struct DeclaredServers {
+    pub servers: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The declarations that actually contributed a server.
+    pub sources: Vec<String>,
+    /// Servers dropped for a `${user_config.*}` placeholder, as `(server, variable)`.
+    pub skipped: Vec<(String, String)>,
+    /// Refused `mcpServers` paths, with the reason. Carried for the same reason `skipped` is: a
+    /// refused path means the plugin registers NOTHING, and a stderr line alone let `validate`
+    /// report VALID on exactly the case this check exists for.
+    pub refused: Vec<String>,
+}
+
+/// The `mcpServers` declared by a plugin root, merged from BOTH places a root can declare them.
+///
+/// 1. The manifest directory's `plugin.json`, under `mcpServers` — the portable manifest field. It is
+///    either an inline `{ name → entry }` object or a string path to a JSON file carrying that
+///    object (resolved relative to the root).
+/// 2. `<root>/.mcp.json` — Jack's established plugin-server location (§4.4).
+///
+/// `.mcp.json` is merged LAST, so it WINS on a name collision: every plugin that declared a server
+/// there keeps the exact entry it declared, and adding the manifest field can only ADD servers, never
+/// silently displace one. A server declared in both places is therefore registered exactly once.
+///
+/// A root without either file, or with an unreadable/malformed one, contributes nothing: the same
 /// fail-open posture as [`plugin_hooks`], and the one the session's own bridging already takes for
 /// a plugin whose declaration will not parse (spec §8.5: skipped, never fatal).
 ///
-/// The parse is `jack_config::read_mcp_servers` — the SAME leaf the settings/`.mcp.json` discovery
-/// path uses, so this adds a discovery point and not a second parser of the `mcpServers` shape.
-fn read_mcp_servers(
+/// `${user_config.*}` placeholders are NOT resolved — Jack has no keychain here. A server whose
+/// entry references one is DROPPED rather than registered with a literal placeholder (a literal
+/// would spawn a bogus command and fail confusingly, where dropping plus a named warning is what the
+/// operator can act on). The warning names the plugin, the server, and the variable.
+pub(crate) fn read_mcp_servers(root: &std::path::Path) -> Option<DeclaredServers> {
+    let mut sources = Vec::new();
+    let mut refused = Vec::new();
+    let mut servers = manifest_mcp_servers(root, &mut refused).unwrap_or_default();
+    if !servers.is_empty() {
+        sources.push(manifest_mcp_source());
+    }
+    if let Ok(Some(from_file)) =
+        jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
+    {
+        // `.mcp.json` wins on a collision; BTreeMap::extend replaces existing keys.
+        if !from_file.is_empty() {
+            sources.push(crate::plugin_ident::MCP_FILE.to_string());
+        }
+        servers.extend(from_file);
+    }
+    // A refusal MUST still be returned: with no `.mcp.json` beside it the plugin declares nothing,
+    // and `None` let `check_mcp` return early and report the plugin VALID — on exactly the case the
+    // confinement check exists for.
+    if servers.is_empty() && refused.is_empty() {
+        return None;
+    }
+
+    let plugin = plugin_name(root).unwrap_or_else(|| root.display().to_string());
+    let mut kept = std::collections::BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (name, config) in servers {
+        if let Some(var) = first_user_config_var(&config) {
+            let line = format!(
+                "jack: plugin `{plugin}` MCP server `{name}` references \
+                 `${{user_config.{var}}}`, which Jack does not resolve — server skipped"
+            );
+            jack_provider::debug::log(&line);
+            eprintln!("{line}");
+            skipped.push((name, var));
+            continue;
+        }
+        kept.insert(name, config);
+    }
+    // `Some` even when every server was skipped: the caller must still be able to REPORT the skips,
+    // where `None` means "this root declares no server at all".
+    Some(DeclaredServers {
+        servers: kept,
+        sources,
+        skipped,
+        refused,
+    })
+}
+
+/// The file a manifest's string-form `mcpServers` names, refused unless it stays in the root.
+///
+/// The string form is a path, so it can leave the plugin: `/etc/servers.json` is absolute,
+/// `../../x.json` climbs out, and `~/x` is neither absolute nor expanded by anything. All three are
+/// refused by shape, before any filesystem call. What survives must then RESOLVE: a path merely
+/// inside the root by its text can still be a symlink pointing elsewhere, and one that will not
+/// resolve at all is a typo the reader would otherwise swallow in silence. So the survivor is
+/// canonicalised and must start with the canonical root, and the CANONICAL path is what is handed
+/// back — check and open then name one inode, so a concurrent writer cannot repoint a link between
+/// the two. An in-root link is still accepted.
+///
+/// Refusal is `Err(reason)` with the offending value named, so the caller can report what it
+/// skipped rather than silently contributing nothing.
+fn confined(root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    let shown = rel.trim();
+    if shown.is_empty() {
+        return Err("declares an empty `mcpServers` path".to_string());
+    }
+    // Nothing expands a tilde, and `~/x` is not absolute either, so it would be joined to the root
+    // and silently miss — a natural spelling with no diagnostic at all.
+    if shown.starts_with('~') {
+        return Err(format!(
+            "names `mcpServers` file `{shown}`, whose `~` is not expanded — it must be relative to the plugin root"
+        ));
+    }
+    let raw = std::path::Path::new(shown.trim_start_matches("./"));
+    if raw.is_absolute() {
+        return Err(format!("names `mcpServers` file `{shown}`, which is absolute — it must be relative to the plugin root"));
+    }
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "names `mcpServers` file `{shown}`, which climbs out of the plugin root with `..`"
+        ));
+    }
+    let path = root.join(raw);
+    // A path that will not canonicalise cannot be confined, so REFUSE it rather than skip the check
+    // and accept it unverified: shape alone already excluded absolute and `..`, but a dangling link
+    // or a typo'd name slipped through and then failed open in the reader with no diagnostic.
+    // The canonical path is returned, so the check and the subsequent open name one inode (TOCTOU).
+    let real_root = std::fs::canonicalize(root).map_err(|e| {
+        format!("names `mcpServers` file `{shown}`, but the plugin root will not resolve ({e})")
+    })?;
+    let real_path = std::fs::canonicalize(&path)
+        .map_err(|e| format!("names `mcpServers` file `{shown}`, which does not resolve ({e})"))?;
+    if !real_path.starts_with(&real_root) {
+        return Err(format!(
+            "names `mcpServers` file `{shown}`, which resolves outside the plugin root"
+        ));
+    }
+    Ok(real_path)
+}
+
+/// The `mcpServers` object inside a root's manifest `plugin.json`, when it declares one.
+///
+/// `mcpServers` is either an inline object or a string path to a JSON file with that object. A
+/// missing manifest, a malformed one, or a value of any other shape contributes nothing. A refused
+/// string path is pushed onto `refused` as well as printed, so a caller can turn it into a finding.
+fn manifest_mcp_servers(
     root: &std::path::Path,
+    refused: &mut Vec<String>,
 ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-    jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
-        .ok()
-        .flatten()
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match manifest.get("mcpServers")? {
+        serde_json::Value::Object(map) => Some(
+            map.iter()
+                .map(|(name, config)| (name.clone(), config.clone()))
+                .collect(),
+        ),
+        serde_json::Value::String(rel) => match confined(root, rel) {
+            Ok(path) => jack_config::read_mcp_servers(&path).ok().flatten(),
+            Err(why) => {
+                let line = format!("jack: plugin `{}` {why}", root.display());
+                jack_provider::debug::log(&line);
+                eprintln!("{line}");
+                refused.push(why);
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+/// The first `${user_config.<var>}` variable referenced anywhere in a server entry, if any.
+fn first_user_config_var(config: &serde_json::Value) -> Option<String> {
+    match config {
+        serde_json::Value::String(text) => user_config_var(text),
+        serde_json::Value::Array(items) => items.iter().find_map(first_user_config_var),
+        serde_json::Value::Object(map) => map.values().find_map(first_user_config_var),
+        _ => None,
+    }
+}
+
+/// Extract `<var>` from the first `${user_config.<var>}` token in `text`.
+fn user_config_var(text: &str) -> Option<String> {
+    const PREFIX: &str = "${user_config.";
+    let start = text.find(PREFIX)? + PREFIX.len();
+    let rest = &text[start..];
+    let end = rest.find('}')?;
+    Some(rest[..end].to_string())
 }
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
@@ -2072,6 +2265,305 @@ pub(crate) mod tests {
                 .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
             "a root that declares servers is still a CONSUMED root: {:?}",
             payloads.unconsumed
+        );
+    }
+
+    /// The portable manifest field (`plugin.json#mcpServers`, an inline object) registers a server
+    /// exactly like a `.mcp.json` one — the gap this issue reports.
+    #[test]
+    fn plugin_json_mcp_servers_register() {
+        let root = ScratchRoot::new("plugin-json-mcp");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"manifestplug","mcpServers":{"pgsql":{"command":"python3","args":["s.py"]}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "one declaring root: {found:?}");
+        let (plugin, servers) = &found[0];
+        assert_eq!(plugin, "manifestplug");
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["pgsql".to_string()],
+            "the manifest-declared server is discovered"
+        );
+        assert_eq!(servers["pgsql"]["command"], "python3");
+    }
+
+    /// `plugin.json#mcpServers` may also be a string path to a JSON file; it is resolved relative to
+    /// the root, exactly like the inline object.
+    #[test]
+    fn plugin_json_mcp_servers_accept_a_path() {
+        let root = ScratchRoot::new("plugin-json-mcp-path");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"pathplug","mcpServers":"./servers.json"}"#,
+        );
+        root.write(
+            "servers.json",
+            r#"{"mcpServers":{"api":{"command":"api-server"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].1["api"]["command"], "api-server");
+    }
+
+    /// The string form is a path, so it must not leave the plugin. An absolute path and one that
+    /// climbs out with `..` are refused by shape, before any file is read.
+    #[test]
+    fn plugin_json_mcp_servers_path_stays_in_the_root() {
+        let root = ScratchRoot::new("plugin-json-mcp-escape");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        let body = r#"{"mcpServers":{"api":{"command":"api-server"}}}"#;
+
+        root.write(
+            &manifest,
+            r#"{"name":"abs","mcpServers":"/etc/servers.json"}"#,
+        );
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&root.0)).is_empty(),
+            "absolute path"
+        );
+
+        root.write(&manifest, r#"{"name":"up","mcpServers":"../servers.json"}"#);
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&root.0)).is_empty(),
+            "parent dir"
+        );
+
+        // The control: the SAME body reached by a plain relative name is accepted, so the two
+        // refusals above are about the shape of the path and not about the file being unreadable.
+        root.write("servers.json", body);
+        root.write(&manifest, r#"{"name":"ok","mcpServers":"./servers.json"}"#);
+        assert_eq!(plugin_mcp_servers(std::slice::from_ref(&root.0)).len(), 1);
+    }
+
+    /// A path that is inside the root by its text can still be a symlink pointing elsewhere; the
+    /// resolved path is what decides. An escaping link is refused, an in-root one is not.
+    #[test]
+    fn plugin_json_mcp_servers_path_refuses_an_escaping_symlink() {
+        let outside = ScratchRoot::new("plugin-json-mcp-outside");
+        outside.write(
+            "real.json",
+            r#"{"mcpServers":{"api":{"command":"api-server"}}}"#,
+        );
+
+        let root = ScratchRoot::new("plugin-json-mcp-link");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"link","mcpServers":"./link.json"}"#);
+
+        let link = root.0.join("link.json");
+        std::os::unix::fs::symlink(outside.0.join("real.json"), &link).expect("symlink");
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&root.0)).is_empty(),
+            "a link to another tree must not be followed"
+        );
+
+        // Repoint the same link INSIDE the root: now it resolves in, so it is accepted.
+        let inner = root.0.join("inner.json");
+        std::fs::write(&inner, r#"{"mcpServers":{"api":{"command":"api-server"}}}"#).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&inner, &link).expect("symlink in");
+        assert_eq!(plugin_mcp_servers(std::slice::from_ref(&root.0)).len(), 1);
+    }
+
+    /// #873 F4 (the hand-back half): `confined` returns the RESOLVED path, not the lexical one.
+    ///
+    /// The check and the subsequent open must name one inode, or a concurrent writer can repoint a
+    /// link between the two. Nothing else pins it: reverting `Ok(real_path)` to `Ok(path)` leaves
+    /// every other test green, because a lexical path still opens and still reads the same bytes on
+    /// a quiet tree. Here the root is reached through a symlink, so the two spellings differ and
+    /// the returned path must be the resolved one.
+    #[test]
+    fn plugin_json_mcp_servers_hands_back_the_canonical_path() {
+        let real = ScratchRoot::new("plugin-json-mcp-canonical");
+        real.write(
+            "servers.json",
+            r#"{"mcpServers":{"api":{"command":"api-server"}}}"#,
+        );
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        real.write(&manifest, r#"{"name":"c","mcpServers":"./servers.json"}"#);
+
+        // A second spelling of the SAME directory: `confined` is given the link, and what it hands
+        // back must already be the target, so the caller cannot be pointed at the link itself.
+        let link = real
+            .0
+            .parent()
+            .expect("parent")
+            .join(format!("-{}-link", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real.0, &link).expect("root symlink");
+
+        let handed = confined(&link, "./servers.json").expect("the in-root path is accepted");
+        assert_ne!(
+            handed,
+            link.join("servers.json"),
+            "the lexical path was handed back; a writer could repoint the link before it is opened"
+        );
+        assert!(
+            handed.starts_with(std::fs::canonicalize(&real.0).expect("canonical root")),
+            "the handed path must be the resolved one under the real root, got {}",
+            handed.display()
+        );
+        let _ = std::fs::remove_file(&link);
+    }
+
+    /// #873 F4/F5: a path that cannot be RESOLVED is refused, not accepted unverified.
+    ///
+    /// F4: `if let (Ok, Ok)` skipped the containment check when canonicalize failed, so a typo'd
+    /// name or a dangling link was accepted and then failed open in the reader with no diagnostic.
+    /// F5: a leading `~` is neither absolute nor expanded, so it silently missed.
+    #[test]
+    fn plugin_json_mcp_servers_path_must_resolve() {
+        let root = ScratchRoot::new("plugin-json-mcp-unresolved");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        let body = r#"{"mcpServers":{"api":{"command":"api-server"}}}"#;
+        root.write("servers.json", body);
+
+        for bad in ["~/servers.json", "./nope.json", "./dangling.json"] {
+            if bad.ends_with("dangling.json") {
+                std::os::unix::fs::symlink(
+                    root.0.join("no-such-target.json"),
+                    root.0.join("dangling.json"),
+                )
+                .expect("dangling symlink");
+            }
+            root.write(
+                &manifest,
+                &format!(r#"{{"name":"u","mcpServers":"{bad}"}}"#),
+            );
+            let declared = read_mcp_servers(&root.0).expect("a refusal is still reported");
+            assert!(declared.servers.is_empty(), "`{bad}` contributes no server");
+            assert_eq!(
+                declared.refused.len(),
+                1,
+                "`{bad}` must be carried as a refusal, not skipped: {:?}",
+                declared.refused
+            );
+        }
+
+        // The control: the same body reached by a plain relative name resolves and is accepted, so
+        // the three refusals above are about resolution and not about the file being unreadable.
+        root.write(&manifest, r#"{"name":"ok","mcpServers":"./servers.json"}"#);
+        let declared = read_mcp_servers(&root.0).expect("the control resolves");
+        assert_eq!(declared.servers.len(), 1);
+        assert!(declared.refused.is_empty(), "{:?}", declared.refused);
+    }
+
+    /// A malformed or absent `mcpServers` field contributes nothing and never aborts.
+    #[test]
+    fn malformed_or_absent_manifest_mcp_servers_are_harmless() {
+        let absent = ScratchRoot::new("mcp-absent");
+        absent.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"plain"}"#,
+        );
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&absent.0)).is_empty(),
+            "no `mcpServers` field → no servers"
+        );
+
+        let malformed = ScratchRoot::new("mcp-malformed");
+        malformed.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"bad","mcpServers":42}"#,
+        );
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&malformed.0)).is_empty(),
+            "a non-object/string `mcpServers` is ignored, not fatal"
+        );
+    }
+
+    /// A server declared in BOTH places is registered ONCE, and `.mcp.json` wins on the collision so
+    /// adding the manifest field can never displace an existing declaration.
+    #[test]
+    fn manifest_and_mcp_file_do_not_duplicate_and_mcp_file_wins() {
+        let root = ScratchRoot::new("mcp-no-dup");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"both","mcpServers":{"shared":{"command":"from-manifest"},"only-manifest":{"command":"m"}}}"#,
+        );
+        root.write(
+            crate::plugin_ident::MCP_FILE,
+            r#"{"mcpServers":{"shared":{"command":"from-mcp-file"},"only-file":{"command":"f"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let servers = &found[0].1;
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "only-file".to_string(),
+                "only-manifest".to_string(),
+                "shared".to_string()
+            ],
+            "both files contribute, but the shared name appears exactly once"
+        );
+        assert_eq!(
+            servers["shared"]["command"], "from-mcp-file",
+            "`.mcp.json` wins the collision, preserving existing plugin behaviour"
+        );
+    }
+
+    /// An unresolved `${user_config.*}` placeholder drops the server (with a named warning) rather
+    /// than registering a bogus command or inventing a secret store.
+    #[test]
+    fn user_config_servers_are_skipped_not_registered() {
+        let root = ScratchRoot::new("mcp-user-config");
+        root.write(
+            &format!(
+                "{}/{}",
+                crate::plugin_ident::MANIFEST_DIR,
+                crate::plugin_ident::PLUGIN_FILE
+            ),
+            r#"{"name":"cfgplug","mcpServers":{"needs-key":{"command":"${user_config.api_key}","args":["--key","${user_config.api_key}"]},"plain":{"command":"ok"}}}"#,
+        );
+
+        let found = plugin_mcp_servers(std::slice::from_ref(&root.0));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let servers = &found[0].1;
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["plain".to_string()],
+            "only the resolvable server is registered: {servers:?}"
         );
     }
 
