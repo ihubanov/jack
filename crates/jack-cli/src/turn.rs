@@ -4612,8 +4612,10 @@ async fn prepare(
         Some(inbound) => Arc::new(inbound.hitl(policy.clone())),
         None => policy.clone(),
     };
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust)
-        .with_workspace_roots(add_dir.to_vec());
+    let runtime =
+        jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust).with_workspace_roots(
+            jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
+        );
     // #431: the background-shell seam's cell. Filled below, once the session's task registry and
     // report channel exist — the runner is built before them on this rail.
     let shell_jobs: Arc<OnceLock<Arc<dyn jack_tools::BackgroundShells>>> =
@@ -4623,14 +4625,18 @@ async fn prepare(
     // just above over the final catalogue.
     // #855 §7: with a viewer attached, `AskUserQuestion` is put to the human over the stream. The
     // same `Hitl` is the approve-side engine just above, so the two prompts share one transport.
-    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec())
-        .with_background(Arc::clone(&shell_jobs))
-        .with_interviewer(
-            inbound
-                .as_ref()
-                .map(|inbound| Arc::new(inbound.hitl(policy.clone())) as jack_tools::Interviewer),
-        )
-        .with_selector(Arc::clone(&selector) as Arc<dyn jack_core::deferred::ToolSelector>);
+    let permitted = PermittedRunner::new(
+        runtime,
+        cwd.clone(),
+        jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
+    )
+    .with_background(Arc::clone(&shell_jobs))
+    .with_interviewer(
+        inbound
+            .as_ref()
+            .map(|inbound| Arc::new(inbound.hitl(policy.clone())) as jack_tools::Interviewer),
+    )
+    .with_selector(Arc::clone(&selector) as Arc<dyn jack_core::deferred::ToolSelector>);
 
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
@@ -4897,7 +4903,10 @@ async fn prepare(
         agent_config.clone(),
         cwd.clone(),
         engine.clone(),
-        add_dir.to_vec(),
+        // #862 N1: the UNION, never `add_dir` alone — a child of a `--add-write-dir` launch must
+        // inherit the grant or the #419 latch refuses it the same subtrees it refused the lead.
+        // Fed once for both uses (`extra_roots` and the child's read scope via `PermittedRunner`).
+        jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
         // #749 F3: the operator's resolved write roots (workspace + `--add-write-dir`), so the tree
         // fence allows a child's write into a directory the lead was granted. A child cannot widen
         // this set itself — it only inherits the lead's launch flags.

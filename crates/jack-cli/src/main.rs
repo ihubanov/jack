@@ -3437,7 +3437,9 @@ async fn invoke_tool(
         workspace_root: cwd.clone(),
         cwd,
         call_id: "invoke-tool".into(),
-        allowed_roots: add_dir.to_vec(),
+        // #862: a write grant is a read grant too — the tools' own scope cell must see it, or a
+        // file the operator `--add-write-dir`'d is writable but never readable.
+        allowed_roots: jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
         output: None,
         background: None,
         interviewer: None,
@@ -3590,7 +3592,8 @@ async fn invoke_tool_script(
         workspace_root: cwd.clone(),
         cwd,
         call_id: "invoke-tool-script".into(),
-        allowed_roots: add_dir.to_vec(),
+        // #862: as above — the same composition, so a scripted read of a write-granted file works.
+        allowed_roots: jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
         output: None,
         background: None,
         interviewer: None,

@@ -345,6 +345,12 @@ impl UntrustedText {
     /// `in_workspace` fallback, never the glob arm, never by basename: a recalled
     /// `/outside/sage.rs` is NOT dropped by a brief naming `crates/jack-cli/src/sage.rs`, so the
     /// #508 basename-collision refusal stands.
+    ///
+    /// #862: the comparison is a SUBTREE one as well as an exact one. An operator who names a
+    /// FOLDER authorises everything under it, so the agent listing that folder cannot
+    /// re-taint the names it printed (ls prints tg-bundle, and the very next call on it was
+    /// refused as an untrusted introduction). starts_with is component-wise, so a brief
+    /// naming a FILE still authorises only that file: /a/b never covers /a/bc.
     #[must_use]
     pub fn without_paths_named_by(&self, brief: &str) -> Self {
         let operator = Self::collect(brief, TurnOrigin::Operator);
@@ -355,7 +361,7 @@ impl UntrustedText {
                 !operator.named.iter().any(|own| {
                     own.raw == path.raw
                         || match (own.expanded.as_deref(), path.expanded.as_deref()) {
-                            (Some(a), Some(b)) => same_path(a, b),
+                            (Some(a), Some(b)) => same_path(a, b) || b.starts_with(a),
                             _ => false,
                         }
                 })
@@ -412,6 +418,12 @@ impl UntrustedText {
     /// A result that names an `/outside/secret` ALONGSIDE the model's own `/work/hello.html` keeps
     /// the external one and refuses it (security's row 5): only a name the model itself supplied is
     /// subtracted.
+    ///
+    /// #862 N3: where the brief is the MODEL's own arguments rather than operator text, the subtree
+    /// widening (`b.starts_with(a)`, `:364`) means one argument naming `/` or `$HOME` untaints a whole
+    /// subtree on a single token, where before it cleared one exact file. The direction is #375's
+    /// (the model is the consumer and its choice is the authorisation) but the blast radius is
+    /// broader, so it is stated rather than implied.
     #[must_use]
     pub fn subtract_model_arguments(origin: TurnOrigin, text: &Self, model_args: &str) -> Self {
         // Only the tool-result channel owes this subtraction: a peer message naming a path the
@@ -1407,6 +1419,29 @@ pub fn untrusted_denies_in(
     None
 }
 
+/// The roots the #419 guard treats as the operator's own: the explicit `--add-dir` roots **plus**
+/// the session's `--add-write-dir` grants (#862).
+///
+/// A write grant is a launch-time operator grant to a directory, so a path inside it is
+/// operator-authorised exactly as `cwd` or an `--add-dir` root is — and the operator who grants
+/// only `--add-write-dir` (the reported launch) must not get a narrower refusal scope than one who
+/// grants `--add-dir`. Feeding both lists through here keeps the two call sites from drifting again:
+/// before #862 each passed `add_dir` alone, so a write-granted tree was refused for every call
+/// the agent's own `ls` had printed.
+///
+/// The dedup is order-preserving: `--add-dir` spellings win, so a root granted both ways keeps the
+/// read-grant spelling and the list stays stable for the debug trace.
+#[must_use]
+pub fn authorised_roots(add_dir: &[PathBuf], add_write_dir: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = add_dir.to_vec();
+    for grant in add_write_dir {
+        if !roots.iter().any(|root| root == grant) {
+            roots.push(grant.clone());
+        }
+    }
+    roots
+}
+
 /// The refusal for a tool request under the ambient origin, if the origin forbids it.
 ///
 /// Called by `ToolRuntime::invoke` before the permission engine runs. Returns `None` when no
@@ -1416,7 +1451,8 @@ pub fn untrusted_denies_in(
 /// they are the ONE workspace definition for BOTH untrusted channels (#502, the #505 ruling): a
 /// path inside them is the operator's launch-time grant and no wider than `cwd`. A
 /// `worktree_family` sibling checkout or an `EnterWorktree`-widened root is NOT in this list and
-/// stays refused for both a recall and a peer.
+/// stays refused for both a recall and a peer. Build the list with [`authorised_roots`] so the
+/// `--add-write-dir` grants ride along (#862).
 #[must_use]
 pub fn refusal(request: &PermissionRequest, ctx: &PermissionContext) -> Option<String> {
     refusal_in(request, ctx, &[])
@@ -2863,6 +2899,138 @@ mod tests {
         assert!(
             refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
             "{refused}"
+        );
+    }
+
+    /// #862 (RED, the reported case): the operator named the directory, and the agent's OWN `ls`
+    /// printed `tg-bundle` inside it. A listing of an authorised directory is not an untrusted
+    /// introduction, so every later call on the name must be allowed.
+    ///
+    /// Seen live 23 Dec in a session launched with `--add-write-dir` to a tree nowhere near `cwd`:
+    /// 5 refusals in one turn, so the review never happened. A `Read` of `…/tg-bundle/handoff.md`
+    /// in the same turn passed only because its basename (`handoff.md`) matched no arm, so
+    /// `refuses` never ran on it — the inconsistency the issue reports.
+    #[test]
+    fn a_name_an_own_listing_printed_under_an_authorised_root_is_not_tainted() {
+        // The real shape: the operator's granted root is NOWHERE NEAR the session cwd, and the
+        // subdirectory exists on disk. Both are real dirs, because `resolve_symlinks` judges where
+        // the path actually leads.
+        let base = std::env::temp_dir().join(format!("jack-862-named-{}", std::process::id()));
+        let root = base.join("tulay");
+        let sub = root.join("tg-bundle");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("handoff.md"), "hi").unwrap();
+        let added = authorised_roots(&[], std::slice::from_ref(&root));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx862 = PermissionContext {
+            workspace_root: ws.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+
+        // The refusal's own evidence (issue step 2): `tool output named `/…/tg-bundle``.
+        // The agent's `ls` printed that path, and it is under the operator's `--add-write-dir` root.
+        let listing = format!(
+            "total 8\ndrwxr-xr-x 3 u u 4096 Dec 23 tg-bundle\n{} ",
+            sub.display()
+        );
+        let text = UntrustedText::from_tool_output(&listing);
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for (tool, input) in [
+            // The reported 5-refusal form: the harness prefixes `cd <abs> && `, which withdraws the
+            // relative-token exemption, so the authorised path needs the root itself to authorise it.
+            (
+                "Bash",
+                json!({ "command": format!("cd {} && ls", sub.display()) }),
+            ),
+            (
+                "Bash",
+                json!({ "command": format!("ls {}", sub.display()) }),
+            ),
+            ("Glob", json!({ "pattern": "tg-bundle", "path": root })),
+            // The task's own artifact, served then FETCHED: the review's next step was to read
+            // `handoff.md`. Its basename matches no named arm, which is why it passed even pre-fix —
+            // the split the issue records — but fetching it is what the work actually required.
+            (
+                "Read",
+                json!({ "file_path": sub.join("handoff.md").to_string_lossy() }),
+            ),
+        ] {
+            assert_eq!(
+                refusal_in(&request(tool, input.clone()), &ctx862, &added),
+                None,
+                "{tool} {input} names an authorised subdirectory the agent's own listing printed"
+            );
+        }
+        // The latch keeps its force: the same subdirectory, no `--add-write-dir` grant.
+        assert!(
+            refusal_in(
+                &request(
+                    "Bash",
+                    json!({ "command": format!("ls {}", sub.display()) })
+                ),
+                &ctx862,
+                &[]
+            )
+            .is_some(),
+            "without the grant the listed subdirectory outside the workspace must be refused"
+        );
+        // And a name outside every root stays refused even WITH the grant.
+        let _scope2 = enter(
+            TurnOrigin::UntrustedToolOutput,
+            UntrustedText::from_tool_output("drwxr-xr-x 3 u u 4096 Dec 23 /elsewhere/tg-bundle\n"),
+        );
+        assert!(
+            refusal_in(
+                &request("Bash", json!({ "command": "ls /elsewhere/tg-bundle" })),
+                &ctx862,
+                &added
+            )
+            .is_some(),
+            "a listing of a directory outside every root must still be refused"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// #862 (RED, the subtraction arm alone): a brief naming a DIRECTORY authorises under it.
+    ///
+    /// The operator named the root; the agent own ls printed tg-bundle inside it; the next call
+    /// on that printed subdirectory was refused as an untrusted introduction, five times in one
+    /// turn. A listing of an authorised folder is not an untrusted introduction, so the name must
+    /// be dropped. No added root is passed here: this row exercises without_paths_named_by ALONE,
+    /// where the reported failure lives (the root arm has its own row in
+    /// a_name_an_own_listing_printed_under_an_authorised_root_is_not_tainted).
+    /// The arm stays narrow the other way: starts_with is component-wise, so a brief naming a
+    /// FILE authorises that file only, not a sibling that merely begins with it.
+    #[test]
+    fn an_operator_named_directory_authorises_what_an_own_listing_printed_under_it() {
+        const ROOT: &str = "/home/u/TulayGlobal";
+        const SUB: &str = "/home/u/TulayGlobal/tg-bundle";
+        let brief = format!("Supervisor: work inside {ROOT}.");
+        let listing = format!("drwxr-xr-x 3 u u 4096 Dec 23 tg-bundle\n{SUB} ");
+        let latched = UntrustedText::from_tool_output(&listing).without_paths_named_by(&brief);
+        assert!(
+            !latched.named_tokens().contains(&SUB),
+            "a subdirectory of a directory the operator named is not untrusted: {:?}",
+            latched.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, latched);
+        for cmd in [format!("cd {SUB} && ls"), format!("ls {SUB}")] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": cmd })), &ctx()),
+                None,
+                "{cmd} touches a subdirectory of a path the operator named"
+            );
+        }
+        // Control: a bare text prefix is not a subtree.
+        let note = "/home/u/notes.md";
+        let sibling = "/home/u/notes.md.bak";
+        let kept = UntrustedText::from_tool_output(&format!("{sibling}\n"))
+            .without_paths_named_by(&format!("Supervisor: read {note}."));
+        assert!(
+            kept.named_tokens().contains(&sibling),
+            "a FILE brief must not authorise a sibling that starts with it: {:?}",
+            kept.named_tokens()
         );
     }
 
