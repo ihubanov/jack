@@ -38,11 +38,15 @@ pub mod agents;
 // child's report calls [`child_bound::Bound::note`] to append the PARTIAL note, and names where the
 // text went with a [`child_bound::Partial`]. The cap arithmetic itself stays `pub(crate)`.
 pub mod child_bound;
-// #711 S1: the companion's observation bus — the tap that sees every agent, and the bounded,
-// lossy channel behind it. OBSERVATION ONLY: it records, logs, and acts on nothing, so it cannot
-// move a pass or a timing figure. Off unless `JACK_COMPANION` says otherwise, and the tap is only
-// installed by a caller that built a bus. See the module docs for the two invariants (never on the
-// critical path; every event attributed) and for why S1's read-out is coverage, not an A/B.
+/// #820 (cause A, the mechanical half): the completion claims a run's own call log can settle — a
+/// push that landed, a file that was written, a command that passed. Read by the stop gate before
+/// the subjective arm can pass a turn on the model's own word. Pure and synchronous: no clock, no
+/// lock, no judge, so every arm is reachable by calling `gaps` directly.
+pub mod claims; // #711 S1: the companion's observation bus — the tap that sees every agent, and the bounded,
+                // lossy channel behind it. OBSERVATION ONLY: it records, logs, and acts on nothing, so it cannot
+                // move a pass or a timing figure. Off unless `JACK_COMPANION` says otherwise, and the tap is only
+                // installed by a caller that built a bus. See the module docs for the two invariants (never on the
+                // critical path; every event attributed) and for why S1's read-out is coverage, not an A/B.
 pub mod companion;
 // #711 S3: the companion's trigger evaluator and the two actions it may take — an advise note, or
 // one directive a turn. The trigger list is closed (T1/T2/T3/T5; T4 is S4's), silence is the

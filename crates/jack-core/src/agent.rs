@@ -4959,6 +4959,10 @@ pub struct Agent {
     /// re-derived mid-run from the latest user message, for `#600`'s reason: a mid-run instruction
     /// must not be able to redefine what "done" means.
     deliverables: Option<crate::deliverable_check::TaskDeliverables>,
+    /// #820 (cause A): the claim check has already refused this run once. The check finds the same
+    /// gaps every round it looks, so a second refusal would buy the identical verdict; the latch is
+    /// what makes it one correction round rather than a loop.
+    claims_refused: Mutex<bool>,
     /// #805: whether this run tags the figures in its final report — armed by
     /// [`Self::with_evidence_tag`]. `false` on every path that does not opt in, which is what keeps
     /// an unarmed run's accept return byte-identical.
@@ -5391,6 +5395,7 @@ impl Agent {
             )),
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
+            claims_refused: Mutex::new(false),
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
             inherited_untrusted_origin: Mutex::new(None),
@@ -18213,6 +18218,45 @@ impl Agent {
                 });
             }
         }
+        // #820 (cause A): the reply's own completion claims, checked against the run's own call log —
+        // a push that is not in the log, a file no call wrote, a command no call ran. The operator
+        // evidence on #820 is turns this gate passed on "no confident failure" while the branch was
+        // still local or the proof had never been run; the subjective arm below cannot see either,
+        // because nothing contradicted the model.
+        //
+        // It sits AHEAD of the `gate` return beside the disk arm above, for the same #822 reason: it
+        // is a FACT about the log and asks no judge, so a gate-off install must not lose it. It sits
+        // after the hand-off skip, since a hand-off made no claim about the task of its own.
+        //
+        // The latch makes it one correction round: the check re-finds the same gaps on every round it
+        // looks, so a second refusal would only quote the first back.
+        //
+        // `used` is the RUN's calls, not this turn's: a push or a write made earlier in the run still
+        // settles a claim made at its end, and the wider window is the direction that avoids refusing
+        // work that really was done.
+        if !*self.claims_refused.lock_ok() {
+            let gaps = crate::claims::gaps(&self.last_assistant_text(messages), used);
+            if !gaps.is_empty() {
+                *self.claims_refused.lock_ok() = true;
+                let reason = crate::claims::refusal(&gaps);
+                emit(crate::verify::AXIS_CLAIM_UNSET, "block", None, &reason);
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_CLAIM_UNSET,
+                    reason,
+                    score: None,
+                    decision: "confirmed",
+                    // A checkable fact from the log, so it earns its own bounded continuation rather
+                    // than spending the judge's correction turn.
+                    evidence_refusal: true,
+                    judge_unreachable: false,
+                    cites_check: true,
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
+                    waiting_on_user: false,
+                });
+            }
+        }
         // Everything below is the JUDGE's work, so it stays behind the gate. The disk arm above
         // alone sits ahead of this line: it asks no judge, so `JACK_VERIFY_GATE=0` must not be able
         // to skip it — the removed re-entry ran in the loop ahead of `stop_verify` and so never
@@ -24156,6 +24200,105 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "no planner steer may be folded in when nothing is armed"
             );
+    }
+
+    /// #820 (cause A): the completion-claim arm asks no judge — it compares the reply against the
+    /// run's own call log — so it must refuse with the verify gate OFF, as the axis-(E) disk arm
+    /// does. Sitting it behind the `settings.gate` return would have silently disarmed it on every
+    /// gate-off install, which is the shape of the failure the arm exists to catch.
+    ///
+    /// Two controls keep the row honest: an HONEST reply (an unpushed admission is not a claim) must
+    /// clear, so it cannot pass by refusing everything; and a second look at the same reply must be
+    /// quiet, because the latch allows exactly one correction round per run.
+    #[test]
+    fn a_completion_claim_is_refused_even_with_the_verify_gate_off() {
+        fn agent_with_gate(gate: bool) -> Agent {
+            let provider = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("done")),
+            );
+            Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    verify: crate::verify::VerificationSettings {
+                        gate,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        }
+        fn reply(text: &str) -> Vec<Message> {
+            vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do it".into(),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text { text: text.into() }],
+                    is_meta: false,
+                },
+            ]
+        }
+        let mut budget = crate::verify::EvidenceBudget::new();
+        let mut unjudged = None;
+        let wild = reply("Done — the branch is pushed.");
+
+        // The gate is OFF, so only an arm ahead of the `settings.gate` return can fire at all.
+        let agent = agent_with_gate(false);
+        let decision = agent
+            .stop_verify(
+                &[],
+                &wild,
+                0,
+                crate::verify::PreviousTurn::default(),
+                &mut budget,
+                &mut unjudged,
+                None,
+            )
+            .expect("the claim arm must fire with the verify gate off");
+        assert_eq!(decision.axis, crate::verify::AXIS_CLAIM_UNSET);
+        assert!(
+            decision.evidence_refusal,
+            "a log fact earns its own bounded continuation, not the judge's correction turn"
+        );
+        assert!(
+            decision.reason.contains("git push"),
+            "the refusal must name the check that settles it, got {:?}",
+            decision.reason
+        );
+
+        // One correction round per run: the same reply a second time is quiet.
+        let again = agent.stop_verify(
+            &[],
+            &wild,
+            0,
+            crate::verify::PreviousTurn::default(),
+            &mut budget,
+            &mut unjudged,
+            None,
+        );
+        assert!(again.is_none(), "the latch allows a single refusal");
+
+        // The control arm: "committed but not pushed" says the push has NOT happened.
+        let cleared = agent_with_gate(false).stop_verify(
+            &[],
+            &reply("The fixes are committed but not pushed."),
+            0,
+            crate::verify::PreviousTurn::default(),
+            &mut budget,
+            &mut unjudged,
+            None,
+        );
+        assert!(
+            cleared.is_none(),
+            "an unpushed admission is not a claim, got {:?}",
+            cleared.map(|d| d.reason)
+        );
     }
 
     /// A `PlannerSplit` that records each time it is consulted, so a test can tell "the gate

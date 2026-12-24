@@ -167,6 +167,14 @@ pub const AXIS_DECLARED_UNMET: &str = "D";
 /// budget like every other block.
 pub const AXIS_DELIVERABLE_UNMET: &str = "E";
 
+/// **#820 (cause A)**: the reply's completion claims, checked against the run's own call log.
+///
+/// Its own axis rather than (A) again: (A) is the judge's opinion about the reply, and the operator
+/// evidence on #820 is precisely turns the gate passed on "no confident failure" while the branch
+/// was still local or the proof had never been run. This axis is the mechanical half of that same
+/// question — a FACT about the log, no judge asked — and it refuses once per run.
+pub const AXIS_CLAIM_UNSET: &str = "F";
+
 /// The plain-data half of the gate. It lives in [`crate::AgentConfig`] so it is cloned into
 /// children unchanged; the judge transport is armed separately on the agent
 /// ([`crate::Agent::with_verify_judge`]) because it is not comparable.
