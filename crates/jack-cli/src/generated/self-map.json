@@ -643,6 +643,10 @@
           "path": "crates/jack-core/src/language_guard.rs"
         },
         {
+          "name": "JACK_LESSONS_BORROW",
+          "path": "crates/jack-core/src/reasoning.rs"
+        },
+        {
           "name": "JACK_LESSONS_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -761,10 +765,6 @@
         {
           "name": "JACK_PERM_DENY",
           "path": "crates/jack-cli/src/toolsel.rs"
-        },
-        {
-          "name": "JACK_PLUGIN_ROOT",
-          "path": "crates/jack-cli/src/plugin_validate.rs"
         },
         {
           "name": "JACK_PLUGIN_ROOT",
