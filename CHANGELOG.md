@@ -144,16 +144,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Fixed
 
-- **The inspection subcommands list installed plugins instead of contradicting the session
-  (thanks @grudev, #503).** `jack agents`, `skills`, `commands` and `hooks` (and `--dump-agents`) read
-  only the explicit `--plugin-dir`, which is empty unless a launch wrapper passes it, so an
-  **installed** plugin — one resolved from the store's `installed.json`, no flag at all — was
-  invisible: `jack hooks` answered `0 (none)` while the session itself went on firing that plugin's
-  hooks, and `jack agents` showed the built-ins only. The root resolution the session already used
-  is now one function, `session_plugin_roots`, called by the session and by these listings alike, so
-  both see the same roots: the flag first, then the project tier, then the project and user stores,
-  minus the project's exclusions. Precedence and de-duplication are unchanged, so a root named both
-  ways is still listed once.
 - **A refusal now names the allowed alternative instead of costing a model round (Cost 4).** A
   refusal that only says "no" is a wall: the model has to guess the way past it, spend a round on
   the guess, and spend another when the guess was wrong — for mistakes that are one field or one
