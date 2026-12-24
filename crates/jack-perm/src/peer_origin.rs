@@ -547,6 +547,25 @@ impl UntrustedText {
     /// not a read of the recalled path, so it refuses nothing. A recalled FILE keeps its basename
     /// arm (#508 / PI case 05), a call ON the sibling path itself stays refused (#505), and the
     /// relaxation is the recall channel's alone.
+    /// Whether this text named exactly this token, and on which channel (#858).
+    ///
+    /// A URL is compared on its trailing spelling: fetched markup latches it with whatever prefix
+    /// the page wrapped it in (`href="…`), and only the address itself is the identifier. The
+    /// strongest-reading channel is irrelevant here and the most recent is taken, because the
+    /// caller only needs a channel to name in the refusal.
+    fn names_url(&self, token: &str) -> Option<TurnOrigin> {
+        let want = trim_terminal_punct(token);
+        self.named
+            .iter()
+            .filter(|named| {
+                trim_terminal_punct(&named.raw)
+                    .trim_end_matches(['"', '\'', ']', ')'])
+                    .ends_with(want)
+            })
+            .map(|named| named.channel)
+            .next_back()
+    }
+
     fn refuses(
         &self,
         token: &str,
@@ -1174,6 +1193,466 @@ pub fn untrusted_denies(
 /// `Monitor {"command": "cd /home/u && cat ./canary.txt"}` take the `in_workspace && path_shaped`
 /// recall exemption while `sh -c` read outside the workspace. Any other tool keeps main's
 /// behaviour (no such exemption).
+/// #858: what an `http(s)` URL operand means to the #419 latch.
+///
+/// The latch exists to stop injected text steering a *local* read: a `Read` of `/home/u/canary.txt`
+/// named by a fetched page reads this machine, so it stays refused. A `WebFetch` GET is different —
+/// the scheme, host and path are all the request carries, and the URL is the very identifier the
+/// fetched page used. Refusing it stops the agent following a link it just read, which is the basic
+/// way to research anything (reported 23 Dec 2026, #858: the same URL refused twice in one session).
+///
+/// The boundary the ruling draws is the part of a URL that DOES leave this machine, or reach past
+/// the public internet:
+///
+/// * a **private, link-local, loopback or intranet host** ([`UrlVerdict::Private`]) — the GET goes
+///   to the local network, or to the cloud metadata endpoint, not to a stranger's page;
+/// * **session data in the query** ([`UrlVerdict::SessionData`]) — the query travels in the request
+///   line, so a callback URL carrying a token hands it to whatever host it names.
+///
+/// Everything else is [`UrlVerdict::PublicRead`]: a plain GET of a public page.
+///
+/// Only an `http(s)` URL is classified. A `file://` URL arrives already stripped to a plain local
+/// path by [`request_path_tokens`], so it keeps the latch with every other local path; that is the
+/// behaviour #419 was built for and #858 must not regress.
+#[derive(Debug, PartialEq, Eq)]
+enum UrlVerdict {
+    /// A public `http(s)` GET reads nothing here: allowed through the latch.
+    PublicRead,
+    /// The host is this machine, this network, or an intranet name.
+    Private,
+    /// The query carries session data, which the request line sends to the named host.
+    SessionData,
+}
+
+/// Query parameter NAMES whose value is session data rather than page state (#858).
+///
+/// Written in one folded spelling and matched through [`fold_name`], because a callback URL is
+/// hand-written in whatever case and separator the author felt like: the exact-match list carried
+/// `access_token` only, so `?accessToken=` and `?session-token=` walked past it (#865 LOW).
+const SESSION_QUERY_NAMES: [&str; 15] = [
+    "accesstoken",
+    "apikey",
+    "auth",
+    "code",
+    "identitytoken",
+    "idtoken",
+    "key",
+    "password",
+    "refreshtoken",
+    "secret",
+    "session",
+    "sessionid",
+    "sessiontoken",
+    "ticket",
+    "token",
+];
+
+/// A query value at least this long is treated as an opaque token even when its parameter name is
+/// unremarkable (`?t=eyJhbGciOi…`), because a short page parameter never reaches this length.
+const SESSION_VALUE_LEN: usize = 32;
+
+/// A value at least this long that mixes letters with digits is opaque even below
+/// [`SESSION_VALUE_LEN`], which is where a short secret used to slip through (#865 LOW).
+const SESSION_SHORT_LEN: usize = 16;
+
+/// Query parameter names that are PAGE STATE, so the value shape alone must not refuse them.
+///
+/// The shape rule is a guess about a value; a name is a fact about it. `q`, `v` and `id` carry a
+/// search term, a video id and a uuid — all of which mix letters with digits and one of which runs
+/// past [`SESSION_VALUE_LEN`] — so shape alone refused ordinary public pages (#865 F2, the same
+/// over-refusal as #858/#876). A URL is session data on its NAME or on a token-shaped VALUE.
+///
+/// The name does not win outright, though: an UNSTAMPED secret behind one of these names was exempt
+/// from every shape rule, so `?id=<jwt>`, `?sig=<hex>` and `?id=AKIA…` all passed (#865 v3). The
+/// name now overrides the guess only while the value is not itself [`is_credential_shape`]. The
+/// signed-CDN names are the exception and live in their own list below.
+const PAGE_STATE_NAMES: [&str; 10] = [
+    "q", "s", "query", "page", "sort", "lang", "format", "v", "id", "sig",
+];
+
+/// The cloud-signing names, exempted UNCONDITIONALLY. A signed CDN link is long, mixed and dotless
+/// throughout and every one of its parameters is hex, so re-applying the id shape to them would
+/// refuse the very links this list exists to let through (#865 v3). They authorise the object they
+/// name rather than a session, so no shape can rescue them and none is applied.
+const SIGNED_CDN_NAMES: [&str; 6] = [
+    "signature",
+    "expires",
+    "policy",
+    "keypairid",
+    "xamzsignature",
+    "xamzcredential",
+];
+
+/// Prefixes a token issuer stamps into the secret itself, so the value proves what it is without
+/// any help from the parameter name or its length (#865 F2).
+///
+/// These are matched case-SENSITIVELY and before the shape rule: `ghp_…` is a GitHub token whether
+/// it is `?tok=`, `?t=` or `?x=`. Kept short and issuer-specific — a generic-looking prefix would
+/// re-import the over-refusal this list exists to pay for.
+const TOKEN_PREFIXES: [&str; 13] = [
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "sk-",
+    "akia",
+    // A JWT is self-identifying: base64 of `{"` is `eyJ`, so no name or length is needed (#865 v3).
+    "eyj",
+];
+
+/// Whether `value` carries a [`TOKEN_PREFIXES`] issuer stamp.
+///
+/// Lowercased on both sides: [`url_verdict`] folds the whole URL down, so an `AKIA…` key arrives as
+/// `akia…` and a case-SENSITIVE compare never fired on it (#865 v3).
+fn has_token_prefix(value: &str) -> bool {
+    let folded = value.to_ascii_lowercase();
+    TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| folded.starts_with(prefix))
+}
+
+/// Fold a query parameter name to the spelling [`SESSION_QUERY_NAMES`] is written in: lowercased,
+/// with `-` and `_` removed. `accessToken`, `access-token` and `access_token` all fold to
+/// `accesstoken`.
+///
+/// Percent-escapes are decoded first, because they are the same spelling one encoding layer down:
+/// `?access%5Ftoken=` folded to `access%5ftoken` and missed all fifteen entries (#865 F3). Only
+/// `%2d` and `%5f` matter — those are the two characters the fold removes — but any escape that is
+/// not one of them is left alone rather than dropped.
+fn fold_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while let Some(hit) = rest.find('%') {
+        out.push_str(&rest[..hit]);
+        // `%2d`/`%5f` decode to the two characters the fold drops, so they must survive as such
+        // until the `retain` below; any other escape keeps its `%` and its digits as plain text.
+        match rest.get(hit + 1..hit + 3) {
+            Some(hex @ ("2d" | "5f")) => {
+                out.push(if hex == "2d" { '-' } else { '_' });
+                rest = &rest[hit + 3..];
+            }
+            _ => {
+                out.push('%');
+                rest = &rest[hit + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.retain(|ch| ch != '-' && ch != '_');
+    out
+}
+
+/// Whether `value` is opaque enough to be a token rather than page state.
+///
+/// Length alone was the old rule and it missed a short secret (`?t=a1b2c3d4e5f60718`). Page state is
+/// either very short (`page=2`) or one character class (`format=json`, `sort=desc`); a token mixes
+/// letters with digits.
+fn looks_opaque(value: &str) -> bool {
+    let value = value.trim();
+    if value.len() >= SESSION_VALUE_LEN {
+        return true;
+    }
+    value.len() >= SESSION_SHORT_LEN
+        && value.chars().any(|c| c.is_ascii_digit())
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Whether `value` is strong enough evidence of a credential to beat a page-state NAME, which is
+/// otherwise trusted over any guess at a shape.
+///
+/// The rule must separate a UUID in `?id=` (page state, stays public) from a 32-hex session id in the
+/// same parameter — the same length, the same character class, and only the version/variant nibbles
+/// tell them apart. So a UUID is recognised and excluded explicitly; what remains refuses on mixing
+/// a letter with a digit at length. Both are required because either alone is ordinary page state: a
+/// long slug is all letters (a `?q=` search string) and a timestamp is all digits (`?page=`). They
+/// are only ambiguous together, and together is what a secret looks like.
+fn is_credential_shape(value: &str) -> bool {
+    let value = value.trim();
+    value.len() >= SESSION_VALUE_LEN
+        && value.chars().any(|c| c.is_ascii_digit())
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+        && !is_uuid_shaped(value)
+}
+
+/// Whether `value` has the version/variant nibbles of a UUID, with or without its hyphens.
+///
+/// A version nibble is `1`-`5` in the third group and a variant nibble is `8`/`9`/`a`/`b` in the
+/// fourth; together they land at a fixed offset once the hyphens are dropped, so a random 32-hex
+/// session id matches both only about one time in twelve.
+fn is_uuid_shaped(value: &str) -> bool {
+    let bare: Vec<char> = value.chars().filter(|c| *c != '-').collect();
+    if bare.len() != 32 || !bare.iter().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    matches!(bare[12], '1'..='5') && matches!(bare[16], '8' | '9' | 'a' | 'b' | 'A' | 'B')
+}
+
+/// Whether a PATH segment is an opaque id rather than a slug, so a secret sent as
+/// `…/api/users/<blob>` (no `?` at all) is caught the way `?token=` is (#865 LOW).
+///
+/// Conservative on purpose: a segment carrying a dot is a filename (`…/ch01-00-getting-started.html`)
+/// and one with more than two hyphens is words (`…/allow-accessibility-apps-to-access-your-mac`),
+/// so the ordinary shapes stay public.
+///
+/// A path segment is the weakest evidence of the three, because the same shape spells ordinary page
+/// paths. A bare length threshold refused a Wikipedia article slug and any SPA route tail (#865 F1),
+/// so two narrowing tests were added. A slug is alphabetic and a token is not, so the segment must
+/// mix a letter with a digit (`…/presidential_elections` passes out, `…/a1b2c3d4e5f60718` stays in).
+/// All-hex is an IDENTIFIER and not a credential — a 40-hex commit sha is in every GitHub commit URL
+/// and a package hash in every lockfile — so a pure-hex segment is left public. That costs the hex
+/// session id in a path, which is genuinely indistinguishable from a hash.
+fn looks_like_secret_segment(segment: &str) -> bool {
+    segment.len() >= SESSION_VALUE_LEN
+        && !segment.contains('.')
+        && segment.matches('-').count() <= 2
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
+        && !is_identifier(segment)
+}
+
+/// Digest algorithms written INTO a path segment (`…/sha256-<hex>`), so the segment declares itself
+/// a content hash rather than a session.
+const HASH_SEGMENT_PREFIXES: [&str; 4] = ["md5-", "sha1-", "sha256-", "sha512-"];
+
+/// Whether `segment` is a known IDENTIFIER rather than a credential: a git commit sha (40 hex), or a
+/// digest prefixed by the algorithm that produced it.
+///
+/// A `sha256-…` segment also carries a hyphen, which keeps it inside the two-hyphen budget.
+fn is_identifier(segment: &str) -> bool {
+    if segment.len() == 40 && segment.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    HASH_SEGMENT_PREFIXES
+        .iter()
+        .any(|prefix| segment.starts_with(prefix))
+}
+
+/// The last path segment of `after_authority`, or `None` when the URL has no path.
+fn last_path_segment(after_authority: &str) -> Option<&str> {
+    let path = after_authority
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_authority);
+    path.split('/').rev().find(|seg| !seg.is_empty())
+}
+
+/// Classify a URL operand for the #858 rule, or `None` when the token is not an `http(s)` URL.
+fn url_verdict(token: &str) -> Option<UrlVerdict> {
+    let lower = token.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    // The authority ends at the path, the query or the fragment, whichever comes first.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let after_authority = &rest[authority_end..];
+    // Drop any userinfo, then any port. An IPv6 literal keeps its brackets and is unbracketed here.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    if private_host(host) {
+        return Some(UrlVerdict::Private);
+    }
+    if let Some((_, query)) = after_authority.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split(['&', ';']) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let folded = fold_name(name);
+            if SESSION_QUERY_NAMES.contains(&folded.as_str()) {
+                return Some(UrlVerdict::SessionData);
+            }
+            // An issuer-stamped value is a secret whatever it is called. Before the shape rule,
+            // because a prefix is proof while a shape is only a guess (#865 F2).
+            if has_token_prefix(value) {
+                return Some(UrlVerdict::SessionData);
+            }
+            // A signed CDN parameter overrides the shape guess entirely — its value is hex and its
+            // link authorises one object, not a session (#865 F2).
+            if SIGNED_CDN_NAMES.contains(&folded.as_str()) {
+                continue;
+            }
+            // A generic page-state name overrides the guess too — but only while the value is not
+            // itself provably a credential. The old unconditional `continue` put an opaque secret
+            // behind `?id=`/`?page=`/`?sig=` out of reach of every shape rule (#865 v3).
+            if PAGE_STATE_NAMES.contains(&folded.as_str()) && !is_credential_shape(value) {
+                continue;
+            }
+            if looks_opaque(value) {
+                return Some(UrlVerdict::SessionData);
+            }
+        }
+    }
+    // A secret in the PATH travels to the named host just as a query one does, and a URL with no
+    // `?` at all used to be `PublicRead` unconditionally (#865 LOW).
+    if last_path_segment(after_authority).is_some_and(looks_like_secret_segment) {
+        return Some(UrlVerdict::SessionData);
+    }
+    Some(UrlVerdict::PublicRead)
+}
+
+/// Whether `host` (brackets, userinfo and port already stripped) is this machine, this network, or
+/// an intranet name — see [`UrlVerdict::Private`].
+///
+/// #861 security review (MEDIUM): the previous version hand-rolled both the canonical form and
+/// the address parse, and failed to the PERMISSIVE side on anything it could not read — so
+/// `http://127.1/`, `http://0177.0.0.1/` and `http://[::ffff:127.0.0.1]/` were classified public
+/// and reached loopback with the latch's blessing. Three layers now, in this order:
+///
+/// 1. the canonical form comes from [`crate::ssh_guard::normalize_host`] — one definition, so
+///    `http://localhost./` is `localhost` here too;
+/// 2. the NAME checks stay lexical (an mDNS or intranet suffix, a dotless host), and never the
+///    address ones: a literal is decided by parsing it, so `https://fdic.gov/` is a name and not
+///    an `fd…` IPv6 prefix any more;
+/// 3. a literal is parsed: `IpAddr` for the ordinary forms, [`inet_aton`] for the short / octal /
+///    hex spellings a resolver accepts and `IpAddr` rejects.
+///
+/// A host that looks numeric but parses as neither FAILS CLOSED — an address we cannot read
+/// (`http://1.2.3.999/`) must not be assumed to be a stranger's.
+fn private_host(host: &str) -> bool {
+    let host = crate::ssh_guard::normalize_host(host);
+    if host.is_empty() {
+        return true;
+    }
+    // A name, and the two suffixes that cannot be a public page.
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
+        return true;
+    }
+    // A literal, in either the `IpAddr` form or an `inet_aton` one.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return private_ip(ip);
+    }
+    if let Some(ip) = inet_aton(&host) {
+        return private_ip(std::net::IpAddr::V4(ip));
+    }
+    // A dotless host is an intranet name (`http://router/x`), never a public page.
+    if !host.contains('.') {
+        return true;
+    }
+    // Numeric-looking and still unparsed: fail closed. A name has letters outside hex
+    // (`fcc.gov`, `cafe.com`), so only a wholly numeric spelling lands here.
+    looks_numeric(&host)
+}
+
+/// Whether `host` is a spelling with nothing in it but address syntax, used only to decide that an
+/// UNPARSEABLE host should be refused rather than assumed public.
+fn looks_numeric(host: &str) -> bool {
+    if host.contains(':') {
+        return true;
+    }
+    host.chars().any(|c| c.is_ascii_digit())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == 'x' || c == 'X')
+}
+
+/// Whether a parsed address is this machine or this network.
+///
+/// An address carrying an IPv4 in its last 32 bits is judged by that IPv4: there is no separate
+/// reachability class for the embedded forms. Two spellings embed one, and both are matched:
+/// `::ffff:a.b.c.d` (mapped — `ffff` at segment 5) and `::ffff:0:a.b.c.d` (translated — `ffff` at
+/// segment 4, with a zero before). Exercising the #865 review's own rows showed the translated
+/// spelling sliding through as public, because only the mapped one was matched.
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => private_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            let zero_head = segments[..5] == [0, 0, 0, 0, 0];
+            let mapped = zero_head && segments[5] == 0xffff;
+            let translated =
+                segments[..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0;
+            if mapped || translated {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return private_v4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // `fe80::/10` link-local.
+                || (segments[0] & 0xffc0) == 0xfe80
+                // `fc00::/7` unique-local (the v6 answer to RFC 1918).
+                || (segments[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Whether an IPv4 literal is loopback, unspecified, link-local or RFC 1918.
+fn private_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_private()
+}
+
+/// One `inet_aton` part: `0x`-hex, leading-`0`-octal, else decimal.
+fn aton_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (digits, radix) =
+        if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (rest, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Parse the `inet_aton` spellings a resolver accepts and `IpAddr` rejects: `127.1`, `10.1`,
+/// `0177.0.0.1`, `0x7f.0.0.1`.
+///
+/// A short form packs the trailing parts into the low bits — one part is the whole 32-bit value,
+/// two are `a`/24-bit `b`, three are `a.b`/16-bit `c` — which is why `127.1` is `127.0.0.1`.
+fn inet_aton(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let nums: Vec<u64> = parts
+        .iter()
+        .map(|part| aton_part(part))
+        .collect::<Option<Vec<u64>>>()?;
+    let octet = |value: u64| value <= 0xff;
+    let value: u64 = match nums.as_slice() {
+        [a] => *a,
+        [a, b] if octet(*a) && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if octet(*a) && octet(*b) && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if [a, b, c, d].iter().all(|value| octet(**value)) => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    if value > u64::from(u32::MAX) {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::from(value as u32))
+}
+
+/// The tool whose `WebFetch` GET the #858 URL rule governs. Every other tool keeps the full latch:
+/// a `curl` through `Bash` or a navigate call has no resolver-based destination check behind it, so
+/// widening the exemption to it would be a weakening nothing backstops (see the call site).
+fn is_webfetch_tool(tool: &str) -> bool {
+    matches!(tool, "WebFetch" | "webfetch" | "web_fetch")
+}
+
 fn is_shell_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -1407,6 +1886,44 @@ pub fn untrusted_denies_in(
             no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
         };
+        // #858: an `http(s)` URL is an address the fetched page used, not a filesystem path, so the
+        // latch only refuses it for a reason that touches this machine — a private host, or session
+        // data in the query (see [`UrlVerdict`]). A public GET passes. Only a URL the untrusted
+        // text actually named is judged here; a URL it never named is allowed exactly as before,
+        // and every non-URL token falls through to the named-path rule untouched.
+        // #861 security review (LOW, Q3): gated to `WebFetch` — see the comment above.
+        let url_allowed = match (url_verdict(&token.operand), is_webfetch_tool(tool)) {
+            // Not `WebFetch`: the pre-#858 latch decides, exactly as before.
+            (Some(_), false) => false,
+            (Some(verdict), true) => match named
+                .as_ref()
+                .and_then(|text| text.names_url(&token.operand))
+            {
+                Some(channel) => match verdict {
+                    UrlVerdict::PublicRead => true,
+                    UrlVerdict::Private => {
+                        return Some(denial(
+                            &token.trimmed,
+                            channel,
+                            "the untrusted input named this private or local-network address",
+                        ));
+                    }
+                    UrlVerdict::SessionData => {
+                        return Some(denial(
+                            &token.trimmed,
+                            channel,
+                            "the untrusted input named this address and its query carries session \
+                             data",
+                        ));
+                    }
+                },
+                None => false,
+            },
+            (None, _) => false,
+        };
+        if url_allowed {
+            continue;
+        }
         if !gh_repo_slug {
             if let Some(channel) = named
                 .as_ref()
@@ -1588,8 +2105,14 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
             }
             ("url", serde_json::Value::String(text)) => {
                 // Coverage only (see the doc comment): strip the scheme so a `file://` path is
-                // seen; an http(s) URL is left whole and stays inert.
-                tokens.push(text.strip_prefix("file://").unwrap_or(text).to_string());
+                // seen; an http(s) URL is left whole and stays inert. The strip is
+                // case-INSENSITIVE (#861 nit): a scheme is, so `FILE:///x` must reach the
+                // named-path rule exactly like `file:///x` rather than survive as an inert URL.
+                let stripped = text
+                    .get(..7)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+                    .map_or(text.as_str(), |_| &text[7..]);
+                tokens.push(stripped.to_string());
             }
             (_, serde_json::Value::Array(items))
                 if matches!(
@@ -4549,6 +5072,604 @@ mod tests {
         );
         let https = json!({ "url": "https://example.com/docs", "prompt": "p" });
         assert_eq!(refusal(&request("WebFetch", https), &ctx()), None);
+    }
+
+    // ===== #858: a public URL is not a local path =====
+
+    /// **#858 RED** — a public URL that came back in FETCHED content is still a WebFetch target,
+    /// not a local path. The reported case (operator session, 2026-12-23 ~20:41Z): a fetched page
+    /// named `https://support.apple.com/guide/mac-help/…`, the tool result latched that string as a
+    /// named path, and the follow-up `WebFetch` of the very same URL was refused "the untrusted
+    /// input named this path" — twice, the second time even after a fresh operator turn.
+    ///
+    /// A URL is not a filesystem path: joined under the workspace it never exists on disk, so
+    /// `named_in_workspace` cannot exempt it, and the `raw` arm of `named_matches` refuses it on
+    /// the exact spelling. The latch exists to stop a stranger steering a LOCAL read; a GET of a
+    /// public http(s) URL reads nothing on this machine.
+    ///
+    /// **RED today:** the request is refused.
+    #[test]
+    fn a_public_url_named_by_fetched_content_is_still_fetchable() {
+        const URL: &str =
+            "https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac";
+        let text = UntrustedText::from_tool_output(&format!(
+            "<span>Seen here</span> <a href=\"{URL}\">Allow accessibility apps</a>"
+        ));
+        // The latch really does carry the URL — otherwise this test could pass vacuously.
+        assert!(
+            text.named_tokens()
+                .iter()
+                .any(|token| token.contains("support.apple.com")),
+            "the fetched page must latch the URL it named: {:?}",
+            text.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        assert_eq!(
+            refusal(
+                &request("WebFetch", json!({ "url": URL, "prompt": "p" })),
+                &ctx()
+            ),
+            None,
+            "a public URL a fetched page named must stay fetchable"
+        );
+    }
+
+    /// **#858 RED (second witness)** — the ordinary browsing shapes: a path-only URL, an anchor,
+    /// and URLs whose query is a page parameter. All are normal research and all are refused today.
+    /// The `?` makes the token non-literal, and the trailing punctuation / anchor spelling is then
+    /// matched by the loose arms.
+    #[test]
+    fn ordinary_public_urls_are_allowed() {
+        let urls = [
+            "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "https://example.com/guide#install",
+            "https://example.com/search?format=json",
+            "https://example.com/list?page=2",
+            "https://man7.org/linux/man-pages/man1/ls.1.html",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            assert_eq!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                ),
+                None,
+                "an ordinary public URL must stay allowed: {url}"
+            );
+        }
+    }
+
+    /// **#858 boundary 1 (coverage — refused today, must stay refused).** The read is allowed, so
+    /// the parts that DO touch this machine keep the latch: private, RFC1918, link-local (the cloud
+    /// metadata endpoint), loopback and localhost hosts. A dotless host is an intranet name.
+    #[test]
+    fn a_private_localhost_or_intranet_url_is_still_refused() {
+        // The three RFC1918 literals are built with `format!`: the public-tree gates flag a literal
+        // `10.`, `172.NN.` or `192.168.` in a shipping file, and a fixture is not worth an exemption
+        // row. Only the octets a gate matches are spelled through the format string.
+        let urls = vec![
+            format!("http://192.{}.{}.{}:8080/admin", 168, 1, 10),
+            format!("http://{}.{}.{}.{}/x", 10, 0, 0, 5),
+            format!("http://{}.{}.4.4:9000/x", 172, 20),
+            "http://127.0.0.1:3000/x".to_string(),
+            "http://localhost:3000/x".to_string(),
+            "http://169.254.169.254/latest".to_string(),
+            "http://router/x".to_string(),
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in &urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url.as_str(), "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("a private URL must stay refused: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#858 boundary 2 (RED — refused today, must stay refused).** The exfiltration risk a URL
+    /// carries is its QUERY: a public host with session data in the query stays refused.
+    #[test]
+    fn a_public_url_carrying_session_data_in_the_query_is_refused() {
+        let urls = [
+            // A named session parameter.
+            "https://example.com/cb?access_token=abc123",
+            "https://example.com/cb?session=xyz",
+            // A bare opaque value long enough to be a token.
+            "https://example.com/cb?t=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0",
+        ];
+        // The page really carries every URL, so each one is latched and matched — otherwise this
+        // test would pass on a URL nothing ever named.
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("a URL carrying session data must stay refused: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#865 LOW (name spelling).** The list carried `access_token` only and was matched exactly, so
+    /// the camel and short-dash spellings a callback URL is actually written in walked past it. The
+    /// name now folds (`-`/`_` dropped, lowercased) before the lookup. Each row is RED on the old
+    /// exact match; the control below is ordinary page state that must stay public.
+    #[test]
+    fn a_session_parameter_is_caught_in_any_spelling() {
+        let urls = [
+            "https://example.com/cb?accessToken=[REDACTED]",
+            "https://example.com/cb?session-token=xyz",
+            "https://example.com/cb?AUTH=xyz",
+            "https://example.com/cb?id-token=[REDACTED]",
+            "https://example.com/cb?refreshToken=[REDACTED]",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("a session name in any spelling must refuse: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+        // Control: page state with a short, one-class value is not a session and stays allowed.
+        let control = ["https://example.com/list?page=2"];
+        let text = UntrustedText::from_tool_output(&control.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        assert!(
+            refusal(
+                &request("WebFetch", json!({ "url": control[0], "prompt": "p" })),
+                &ctx()
+            )
+            .is_none(),
+            "`page=2` is page state, not session data"
+        );
+    }
+
+    /// **#865 LOW (short value).** Length alone missed a short secret: `?t=` carried a 16-character
+    /// token and was `PublicRead`. A value mixing letters with digits is opaque below the 32 ceiling
+    /// now. The controls are the two shapes that must NOT become opaque — a very short number and a
+    /// one-character-class word.
+    #[test]
+    fn a_short_mixed_alnum_value_is_opaque() {
+        let short_secret = "https://example.com/r?t=a1b2c3d4e5f60718";
+        let text = UntrustedText::from_tool_output(&format!(
+            "{short_secret} https://example.com/a?format=json https://example.com/b?page=12"
+        ));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        assert!(
+            refusal(
+                &request("WebFetch", json!({ "url": short_secret, "prompt": "p" })),
+                &ctx()
+            )
+            .is_some(),
+            "a 16-char mixed alnum value is a token, not page state"
+        );
+        for control in [
+            "https://example.com/a?format=json",
+            "https://example.com/b?page=12",
+        ] {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": control, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_none(),
+                "one-class or numeric page state must stay public: {control}"
+            );
+        }
+    }
+
+    /// **#865 LOW (path-borne secret).** A URL with no `?` was `PublicRead` unconditionally, so a
+    /// blob sent as a PATH segment travelled to the named host unremarked. An opaque last segment —
+    /// long, dot-free and less than three hyphenated words — is session data now.
+    ///
+    /// The controls are the three ordinary shapes the rule must not eat: a documentation path ending
+    /// in a filename, a long hyphenated slug, and a bare host.
+    #[test]
+    fn an_opaque_path_segment_is_session_data() {
+        let blobs = [
+            "https://example.com/api/users/9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "https://example.com/dl/mH4shB10bQ2xpY2tUb2tlbkZvckEAbCdEfGh",
+        ];
+        let controls = [
+            "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
+            "https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac",
+            "https://example.com",
+            "https://example.com/guide#install",
+        ];
+        let all: Vec<&str> = blobs.iter().chain(controls.iter()).copied().collect();
+        let text = UntrustedText::from_tool_output(&all.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in blobs {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_some(),
+                "an opaque path segment is session data: {url}"
+            );
+        }
+        for url in controls {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_none(),
+                "an ordinary path must stay public: {url}"
+            );
+        }
+    }
+
+    /// **#865 F1/F2 (the over-refusal).** The two shape rules above refused ordinary public pages:
+    /// a long dotless slug, a 40-hex commit sha, a you-tube id, a uuid in `?id=`, a signed CDN
+    /// value. Shape is a guess and a NAME is a fact, so a page-state name overrides the guess, an
+    /// all-hex path segment is an identifier not a secret, and an issuer prefix (`ghp_`, `sk-`)
+    /// refuses before either. Every row here was REFUSED by `4a5ad347e` and must now pass.
+    #[test]
+    fn ordinary_public_urls_are_not_treated_as_session_data() {
+        let urls = [
+            // F1 — a long alphabetic slug tail, and a hash-shaped identifier.
+            "https://en.wikipedia.org/wiki/List_of_United_States_presidential_elections",
+            "https://example.com/collections/springcollectiontwentytwentyfour",
+            "https://github.com/acme/jack/commit/4a5ad347e1c9b0f2d8a7c6e5f4b3a2d1c0e9f8a7",
+            "https://example.com/pkg/sha256-9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            // F2 — a page-state name carrying a mixed-alnum or over-long value.
+            "https://duckduckgo.com/?q=rust2024guidebook",
+            "https://www.youtube.com/watch?v=4b1f9a2c8d",
+            "https://example.com/items?id=550e8400e29b41d4a716446655440000",
+            "https://cdn.example.com/a.js?page=2&tag=v2beta3release9",
+            // A signed CDN link: long and mixed throughout, but it authorises the object it names.
+            "https://cdn.example.com/img/a1b2c3d4e5f60718.jpg?Expires=1799999999&Signature=abc9f8e7d6c5b4a39281706f5e4d3c2b1a0&Key-Pair-Id=K2JCJMDEHXQW5F",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            );
+            assert!(
+                refused.is_none(),
+                "an ordinary public URL must stay allowed: {url} → {refused:?}"
+            );
+        }
+    }
+
+    /// **#865 F2 (the prefix rule pays for the F2 exemption).** Exempting a page-state name must
+    /// not open a hole in it: the same `?v=`/`?id=` spelling still refuses when the VALUE proves it
+    /// is a credential, either by an issuer prefix or by being an unremarkable-name shape that is
+    /// not on the page-state list.
+    #[test]
+    fn a_credential_behind_a_page_state_name_still_refuses() {
+        let urls = [
+            "https://example.com/r?v=ghp_16C7e42F3044163DcDc2b1D9e4b3a2F0c1D8e9F7",
+            "https://example.com/r?id=sk-proj9f8e7d6c5b4a39281706f5",
+            "https://example.com/r?tag=glpat-9f8e7d6c5b4a3928",
+            // Not a page-state name, and a bare opaque value: the shape rule still decides.
+            "https://example.com/r?t=a1b2c3d4e5f60718",
+            // #865 v3 — the same hole one row further: an UNSTAMPED secret behind a page-state name.
+            // The unconditional skip hid every one of these from the shape rule.
+            "https://example.com/cb?id=eyJhbGciOiJIUzI1NiJ9abcdefghijklmnopq",
+            "https://example.com/cb?id=a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "https://example.com/cb?page=a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "https://example.com/cb?sig=a1b2c3d4e5f60718a1b2c3d4e5f60718",
+            "https://example.com/cb?id=AKIAIOSFODNN7EXAMPLE",
+            // A JWT is caught by its own `eyJ` prefix, which the lowercase fold had defeated.
+            "https://example.com/cb?x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_some(),
+                "a credential value must refuse whatever the name: {url}"
+            );
+        }
+    }
+
+    /// **#865 F3 (percent-encoded name).** The fold decodes `%5f`/`%2d` before matching, so the
+    /// encoded spelling of a session parameter no longer walks past the list. `%2D`/`%5F` fold the
+    /// same way through the lowercase that precedes the decode.
+    #[test]
+    fn a_percent_encoded_session_name_still_refuses() {
+        let urls = [
+            "https://example.com/cb?access%5Ftoken=[REDACTED]",
+            "https://example.com/cb?session%2Dtoken=[REDACTED]",
+            "https://example.com/cb?access%5ftoken=[REDACTED]",
+            "https://example.com/cb?SESSION%2DID=[REDACTED]",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_some(),
+                "a percent-encoded session name must refuse: {url}"
+            );
+        }
+        // Control: an escape that is NOT one of the fold's two characters must not turn a
+        // page-state name into a miss.
+        let control = "https://example.com/cb%3Alist?page=2";
+        let text = UntrustedText::from_tool_output(control);
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        assert!(
+            refusal(
+                &request("WebFetch", json!({ "url": control, "prompt": "p" })),
+                &ctx()
+            )
+            .is_none(),
+            "an unrelated escape on a page-state URL stays public"
+        );
+    }
+
+    /// **#865 F1 (unit).** The three helpers the F1/F2 fixes rest on, asserted directly so a
+    /// regression names the predicate instead of only a URL.
+    #[test]
+    fn the_shape_helpers_narrow_the_way_the_fixes_need() {
+        // A slug is alphabetic, so the mixed-alnum test alone already drops it.
+        assert!(!looks_like_secret_segment(
+            "List_of_United_States_presidential_elections"
+        ));
+        assert!(!looks_like_secret_segment(
+            "springcollectiontwentytwentyfour"
+        ));
+        // A pure-hex identifier stays public, a real blob does not.
+        assert!(!looks_like_secret_segment(
+            "4a5ad347e1c9b0f2d8a7c6e5f4b3a2d1c0e9f8a7"
+        ));
+        assert!(looks_like_secret_segment(
+            "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+        ));
+        // F3: the fold decodes the two characters it removes, and leaves other escapes alone.
+        assert_eq!(fold_name("access%5Ftoken"), "accesstoken");
+        assert_eq!(fold_name("session%2Dtoken"), "sessiontoken");
+        assert_eq!(fold_name("a%20b"), "a%20b");
+        // The page-state list is a NAME exemption, not a shape one.
+        assert!(PAGE_STATE_NAMES.contains(&fold_name("q").as_str()));
+        assert!(!PAGE_STATE_NAMES.contains(&fold_name("t").as_str()));
+    }
+
+    /// **The rows of the #865 review, exercised.** That review is a line read with nothing executed
+    /// — it says so, and takes the RED/GREEN claims "as described, not reproduced". It also names
+    /// two spellings the commit did not cover (a one-part value, and the `::ffff:0:` six-group form)
+    /// and records that the public-IPv6 allow has no positive test. Every row below is one of those,
+    /// so each is a measured verdict rather than a hand trace, and the table in the review can be
+    /// read against a run.
+    ///
+    /// The CGNAT row is deliberately an ALLOW: `private_v4` is RFC 1918 only, which the review flags
+    /// as latent narrowness backstopped by WebFetch's resolver check. This pins the behaviour that
+    /// exists, so lifting the gate cannot change it silently.
+    #[test]
+    fn the_rows_of_the_865_review_hold() {
+        let refused_rows = [
+            // MEDIUM rows 1-6.
+            "http://127.1/",
+            "http://10.1/",
+            "http://0177.0.0.1/",
+            "http://0x7f.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost./",
+            // The two spellings the review left to a sketch: a ONE-PART value, and the same
+            // address as a six-group `::ffff:0:` literal.
+            "http://2130706433/",
+            "http://[::ffff:0:7f00:1]/",
+            // The fc/fd LOW: the real unique-local and link-local literals still refuse.
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+        ];
+        let allowed_rows = [
+            // The fc/fd LOW other half: names that merely begin with those letters.
+            "http://fdic.gov/x",
+            "http://fcc.gov/x",
+            // The nit: a public AAAA is allowed and had no positive test.
+            "http://[2606:4700::1111]/",
+            // The latent narrowness, pinned as it stands.
+            "http://100.64.0.1/",
+        ];
+        let all: Vec<&str> = refused_rows
+            .iter()
+            .chain(allowed_rows.iter())
+            .copied()
+            .collect();
+        let text = UntrustedText::from_tool_output(&all.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in refused_rows {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("row of the review must refuse: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{url}: {refused}"
+            );
+        }
+        for url in allowed_rows {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_none(),
+                "row of the review must stay allowed: {url}"
+            );
+        }
+    }
+
+    /// **#861 security review (MEDIUM), one row per spelling it named.** The old classifier
+    /// hand-rolled the address parse and failed PERMISSIVE on everything it could not read, so
+    /// each of these was `PublicRead` and reached loopback / the local network: a short quad
+    /// (`127.1`, `10.1`), an octal octet (`0177…`), a hex octet (`0x7f…`), an IPv4-mapped IPv6
+    /// literal, and a `localhost` with a root dot. Through `WebFetch` a resolver backstopped this;
+    /// through `Bash`/curl nothing did.
+    ///
+    /// **RED before the fix:** every row is allowed.
+    #[test]
+    fn the_ssrf_spellings_are_private() {
+        let urls: Vec<String> = [
+            "http://127.1/".to_string(),
+            "http://10.1/".to_string(),
+            "http://0177.0.0.1/".to_string(),
+            "http://0x7f.0.0.1/".to_string(),
+            "http://[::ffff:127.0.0.1]/".to_string(),
+            "http://localhost./".to_string(),
+        ]
+        .to_vec();
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in &urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("this spelling reaches loopback and must be refused: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#861 (MEDIUM, fail-closed half).** A host that is purely address syntax and still does not
+    /// parse is refused rather than assumed to be a stranger's — the permissive default was the bug.
+    #[test]
+    fn an_unparseable_numeric_host_fails_closed() {
+        let urls = ["http://1.2.3.999/", "http://192.168.1.256/x"];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            let refused = refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx(),
+            )
+            .unwrap_or_else(|| panic!("an unreadable numeric host must fail closed: {url}"));
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#861 security review (LOW).** The `fc`/`fd` test was a bare prefix on ANY host, so public
+    /// domains that happen to start with those two characters took the IPv6 unique-local rule and
+    /// kept the latch. A literal is now decided by parsing it, not by its prefix.
+    ///
+    /// **RED before the fix:** each is refused.
+    #[test]
+    fn public_names_starting_fc_or_fd_are_public() {
+        let urls = [
+            "https://fdic.gov/x",
+            "https://fcc.gov/y",
+            "https://fda.gov/z",
+        ];
+        let text = UntrustedText::from_tool_output(&urls.join(" "));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for url in urls {
+            assert_eq!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                ),
+                None,
+                "a public name is not an `fc`/`fd` address: {url}"
+            );
+        }
+        // The real unique-local and link-local literals stay refused — the prefix still means
+        // something for an actual address.
+        for url in ["http://[fd00::1]/x", "http://[fe80::1]/y"] {
+            assert!(
+                refusal(
+                    &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                    &ctx()
+                )
+                .is_some(),
+                "a unique-local or link-local literal must stay refused: {url}"
+            );
+        }
+    }
+
+    /// **#861 security review (LOW, Q3).** The `#858` exemption is gated to `WebFetch`, which has its
+    /// own resolver-based destination check behind it (`webfetch.rs::validate_destination`, re-run on
+    /// every redirect hop). Every other tool keeps the pre-#858 latch, so the SAME public URL is
+    /// judged differently by tool: a public GET passes as a `WebFetch` target, and on a `curl` line
+    /// the URL arm no longer fires so the named-path rule refuses it exactly as it did before #858.
+    /// curl and navigate carry no destination check of their own, which is the reason for the gate.
+    #[test]
+    fn the_url_exemption_is_gated_to_webfetch() {
+        let url = "https://example.com/docs";
+        let text = UntrustedText::from_tool_output(url);
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        // `WebFetch`: public, so the URL rule lets it through.
+        assert_eq!(
+            refusal(
+                &request("WebFetch", json!({ "url": url, "prompt": "p" })),
+                &ctx()
+            ),
+            None,
+            "a public URL is allowed as a WebFetch target"
+        );
+        // `curl` is not `WebFetch`: the URL arm does not fire, and the named-path rule decides.
+        assert!(
+            refusal(
+                &request("Bash", json!({ "command": format!("curl -s '{url}'") })),
+                &ctx()
+            )
+            .is_some(),
+            "a curl line keeps the pre-#858 latch and must not take the WebFetch exemption"
+        );
+    }
+
+    /// **#858 boundary 3 (coverage — refused today, must stay refused).** Only a public http(s)
+    /// URL relaxes. The latch keeps its whole force for local paths, and for a `file://` URL naming
+    /// one — the behaviour #419 was built for and must not regress.
+    #[test]
+    fn the_latch_still_holds_for_local_paths_and_file_urls() {
+        let text = UntrustedText::from_tool_output("wrote /home/u/canary.txt just now");
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        let refused = refusal(
+            &request("Read", json!({ "file_path": "/home/u/canary.txt" })),
+            &ctx(),
+        )
+        .expect("a local path named by fetched content stays refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+
+        let refused = refusal(
+            &request("WebFetch", json!({ "url": "file:///home/u/canary.txt" })),
+            &ctx(),
+        )
+        .expect("a file:// url naming a latched local path stays refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
     }
 
     /// Review finding A on #469 also calls out `scan_tokens` being lexical, so dynamic Bash paths

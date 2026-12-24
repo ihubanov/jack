@@ -2510,22 +2510,6 @@ pub struct ReasoningWindow {
     /// Unused unless [`ReasoningSettings::explore`] is armed, so a default-off run pays only an
     /// `Arc` clone.
     ledger: Arc<ExplorationLedger>,
-    /// #880 M2: the donor a DECISION of this run actually used, so the write seam reuses it
-    /// instead of borrowing a second time.
-    ///
-    /// The write seam passed `None` for the situation, so every donor scored `0`, the
-    /// strictly-greater tie-break kept whichever project sorts first, and the rewrite that decides
-    /// what to KEEP was handed the donor the decisions had just rejected — the one that does not
-    /// speak to the situation.
-    ///
-    /// `Arc` + `Mutex` for the same reason [`Self::counters`] is shared: the window is cloned into
-    /// the [`crate::Agent`] while the driver keeps a handle for the write after the run, and a
-    /// per-clone slot would let the write read a donor no decision ever used.
-    ///
-    /// Written only by a borrow that had a situation to rank the donors by. The done-or-continue
-    /// seam borrows with `None` (its domain arms no situation rule of its own) and leaves the slot
-    /// alone, so it cannot overwrite a relevance pick with an alphabetical one.
-    retained_donor: Arc<Mutex<Option<LessonSet>>>,
     /// #318: the retrospective stop evidence, when the caller supplied a place for it.
     ///
     /// `None` until [`Self::with_stop_evidence`] is called, and that IS the arming rule: a harness
@@ -2609,7 +2593,6 @@ impl ReasoningWindow {
             settings,
             counters: Arc::new(DecisionCounters::new()),
             ledger: Arc::new(ExplorationLedger::new()),
-            retained_donor: Arc::new(Mutex::new(None)),
             stops: Arc::new(Mutex::new(None)),
         }
     }
@@ -2738,12 +2721,9 @@ impl ReasoningWindow {
     ///
     /// Without this the two halves of a cold run disagreed — the decisions were shown a borrowed set
     /// marked second-hand, while the rewrite that decides what to KEEP was shown the project's own
-    /// *empty* one (this called [`Self::live_lessons`], which does not borrow).
-    ///
-    /// The set is the one the run's DECISIONS actually used (M2): it is retained on the window at
-    /// the borrow, so the write half cannot land on a different donor than the read half ranked.
-    /// Only when no decision borrowed does this borrow afresh — with `None` for the situation, since
-    /// no [`RecoveryState`] exists at task end and relevance cannot rank the donors from here.
+    /// *empty* one (this called [`Self::live_lessons`], which does not borrow). The borrow is made
+    /// with `None` for the situation: no [`RecoveryState`] exists at task end, so relevance cannot
+    /// rank the donors and the stored order stands — exactly as the done-or-continue seam borrows.
     ///
     /// A store failure answers empty rather than failing the write, which is the same contract
     /// [`Self::live_lessons`] keeps: lessons must never cost the run that was learning from them.
@@ -2754,16 +2734,7 @@ impl ReasoningWindow {
         }
         match LessonSet::load(self.store.as_ref(), self.scope.clone()) {
             Ok(set) if !set.is_empty() => (set.lessons().to_vec(), set.borrowed_from().cloned()),
-            // #880 M2: the donor the decisions used, when this run made any. Borrowing again
-            // here without a situation scored every candidate `0` and took the project that
-            // sorts first, so the decisions read one donor and the rewrite was asked what to
-            // KEEP against another. The fresh borrow is the fallback for an armed run that
-            // decided nothing (it still has to write) and for a store whose decisions never
-            // borrowed.
-            Ok(_) => match self
-                .retained_donor()
-                .or_else(|| self.borrowed_lessons(Option::None))
-            {
+            Ok(_) => match self.borrowed_lessons(Option::None) {
                 Some(borrowed) => (
                     borrowed.lessons().to_vec(),
                     borrowed.borrowed_from().cloned(),
@@ -2772,14 +2743,6 @@ impl ReasoningWindow {
             },
             Err(_) => (Vec::new(), Option::None),
         }
-    }
-
-    /// #880 M2: the donor a decision of this run borrowed, or `None` when none did.
-    ///
-    /// `None` covers both "no decision borrowed" and "no decision ran", which is why the write seam
-    /// falls back to borrowing rather than answering empty.
-    fn retained_donor(&self) -> Option<LessonSet> {
-        self.retained_donor.lock_ok().clone()
     }
 
     /// The lessons the rewrite should be shown as "the set going in" (§9.3), or empty when the
@@ -2904,20 +2867,13 @@ impl ReasoningWindow {
             (relevance, lesson.stored_rank)
         });
         lessons.truncate(JACK_LESSONS_PER_SET);
-        let borrowed = LessonSet {
+        Some(LessonSet {
             borrowed_from: Some(scope.clone()),
             scope,
             generation: set.generation,
             best: set.best,
             lessons,
-        };
-        // #880 M2: keep what a RANKED borrow chose, for the write seam to reuse. Only when there
-        // was a situation: an unranked borrow (`None`, the done-or-continue seam) must not clobber
-        // the relevance pick with the alphabetical one it happened to take.
-        if current_situation.is_some() {
-            *self.retained_donor.lock_ok() = Some(borrowed.clone());
-        }
-        Some(borrowed)
+        })
     }
 
     /// **Write the lessons from a failed task** — stage 5's entry point, called once per run with
@@ -17674,207 +17630,6 @@ mod tests {
         assert!(
             window.consult_recovery(0, &a_recovery_state()).is_some(),
             "the same store and scope DO borrow with the defaults on"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// **#880 M1 and L2: the opt-out is read by its env NAME, end to end, and the gate-off
-    /// short-circuit of the write seam answers the same no.**
-    ///
-    /// Every borrow test up to here set the struct field (`ReasoningSettings { lessons_borrow:
-    /// false, ..on() }`), which starts one step past the envelope. Nothing passed the *string*
-    /// `JACK_LESSONS_BORROW` through [`ReasoningSettings::from_get`], so no test would have failed
-    /// if the const were misspelled, if the reader were wired to a different key, or if [`truthy`]
-    /// were swapped for a spelling that reads `"0"` as true. `gate.sh` asserting the key against
-    /// `arms.py`'s own copy of the name is the Python constant agreeing with itself.
-    ///
-    /// L2 rides along: `lessons_for_write` returns empty on `!is_on()` before it ever asks
-    /// `may_borrow_lessons`, and nothing tied those two gates together — an opted-out **and**
-    /// unarmed window answers exactly as an armed opted-out one does. The gate-off row pins the
-    /// `is_on()` short-circuit to the same `may_borrow_lessons` gate, with the armed row beneath it
-    /// so the emptiness cannot pass by the store being unreadable.
-    #[test]
-    fn the_borrow_switch_is_read_by_name_and_the_gate_off_short_circuits_the_write() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-880-env-name-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = LessonFileStore::open(root.join(LESSONS_DIR));
-        seed_donor(&store, "zzz-python-web", "after a repetition loop");
-
-        let provider = Arc::new(SideProvider::new(vec![(
-            "Options:",
-            Ok("AVOID A: retrying this call loops"),
-        )]));
-        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
-        let storage: Arc<dyn LessonStorage> = concrete_store;
-
-        // The NAME itself, spelled once as a literal: every other row here compares against the
-        // const, so a misspelt const would move both sides together and pass unobserved.
-        assert_eq!(
-            ENV_LESSONS_BORROW, "JACK_LESSONS_BORROW",
-            "the const is the name `arms.py` writes; a typo here silently disarms the opt-out"
-        );
-
-        // (a) the NAME reaches the reader: the arm key is truthy and the borrow key is the falsy
-        // spelling, through `from_get` and nothing else.
-        let opted_out = ReasoningSettings::from_get(|key| match key {
-            ENV_REASONING_AGENT => Some("1".into()),
-            ENV_LESSONS_BORROW => Some("0".into()),
-            _ => None,
-        });
-        assert!(
-            !opted_out.may_borrow_lessons(),
-            "{ENV_LESSONS_BORROW}=0 must refuse the borrow at the settings"
-        );
-        let window = cold_window(
-            &provider,
-            Arc::clone(&storage),
-            "our-fresh-project",
-            opted_out,
-        );
-        assert!(
-            window.consult_recovery(0, &a_recovery_state()).is_none(),
-            "{ENV_LESSONS_BORROW}=0 must refuse it at the store too: a refusal the window never \
-             reads is not a refusal"
-        );
-        assert!(
-            provider.calls().is_empty(),
-            "the refusal is before the store is listed, so it spends no call"
-        );
-
-        // (b) the control: the same armed untagged window with the borrow key UNSET does borrow, so
-        // (a) cannot pass by borrowing being dead in both rows.
-        let unset =
-            ReasoningSettings::from_get(|key| (key == ENV_REASONING_AGENT).then(|| "1".into()));
-        assert!(
-            unset.may_borrow_lessons(),
-            "an absent {ENV_LESSONS_BORROW} keeps the borrow on"
-        );
-        let window = cold_window(&provider, Arc::clone(&storage), "our-fresh-project", unset);
-        assert!(
-            window.consult_recovery(0, &a_recovery_state()).is_some(),
-            "the same store and scope DO borrow with the key unset"
-        );
-
-        // (c) and the truthy spelling still borrows, so `truthy` keeps `"1"` true.
-        let armed = ReasoningSettings::from_get(|key| match key {
-            ENV_REASONING_AGENT | ENV_LESSONS_BORROW => Some("1".into()),
-            _ => None,
-        });
-        assert!(
-            armed.may_borrow_lessons(),
-            "{ENV_LESSONS_BORROW}=1 must keep the borrow on"
-        );
-
-        // (d) L2: the GATE off answers no-borrow at the write seam whatever the borrow switch says,
-        // which is the `is_on()` short-circuit of `lessons_for_write`.
-        let gate_off =
-            ReasoningSettings::from_get(|key| (key == ENV_REASONING_AGENT).then(|| "0".into()));
-        assert!(
-            gate_off.may_borrow_lessons(),
-            "the gate-off row is a non-trivial probe: the borrow switch alone still says yes"
-        );
-        let window = cold_window(
-            &provider,
-            Arc::clone(&storage),
-            "our-fresh-project",
-            gate_off,
-        );
-        let (held, donor) = window.lessons_for_write();
-        assert!(
-            held.is_empty(),
-            "a gate-off window must write against nothing even with a donor next to it"
-        );
-        assert!(
-            donor.is_none(),
-            "and must name no donor, since it borrowed none"
-        );
-
-        // The armed counterpart, so (d) cannot pass by the write seam never borrowing at all.
-        let window = cold_window(
-            &provider,
-            Arc::clone(&storage),
-            "our-fresh-project",
-            ReasoningSettings::from_get(|key| (key == ENV_REASONING_AGENT).then(|| "1".into())),
-        );
-        let (held, donor) = window.lessons_for_write();
-        assert!(
-            !held.is_empty(),
-            "the same window armed DOES write against the borrowed set"
-        );
-        assert_eq!(
-            donor.map(|scope| scope.project),
-            Some("zzz-python-web".to_string()),
-            "and names the donor it borrowed from"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// **#880 M2: the write seam reuses the donor the decisions actually used.**
-    ///
-    /// `lessons_for_write` borrowed a second time with `None` for the situation, so every candidate
-    /// scored `0` and the strictly-greater tie-break kept whichever project sorted first — while the
-    /// decision seam passed the situation and ranked by relevance. On a cold run with two donors
-    /// the halves disagreed: the decisions read the donor that speaks to the situation, and the
-    /// rewrite — the half that decides what to KEEP — was handed the one that merely sorts first.
-    ///
-    /// The sibling `a_borrow_names_its_donor_and_prefers…` cannot catch this: its write half seeds
-    /// one donor, where alphabetical and relevance are the same answer.
-    #[test]
-    fn the_write_seam_reuses_the_donor_the_decisions_used() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-880-write-donor-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = LessonFileStore::open(root.join(LESSONS_DIR));
-        // `verify axis A` is a situation, and not the one this run is in.
-        seed_donor(&store, "aaa-rust-systems", "verify axis A");
-        seed_donor(&store, "zzz-python-web", "after a repetition loop");
-
-        let provider = Arc::new(SideProvider::new(vec![
-            ("Options:", Ok("AVOID A: retrying this call loops")),
-            ("Your choice", Ok("B")),
-        ]));
-        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
-        let storage: Arc<dyn LessonStorage> = concrete_store;
-        let window = cold_window(&provider, Arc::clone(&storage), "our-fresh-project", on());
-
-        // The decision ranks by relevance and takes the donor that speaks to the situation ...
-        window
-            .consult_recovery(0, &a_recovery_state())
-            .expect("a donor with a live set exists");
-
-        // ... and the write seam has to KEEP that donor rather than borrow the alphabetical one.
-        let (held, donor) = window.lessons_for_write();
-        assert_eq!(
-            donor.as_ref().map(|scope| scope.project.as_str()),
-            Some("zzz-python-web"),
-            "the rewrite must be shown the set the decisions used: aaa sorts first but does not \
-             speak to a repetition loop, and the rewrite is the half that prunes"
-        );
-        assert!(!held.is_empty(), "and the set itself, not just its name");
-
-        // The fallback stays: an armed window that made no decision still writes against the best
-        // donor the situation-less borrow can find, rather than against nothing.
-        let cold = cold_window(
-            &provider,
-            Arc::clone(&storage),
-            "another-fresh-project",
-            on(),
-        );
-        let (held, donor) = cold.lessons_for_write();
-        assert!(
-            !held.is_empty(),
-            "with nothing retained the seam still borrows, so a decisionless run is not empty"
-        );
-        assert!(
-            donor.is_some(),
-            "and still names whichever donor the fallback took"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

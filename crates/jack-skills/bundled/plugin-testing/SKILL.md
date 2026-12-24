@@ -18,7 +18,7 @@ Do not re-test these by hand — validate does them and reports `check: detail`:
 
 - `manifest` — the manifest exists, parses, and names the plugin;
 - `hooks` — every hook command names a real, executable file in the root and answers a sample event
-  inside its own declared `timeout` (10s when it declares none) with `0` or `2`;
+  inside 10s with `0` or `2`;
 - `secrets` — no credential pasted into the plugin's own files;
 - `mcp` — every server command resolves, and a server-bearing plugin declares its `scope`;
 - `frontmatter` — every `SKILL.md` and `agents/*.md` opens with `name`/`description`;
