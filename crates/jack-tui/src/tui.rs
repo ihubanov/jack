@@ -2050,6 +2050,13 @@ pub struct TuiUi<B: Backend> {
     /// session can dispatch and the two sets cannot drift. Each carries the frontmatter description
     /// and argument-hint the menu shows (#350).
     slash_plugin_commands: Mutex<Vec<crate::slash_menu::LoadedCommand>>,
+    /// The session's DISCOVERED skills, as menu rows (`/dkg-issue-triage`), set once by the runner
+    /// ([`TuiUi::set_session_skills`]). Deliberately a separate list from the plugin commands:
+    /// a skill is OFFERED but NOT dispatched by the handler table — its line falls through to the
+    /// model, which loads the body with the Skill tool — and these rows are hidden under a bare `/`
+    /// so the dropdown grows only once the operator types a character (and the row is annotated
+    /// with the skill's own frontmatter description).
+    slash_skill_commands: Mutex<Vec<crate::slash_menu::LoadedCommand>>,
     /// The session working directory (#213, T-54), against which an `@`/path-like completion token
     /// is resolved. Set once by the runner ([`TuiUi::set_cwd`]); the default is `.`.
     cwd: Mutex<PathBuf>,
@@ -2432,6 +2439,7 @@ impl<B: Backend> TuiUi<B> {
             slash_off: Mutex::new(0),
             slash_menu_page: Mutex::new(0),
             slash_plugin_commands: Mutex::new(Vec::new()),
+            slash_skill_commands: Mutex::new(Vec::new()),
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             last_answer_source: Mutex::new(String::new()),
@@ -2609,8 +2617,30 @@ impl<B: Backend> TuiUi<B> {
     /// means the dropdown is closed. Selection resets to the first row.
     fn refresh_slash_menu(&self) {
         let text = self.composer.lock().unwrap().clone();
-        let extra = self.slash_plugin_commands.lock().unwrap().clone();
-        let extra_names: Vec<String> = extra.iter().map(|c| c.name.clone()).collect();
+        let mut extra_names: Vec<String> = self
+            .slash_plugin_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        // Discovered skills are hidden under a bare `/` — the dropdown must not grow from a
+        // built-in-sized list to one that also carries every user/project/plugin skill. They appear
+        // once at least one character follows the slash (`/d`, `/dkg-`). Plugin COMMANDS above keep
+        // their bare-`/` behavior (#535). Slash-menu only: a skill line still reaches the model
+        // exactly as typing it does today.
+        if text
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.trim().is_empty())
+        {
+            extra_names.extend(
+                self.slash_skill_commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.name.clone()),
+            );
+        }
         let cmds: Vec<String> = crate::slash_menu::matches_with(&text, &extra_names);
         // Commands win where both could apply (a lone `/word`); a real command match is never
         // shadowed by the path source. An absolute path (`/etc/h`) matches no command, so it falls
@@ -2633,6 +2663,10 @@ impl<B: Backend> TuiUi<B> {
     /// Called once at session start by the interactive runner, from the SAME parse the dispatcher
     /// resolves against — so a plugin command the menu offers is always one the session can
     /// dispatch, and the offered and dispatchable sets are equal by construction (#512).
+    ///
+    /// This equality covers PLUGIN COMMANDS only. Discovered skills are offered through the separate
+    /// [`TuiUi::set_session_skills`] and are deliberately NOT in the handler table: their line
+    /// falls through to the model, which loads the body with the Skill tool.
     pub fn set_plugin_commands(&self, commands: Vec<crate::slash_menu::LoadedCommand>) {
         // Refreshes (#922): the runner registers these AFTER the first frame is painted (#839),
         // while the key reader is already live — so a `/` typed into that startup window was
@@ -2641,6 +2675,19 @@ impl<B: Backend> TuiUi<B> {
         // the refresh is cheap: the `@`/path source is skipped until the text is path-like, and
         // with no text the dropdown stays closed.
         *self.slash_plugin_commands.lock().unwrap() = commands;
+        self.refresh_slash_menu();
+    }
+
+    /// Register the session's DISCOVERED skills as completion-menu rows, as typed
+    /// (`/dkg-issue-triage`, `/jack-dev:claim`), each with its frontmatter description.
+    ///
+    /// Called once at session start by the interactive runner from the SAME `skills::discovered`
+    /// set the dispatcher recognizes, so the menu offers a name the session can already invoke with
+    /// the Skill tool. They are offered, not dispatched (no handler arm), and are hidden under a
+    /// bare `/` — [`TuiUi::refresh_slash_menu`] applies both rules, so a menu row and a typed line
+    /// behave identically.
+    pub fn set_session_skills(&self, skills: Vec<crate::slash_menu::LoadedCommand>) {
+        *self.slash_skill_commands.lock().unwrap() = skills;
         self.refresh_slash_menu();
     }
 
@@ -9987,6 +10034,9 @@ impl<B: Backend> TuiUi<B> {
                     .lock()
                     .unwrap()
                     .iter()
+                    // A discovered skill is a menu row too, annotated with its own frontmatter
+                    // description — chained after the plugin commands so both are describable.
+                    .chain(self.slash_skill_commands.lock().unwrap().iter())
                     .map(|c| (c.name.clone(), c.description.clone(), c.usage.clone()))
                     .collect();
                 let loaded_row = |m: &str| -> Option<(String, Option<String>)> {
@@ -22839,6 +22889,45 @@ mod tests {
         assert!(
             !text.contains("a command this session loads"),
             "placeholder gone:\n{text}"
+        );
+    }
+
+    /// A discovered skill is offered in the dropdown, annotated with its own description, but the
+    /// skill row is HIDDEN under a bare `/` — while a plugin command keeps its bare-`/` behavior.
+    /// The dropdown must not grow to every user/project/plugin skill on an empty slash.
+    #[test]
+    fn discovered_skills_are_hidden_on_bare_slash_and_offered_once_typed() {
+        let ui = TuiUi::new(TestBackend::new(100, 20));
+        ui.set_plugin_commands(vec![crate::slash_menu::LoadedCommand {
+            name: "/probeplug:probe-cmd".to_string(),
+            description: "plugin command".to_string(),
+            usage: None,
+        }]);
+        ui.set_session_skills(vec![crate::slash_menu::LoadedCommand {
+            name: "/dkg-issue-triage".to_string(),
+            description: "SKILLDESCZZZ".to_string(),
+            usage: None,
+        }]);
+        // Bare `/`: built-ins and plugin COMMANDS only — no skill rows.
+        ui.set_composer("/");
+        let bare = ui.slash_menu_matches();
+        assert_eq!(
+            bare.len(),
+            crate::slash_menu::COMMANDS.len() + 1,
+            "bare `/` carries every built-in plus the one plugin command, and no skill: {bare:?}"
+        );
+        assert!(!bare.iter().any(|m| m == "/dkg-issue-triage"));
+        assert!(
+            bare.iter().any(|m| m == "/probeplug:probe-cmd"),
+            "plugin commands keep their bare-`/` behavior"
+        );
+        // One character after the slash brings the skill in, once.
+        ui.set_composer("/dkg-");
+        assert_eq!(ui.slash_menu_matches(), vec!["/dkg-issue-triage"]);
+        let text = frame(&ui);
+        assert!(
+            text.contains("SKILLDESCZZZ"),
+            "the skill row is annotated with its own description:\n{text}"
         );
     }
 

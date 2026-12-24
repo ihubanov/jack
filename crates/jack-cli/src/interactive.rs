@@ -5474,15 +5474,34 @@ pub async fn run_interactive(
     // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
     // choice, declared non-coverage against the observed CLI).
-    let slash_skills: Vec<String> = if disable_slash_commands {
+    //
+    // The menu rows are built from the SAME discovered set, deduped by name (first in discovery
+    // order wins — the layer `SkillSet::get` resolves, so the offered row is the body a typed line
+    // loads). A skill present at both the user and project tier therefore lists ONCE, and the
+    // plugin namespacing (`<plugin>:<skill>`) is preserved because it is part of the name.
+    let skill_rows: Vec<jack_tui::slash_menu::LoadedCommand> = if disable_slash_commands {
         Vec::new()
     } else {
-        crate::skills::discovered(&config_home, &cwd, plugin_dirs)
-            .skills()
-            .iter()
-            .map(|s| s.name.clone())
-            .collect()
+        jack_tui::slash_menu::dedupe_loaded(
+            crate::skills::discovered(&config_home, &cwd, plugin_dirs)
+                .skills()
+                .iter()
+                .map(|s| jack_tui::slash_menu::LoadedCommand {
+                    name: format!("/{}", s.name),
+                    description: if s.description.trim().is_empty() {
+                        "a skill this session loads".to_string()
+                    } else {
+                        s.description.clone()
+                    },
+                    usage: None,
+                })
+                .collect(),
+        )
     };
+    let slash_skills: Vec<String> = skill_rows
+        .iter()
+        .map(|row| row.name.trim_start_matches('/').to_string())
+        .collect();
     // #535: the `--plugin-dir` roots' `commands/*.md`, parsed ONCE at session start. Before this
     // the commands were loaded (`plugin_cmd::plugin_payloads`) and dispatched by nobody, so a lane
     // driven by the jack-dev role plugin had no working `/claim` or `/standup` at all. The same
@@ -5511,6 +5530,7 @@ pub async fn run_interactive(
         })
         .collect();
     ui.set_plugin_commands(loaded_commands);
+    ui.set_session_skills(skill_rows);
     // #306 S1: how long the inbox must stay quiet before a burst is relayed as ONE autonomous
     // turn. Two children finishing "together" complete within a few milliseconds of each other;
     // restarting this window on every arrival coalesces them, while a report that lands later
