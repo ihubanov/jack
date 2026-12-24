@@ -1108,6 +1108,18 @@ fn load_shown(config_home: &std::path::Path) -> std::collections::BTreeSet<Strin
 /// extra directory read as a plugin Jack had rejected, which is what the operator reported. A root
 /// with no manifest is not a plugin at all (E4) and stays silent, exactly as it does for every
 /// other kind.
+///
+/// #883 L1: it is handed the roots a SESSION LOADS (`roots.kept`), not
+/// `PluginRoots::for_report()`. Every caller is a surface whose subject is the load set — the
+/// `agents` roster, the `skills`/`commands`/`hooks` listings, and the session/dump path — and the
+/// warning's own sentence promises the plugin still loads ("ignored, the plugin still loads"). The
+/// trust gate withholds a root from that load set, so warning about a withheld root's `bin/` would
+/// promise a load the gate withheld; #382's report-the-withheld rule is about MCP servers that did
+/// not RUN, and those surfaces name them through `for_report()` already.
+///
+/// The ledger key is a second reason not to fold this into the payload walk:
+/// `PluginPayloads::unconsumed` yields `(plugin, entry)` pairs, which drop the plugin VERSION the
+/// `plugin@version` key needs (#167), so the version and the sentence stay here.
 pub fn report_unconsumed(roots: &[std::path::PathBuf]) {
     report_unconsumed_at(roots, &crate::config_home());
 }

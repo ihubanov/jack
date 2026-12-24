@@ -71,6 +71,18 @@ fn plugin_root(dir: &Path, name: &str) {
     .expect("skill");
 }
 
+/// Record `home` as a TRUSTED workspace — a JSON array of canonical paths under the config home,
+/// the shape a real operator's record has.
+///
+/// Needed since #866 gated the cwd's own plugin stores on workspace trust: the fixture that installs
+/// into `<cwd>/.jack/plugin` expects it to load, which only happens once the tree is trusted.
+fn trust_workspace(home: &Path) {
+    let canonical = fs::canonicalize(home).expect("canonicalise the scratch cwd");
+    let body = serde_json::to_string(&vec![canonical.to_string_lossy().into_owned()])
+        .expect("trust record is JSON");
+    fs::write(home.join(jack_config::TRUST_RECORD_NAME), body).expect("write trust record");
+}
+
 /// Run `jack` with a scratch config home; `cwd` is the scratch root, never the checkout.
 fn jack(home: &Path, args: &[String]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -155,6 +167,7 @@ fn a_symlink_to_a_plugin_dir_loads_once_alongside_it() {
 #[test]
 fn a_project_plugin_also_passed_relative_loads_once() {
     let home = Scratch::new("discovery");
+    trust_workspace(&home.path);
     let project = home.path.join(".jack").join("plugin");
     plugin_root(&project, "dup");
 

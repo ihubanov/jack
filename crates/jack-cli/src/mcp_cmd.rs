@@ -114,16 +114,19 @@ pub enum McpCommand {
 /// Dispatch `jack mcp <cmd>` (#170). `mcp_config`/`strict` are the top-level `--mcp-config` /
 /// `--strict-mcp-config` values, so `mcp list`/`get` discover from the same locations the turn
 /// path does. `plugin_dirs` is that same location set's #572 half: the session's plugin roots, so
-/// `mcp list` and `--dump-mcp` cannot disagree about which servers a plugin contributes.
+/// `mcp list` and `--dump-mcp` cannot disagree about which servers a plugin contributes. `withheld`
+/// is the roots the workspace trust gate held back (#883 M2) — they are still reported, never
+/// spawned, so this surface and the dump agree about them too.
 pub async fn run(
     cmd: &McpCommand,
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
+    withheld: &[PathBuf],
 ) -> ExitCode {
     match cmd {
-        McpCommand::List => list(mcp_config, strict, plugin_dirs).await,
-        McpCommand::Get { name } => get(name, mcp_config, strict, plugin_dirs),
+        McpCommand::List => list(mcp_config, strict, plugin_dirs, withheld).await,
+        McpCommand::Get { name } => get(name, mcp_config, strict, plugin_dirs, withheld),
         McpCommand::Add { extra } => add(extra),
         McpCommand::ResetProjectChoices => reset_project_choices(),
         McpCommand::Remove { .. } | McpCommand::AddJson { .. } | McpCommand::Serve { .. } => {
@@ -141,11 +144,20 @@ pub async fn run(
 /// `.jack/settings.json`, the project plugin root) is NOT spawned — the row says it was not
 /// started because the workspace is untrusted and names the trust step. An explicit
 /// `--mcp-config` or a `user-settings` server is not cwd-scoped and still spawns as before.
-async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
+///
+/// #883 M2: a server from a root in `withheld` is not started either, whatever its own scoping —
+/// a held-back store pin lives outside the cwd, so `cwd_scoped` alone reported it startable, and
+/// `--dump-mcp` said the same. Both surfaces now read the carried rule, so both are right.
+async fn list(
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+    withheld: &[PathBuf],
+) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
     };
-    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
+    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs, withheld) {
         Ok(servers) => servers,
         Err(code) => return code,
     };
@@ -156,7 +168,7 @@ async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -
     println!();
     for server in &servers {
         let label = command_line(server);
-        if server.cwd_scoped && !trusted {
+        if server.withheld || (server.cwd_scoped && !trusted) {
             eprintln!("{}", dump::untrusted_skip_line(&server.name));
             println!(
                 "{}: {} - \u{2717} Not started (workspace is untrusted; run `jack --trust-workspace`)",
@@ -204,11 +216,17 @@ fn command_line(server: &dump::DiscoveredServer) -> String {
 }
 
 /// `mcp get <name>` — an unknown name is the observed refusal; a found server prints [`describe`].
-fn get(name: &str, mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
+fn get(
+    name: &str,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+    withheld: &[PathBuf],
+) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
     };
-    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
+    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs, withheld) {
         Ok(servers) => servers,
         Err(code) => return code,
     };
@@ -514,7 +532,7 @@ mod tests {
             config_home: PathBuf::from("/tmp"),
             layers: layers.clone(),
         };
-        discover_server_configs(&ctx, None, false, &[]).unwrap()
+        discover_server_configs(&ctx, None, false, &[], &[]).unwrap()
     }
 
     use crate::dump::discover_server_configs;
