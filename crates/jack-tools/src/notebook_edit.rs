@@ -344,7 +344,25 @@ impl Tool for NotebookEdit {
         let cell_id = input.get("cell_id").and_then(Value::as_str);
         let supplied_type = input.get("cell_type").and_then(Value::as_str);
 
-        let path = PathBuf::from(notebook_path);
+        // #856: resolved the way `Write`/`Edit` resolve — `~` is the running user's home and a
+        // RELATIVE path is against the call's `cwd`, so the policy check below judges the file the
+        // tool actually opens rather than one spelled against the process cwd. The extension test
+        // stays on the given spelling: resolution cannot change a leaf's extension.
+        let given = crate::home::expand_tilde(&PathBuf::from(notebook_path));
+        let path = if given.is_absolute() {
+            given
+        } else {
+            ctx.cwd.join(given)
+        };
+        // #856: Jack's own policy paths — checked BEFORE the extension gate, and before the scope
+        // and read-first gates. Before the extension gate on purpose: a policy layer is a `.json`,
+        // so a model told to change its own settings may well reach for this tool, and the
+        // extension error is an ordinary `harness_error` the loop can convert into a wait-watcher.
+        // The ownership message is `guard_denied` and says "edit it yourself", so it stops the
+        // conversion (#813). The extension test below now only answers for NON-policy paths.
+        if let Some(refusal) = crate::policy_paths::refusal_for(&path, &ctx.cwd) {
+            return Outcome::guard_denied(refusal);
+        }
         if !notebook::is_notebook_path(&path) {
             return Outcome::error(format!(
                 "NotebookEdit: {notebook_path} is not a Jupyter notebook (.ipynb)"
@@ -557,6 +575,70 @@ mod tests {
         let t = NotebookEdit::new(ledger::new_ledger());
         ledger::record(&t.ledger, path);
         t
+    }
+
+    /// #856: a notebook inside a policy DIRECTORY is refused. The `.ipynb` leaf keeps the extension
+    /// gate satisfied even though the policy check now runs ahead of it, so this covers the
+    /// directory arm without relying on that ordering.
+    #[tokio::test]
+    async fn a_notebook_inside_the_plugin_directory_is_refused() {
+        let dir = std::env::temp_dir()
+            .join(".jack")
+            .join("plugin")
+            .join("jack-dev");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("demo.ipynb");
+        std::fs::write(&target, body()).unwrap();
+        let out = tool_with(&target)
+            .call(
+                json!({ "notebook_path": target.to_str().unwrap(), "new_source": "x",
+                        "cell_id": "aaa111" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("plugin directory"), "{reason}");
+        assert!(reason.contains("operator"), "{reason}");
+        // Refused, not applied: the fixture is the bytes it was written with.
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), body());
+    }
+
+    /// #856: a POLICY FILE is a `.json`, not an `.ipynb`, so this tool used to answer with the
+    /// extension error — a plain `harness_error` the loop can wait-watch — and never reached the
+    /// guard. The policy check now runs first, so the ownership answer is the one that shows.
+    ///
+    /// `settings.local.json` is named explicitly: it is the fourth `SettingsLayers` field and the
+    /// per-project operator override, which no arm covered before this test.
+    #[tokio::test]
+    async fn the_local_settings_file_is_refused_before_the_extension_gate() {
+        let project = std::env::temp_dir().join(".jack");
+        std::fs::create_dir_all(&project).unwrap();
+        let target = project.join("settings.local.json");
+        let out = tool_with(&target)
+            .call(
+                json!({ "notebook_path": target.to_str().unwrap(), "new_source": "x",
+                        "cell_id": "aaa111" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("settings.local.json"), "{reason}");
+        assert!(reason.contains("project local settings file"), "{reason}");
+        // The extension error must NOT be what answered, or the ownership reason is lost.
+        assert!(!reason.contains("not a Jupyter notebook"), "{reason}");
+        assert!(reason.contains("operator"), "{reason}");
     }
 
     fn body() -> String {
