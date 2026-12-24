@@ -1572,10 +1572,7 @@ fn harden_line(line: &str) -> String {
 
 /// Canonical form used for allowlist membership: trimmed, bracketed IPv6 unwrapped, lowercased,
 /// and a trailing root dot removed.
-///
-/// `pub(crate)` since #861: the URL latch's host classifier needs the same canonical form, so that
-/// `http://localhost./` reads as `localhost` there too, and there is one definition of it.
-pub(crate) fn normalize_host(host: &str) -> String {
+fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = host
         .strip_prefix('[')
