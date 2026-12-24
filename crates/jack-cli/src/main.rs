@@ -238,6 +238,18 @@ mod herdr_launch;
 // caller, so a default build compiles it nowhere.
 #[cfg(feature = "live-transport")]
 mod adopt_probe;
+// #860: the live session's added roots (`/add-dir`, `/add-write-dir`), shared by the slash
+// handlers and every reader that has to honour them.
+//
+// #895 L3: NOT gated behind `live-transport`. The handler above it is, but the module is plain
+// `std` + `jack_perm`, and gating it meant the only unit tests for it compiled out of a default
+// build — a plain `cargo test` proved nothing about it. In a build that has no handler the module
+// is simply unreferenced, which is what the `dead_code` allow covers.
+#[cfg_attr(
+    not(all(feature = "live-transport", feature = "tui")),
+    allow(dead_code)
+)]
+mod added_dirs;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -696,13 +708,6 @@ struct Cli {
     /// TUI colour theme: toxic (the default), dark, light or mono. `irc` is an alias for `toxic`.
     #[arg(long = "theme", value_name = "theme")]
     theme: Option<String>,
-
-    // Outranks `ui.quiet` in settings; `/quiet` still switches it mid-session. Interactive only: `-p`
-    // output never changes, because a script that lost its lines would break. `--quiet=false` turns
-    // off a setting that is on; the `=` is required so `--quiet "prompt"` keeps its prompt.
-    /// Show tool calls, thoughts and narration as one line each (interactive only).
-    #[arg(long = "quiet", value_name = "bool", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
-    quiet: Option<bool>,
 
     // Additional directories to allow **tool read access** to (#142), beyond the workspace root.
     // Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
@@ -2802,7 +2807,6 @@ async fn run(mut cli: Cli) -> ExitCode {
                 &roots,
                 cli.worktree.as_deref(),
                 cli.theme.as_deref(),
-                cli.quiet,
                 _herdr_state,
                 // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
                 // malformed id; `session_plan` above has already treated it as a fresh session.

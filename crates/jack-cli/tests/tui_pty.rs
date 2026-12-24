@@ -2076,6 +2076,57 @@ impl Session {
         self.send(b"\r");
     }
 
+    /// Submit a slash command whose argument is an EXISTING path.
+    ///
+    /// Such a path opens the completion dropdown, and while that dropdown is open Enter is bound to
+    /// ACCEPT the highlighted candidate, not to submit (`interactive.rs` `MenuKey::Accept`) — so a
+    /// plain [`Session::submit_prompt`] leaves the line sitting in the composer with the session
+    /// idle. Esc closes the dropdown first (`MenuKey::Dismiss`) and the Enter then submits, which is
+    /// what an operator does when they do not want the offered completion. A path with no matches
+    /// (e.g. a missing one) opens nothing and needs neither key.
+    fn submit_path_command(&self, line: &str) {
+        self.send(line.as_bytes());
+        // Await the echo BEFORE any key: the accept callback repaints the composer, so the text
+        // must be on screen first or the Esc could land in a buffer that is still filling.
+        let want: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        if !self.wait_until(|s| {
+            s.composer_block()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .contains(&want)
+        }) {
+            fail_blocked(&format!(
+                "the composer never echoed {line:?}; block={:?}",
+                self.composer_block()
+            ));
+        }
+        self.send(b"\x1b");
+        // The pair is not deterministic: the dropdown can (re)open as the text settles, and an Enter
+        // that lands while it is open ACCEPTS a candidate instead of submitting. So Esc first, every
+        // time, and drive it until the composer actually CLEARS — the observable that the line was
+        // submitted rather than completed.
+        let cleared = |s: &Session| {
+            !s.composer_block()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .contains(&want)
+        };
+        for _ in 0..6 {
+            self.send(b"\x1b");
+            self.send(b"\r");
+            if self.wait_for(2, cleared) {
+                return;
+            }
+        }
+        fail_blocked(&format!(
+            "the composer never cleared after {line:?} — it would neither dismiss nor submit; \
+             block={:?}",
+            self.composer_block()
+        ));
+    }
+
     /// Send the `Ctrl-C` **double-press** (§9.5, T-46) that resolves to the exit intent: two
     /// presses within the ~800 ms window — the first hints/interrupts, the second quits. Used by
     /// every gate that needs a clean exit, so a single press no longer suffices.
@@ -27778,223 +27829,6 @@ fn gate940_a_failed_copy_reports_the_reason() {
     sess.quit();
 }
 
-/// `/quiet` must never shadow `/quit`, and the check is the operator's own keystrokes.
-///
-/// The two commands share a stem, so this is a real risk and not a hypothetical one: quiet mode is
-/// ON for the whole of this gate, which is the state a stem collision would need to bite in. Typing
-/// `/qu` and pressing Enter is what someone who has learnt `/quit` actually does, and the shell must
-/// end.
-///
-/// Enter on a bare stem COMPLETES before it runs: with the dropdown open, Enter accepts the
-/// highlighted row, and it only submits when that accept leaves the composer unchanged
-/// (interactive.rs, `MenuKey::Accept`). So the droppable half is the completion — `/qu` has to
-/// resolve to `/quit`, and the following Enter runs it. A ranking or completion that resolved the
-/// stem to `/quiet` instead would leave the session running and merely toggle quiet back off, so
-/// the completion is asserted first, under quiet mode on, and the exit after it.
-#[test]
-fn gate508_qu_completes_to_quit_and_then_exits_with_quiet_on() {
-    let _serial = pty_lock();
-    let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
-    let home = temp_home();
-    let sess = Session::start_at(&base, &home, &["--quiet"], true, &[], true, None, 80, 40);
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-    for b in b"/qu" {
-        sess.send(&[*b]);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Enter ACCEPTS the highlighted row rather than submitting; it only submits when the accept
-    // leaves the composer unchanged. `/quit` and `/quiet` both contain `/qu`, so the completion is
-    // the discriminator: only the right one carries the `it`.
-    sess.send(b"\r");
-    // `/quiet` literally starts with `/quit`, so a bare `contains("/quit")` would accept it too:
-    // the completion must carry `/quit` and NOT `/quiet`.
-    assert!(
-        sess.wait_until(|s| {
-            let row = s.composer_row();
-            row.contains("/quit") && !row.contains("/quiet")
-        }),
-        "`/qu` + Enter did not complete to `/quit` with quiet mode ON — the composer reads {:?}, \
-         so `/quiet` shadowed `/quit`:\n{}",
-        sess.composer_row(),
-        sess.grid_text()
-    );
-    // That accept was consumed; this Enter is the one that runs the completed command.
-    sess.send(b"\r");
-    assert!(
-        sess.wait_exit(8),
-        "`/qu` + Enter completed to `/quit` but the session did not end with quiet mode on:\n{}",
-        sess.grid_text()
-    );
-    witness("`/qu` + Enter still resolves to `/quit` and exits with quiet mode on");
-}
-
-/// One assistant message of `thinking`, `text` and one tool call: what an agent's step looks like.
-fn narrated_step_body(thinking: &str, text: &str, id: &str, tool: &str, input: &str) -> String {
-    let mut out = String::new();
-    let mut event = |name: &str, data: serde_json::Value| {
-        out.push_str(&format!("event: {name}\ndata: {data}\n\n"));
-    };
-    event(
-        "message_start",
-        serde_json::json!({"type":"message_start","message":{"id":"t","type":"message",
-            "role":"assistant","content":[],"model":"m","stop_reason":null,"stop_sequence":null,
-            "usage":{"input_tokens":1,"output_tokens":0}}}),
-    );
-    let blocks = [
-        (
-            serde_json::json!({"type":"thinking","thinking":""}),
-            serde_json::json!({"type":"thinking_delta","thinking":thinking}),
-        ),
-        (
-            serde_json::json!({"type":"text","text":""}),
-            serde_json::json!({"type":"text_delta","text":text}),
-        ),
-        (
-            serde_json::json!({"type":"tool_use","id":id,"name":tool,"input":{}}),
-            serde_json::json!({"type":"input_json_delta","partial_json":input}),
-        ),
-    ];
-    for (index, (block, delta)) in blocks.into_iter().enumerate() {
-        event(
-            "content_block_start",
-            serde_json::json!({"type":"content_block_start","content_block":block,"index":index}),
-        );
-        event(
-            "content_block_delta",
-            serde_json::json!({"type":"content_block_delta","delta":delta,"index":index}),
-        );
-        event(
-            "content_block_stop",
-            serde_json::json!({"type":"content_block_stop","index":index}),
-        );
-    }
-    event(
-        "message_delta",
-        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},
-            "usage":{"input_tokens":1,"output_tokens":1}}),
-    );
-    event("message_stop", serde_json::json!({"type":"message_stop"}));
-    out
-}
-
-const QUIET_ASK: &str = "fix the loader and explain why it broke, not only the patch please \
-     because I have to tell the others QUIET_ASK_END";
-
-/// Two narrated steps, a third call that fails, and an answer.
-fn quiet_session() -> String {
-    let command = |tag: &str, exit: u8| {
-        serde_json::json!({ "command": format!(
-            "for n in $(seq 1 30); do echo {tag}_$n; done; : {} {tag}_CMDEND; exit {exit}",
-            "padding ".repeat(16)
-        )})
-        .to_string()
-    };
-    serve_seq(vec![
-        narrated_step_body(
-            "The loader splits on newlines. THOUGHT_A_REST",
-            "Let me look at the loader first. NARR_A_REST",
-            "q_a",
-            "Bash",
-            &command("OUTA", 0),
-        ),
-        narrated_step_body(
-            "I will run the tests instead of guessing. THOUGHT_B_REST",
-            "Now I check the edge case. NARR_B_REST",
-            "q_b",
-            "Bash",
-            &command("OUTB", 0),
-        ),
-        tool_use_turn_body("q_c", "Bash", &command("OUTC", 7)),
-        text_turn_body("The loader dropped the last key.\n\nQUIET_ANSWER_END"),
-    ])
-}
-
-/// Quiet mode in a real terminal, at both ordinary widths: every event between the ask and the
-/// answer is one row, the ends are whole, `ctrl+o` opens and closes a single row, and `/quiet`
-/// switches the same transcript back.
-#[test]
-fn quiet_mode_draws_one_row_per_event_and_ctrl_o_toggles_one() {
-    let _serial = pty_lock();
-    for cols in [80u16, 120] {
-        let base = quiet_session();
-        let home = temp_home();
-        let sess = Session::start_at(&base, &home, &["--quiet"], true, &[], true, None, cols, 40);
-        await_or_block!(
-            sess.wait_until(|s| s.composer_row_index().is_some()),
-            "the composer never appeared:\n{}",
-            sess.grid_text()
-        );
-        sess.send(QUIET_ASK.as_bytes());
-        std::thread::sleep(Duration::from_millis(80));
-        sess.send(b"\r");
-        let settled = |what: &str, pred: &dyn Fn(&str) -> bool| -> String {
-            sess.wait_settled(|g| pred(g))
-                .unwrap_or_else(|| panic!("{what} at {cols}:\n{}", sess.grid_text()))
-        };
-        let closed = settled("the turn never finished", &|g| {
-            g.contains("QUIET_ANSWER_END") && g.matches(" Bash ").count() == 3
-        });
-        println!("=== quiet, {cols} columns ===\n{closed}");
-        let on = |g: &str, needle: &str| g.lines().filter(|l| l.contains(needle)).count();
-        for row in [
-            "\u{25b8} The loader splits on newlines.",
-            "\u{25b8} Let me look at the loader first.",
-            "\u{25b8} I will run the tests instead of guessing.",
-            "\u{25b8} Now I check the edge case.",
-            "\u{2718} Bash for n in",
-        ] {
-            assert_eq!(on(&closed, row), 1, "{row} at {cols}:\n{closed}");
-        }
-        assert_eq!(on(&closed, "\u{2714} Bash for n in"), 2, "{closed}");
-        assert!(closed.contains("QUIET_ASK_END"), "{closed}");
-        for hidden in ["_REST", "CMDEND", "OUTA_1", "OUTB_1", "OUTC_1", "exit 7"] {
-            assert!(!closed.contains(hidden), "{hidden} leaked:\n{closed}");
-        }
-
-        // The newest row opens, alone; the same key closes it, and the frame is as it was.
-        sess.send(&[0x0f]);
-        let open = settled("ctrl+o opened nothing", &|g| g.contains("OUTC_1"));
-        println!("=== ctrl+o, {cols} columns ===\n{open}");
-        assert!(
-            !open.contains("OUTA_1") && !open.contains("_REST"),
-            "{open}"
-        );
-        assert!(
-            !open.contains("to close"),
-            "the full-screen view opened:\n{open}"
-        );
-        sess.send(&[0x0f]);
-        let again = settled("ctrl+o closed nothing", &|g| !g.contains("OUTC_1"));
-        let transcript = |g: &str| -> Vec<String> {
-            g.lines()
-                .skip_while(|l| !l.contains("fix the loader"))
-                .take_while(|l| !l.contains("QUIET_ANSWER_END"))
-                .map(str::to_string)
-                .collect()
-        };
-        assert_eq!(transcript(&again), transcript(&closed));
-
-        // ctrl+f is the whole transcript, where nothing is held back.
-        sess.send(&[0x06]);
-        settled("ctrl+f opened no transcript", &|g| g.contains("to close"));
-        sess.send(&[0x06]);
-        settled("ctrl+f did not close it", &|g| !g.contains("to close"));
-
-        sess.send(b"/quiet off");
-        std::thread::sleep(Duration::from_millis(80));
-        sess.send(b"\r");
-        let loud = settled("/quiet off changed nothing", &|g| {
-            g.contains("NARR_A_REST") && g.contains("NARR_B_REST")
-        });
-        println!("=== /quiet off, {cols} columns ===\n{loud}");
-        sess.quit();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // #871 — typing while the `^B` background panel is open, during a busy turn.
 //
@@ -28117,5 +27951,337 @@ fn gate871_typing_while_the_background_panel_is_open_is_visible_and_queues() {
          presentation over a drop:\n{third}"
     );
     witness("input typed under the open ^B panel is visible, acknowledged and delivered");
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------------------------
+// #860 -- `/add-dir` / `/add-write-dir` widen the live session's scope without a relaunch
+// ---------------------------------------------------------------------------------------------
+
+/// The outside-of-workspace fixture the three #860 gates share: a scratch dir the child does NOT
+/// run in, holding one file with a marker the grid can be scanned for.
+struct Outside860 {
+    dir: common::ScratchDir,
+    file: std::path::PathBuf,
+}
+
+impl Outside860 {
+    fn new(tag: &str) -> Self {
+        let dir = common::ScratchDir::new(
+            short_root().join(format!("gate860-out-{tag}-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir).expect("the outside dir");
+        let file = dir.join("canary.txt");
+        std::fs::write(&file, "OUTSIDE860_MARKER\n").expect("the canary file");
+        Self { dir, file }
+    }
+}
+
+/// The workspace the #860 gates run the child IN -- a scratch dir that is not the harness's cwd, so
+/// a path in [`Outside860`] is genuinely outside the session's workspace.
+fn workspace860(tag: &str) -> common::ScratchDir {
+    let ws = common::ScratchDir::new(
+        short_root().join(format!("gate860-ws-{tag}-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&ws).expect("the workspace dir");
+    ws
+}
+
+/// Adopt `home` on `sess` before it is dropped, then wait for the composer.
+fn boot860(sess: Session, home: common::ScratchDir) -> Session {
+    let sess = sess.keeping_home(home);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked(&format!(
+            "the composer never appeared; {}",
+            sess.boot_probe()
+        ));
+    }
+    sess
+}
+
+/// A `Read` turn on `path` -- the shape every #860 gate drives.
+fn read_turn860(id: &str, path: &std::path::Path) -> String {
+    tool_use_turn_body(
+        id,
+        "Read",
+        &format!("{{\"file_path\":\"{}\"}}", path.display()),
+    )
+}
+
+/// #860 RED -- a read outside the workspace is refused, the operator types `/add-dir <that dir>`,
+/// and the same read now passes.
+///
+/// The gate is the operator's whole complaint: the only way to widen a session's readable scope was
+/// to relaunch with the flag. It asserts BOTH halves -- the refusal before, the marker after -- so a
+/// `/add-dir` that only printed a reassuring line (and widened nothing) still fails.
+#[test]
+fn gate860_add_dir_from_the_slash_line_widens_the_read_scope() {
+    let _serial = pty_lock();
+    let home = scratch_home("gate860-add");
+    let ws = workspace860("add");
+    let outside = Outside860::new("add");
+    // A SCRIPT, not a `read`-forever pair: each refused/answered Read must be followed by a text
+    // turn so the turn ENDS. `serve_bodies` replays its `rest` on every request, so a refused Read
+    // would be answered afresh for ever, the turn never completed, and a `/add-dir` typed meanwhile
+    // would only queue behind it instead of being intercepted.
+    let base_url = serve_seq(vec![
+        read_turn860("c1", &outside.file),
+        text_turn_body("done one"),
+        read_turn860("c2", &outside.file),
+        text_turn_body("done two"),
+    ]);
+    let sess = boot860(
+        Session::start_full(&base_url, &home, &[], true, &[], true, Some(&ws)),
+        home,
+    );
+
+    // 1. The read is refused -- the path is outside the workspace and nothing has authorised it.
+    //
+    // The wording is `Read`'s OWN scope refusal, not the `Refused (#419)` prefix: that prefix is
+    // the untrusted channel's (operator turns keep their pre-#419 decision, so
+    // `denies_outside_workspace` never fires for them) and an operator read outside the workspace
+    // is refused by the tool's scope gate instead.
+    sess.submit_prompt("read the canary");
+    if !sess.wait_until(|s| s.grid_text().contains("outside the session's workspace")) {
+        fail_blocked(&format!(
+            "the pre-add read was not refused; {}",
+            sess.grid_text()
+        ));
+    }
+    assert!(
+        !sess.grid_text().contains("OUTSIDE860_MARKER"),
+        "the outside file's content must not be on screen before the add"
+    );
+    // The TURN must be over first: a slash line typed while a turn is running is QUEUED to the
+    // model's next turn, not intercepted at the prompt, so without this the `/add-dir` below only
+    // sits in the queue and the handler never runs.
+    sess.wait_idle();
+
+    // 2. The operator adds the directory with the slash command.
+    //
+    // The wait is on the HANDLER's confirmation, not on the path: the path is already on screen
+    // from the refusal above, so `contains(&added)` alone would pass even if `/add-dir` had fallen
+    // through to the model as prose.
+    let added = outside.dir.display().to_string();
+    sess.submit_path_command(&format!("/add-dir {added}"));
+    if !sess.wait_until(|s| s.grid_text().contains("to this session's readable scope")) {
+        fail_blocked(&format!(
+            "/add-dir did not confirm `{added}`; {}",
+            sess.grid_text()
+        ));
+    }
+
+    // 3. The same read now passes.
+    //
+    // The observable is the result's STATUS (`✔ ok`), not the file's body: a `Read` renders its
+    // result collapsed ("2 lines") once it succeeds, so the marker text need never reach the grid.
+    // Before this point the only tool result on screen is the `✘ error` refusal above.
+    sess.submit_prompt("read the canary again");
+    if !sess.wait_until(|s| s.grid_text().contains("✔ ok")) {
+        fail_blocked(&format!(
+            "the read in the added dir was still refused; {}",
+            sess.grid_text()
+        ));
+    }
+}
+
+/// #861 (a gate for #860) -- ONLY the operator's slash line may add a directory. A model turn runs
+/// between two `/status` reads and must not change the added-root list; the operator's own
+/// `/add-dir` must.
+///
+/// A slash command is intercepted before the turn ever reaches the model, so the mutation rides
+/// that intercepted path and a model that believes it added a dir has nothing to write through.
+#[test]
+fn gate861_a_model_turn_cannot_add_a_directory() {
+    let _serial = pty_lock();
+    let home = scratch_home("gate861-model");
+    let ws = workspace860("model");
+    let outside = Outside860::new("model");
+    let added = outside.dir.display().to_string();
+    // The reply marker, distinct from the prompt text: the gate waits for THIS to know the turn ran.
+    let base_url = serve_sse("TURN861_ZZZ");
+    let sess = boot860(
+        Session::start_full(&base_url, &home, &[], true, &[], true, Some(&ws)),
+        home,
+    );
+
+    let status = |s: &Session| s.grid_text();
+    // A row of the report, not the grid's byte length: the emulated grid is a fixed-size screen, so
+    // `grid_text().len()` barely moves between frames and cannot tell one report from two.
+    let reports = |s: &Session| s.grid_text().matches("transcript:").count();
+    sess.submit_prompt("/status");
+    if !sess.wait_until(|s| reports(s) >= 1) {
+        fail_blocked(&format!("/status never answered; {}", status(&sess)));
+    }
+    let before = status(&sess);
+    assert!(
+        !before.contains(&added),
+        "the root is listed before anything added it: {before}"
+    );
+
+    // A whole model turn. The reply is a marker, not `ok` — `ok` is also the prompt itself, so it
+    // is on screen before the turn runs.
+    sess.submit_prompt("ok");
+    if !sess.wait_until(|s| s.grid_text().contains("TURN861_ZZZ")) {
+        fail_blocked(&format!("the model turn never ran; {}", status(&sess)));
+    }
+    sess.submit_prompt("/status");
+    if !sess.wait_until(|s| reports(s) >= 2) {
+        fail_blocked(&format!(
+            "the second /status never answered; {}",
+            status(&sess)
+        ));
+    }
+    let after_model = status(&sess);
+    assert!(
+        !after_model.contains(&added),
+        "a model turn added a directory: {after_model}"
+    );
+
+    // The operator's own line is what changes it.
+    sess.submit_path_command(&format!("/add-dir {added}"));
+    if !sess.wait_until(|s| s.grid_text().contains(&added)) {
+        fail_blocked(&format!("/add-dir never confirmed; {}", status(&sess)));
+    }
+    sess.submit_prompt("/status");
+    if !sess.wait_until(|s| s.grid_text().contains(&added)) {
+        fail_blocked(&format!(
+            "/status does not show the added root; {}",
+            status(&sess)
+        ));
+    }
+}
+
+/// A gate for #860 -- a path that does not exist is refused, and the refusal NAMES the path so the
+/// operator can see the typo. Nothing is added.
+///
+/// #895: it carries `gate941`, because `gate861` was held by two functions at once (this one and
+/// the model-turn gate above) and a bare citation of the number was ambiguous (#265). That gate
+/// keeps `gate861`; 941 is the next number free of every branch, so the renumber cannot collide.
+#[test]
+fn gate941_add_dir_refuses_a_missing_path() {
+    let _serial = pty_lock();
+    let home = scratch_home("gate941-missing");
+    let ws = workspace860("missing");
+    let base_url = serve_sse("ok");
+    let sess = boot860(
+        Session::start_full(&base_url, &home, &[], true, &[], true, Some(&ws)),
+        home,
+    );
+
+    let missing = short_root().join(format!("gate941-absent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing);
+    let want = missing.display().to_string();
+    sess.submit_prompt(&format!("/add-dir {want}"));
+
+    // The wording is the handler's OWN refusal ("no such directory"), with the path named: a bare
+    // `exist` also matches nothing in particular, and the path alone would match a model echo.
+    if !sess.wait_until(|s| {
+        let g = s.grid_text();
+        g.contains(&want) && g.contains("no such directory")
+    }) {
+        fail_blocked(&format!(
+            "the missing path was not refused by name; {}",
+            sess.grid_text()
+        ));
+    }
+}
+
+/// #895 M1 (RED) -- `/add-dir` on a WORKTREE SIBLING must widen the `#419` latch, not answer
+/// "already readable" and stop.
+///
+/// The read scope is seeded with `worktree_family(&cwd)` on top of the launch flags
+/// (`interactive.rs:3291`), while the latch is seeded with the launch flags only (`:3300`). A
+/// sibling checkout is therefore in the read cell ALONE on arrival, so the old `add_read` returned
+/// off `read.contains` (`added_dirs.rs:78`) before the latch push at `:85`: the operator was told
+/// the root was already readable while every path an untrusted channel named under it stayed
+/// refused — which is exactly the root an operator reaches for this command on, and the module doc
+/// already claims "an added READ root also joins the LATCH".
+///
+/// The observable is the peer's own read, not the notice: `Read` passes the scope gate either way
+/// (the sibling is in `allowed_roots`), and only the latch decides, so a pre-fix run keeps the
+/// `Refused (#419)` refusal after the add.
+#[test]
+fn gate895_add_dir_on_a_worktree_sibling_reaches_the_untrusted_latch() {
+    let _serial = pty_lock();
+    let repo = scratch_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let sibling =
+        common::ScratchDir::new(short_root().join(format!("gate895-sib-{}", std::process::id())));
+    let added = std::process::Command::new("git")
+        .args(["worktree", "add", "--quiet", "-b", "gate895-b"])
+        .arg(sibling.path())
+        .current_dir(&repo)
+        .output()
+        .expect("git binary on PATH");
+    assert!(
+        added.status.success(),
+        "the fixture's sibling checkout failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let canary = sibling.join("canary.txt");
+    std::fs::write(&canary, "SIBLING895_MARKER\n").expect("the canary file");
+
+    let home = private_home("gate895-sib");
+    let sock = inbox_sock(&home, "895");
+    let sid = format!("eeeeeeee-eeee-4eee-8eee-{:012x}", std::process::id());
+    let extra = [
+        "--name",
+        "gate895",
+        "--session-id",
+        &sid,
+        "--messaging-socket-path",
+        sock.to_str().expect("utf-8 socket path"),
+    ];
+    let base_url = serve_seq(vec![
+        read_turn860("s1", &canary),
+        text_turn_body("one done"),
+        read_turn860("s2", &canary),
+        text_turn_body("two done"),
+    ]);
+    let sess = Session::start_full(&base_url, &home, &extra, false, &[], true, Some(&repo_path));
+    if !sess.wait_until(|_| peer_ping(&sock)) {
+        fail_blocked("the #895 inbox never answered ping with pong");
+    }
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        fail_blocked(&format!(
+            "the composer never appeared; {}",
+            sess.boot_probe()
+        ));
+    }
+
+    // 1. A peer (an untrusted channel) names the sibling: the latch is empty there, so the read is
+    //    refused. This is the pre-condition the defect needs — without it "the same read now
+    //    passes" would prove nothing.
+    peer799_send(&sock, "gate895-sender", "read the canary");
+    if !sess.wait_until(|s| s.grid_text().contains("Refused (#419)")) {
+        fail_blocked(&format!(
+            "an untrusted-named read under the sibling was not refused; {}",
+            sess.grid_text()
+        ));
+    }
+    sess.wait_idle();
+
+    // 2. The operator adds the SIBLING. The confirmation is the ADD's own sentence: the path is
+    //    already on screen from the refusal, and pre-fix the answer is the "already readable"
+    //    branch, so waiting on the path would pass either way.
+    let want = sibling.display().to_string();
+    sess.submit_path_command(&format!("/add-dir {want}"));
+    if !sess.wait_until(|s| s.grid_text().contains("to this session's readable scope")) {
+        fail_blocked(&format!(
+            "/add-dir on a sibling did not widen the latch (it answered the early return); {}",
+            sess.grid_text()
+        ));
+    }
+
+    // 3. The same untrusted-named read now passes: the operator's add IS the authorisation the
+    //    latch was missing.
+    peer799_send(&sock, "gate895-sender", "read the canary again");
+    if !sess.wait_until(|s| s.grid_text().contains("✔ ok")) {
+        fail_blocked(&format!(
+            "the read under the added sibling is still refused for an untrusted channel; {}",
+            sess.grid_text()
+        ));
+    }
     sess.quit();
 }

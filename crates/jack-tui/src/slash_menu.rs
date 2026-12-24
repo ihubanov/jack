@@ -140,6 +140,25 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: Some("/status"),
     },
+    // #860: widen THIS session's readable scope without a relaunch. Only an operator's own slash
+    // line reaches the handler — it is intercepted before the turn exists, so the model cannot add
+    // a directory on its own behalf.
+    Command {
+        name: "/add-dir",
+        description:
+            "add an existing directory to this session's readable scope, without a relaunch",
+        usage: Some("/add-dir <path>"),
+        alias_of: None,
+    },
+    // #860: the write half, deliberately a SEPARATE command from `/add-dir` above — `--add-dir` is
+    // readable only and `--add-write-dir` is the write grant, and the flags are separate for the
+    // same reason.
+    Command {
+        name: "/add-write-dir",
+        description: "grant writes into an existing directory for this session, without a relaunch",
+        usage: Some("/add-write-dir <path>"),
+        alias_of: None,
+    },
     // #737: the full identity of the session this terminal is in — the whole id and the
     // transcript path, which the one-row header cannot carry. #546: also the RUNNING build stamp.
     Command {
@@ -161,12 +180,6 @@ pub const COMMANDS: &[Command] = &[
         description: "leave this session for the picker (alias of /quit)",
         usage: None,
         alias_of: Some("/quit"),
-    },
-    Command {
-        name: "/quiet",
-        description: "show tool calls, thoughts and narration as one line each",
-        usage: Some("/quiet [on|off]"),
-        alias_of: None,
     },
     Command {
         name: "/quit",
@@ -430,12 +443,6 @@ fn is_subsequence(needle: &[char], cmd: &str) -> bool {
     needle.iter().all(|n| it.any(|h| h == *n))
 }
 
-/// `/quiet` shares a stem with `/quit`. Up to where they part, Tab keeps meaning `/quit`, so
-/// `/quiet` stays in the dropdown but out of the completion.
-pub(crate) fn yields_to_quit(input: &str, command: &str) -> bool {
-    command == "/quiet" && input.len() > 1 && "/qui".starts_with(input)
-}
-
 /// The longest unambiguous completion of `input` against the real command list, if Tab should
 /// change it: the sole match, or the longest common prefix of several — but only when that prefix
 /// is longer than `input` (otherwise Tab would do nothing and should be a no-op). `None` means
@@ -450,7 +457,7 @@ pub fn complete(input: &str) -> Option<String> {
     let prefixed: Vec<&'static str> = ms
         .iter()
         .copied()
-        .filter(|command| command.starts_with(input) && !yields_to_quit(input, command))
+        .filter(|command| command.starts_with(input))
         .collect();
     let candidates = if prefixed.is_empty() { ms } else { prefixed };
     match candidates.as_slice() {
@@ -495,7 +502,6 @@ mod tests {
         // or the takeover verb grammar). Anything absent takes none.
         const ARG_TAKERS: &[&str] = &[
             "/help",
-            "/quiet",
             "/model",
             "/server",
             "/review-queue",
@@ -508,6 +514,9 @@ mod tests {
             "/schedules",
             "/plugin-builder",
             "/plugins",
+            // #860: both read the one path argument they name.
+            "/add-dir",
+            "/add-write-dir",
         ];
         for command in COMMANDS {
             assert!(
@@ -569,11 +578,8 @@ mod tests {
     fn q_tab_resolves_to_quit() {
         // `/review-queue` contains a `q`, so it is a fuzzy match too — but Tab must still extend
         // `/q` to the command it is a prefix of (#519).
-        assert_eq!(matches("/q"), vec!["/quit", "/quiet", "/review-queue"]);
-        // `/quiet` shares the stem but does not take the completion over.
+        assert_eq!(matches("/q"), vec!["/quit", "/review-queue"]);
         assert_eq!(complete("/q").as_deref(), Some("/quit"));
-        assert_eq!(complete("/qui").as_deref(), Some("/quit"));
-        assert_eq!(complete("/quie").as_deref(), Some("/quiet"));
     }
 
     /// #866: an IRC name is an ALIAS. It resolves to the command it renames, and the plain name
@@ -668,7 +674,6 @@ mod tests {
                 "/effort",
                 "/help",
                 "/model",
-                "/quiet",
                 // #693 added both: `/rename` (r-e-n-a-m-e) and `/resume` (r-e-s-u-m-e) carry an
                 // `e`, so the matcher owes them a match here for the same reason `/takeover`
                 // does. Ranking places each by length, beside the other six-letter `/model`.
@@ -698,6 +703,11 @@ mod tests {
                 // `/takeover` (9) and before `/review-queue` (13).
                 "/schedules",
                 "/review-queue",
+                // #895 added `/add-write-dir` (a-d-d-w-r-`i`-t-`e`-d-i-r), which the same #512 rule
+                // obliges the matcher to offer. Fourteen characters, so it sorts after
+                // `/review-queue` (13) and before `/plugin-builder` (15). `/add-dir` does NOT
+                // appear: it carries no `e`, so it is not a subsequence match for `/e`.
+                "/add-write-dir",
                 // #301 added `/plugin-builder` (p-l-u-g-`i`-n-b-u-i-l-d-`e`-r`), which the same
                 // #512 rule obliges the matcher to offer. Fifteen characters — longer than every
                 // other row — so it sorts last.
@@ -722,7 +732,19 @@ mod tests {
         // shorter one, which is the length property, not just the identity of a single row.
         assert_eq!(ranked.last().copied(), Some("/plugin-builder"));
         let n = ranked.len();
-        assert_eq!(ranked[n - 2], "/review-queue");
+        // #895: `/add-write-dir` (14) is the next-longest after `/plugin-builder` (15), so it is
+        // the row above it; `/review-queue` (13) is now the one before that.
+        assert_eq!(ranked[n - 2], "/add-write-dir");
+        assert_eq!(ranked[n - 3], "/review-queue");
+        // #895: the two `/add-` rows share a stem, so the read half must stay ahead of the write
+        // grant. `/add-dir` is the common case and the one an operator typing `/ad` + Enter means;
+        // `/add-write-dir` widens further. Both are prefix hits of `/add-`, so the shorter-first
+        // rule already yields that order — these assertions make it INTENT rather than a side
+        // effect of the two lengths, so a future row or rule change that inverts it fails here.
+        assert_eq!(matches("/add-"), vec!["/add-dir", "/add-write-dir"]);
+        // Tab stops at the shared, disambiguating stem instead of committing to either half.
+        assert_eq!(complete("/ad").as_deref(), Some("/add-"));
+        assert_eq!(complete("/add-").as_deref(), None);
         // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
         // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
         // used to head. Both are prefix hits, which is the property this case is about.

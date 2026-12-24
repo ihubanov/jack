@@ -25,13 +25,14 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   skipped for a bare `/` so the menu stays short until you type: the rows appear once the prefix can
   match them. (thanks @grudev, #506)
 
-- **Quiet mode: everything except your messages and Jack's answers takes one row
-  (`--quiet`, `/quiet`).** Each tool call, thought, notice and piece of narration between tool calls
-  is a single row that never wraps; warnings are orange and errors red. `ctrl+o` expands or collapses
-  one row in place, and the new `ctrl+f` (`full-transcript`) opens the full-screen transcript that
-  `ctrl+o` still opens when the mode is off. It is **off by default**: turn it on with `jack --quiet`,
-  `/quiet [on|off]` in a session, or `"ui": {"quiet": true}` in settings. Nothing is discarded, so
-  switching it off restores the ordinary layout, history included. `-p` output does not change. (thanks @grudev, #508)
+- **`/add-dir` and `/add-write-dir` widen the session without a relaunch (#860).** Relaunching was
+  the only way to reach a folder noticed mid-task, and `--add-dir`/`--add-write-dir` are read once
+  at start. The same two grants now exist as slash commands: `/add-dir` makes an existing directory
+  readable, `/add-write-dir` grants writes into it (and reads it too, since an edit has to fetch the
+  file first). Only an operator-typed line can do it — a slash command is read at the prompt, before
+  any turn exists, so a model turn, a peer message or a recalled block writes no root. The path is
+  canonicalised and a missing one is refused by name rather than created. The root is shown in
+  `/status` and recorded in the transcript, so `--continue` restores it.
 
 - **A plugin can now declare MCP servers in its own manifest, under `plugin.json`'s `mcpServers`
   field (#504).** No manifest could declare a server before, so this is a new place one can be
