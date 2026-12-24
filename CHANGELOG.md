@@ -46,6 +46,19 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **Jack no longer writes its own policy files, and says so (#856).** The settings files at every
+  layer, the managed settings, both MCP configs, and the `plugin` / `hooks` / `guards` directories are
+  the operator's: a `Write`, `Edit`, `NotebookEdit`, a `>`/`>>` redirect, `cp`, `mv`, `tee`, `ln`,
+  `install`, `rsync`, `truncate`, `dd of=`, `sed -i`/`perl -i` or a script path argument landing on one
+  is refused with "the operator owns it" rather than failing at the next read. Reading them is
+  unaffected. The refusal names the exact command to run to make the change yourself, so a refusal
+  costs no round-trip to understand. A settings file that is a **symlink** is still followed on read —
+  a dotfile manager's link is a normal layout — but only when the link and its target are yours and the
+  target is inside `$HOME`; Jack's own writes still use `O_NOFOLLOW`, so a stow link is not silently
+  replaced. `~` spellings, `..`, double and trailing slashes, a symlinked config home and a case-varied
+  spelling all match the same file. Still not recognised, deliberately: a target built from a shell
+  variable, a heredoc body, and a `cd` followed by a bare relative name.
+
 - **The `Bash` foreground `timeout` ceiling is an hour, and a clamp now says so (#9).** `MAX_TIMEOUT_MS`
   was 600000 ms and is now 3600000 ms. The 120 s default is untouched, so a call that says nothing is
   held exactly as before and only work that asks for the room takes it: widening is strictly

@@ -343,6 +343,20 @@ impl Tool for Edit {
         } else {
             ctx.cwd.join(given)
         };
+        // #504: Jack's own `--debug` evidence log is not something a session may rewrite. Refused
+        // with a reason; READING it stays allowed (`Read` never consults this guard). Checked BEFORE
+        // the #856 policy guard below: the sink lives inside the config home, so the policy rule
+        // also matches it, and the sink's own message is the more specific of the two.
+        if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
+            return Outcome::error(refusal);
+        }
+        // #856: Jack's own policy paths. Before the read-first gate on purpose — "read it first" is
+        // advice about the model's view of a file it does not own, and the write is refused either
+        // way, so the ownership reason must win or it never shows. `guard_denied`, not
+        // `harness_error`: no wait-watcher (#813).
+        if let Some(refusal) = crate::policy_paths::refusal_for(&path, &ctx.cwd) {
+            return Outcome::guard_denied(refusal);
+        }
         if !ledger::has(&self.ledger, &path) {
             // #895: name the gate that actually refused. Out of scope, the `Read` itself was
             // refused and "read it first" is advice that cannot work — the old single message sent
@@ -488,6 +502,86 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
         path
+    }
+
+    /// #856: an Edit of the project settings file is refused as a GUARD denial (#813) before the
+    /// read-first gate answers, so the ownership reason is the one the model sees.
+    #[tokio::test]
+    async fn the_project_settings_file_is_refused() {
+        let project = std::env::temp_dir().join(".jack");
+        std::fs::create_dir_all(&project).unwrap();
+        let target = project.join("settings.json");
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "old_string": "a", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("project settings file"), "{reason}");
+        assert!(reason.contains("operator"), "{reason}");
+    }
+
+    /// #856: the LOCAL layer on the Edit arm, on its own. It was untested here at all, and as a loop
+    /// iteration elsewhere in RED it was shadowed by `settings.json` panicking first.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_local_settings_file_is_refused() {
+        let _lock = crate::policy_paths::test_support::lock();
+        let cfg = crate::scratch::ScratchDir::scratch("jack-edit-policy-local");
+        let _env = crate::policy_paths::test_support::ConfigDir::set(&cfg);
+        let project = std::env::temp_dir().join(".jack");
+        std::fs::create_dir_all(&project).unwrap();
+        let target = project.join("settings.local.json");
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "old_string": "a", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("settings.local.json"), "{reason}");
+        assert!(reason.contains("project local settings file"), "{reason}");
+        assert!(reason.contains("operator"), "{reason}");
+    }
+
+    /// #856: the user settings file under a `JACK_CONFIG_DIR` — the wrong-file case, on the Edit arm.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_user_settings_file_is_refused_and_is_not_read_first_advice() {
+        let _lock = crate::policy_paths::test_support::lock();
+        let cfg = crate::scratch::ScratchDir::scratch("jack-edit-policy-cfg");
+        let cfg_dir: PathBuf = cfg.to_path_buf();
+        let _env = crate::policy_paths::test_support::ConfigDir::set(&cfg_dir);
+        let target = cfg_dir.join("settings.json");
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "old_string": "a", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        // The read-first message must NOT be what answered, or the operator note is lost.
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert_ne!(reason, NOT_READ);
+        assert!(reason.contains("#856"), "{reason}");
     }
 
     #[tokio::test]
