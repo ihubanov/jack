@@ -30,6 +30,26 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   non-`+x` script fails with 126, so that case is flagged; when an interpreter only reads the script
   its mode is irrelevant and it stays quiet. (thanks @grudev, #502)
 
+- **A plugin can now declare MCP servers in its own manifest, under `plugin.json`'s `mcpServers`
+  field (#504).** No manifest could declare a server before, so this is a new place one can be
+  registered; nothing new can be started that `.mcp.json` could not already start, and a cloned
+  plugin still needs the same `--trust-workspace` as before. The field takes the same
+  `{ name: entry }` object `.mcp.json` already took, either inline or as a string path to a JSON
+  file, and the string form is confined to the plugin root: an absolute path, `..`, and a path
+  starting `~` (which nothing expands) are refused, as is anything that resolves outside the root
+  through a symlink. Alongside it, four faults in the `mcp` check are fixed:
+  - a refused `mcpServers` path is now a finding that fails validation, not just a stderr line — it
+    used to let `jack plugin validate` pass a plugin that registers nothing;
+  - a command word is split at the first *unquoted* space, so `"$JACK_PLUGIN_ROOT/my server/x"`
+    stays one word instead of being truncated to `$JACK_PLUGIN_ROOT/my` and reported missing;
+  - a server dropped for a `${user_config.*}` placeholder, which Jack does not resolve, is now a
+    finding rather than only a line on stderr — that server will never register, and validation
+    fails rather than passing with it quietly missing;
+  - the missing-`scope` finding names the file the servers came from — the manifest's `mcpServers`
+    field, or a root-level `.mcp.json` — because with two possible declarations "declares 2
+    server(s)" alone does not say where to add it.
+  (thanks @grudev, #504)
+
 ### Removed
 
 - **`JACK_DELIVERABLE_CHECK` and the pre-emptive deliverable re-entry are gone (#822).** The switch
