@@ -247,6 +247,8 @@ impl Key {
     pub const CTRL_O: Self = Self::ctrl_char('o');
     /// Ctrl+G — expand the last finished tool card's full output in a pager (#319).
     pub const CTRL_G: Self = Self::ctrl_char('g');
+    /// Ctrl+F — the full-screen transcript in either mode; quiet mode gives Ctrl+O to one row.
+    pub const CTRL_F: Self = Self::ctrl_char('f');
     /// Ctrl+R — collapse/expand the rendered thinking block (**T-24**).
     pub const CTRL_R: Self = Self::ctrl_char('r');
     /// Ctrl+T — toggles the onboarding syntax theme.
@@ -540,6 +542,9 @@ pub enum ComposerKey {
     CycleMode,
     /// `Ctrl-O` — toggle the full-screen transcript scrollback view (**T-44**).
     ToggleTranscript,
+    /// `Ctrl-F` — toggle the full-screen transcript whatever the mode. In quiet mode
+    /// [`Self::ToggleTranscript`] expands a single row, so the whole view needs its own chord.
+    FullTranscript,
     /// `Ctrl-R` — collapse/expand the rendered thinking block (**T-24**).
     ToggleThinking,
     /// `Ctrl-L` — a full redraw of the frame, plus a re-assert of raw mode (#745).
@@ -708,6 +713,7 @@ impl ComposerKey {
             "exit" => Some(Self::Exit),
             "cycle-mode" | "cycle_mode" => Some(Self::CycleMode),
             "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
+            "full-transcript" | "full_transcript" => Some(Self::FullTranscript),
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
             // #745: the redraw action. Named here like every other one, so the T-49 override
             // surface covers it — an operator whose terminal already owns `ctrl+l` can rebind it.
@@ -767,6 +773,7 @@ impl ComposerKey {
         Self::Exit,
         Self::CycleMode,
         Self::ToggleTranscript,
+        Self::FullTranscript,
         Self::ToggleThinking,
         Self::Redraw,
         Self::ToggleCardPager,
@@ -812,6 +819,7 @@ impl ComposerKey {
             Self::Exit => "exit",
             Self::CycleMode => "cycle-mode",
             Self::ToggleTranscript => "toggle-transcript",
+            Self::FullTranscript => "full-transcript",
             Self::ToggleThinking => "toggle-thinking",
             Self::Redraw => "redraw",
             Self::ToggleCardPager => "toggle-card-pager",
@@ -1018,6 +1026,7 @@ impl Keymap {
                 (Key::CTRL_A, ComposerKey::LineStart),
                 (Key::SHIFT_TAB, ComposerKey::CycleMode),
                 (Key::CTRL_O, ComposerKey::ToggleTranscript),
+                (Key::CTRL_F, ComposerKey::FullTranscript),
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
                 (Key::CTRL_G, ComposerKey::ToggleCardPager),
                 (Key::CTRL_K, ComposerKey::StopAgents),

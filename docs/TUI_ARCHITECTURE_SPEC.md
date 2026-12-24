@@ -417,6 +417,32 @@ The live, still-streaming Assistant text is rendered by a **streaming markdown**
 committed list, so the user sees it type; on `message_stop` it becomes a committed `assistant_text` row
 and the streaming region empties.
 
+### 5.1 Quiet mode
+
+Quiet mode (`--quiet`, `/quiet [on|off]`, `ui.quiet` in settings; off by default) is a second **layout**
+over the same stored messages. The flag outranks the setting. No content is dropped, so switching the
+mode re-lays the whole transcript in either direction.
+
+| Message kind                         | Quiet layout |
+|--------------------------------------|--------------|
+| user text, queued prompts            | in full |
+| the answer                           | in full |
+| replies to slash commands and `!`    | in full |
+| tool call, running or finished       | one row: state marker, tool name, primary target |
+| thinking                             | one row: its first sentence |
+| narration (prose before a tool call) | one row: its first sentence |
+| notices, messages from peer sessions | one dim row |
+| warnings / errors                    | one orange / red row |
+
+- A row is elided to the pane width and never wraps. A path loses its head, anything else its tail.
+- Prose is **narration** when a tool call follows it in the same turn. It therefore streams in full and
+  collapses when the call arrives. The last prose of a turn is always the answer, even if a call came
+  after it.
+- `ctrl+o` toggles one row in place: the focused row, else the row it last opened, else the newest one
+  with more to show. A scrolled view stays on the line it was showing.
+- A running call's live output is hidden until the call finishes and its row is expanded.
+- Headless output (`-p`) is not affected.
+
 ---
 
 ## 6. Markdown & syntax highlighting
@@ -619,7 +645,8 @@ The plan and its approval are rendered as dedicated, highlighted message rows.
 ### 9.4 Transcript screen
 
 A key toggles between the `prompt` screen and a full-screen **transcript** scrollback view for reading
-back long histories without the prompt in the way.
+back long histories without the prompt in the way. The key is `ctrl+o` (`toggle-transcript`), or
+`ctrl+f` (`full-transcript`) in either layout. In quiet mode `ctrl+o` toggles one row instead (§5.1).
 
 ### 9.5 Interrupt (Esc) and exit (Ctrl-C ×2 / Ctrl-D)
 
