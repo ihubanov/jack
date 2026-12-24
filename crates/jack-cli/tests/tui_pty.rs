@@ -17598,11 +17598,32 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
         sess.grid_text()
     );
     let open = sess.grid_text();
-    // The panel owns the FRAME, not an overlay: a view that merely appended would leave the prompt
-    // on screen and the operator typing into a view that cannot take input.
+    // #871 changed what "owns the frame" means here. The panel still owns everything ABOVE the
+    // input band, but the composer is deliberately KEPT on screen now: the panel used to be
+    // reachable only by leaving a view that could not take input, so anything typed under it was
+    // invisible. The operator's report is the other way round — input must queue visibly. So the
+    // panel must still take the frame and the composer must survive BELOW it, in its band, rather
+    // than being replaced.
+    let panel_row = sess.grid_rows().iter().position(|l| {
+        l.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .contains("toclose")
+    });
+    let composer_row = sess.composer_row_index();
     assert!(
-        sess.composer_row_index().is_none(),
-        "the composer is still on screen under an open background-task list (#295 gap 2b):\n{open}"
+        panel_row.is_some(),
+        "the open background-task list painted no marker of its own (#295 gap 2b):\n{open}"
+    );
+    assert!(
+        composer_row.is_some(),
+        "the composer was replaced by the open background-task list, so input typed under it is \
+         invisible (#871):\n{open}"
+    );
+    assert!(
+        panel_row < composer_row,
+        "the composer is no longer BELOW the panel — the panel must own the frame above the input \
+         band, not reorder it (#871):\n{open}"
     );
     // And it names the live child's identity, not only a figure — the reason the view exists.
     assert!(
@@ -17613,12 +17634,28 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
 
     // ESC closes what the operator is reading rather than aborting a turn behind it (#295 gap 2b,
     // `interactive.rs:4374`), and the conversation comes back.
+    //
+    // The wait keys on the PANEL marker, not on the composer: since #871 the composer sits in a band
+    // that is drawn whether or not the panel is open, so `composer_row_index().is_some()` is true
+    // even before `esc` is processed and this would return against a still-open panel.
     sess.send(b"\x1b");
-    let closed = sess.wait_until(|s| s.composer_row_index().is_some());
+    let closed = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        !squashed.contains("toclose")
+    });
     assert!(
         closed,
-        "`esc` did not close the background-task list (#295 gap 2b): the panel replaces the frame, \
-         so the close route is the only way back to the conversation.\ngrid:\n{}",
+        "`esc` did not close the background-task list (#295 gap 2b): the close route is the only way \
+         back to the conversation.\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.composer_row_index().is_some(),
+        "the composer band did not survive `esc`, so the operator is left with no input line (#871):\n{}",
         sess.grid_text()
     );
     assert!(
@@ -17785,12 +17822,26 @@ fn gate921_a_click_on_the_run_chip_opens_the_background_panel() {
         sess.status_row(),
         sess.grid_text()
     );
-    // The panel owns the frame, exactly as the chord's route does — so this is the same view, not a
-    // second one that happens to paint a marker.
+    // The panel owns the frame above the input band — so this is the same view the chord opens,
+    // not a second one that happens to paint a marker. Since #871 the composer survives deliberately
+    // BELOW the panel rather than being replaced by it, so the composer is present and the panel sits
+    // above it.
+    let clicked = sess.grid_text();
+    let panel_row = sess.grid_rows().iter().position(|l| {
+        l.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .contains("toclose")
+    });
+    let composer_row = sess.composer_row_index();
     assert!(
-        sess.composer_row_index().is_none(),
-        "the composer is still on screen under the panel a CLICK opened:\n{}",
-        sess.grid_text()
+        panel_row.is_some() && composer_row.is_some(),
+        "the click opened a view that is missing either the panel's own marker or the composer \
+         band below it (#913 item 1, #871):\n{clicked}"
+    );
+    assert!(
+        panel_row < composer_row,
+        "the composer is no longer BELOW the panel a CLICK opened (#871):\n{clicked}"
     );
     sess.quit();
 }
@@ -27707,5 +27758,130 @@ fn gate940_a_failed_copy_reports_the_reason() {
         sess.grid_text()
     );
     witness(&format!("a failed copy reported the reason `{REASON}`"));
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// #871 — typing while the `^B` background panel is open, during a busy turn.
+//
+// Operator report: every message sent "just disappeared" — not queued, no notice, screen unchanged.
+// The panel was open with a live child in it and the turn was busy.
+//
+// The panel is a full-frame view (`ctrl+b`, the `#295 gap 2b` surface), and the draw RETURNS from
+// the panel branch before the composer is ever painted. So keystrokes did reach the composer and the
+// submit really did queue — but neither the draft nor the `(queued)` row was on screen, and the
+// clear on Enter left the operator looking at an unchanged panel. "It went nowhere" was true from
+// where they sat.
+//
+// Three claims, each failing independently:
+//   1. what you type is VISIBLE while you type it (before this: blind typing);
+//   2. pressing Enter ACKNOWLEDGES it on the visible frame — the issue's rule is that input either
+//      queues visibly or is refused with a visible reason, never vanishing;
+//   3. it still reaches the model, so the fix must be presentation and not a new drop.
+//
+// The turn is held by a `Bash sleep 8` and the panel holds a live `Monitor` row, so the panel is
+// open over a genuinely busy turn for the whole gate rather than over an idle one.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate871_typing_while_the_background_panel_is_open_is_visible_and_queues() {
+    let _serial = pty_lock();
+    let home = private_home("871-panel-typing");
+    let monitor_input = serde_json::json!({
+        "command": "sleep 60",
+        "description": "POLL-871",
+        "timeoutSeconds": 120,
+    })
+    .to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call-871-mon",
+                "Monitor",
+                &monitor_input,
+            )),
+            GatewayReply::now(tool_use_turn_body(
+                "call-871-sleep",
+                "Bash",
+                r#"{"command":"sleep 12"}"#,
+            )),
+            GatewayReply::now(text_turn_body("STEER_DONE_871")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that pipeline for me");
+
+    let squashed = |s: &Session| -> String {
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+
+    // The armed monitor gives the panel the live row it will list.
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("POLL-871")),
+        "the monitor was never armed, so the panel would open empty:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x02]);
+    await_or_block!(
+        sess.wait_until(|s| squashed(s).contains("backgroundtasks")),
+        "`ctrl+b` did not open the background surface:\n{}",
+        sess.grid_text()
+    );
+    // The turn must be provably BUSY — the operator's report is about a busy turn, and an idle one
+    // takes the submit down a different path. Read that from the WIRE, not the grid: the panel
+    // covers the transcript, so a tool-call row is exactly what is no longer on screen here. A
+    // second lead request means the `sleep 12` round has arrived, so the turn is inside the tool.
+    await_or_block!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
+        "the holding tool call never reached the gateway, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+
+    const TYPED: &str = "TYPED_871_DRAFT";
+    for ch in TYPED.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // (1) VISIBLE WHILE TYPING. This is the arm that fails today: the panel paints over the frame
+    //     and returns before the composer is drawn, so the draft is nowhere on the grid.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(TYPED)),
+        "what was typed while the background panel was open never appeared on the frame (#871) — \
+         the operator is typing blind:\n{}",
+        sess.grid_text()
+    );
+
+    // (2) ACKNOWLEDGED ON ENTER. The submit clears the composer and pushes the prompt onto the
+    //     turn's queue; the frame has to say so, or the screen reverts to a panel that looks
+    //     untouched and the message "just disappeared".
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains(TYPED) && t.contains("queued")
+        }),
+        "the submitted text was not acknowledged anywhere on the frame (#871): the issue requires \
+         input to queue VISIBLY or be refused with a visible reason, never to vanish:\n{}",
+        sess.grid_text()
+    );
+
+    // (3) NOT LOST. The steer reaches the model at the next tool boundary — the third lead request.
+    await_or_block!(
+        sess.wait_until(|_| !log.lock().unwrap().lead_body_text(2).is_empty()),
+        "the turn never reached a third request:\n{}",
+        sess.grid_text()
+    );
+    let third = log.lock().unwrap().lead_body_text(2);
+    assert!(
+        third.contains(TYPED),
+        "the text typed under the open panel never reached the model (#871), so the fix would be \
+         presentation over a drop:\n{third}"
+    );
+    witness("input typed under the open ^B panel is visible, acknowledged and delivered");
     sess.quit();
 }

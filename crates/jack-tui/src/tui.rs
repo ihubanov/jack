@@ -9200,6 +9200,39 @@ impl<B: Backend> TuiUi<B> {
                     // view of nothing on screen.
                     *self.background_list_open.lock().unwrap() = false;
                 } else {
+                    // #871: the panel is a full-frame view, but the frame it replaces carried the
+                    // composer. This branch `return`s before the composer is drawn, so a message
+                    // typed here was blind — and its `(queued)` row is a TRANSCRIPT row, hidden
+                    // behind the panel — so a submit looked like it vanished. Reserve a band at the
+                    // bottom for the queue and the composer, and hold the panel to everything above
+                    // it: input must queue VISIBLY or be refused visibly, never disappear.
+                    let area = f.area();
+                    let pending: Vec<String> = self
+                        .queued_rows
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|queued| !queued.delivered)
+                        .flat_map(|queued| queued.written.clone())
+                        .collect();
+                    let draft: Vec<&str> = composer.split('\n').collect();
+                    let draft_rows = (draft.len() as u16).clamp(1, COMPOSER_MAX_ROWS);
+                    // The panel keeps at least one row of its own, so the band is clamped and the
+                    // queue is what gives way first.
+                    let pending_h = (pending.len() as u16)
+                        .min(area.height.saturating_sub(draft_rows.saturating_add(3)));
+                    let band_h = (draft_rows.saturating_add(pending_h).saturating_add(2))
+                        .min(area.height.saturating_sub(1).max(1));
+                    let band = Rect {
+                        x: area.x,
+                        y: area.y + area.height.saturating_sub(band_h),
+                        width: area.width,
+                        height: band_h,
+                    };
+                    let panel_area = Rect {
+                        height: area.height.saturating_sub(band_h),
+                        ..area
+                    };
                     let close = self
                         .keymap
                         .lock()
@@ -9310,13 +9343,13 @@ impl<B: Backend> TuiUi<B> {
                             .collect::<Vec<_>>(),
                     )
                     .block(block);
-                    f.render_widget(body, f.area());
+                    f.render_widget(body, panel_area);
                     // #432: the list is only the top of the surface — the selected row's live
                     // preview fills the rest of the box, so a running job shows its newest output
                     // instead of ~28 empty lines. Drawn as its own paragraph over the remaining
                     // inner area, so the list keeps its own top rows and the preview never pushes
                     // them out.
-                    let area = f.area();
+                    let area = panel_area;
                     let inner = Rect {
                         x: area.x.saturating_add(1),
                         y: area.y.saturating_add(1),
@@ -9344,6 +9377,112 @@ impl<B: Backend> TuiUi<B> {
                             );
                         }
                     }
+                    // #871: the band. Everything above (the queue) then the composer, between two
+                    // rules so the input stays as visibly bounded as it is on the normal frame.
+                    let rule = "\u{2500}".repeat(band.width as usize);
+                    let rule_style = Style::default().fg(theme.resolve(Token::Hint));
+                    f.render_widget(
+                        Paragraph::new(Span::styled(rule.clone(), rule_style)),
+                        Rect {
+                            y: band.y,
+                            height: 1,
+                            ..band
+                        },
+                    );
+                    // The queue first: `queued.written` already carries the `(queued)` marker, so
+                    // this is the SAME row the transcript would have drawn, just not behind the
+                    // panel. Dim, because it is waiting rather than sent.
+                    if pending_h > 0 {
+                        let shown = pending.len().saturating_sub(pending_h as usize);
+                        let queue: Vec<Line> = pending
+                            .into_iter()
+                            .skip(shown)
+                            .map(|line| {
+                                Line::from(Span::styled(
+                                    line,
+                                    Style::default()
+                                        .fg(theme.resolve(Token::SpeakerUser))
+                                        .add_modifier(Modifier::DIM),
+                                ))
+                            })
+                            .collect();
+                        f.render_widget(
+                            Paragraph::new(queue),
+                            Rect {
+                                y: band.y + 1,
+                                height: pending_h,
+                                ..band
+                            },
+                        );
+                    }
+                    // Then the live draft, chevron-led on its first row like the real composer, so
+                    // the operator can see and correct what they are typing.
+                    let draft_area = Rect {
+                        y: band.y + 1 + pending_h,
+                        height: draft_rows,
+                        ..band
+                    };
+                    // The caret is a CHAR index in `composer_cursor` — the same field the real
+                    // composer draw reads below — and `composer` here is its TEXT, not the widget.
+                    // Resolve it to the line and column the band paints so the cursor lands where
+                    // the operator is actually typing.
+                    let caret_char = *self.composer_cursor.lock().unwrap() as usize;
+                    let mut caret_line = 0usize;
+                    let mut caret_col = 0usize;
+                    {
+                        let mut seen = 0usize;
+                        for (at, line) in draft.iter().enumerate() {
+                            let len = line.chars().count();
+                            if caret_char <= seen + len {
+                                caret_line = at;
+                                caret_col = caret_char - seen;
+                                break;
+                            }
+                            seen += len + 1;
+                            caret_line = at;
+                            caret_col = len;
+                        }
+                    }
+                    let mut caret_at = (draft_area.x, draft_area.y);
+                    let lines: Vec<Line> = draft
+                        .iter()
+                        .enumerate()
+                        .map(|(at, text)| {
+                            let lead = if at == 0 {
+                                "\u{276f} ".to_string()
+                            } else {
+                                "  ".to_string()
+                            };
+                            let lead_w = lead.chars().count();
+                            if at == caret_line && at < draft_rows as usize {
+                                caret_at = (
+                                    draft_area.x + (lead_w + caret_col) as u16,
+                                    draft_area.y + at as u16,
+                                );
+                            }
+                            Line::from(vec![
+                                Span::styled(
+                                    lead,
+                                    Style::default().fg(theme.resolve(Token::Success)),
+                                ),
+                                Span::raw((*text).to_string()),
+                            ])
+                        })
+                        .collect();
+                    f.render_widget(Paragraph::new(lines), draft_area);
+                    f.render_widget(
+                        Paragraph::new(Span::styled(rule, rule_style)),
+                        Rect {
+                            y: band.y + band_h.saturating_sub(1),
+                            height: 1,
+                            ..band
+                        },
+                    );
+                    let _ = caret_col;
+                    f.set_cursor_position((
+                        caret_at.0.min(band.x + band.width.saturating_sub(1)),
+                        caret_at.1.min(band.y + band.height.saturating_sub(1)),
+                    ));
                     // Like the pager and the task list: the frame holds no agent rows now, so a
                     // stale click target from the previous frame must not steal a press.
                     *self.agent_hit_rows.lock().unwrap() = Vec::new();
