@@ -359,29 +359,16 @@ pub fn render(open: &[InboxItem]) -> String {
          — check it before continuing the step you were on.\n",
     );
     for item in open {
-        out.push_str(&section(item));
-    }
-    out
-}
-
-/// The EXACT text [`render`] emits for one item — its header and every numbered line.
-///
-/// The fold needs an identity for "this item's block is already in the history", and the item's raw
-/// body is not one: `render` splits a multi-line body into numbered lines and prefixes a header, so
-/// the raw bytes are not a substring of the block that carries them (#797 review N2). Matching this
-/// section instead is exact in both directions — it names the sender, the arrival time, the mark and
-/// every line — so a short body like `ok` no longer matches any unrelated user text that happens to
-/// contain the word (#797 review N1).
-pub fn section(item: &InboxItem) -> String {
-    let mut out = format!(
-        "\n--- from {} at {} — {}\n{} items:\n",
-        item.from,
-        item.arrived,
-        item.mark(),
-        item.items.len()
-    );
-    for (n, line) in item.items.iter().enumerate() {
-        out.push_str(&format!("  {}. {}\n", n + 1, line));
+        out.push_str(&format!(
+            "\n--- from {} at {} — {}\n{} items:\n",
+            item.from,
+            item.arrived,
+            item.mark(),
+            item.items.len()
+        ));
+        for (n, line) in item.items.iter().enumerate() {
+            out.push_str(&format!("  {}. {}\n", n + 1, line));
+        }
     }
     out
 }

@@ -1113,9 +1113,16 @@ fn push_hook_events(
 
 /// The first line of a description, trimmed — a frontmatter value is one line by convention, but a
 /// folded `>` block or a stray newline would otherwise break the listing's one-row-per-asset shape.
+///
+/// **#879 F1/F6 (second layer)** — the feeds are stripped of control sequences, payload and all, so
+/// an OSC 52 left in a skill description cannot reach the tty and rewrite the operator's clipboard
+/// merely by the row being drawn. The line contract is a renderer's job, so it is enforced here
+/// too and not only at ingestion.
 #[must_use]
 fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or("").trim().to_string()
+    jack_skills::strip_control_sequences(text.lines().next().unwrap_or(""))
+        .trim()
+        .to_string()
 }
 
 /// `plugin:bare` → (`Some(plugin)`, `bare`).
@@ -1309,13 +1316,19 @@ const NAME_COLUMN_MAX: usize = 28;
 /// already names the plugin and repeating it on all 21 rows is the noise the issue reports. The
 /// qualified name is used only where it disambiguates: the same bare name loaded from more than one
 /// source would otherwise put two identical rows under two headings.
+///
+/// **#879 F1/F2/F6 (second layer)** — the NAME was the field never sanitised at all, and it is
+/// painted on the highlight alone. The loaders strip it at ingestion; this is the single funnel
+/// both the text listing and the overlay table draw the name from, so a row that reached here by
+/// another route is still clean (and its width is measured on what is actually drawn).
 fn display_name(row: &Row, clashing: &std::collections::HashSet<String>) -> String {
     let bare = split_plugin_name(&row.name).1;
-    if clashing.contains(&bare) {
+    let label = if clashing.contains(&bare) {
         row.name.clone()
     } else {
         bare
-    }
+    };
+    jack_skills::strip_control_sequences(&label)
 }
 
 /// One listing row: the name column padded, then the description.
@@ -1450,6 +1463,164 @@ mod tests {
             format!("---\nname: {name}\ndescription: {name} skill\n---\nbody of {name}\n"),
         )
         .unwrap();
+    }
+
+    /// **#879 H2, the `/skills` listing** — the whole chain, not the primitive, read through the
+    /// surface the operator actually sees: a SKILL.md on disk whose NAME carries an ESC-`]`52;…BEL
+    /// and whose description carries a CSI pair, a bare BEL and an ESC-`]`0;…BEL title must reach
+    /// the rendered ROW as words only.
+    ///
+    /// All three introducer families the issue names are present (OSC `ESC ]52;…BEL`, CSI `ESC [`,
+    /// and a bare BEL), and the payload bytes are asserted gone rather than merely invisible:
+    /// leaving `]52;c;<b64>` behind as text is what pushed the real words out of the cell, and a
+    /// row is drawn the instant it is listed.
+    #[test]
+    fn a_skills_listing_row_carries_no_escape_sequence_from_disk() {
+        let home = scratch("h2-list-home");
+        let cwd = scratch("h2-list-cwd");
+        let dir = home.join("skills").join("loud");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(jack_skills::SKILL_FILE),
+            "---\nname: lo\x1b[1m\x1b]52;c;Y29weQ==\x07ud\ndescription: Ships \x1b[1;32mbig\x1b[0m\x07 \x1b]0;title\x07things\n---\nbody\n",
+        )
+        .unwrap();
+
+        let rows = skills_rows(&home, &cwd, &[]);
+        let text = render(Kind::Skills, &rows, 120);
+        assert!(!text.contains('\u{1b}'), "no ESC may be drawn:\n{text}");
+        let row = text
+            .lines()
+            .find(|line| line.contains("Ships"))
+            .unwrap_or_else(|| panic!("the skill must have a row:\n{text}"));
+        assert!(
+            row.contains("loud"),
+            "the name survives, sequence and payload gone: {row:?}"
+        );
+        assert!(
+            row.contains("Ships big things"),
+            "the description survives whole: {row:?}"
+        );
+        assert!(
+            !text.contains("52;c;") && !text.contains("Y29weQ=="),
+            "the OSC payload is consumed, not printed:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// **#879 H2, the `/skills` MENU** — the surface the first fix missed. A menu row is drawn on
+    /// the highlight alone, so a sequence left in a cell fires with no keypress; the same on-disk
+    /// skill must therefore reach the row — and the painted line — clean.
+    ///
+    /// Painted at a wide width so nothing is truncated: the assertion is about the strip, not about
+    /// the fit. It reads the real `menu_rows_for` resolver, so a mapping that copied a raw
+    /// description into a cell would show up here even though `skills_rows` was clean.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn a_skills_menu_row_and_its_painted_line_carry_no_escape_sequence() {
+        use jack_tui::asset_menu::{AssetMenu, Tab};
+        let home = scratch("h2-menu-home");
+        let cwd = scratch("h2-menu-cwd");
+        let dir = home.join("skills").join("loud");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(jack_skills::SKILL_FILE),
+            "---\nname: lo\x1b[1m\x1b]52;c;Y29weQ==\x07ud\ndescription: Ships \x1b[1;32mbig\x1b[0m\x07 \x1b]0;title\x07things\n---\nbody\n",
+        )
+        .unwrap();
+
+        let rows = menu_rows_for(Tab::Skills, &home, &cwd, &[], &[]);
+        let row = rows
+            .iter()
+            .find(|row| row.name.contains("loud"))
+            .unwrap_or_else(|| panic!("the skill must be a row: {rows:?}"));
+        assert_eq!(
+            row.name, "loud",
+            "the NAME cell is stripped, payload and all"
+        );
+        for cell in &row.cells {
+            assert!(!cell.contains('\u{1b}'), "no ESC in a cell: {cell:?}");
+        }
+        assert!(
+            row.cells
+                .iter()
+                .any(|cell| cell.contains("Ships big things")),
+            "the description cell survives whole: {:?}",
+            row.cells
+        );
+
+        let menu = AssetMenu::new(Tab::Skills, rows);
+        let painted = menu
+            .lines(200, &[])
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !painted.contains('\u{1b}'),
+            "no ESC may be drawn: {painted}"
+        );
+        assert!(painted.contains("loud"), "the name survives: {painted}");
+        assert!(
+            painted.contains("Ships big things"),
+            "the description survives whole: {painted}"
+        );
+        assert!(
+            !painted.contains("52;c;") && !painted.contains("Y29weQ=="),
+            "the OSC payload is consumed, not painted: {painted}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// The same for an AGENT description, which reaches its row through a different loader
+    /// (`plugin_cmd::parse_agent_file`) than a skill's does — a fix applied to one path and not the
+    /// other would leave `ESC ]52;` firing off the agents tab. This one puts the sequence in the
+    /// frontmatter NAME too, so the ingestion strip is what `row.name` stands on: no later surface
+    /// would save a name, since an agent's name is never re-rendered through `first_line`.
+    #[test]
+    #[cfg(feature = "tui")]
+    fn an_agents_menu_row_carries_no_escape_sequence() {
+        use jack_tui::asset_menu::Tab;
+        let root = scratch("h2-plugin-root");
+        let cwd = scratch("h2-plugin-cwd");
+        let manifest_dir = root.join(crate::plugin_ident::MANIFEST_DIR);
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join(crate::plugin_ident::PLUGIN_FILE),
+            r#"{"name":"loud","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let dir = root.join("agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("shout.md"),
+            "---\nname: sh\x1b]52;c;SGk=\x07out\ndescription: Ships \x1b[1mbig\x1b[0m \x1b]52;c;SGk=\x07things\n---\nbody\n",
+        )
+        .unwrap();
+
+        let rows = menu_rows_for(Tab::Agents, &cwd, &cwd, &[root.clone()], &[]);
+        let row = rows
+            .iter()
+            .find(|row| row.name.ends_with("shout"))
+            .unwrap_or_else(|| panic!("the agent must be a row: {rows:?}"));
+        for cell in std::iter::once(&row.name).chain(row.cells.iter()) {
+            assert!(!cell.contains('\u{1b}'), "no ESC in a cell: {cell:?}");
+            assert!(
+                !cell.contains("52;c;") && !cell.contains("SGk="),
+                "the OSC payload is consumed: {cell:?}"
+            );
+        }
+        assert!(
+            row.cells
+                .iter()
+                .any(|cell| cell.contains("Ships big things")),
+            "the description cell survives whole: {:?}",
+            row.cells
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     /// #739's own witness: a scratch HOME with one USER skill, one PROJECT skill, and a
@@ -1607,6 +1778,51 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// **#879 (second layer)** — a Row whose NAME still carries a sequence (a route that skipped
+    /// ingestion) is still drawn clean, and the name COLUMN width is measured on the clean text.
+    ///
+    /// The renderers funnel the name through `display_name`, so a strip there covers the text
+    /// listing and the overlay table at once. Without it the ESC lands in the cell and an OSC 52
+    /// fires on the highlight, and the padded column is a cell wider than the word it holds.
+    #[test]
+    fn a_row_name_carrying_a_sequence_is_drawn_clean_and_padded_to_its_clean_width() {
+        let rows = vec![
+            Row {
+                name: "lo\x1b]52;c;SGk=\x07ud".to_string(),
+                source: "built-in".to_string(),
+                path: PathBuf::from("loud"),
+                shadowed_by: None,
+                description: "d".to_string(),
+                disabled_in_project: false,
+            },
+            Row {
+                name: "mix".to_string(),
+                source: "built-in".to_string(),
+                path: PathBuf::from("mix"),
+                shadowed_by: None,
+                description: "d".to_string(),
+                disabled_in_project: false,
+            },
+        ];
+        let text = render(Kind::Agents, &rows, 80);
+        assert!(!text.contains('\u{1b}'), "no ESC may be drawn:\n{text}");
+        assert!(
+            !text.contains("52;c;") && !text.contains("SGk="),
+            "the payload is consumed, not printed:\n{text}"
+        );
+        // The 4-char `loud` sets a 4-wide column; `mix` is padded against it by one, so BOTH
+        // descriptions start in the same column. If the sequence were counted as width the column
+        // would widen and `loud` would carry trailing padding of its own.
+        assert!(
+            text.lines().any(|line| line.contains("loud  d")),
+            "the clean name pads to its own width:\n{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("mix   d")),
+            "every description starts in the same column:\n{text}"
+        );
     }
 
     /// #796: the groups are sorted and given their own heading rows, so a large roster can be

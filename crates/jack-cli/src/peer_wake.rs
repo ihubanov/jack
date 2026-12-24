@@ -384,14 +384,11 @@ impl PeerMsg {
     ///
     /// `item_id` is the inbox item the listener recorded for this same arrival (#474), or `None`
     /// when the session holds no inbox state.
-    /// #844: the body is stamped with `item_id` so the fold can name this arrival by the item
-    /// rather than by the words. Two identical sends from one peer render identical bodies, so a
-    /// body-keyed fold drops the second; an item id is never shared by two arrivals (#474).
     #[must_use]
     pub(crate) fn new(from: &str, text: &str, reply_to: &str, item_id: Option<u64>) -> Self {
         Self {
             from: from.to_string(),
-            body: jack_core::session::peer_message_text_for(from, text, reply_to, item_id),
+            body: jack_core::session::peer_message_text(from, text, reply_to),
             item_id,
         }
     }

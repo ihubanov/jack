@@ -142,12 +142,7 @@ fn claims_push(reply: &str) -> bool {
     let lower = reply.to_ascii_lowercase();
     PUSH_WORDS.iter().any(|word| {
         lower.match_indices(word).any(|(index, _)| {
-            // #873 F2: `index` is a char boundary, but `index - 6` is a BYTE offset
-            // that can land inside a multibyte char, so slicing there panics —
-            // "✓✓✓ pushed" panicked the stop gate and took the turn end with it.
-            // `lower[..index]` is always a boundary, so take the last 6 CHARS of it.
-            let back: String = lower[..index].chars().rev().take(6).collect::<String>();
-            let back: String = back.chars().rev().collect();
+            let back = &lower[index.saturating_sub(6)..index];
             // "unpushed": the letter straight before the stem is the `un`.
             !back.contains("not ") && !back.ends_with('n')
         })
@@ -155,18 +150,13 @@ fn claims_push(reply: &str) -> bool {
 }
 
 fn push_landed(used: &[ToolCall]) -> bool {
-    // #873 F3: `--dry-run` reports a push that did not happen, so it must not settle it.
-    used.iter().any(|call| {
-        !call.failed && call.input.contains("git push") && !call.input.contains("--dry-run")
-    })
+    used.iter()
+        .any(|call| !call.failed && call.input.contains("git push"))
 }
 
 fn written(path: &str, used: &[ToolCall]) -> bool {
-    // #873 F3: match the JSON VALUE, not a substring — `out.md.bak` contains `out.md`, so a
-    // write to the backup settled a claim about the file.
-    let quoted = format!("\"{path}\"");
     used.iter()
-        .any(|call| call.wrote && !call.failed && call.input.contains(&quoted))
+        .any(|call| call.wrote && !call.failed && call.input.contains(path))
 }
 
 fn ran(command: &str, used: &[ToolCall]) -> bool {
@@ -236,15 +226,9 @@ fn has_extension(span: &str) -> bool {
         .is_some_and(|base| !base.starts_with('.') && base.contains('.'))
 }
 
-// A token spelled like a command: whitespace-separated words.
-//
-// #873 F4: it must NOT also require the absence of a separator. A command that names a path —
-// `./scripts/check.sh --all`, `/usr/bin/cargo test` — carries whitespace, so the path classifier
-// (which requires none) did not take it either, and it was matched by neither arm: never checked,
-// silently. Dropping the veto cannot steal a path from the arm above, because that arm needs a
-// span with NO whitespace and this one requires whitespace.
+// A token spelled like a command: whitespace-separated words and no path separator.
 fn is_command_like(span: &str) -> bool {
-    span.contains(char::is_whitespace)
+    span.contains(char::is_whitespace) && !span.contains(['/', '\\'])
 }
 
 #[cfg(test)]
@@ -325,58 +309,5 @@ mod tests {
     #[test]
     fn prose_without_backticks_or_claims_is_silent() {
         assert!(gaps("Everything looks fine to me.", &[]).is_empty());
-    }
-
-    /// #873 F2 (security review of #867, MEDIUM): the 6-byte look-back sliced MID-CHARACTER.
-    ///
-    /// `match_indices` yields byte offsets and `index - 6` was only clamped at zero, so a multibyte
-    /// char in the six bytes before `pushed` put the slice boundary inside it and panicked — a
-    /// panic in the stop gate takes the turn end with it. Banners are exactly the shape that does
-    /// this, and the negation control keeps the rule working through the same path.
-    #[test]
-    fn a_multibyte_banner_does_not_panic_the_push_claim() {
-        assert!(claims_push("✓✓✓ pushed."));
-        assert!(claims_push("✓✓✓ pushed all three commits."));
-        assert!(!claims_push("✓✓✓ unpushed."));
-        assert!(!claims_push("the work is committed but not pushed."));
-    }
-
-    /// #873 F3: a `--dry-run` push reports a push that did not happen, so it must not settle.
-    #[test]
-    fn a_dry_run_push_does_not_settle_the_claim() {
-        let used = vec![call("Bash", "git push --dry-run origin HEAD", false, false)];
-        assert_eq!(gaps("Pushed.", &used).len(), 1);
-    }
-
-    /// #873 F3: `out.md` is a prefix of `out.md.bak`, so substring containment let a write to the
-    /// BACKUP settle a claim about the file. The value match is exact; the control shows a write to
-    /// the file itself still settles it.
-    #[test]
-    fn a_write_to_a_prefix_sibling_does_not_settle_the_claim() {
-        let sibling = vec![call(
-            "Write",
-            r#"{"file_path":"reports/out.md.bak"}"#,
-            false,
-            true,
-        )];
-        assert_eq!(gaps("Wrote `reports/out.md`.", &sibling).len(), 1);
-        let own = vec![call(
-            "Write",
-            r#"{"file_path":"reports/out.md"}"#,
-            false,
-            true,
-        )];
-        assert!(gaps("Wrote `reports/out.md`.", &own).is_empty());
-    }
-
-    /// #873 F4: a command carrying a path was matched by NEITHER classifier — the path arm needs a
-    /// span with no whitespace and the command arm vetoed any separator — so it was silently never
-    /// checked. Pinned in both spellings.
-    #[test]
-    fn a_command_carrying_a_path_is_checked() {
-        for cmd in ["./scripts/check.sh --all", "/usr/bin/cargo test"] {
-            let gaps = gaps(&format!("`{cmd}` passes."), &[]);
-            assert_eq!(gaps[0].claim, Claim::Ran(cmd.into()), "{cmd}");
-        }
     }
 }

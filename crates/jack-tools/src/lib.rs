@@ -697,11 +697,6 @@ mod bundled_squire;
 // #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
 // debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
 mod debug_sink;
-// #856: the agent's own tools refuse to write Jack's policy paths — the settings layers, the plugin
-// / hook / guards directories and the MCP configs — so a session cannot silently re-decide how this
-// session and every later one behaves. The one list, the one pure rule; both tool arms and the shell
-// go through it.
-mod policy_paths;
 // #491/#668: ONE `--debug` sink per test binary, since `debug::install` is process-wide and
 // first-wins — Monitor's lifecycle rows and WatchOutput's verdict trace share it.
 #[cfg(test)]

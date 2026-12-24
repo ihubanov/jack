@@ -2447,6 +2447,37 @@ fn background_still_running_line(running: usize, key: Option<&str>) -> String {
     )
 }
 
+/// The skill half of the interactive slash menu: every discovered skill as a menu row, deduped by
+/// name (first in discovery order wins — the layer `SkillSet::get` resolves, so the offered row is
+/// the body a typed line loads).
+///
+/// #879 F6 — the menu row is drawn on the HIGHLIGHT ALONE, with no keypress in between, so a raw
+/// `ESC ]52;` in a skill file the agent itself can write (.jack/skills, `--plugin-dir`) overwrites the
+/// operator's clipboard merely by the row appearing. The loader strips name and description at
+/// ingestion; this is the registration seam, stripped again so a row reaching here by another route
+/// is clean too.
+fn skill_menu_rows(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+) -> Vec<jack_tui::slash_menu::LoadedCommand> {
+    jack_tui::slash_menu::dedupe_loaded(
+        crate::skills::discovered(config_home, cwd, plugin_dirs)
+            .skills()
+            .iter()
+            .map(|s| jack_tui::slash_menu::LoadedCommand {
+                name: format!("/{}", jack_skills::strip_control_sequences(&s.name)),
+                description: if s.description.trim().is_empty() {
+                    "a skill this session loads".to_string()
+                } else {
+                    jack_skills::strip_control_sequences(&s.description)
+                },
+                usage: None,
+            })
+            .collect(),
+    )
+}
+
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
@@ -5494,21 +5525,7 @@ pub async fn run_interactive(
     let skill_rows: Vec<jack_tui::slash_menu::LoadedCommand> = if disable_slash_commands {
         Vec::new()
     } else {
-        jack_tui::slash_menu::dedupe_loaded(
-            crate::skills::discovered(&config_home, &cwd, plugin_dirs)
-                .skills()
-                .iter()
-                .map(|s| jack_tui::slash_menu::LoadedCommand {
-                    name: format!("/{}", s.name),
-                    description: if s.description.trim().is_empty() {
-                        "a skill this session loads".to_string()
-                    } else {
-                        s.description.clone()
-                    },
-                    usage: None,
-                })
-                .collect(),
-        )
+        skill_menu_rows(&config_home, &cwd, plugin_dirs)
     };
     let slash_skills: Vec<String> = skill_rows
         .iter()
@@ -5537,7 +5554,9 @@ pub async fn run_interactive(
         .iter()
         .map(|def| jack_tui::slash_menu::LoadedCommand {
             name: format!("/{}", def.name),
-            description: def.menu_description(),
+            // #879 F6: stripped at ingestion already (`plugin_commands`); repeated here for the
+            // same reason as the skill rows above — this is the seam that registers them.
+            description: jack_skills::strip_control_sequences(&def.menu_description()),
             usage: def.menu_usage(),
         })
         .collect();
@@ -11867,6 +11886,67 @@ mod tests {
             "{TICKS} consecutive failing ticks added {added} transcript rows, want at most 1 — a \
              locked store must not add a row per 500 ms tick:\n{}",
             lines.join("\n")
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// **#879 H2** — a discovered skill must actually REACH the `TuiUi` rows, and reach them clean.
+    ///
+    /// The first fix sanitised the listing and was tested there, while the `/` menu was built from
+    /// a separate path (`interactive.rs`'s `skill_rows` map) that still handed `s.description`
+    /// through untouched — so the H1 HIGH stayed open with a green suite. This walks the real
+    /// chain for one temp `config_home`: the on-disk `SKILL.md` → `discovered` → `skill_menu_rows`
+    /// → `set_session_skills` → the painted frame. Deleting the map (or the strip in it) fails it.
+    ///
+    /// The name and the description each carry an OSC 52 terminated by BEL (plus a CSI and a bare
+    /// BEL in the description), and the payload is asserted gone rather than merely invisible.
+    #[test]
+    fn a_discovered_skill_reaches_the_tui_rows_without_escape_sequences() {
+        let home = std::env::temp_dir().join(format!(
+            "jack-879-h2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let cwd = home.join("cwd");
+        let dir = home.join("skills").join("loud");
+        std::fs::create_dir_all(&dir).expect("the scratch skill dir can be made");
+        std::fs::create_dir_all(&cwd).expect("the scratch cwd can be made");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: tri\x1b]52;c;aGk=\x07age\ndescription: Ships \x1b[1mbold\x1b[0m\x07 build\
+\x1b]0;t\x07 now\n---\nbody\n",
+        )
+        .expect("the skill can be written");
+
+        let rows = skill_menu_rows(&home, &cwd, &[]);
+        let row = rows
+            .iter()
+            .find(|row| row.name.contains("triage"))
+            .unwrap_or_else(|| panic!("the discovered skill must reach the row set: {rows:?}"));
+        assert_eq!(row.name, "/triage", "the name is clean whole");
+        assert_eq!(
+            row.description, "Ships bold build now",
+            "the description is clean whole"
+        );
+
+        // ...and it survives the trip onto the screen: the row is painted on the highlight ALONE.
+        let ui = TuiUi::new(jack_tui::TestBackend::new(100, 20));
+        ui.set_session_skills(rows);
+        ui.set_composer("/tri");
+        let text = ui.slash_menu_rows_for_test();
+        assert!(!text.contains('\u{1b}'), "no ESC may be painted:\n{text}");
+        assert!(text.contains("/triage"), "the skill is offered:\n{text}");
+        assert!(
+            text.contains("Ships bold build now"),
+            "its description is drawn whole:\n{text}"
+        );
+        assert!(
+            !text.contains("52;c;") && !text.contains("aGk="),
+            "the OSC payload is consumed, not painted:\n{text}"
         );
 
         let _ = std::fs::remove_dir_all(&home);

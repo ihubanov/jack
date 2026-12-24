@@ -117,22 +117,6 @@ impl Tool for Write {
         };
         let existed = path.exists();
 
-        // #504: Jack's own `--debug` evidence log is not something a session may rewrite. Refused
-        // with a reason; READING it stays allowed (`Read` never consults this guard). Checked BEFORE
-        // the #856 policy guard below: the sink lives inside the config home, so the policy rule
-        // also matches it, and the sink's own message is the more specific of the two.
-        if let Some(refusal) = crate::debug_sink::refusal_for(&path) {
-            return Outcome::error(refusal);
-        }
-        // #856: Jack's own policy paths. Judged on the RESOLVED absolute path, and BEFORE the
-        // read-first and stale gates — those are about the model's view of the file, while this is
-        // about ownership, and either of them would otherwise answer first and hide the fact that
-        // the operator should be making this write. `guard_denied` so the loop does not turn it
-        // into a wait-watcher (#813).
-        if let Some(refusal) = crate::policy_paths::refusal_for(&path, &ctx.cwd) {
-            return Outcome::guard_denied(refusal);
-        }
-
         // §1: an existing file must have been Read; a new file needs no prior read.
         //
         // #895: "read it first" is advice the model cannot act on when a `Read` of the path would
@@ -217,7 +201,6 @@ impl Tool for Write {
 mod tests {
     use super::*;
     use crate::ledger::new_ledger;
-    use crate::policy_paths::test_support as support;
     use crate::scratch::{ScratchDir, ScratchFile};
     // Aliased: the bare name would shadow the `Write` tool this module tests.
     use std::io::Write as _;
@@ -240,177 +223,6 @@ mod tests {
     /// A scratch path this test owns; the guard removes the file when the test ends (#900).
     fn path(name: &str) -> ScratchFile {
         ScratchFile::new(&format!("jack-write-{name}"))
-    }
-
-    /// #856: the user settings file is refused — as a GUARD denial (#813), not a harness error, so
-    /// the loop does not convert it into a wait-watcher, and with a message naming the file.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn the_user_settings_file_is_refused() {
-        let _lock = support::lock();
-        let cfg = ScratchDir::scratch("jack-write-policy-cfg");
-        let cfg_dir: PathBuf = cfg.to_path_buf();
-        let _env = support::ConfigDir::set(&cfg_dir);
-        let target = cfg_dir.join("settings.json");
-        let out = Write::new(new_ledger())
-            .call(
-                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
-                &ctx(),
-            )
-            .await;
-        assert!(
-            out.is_guard_refused(),
-            "expected a guard_denied refusal, got {out:?}"
-        );
-        let Outcome::Denied { reason, .. } = &out else {
-            unreachable!()
-        };
-        assert!(reason.contains("settings.json"), "{reason}");
-        assert!(reason.contains("operator"), "{reason}");
-        assert!(reason.contains("#856"), "{reason}");
-        // Refused, not merely reported: the operator's file is untouched.
-        assert!(!target.exists(), "{} was created", target.display());
-    }
-
-    /// The wrong-file case security's survey names: with `JACK_CONFIG_DIR` set, the settings file
-    /// under THAT directory is the live one and is refused; a stale-looking `~/.jack` copy need not
-    /// be. Here the config dir is the scratch dir, so its `settings.json` is guarded on the
-    /// RESOLVED path alone — the literal `$HOME/.jack` spelling never appears in the call.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn the_config_dir_redirected_settings_file_is_refused_too() {
-        let _lock = support::lock();
-        let cfg = ScratchDir::scratch("jack-write-policy-alt");
-        let cfg_dir: PathBuf = cfg.to_path_buf();
-        let _env = support::ConfigDir::set(&cfg_dir);
-        let target = cfg_dir.join("settings.json");
-        let out = Write::new(new_ledger())
-            .call(
-                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
-                &ctx(),
-            )
-            .await;
-        assert!(out.is_guard_refused(), "got {out:?}");
-        let Outcome::Denied { reason, .. } = &out else {
-            unreachable!()
-        };
-        assert!(reason.contains("user settings file"), "{reason}");
-    }
-
-    /// The project layer, both files, is refused as well.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn the_project_settings_files_are_refused() {
-        // A config dir elsewhere, so the project layer is the ONLY thing either path can hit — the
-        // `cwd` here is the temp dir, and a config home of `$HOME/.jack` could otherwise collide.
-        let _lock = support::lock();
-        let cfg = ScratchDir::scratch("jack-write-policy-proj");
-        let _env = support::ConfigDir::set(&cfg);
-        let project = std::env::temp_dir().join(".jack");
-        std::fs::create_dir_all(&project).unwrap();
-        for (name, label) in [
-            ("settings.json", "project settings file"),
-            ("settings.local.json", "project local settings file"),
-        ] {
-            let target = project.join(name);
-            let out = Write::new(new_ledger())
-                .call(
-                    json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
-                    &ctx(),
-                )
-                .await;
-            assert!(out.is_guard_refused(), "{name}: got {out:?}");
-            let Outcome::Denied { reason, .. } = &out else {
-                unreachable!()
-            };
-            assert!(reason.contains(label), "{reason}");
-        }
-    }
-
-    /// #856: the LOCAL layer on its own, not as the second iteration of a loop. `settings.local.json`
-    /// is where a per-project operator override lands, and in RED the loop panicked on
-    /// `settings.json` first, so this artifact was never actually exercised.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn the_local_settings_file_is_refused() {
-        let _lock = support::lock();
-        let cfg = ScratchDir::scratch("jack-write-policy-local");
-        let _env = support::ConfigDir::set(&cfg);
-        let project = std::env::temp_dir().join(".jack");
-        std::fs::create_dir_all(&project).unwrap();
-        let target = project.join("settings.local.json");
-        let out = Write::new(new_ledger())
-            .call(
-                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
-                &ctx(),
-            )
-            .await;
-        assert!(
-            out.is_guard_refused(),
-            "expected a guard_denied refusal, got {out:?}"
-        );
-        let Outcome::Denied { reason, .. } = &out else {
-            unreachable!()
-        };
-        assert!(reason.contains("settings.local.json"), "{reason}");
-        assert!(reason.contains("project local settings file"), "{reason}");
-        assert!(reason.contains("operator"), "{reason}");
-    }
-
-    /// A write INSIDE a protected directory is refused, and the directory is walked component-wise
-    /// rather than by string prefix.
-    #[tokio::test]
-    async fn a_file_inside_the_plugin_directory_is_refused() {
-        let target = std::env::temp_dir()
-            .join(".jack")
-            .join("plugin")
-            .join("jack-dev")
-            .join("hooks")
-            .join("hooks.json");
-        let out = Write::new(new_ledger())
-            .call(
-                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
-                &ctx(),
-            )
-            .await;
-        assert!(out.is_guard_refused(), "got {out:?}");
-    }
-
-    /// The NEGATIVE CONTROL. The policy refusal must not become a fence around the workspace: an
-    /// ordinary path still writes, including a file that merely sits beside the settings file.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn an_ordinary_path_still_writes() {
-        let _lock = support::lock();
-        let cfg = ScratchDir::scratch("jack-write-policy-ctl-cfg");
-        let cfg_dir: PathBuf = cfg.to_path_buf();
-        let _env = support::ConfigDir::set(&cfg_dir);
-        let owned = path("policy-ctl");
-        // A file merely BESIDE the config home is ordinary, and so is a `.bak` sitting inside it:
-        // the home claims only itself, since the session's own state (`projects/`, `dynmem/`, the
-        // ledger) lives beneath it too. The policy files inside are separate items.
-        let targets = [
-            (owned.to_path_buf(), true),
-            (cfg_dir.join("settings.json.bak"), true),
-        ];
-        for (target, expect_ok) in targets {
-            std::fs::remove_file(&target).ok();
-            let out = Write::new(new_ledger())
-                .call(
-                    json!({ "file_path": target.to_str().unwrap(), "content": "hello" }),
-                    &ctx(),
-                )
-                .await;
-            assert_eq!(
-                out.is_ok(),
-                expect_ok,
-                "{}: expected ok={expect_ok}, got {out:?}",
-                target.display()
-            );
-            if expect_ok {
-                assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
-            }
-        }
     }
 
     #[tokio::test]

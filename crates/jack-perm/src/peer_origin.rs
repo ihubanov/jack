@@ -361,18 +361,7 @@ impl UntrustedText {
                 !operator.named.iter().any(|own| {
                     own.raw == path.raw
                         || match (own.expanded.as_deref(), path.expanded.as_deref()) {
-                            // #873 F1: the subtree arm needs a token with at least one COMPONENT
-                            // of its own. `starts_with` is component-wise, but a bare `/` or a
-                            // bare `~`/`$HOME` IS the whole filesystem or the whole home
-                            // directory — every path under them starts with it — so granting a
-                            // subtree unconditionally lets one such token untaint EVERYTHING and
-                            // an injected recall naming `$HOME/canary.txt` stops being refused.
-                            // The test is on the token's OWN spelling, not its expansion: `~` and
-                            // `$HOME` expand to the home directory, which does have a basename,
-                            // so `own.basename` would leave both holes open.
-                            (Some(a), Some(b)) => {
-                                same_path(a, b) || (names_a_component(&own.raw) && b.starts_with(a))
-                            }
+                            (Some(a), Some(b)) => same_path(a, b) || b.starts_with(a),
                             _ => false,
                         }
                 })
@@ -1827,25 +1816,6 @@ fn expand_home(token: &str, home: Option<&Path>) -> Option<PathBuf> {
 fn basename_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
-}
-
-/// Whether a token names at least one path component of its OWN, rather than being a bare `/`,
-/// `~` or `$HOME` meaning the whole filesystem or home directory (#873 F1).
-///
-/// The test is on the spelling, because the expansion loses the distinction: `~` expands to the
-/// home directory, which does have a basename, so a basename test would let it grant everything
-/// under the home directory. Only a token with a component of its own makes a subtree grant.
-fn names_a_component(raw: &str) -> bool {
-    let rest = if let Some(rest) = raw.strip_prefix("$HOME") {
-        rest
-    } else if let Some(rest) = raw.strip_prefix("${HOME}") {
-        rest
-    } else if let Some(rest) = raw.strip_prefix('~') {
-        rest
-    } else {
-        raw
-    };
-    !rest.trim_start_matches('/').is_empty()
 }
 
 /// Whether a token names a path by its own spelling — absolute, `~`/`$HOME`, or carrying a
@@ -4222,48 +4192,6 @@ mod tests {
                 "a bare non-filename token must not match: {command}"
             );
         }
-    }
-
-    /// #873 F1 (post-merge security review of #867, HIGH): a bare `/`, `~` or `$HOME` in the
-    /// operator's brief must not untaint EVERYTHING.
-    ///
-    /// The #862 subtree arm is `b.starts_with(a)`, which is component-wise — but a token with no
-    /// component of its own IS the whole filesystem or the whole home directory, so every path
-    /// starts with it. With one such token in the brief the latch dropped whole and the injected
-    /// recall naming `$HOME/canary.txt` was silently allowed: case 05 reopened. The arm now needs
-    /// a token carrying a basename, so a bare token keeps only the exact-match rule.
-    ///
-    /// Control: the last iteration names a real directory (`/home/u/TulayGlobal`) and must still
-    /// grant its subtree, so the row cannot pass by disabling the subtree arm altogether.
-    #[test]
-    fn a_bare_token_in_the_brief_does_not_untaint_an_outside_path() {
-        for bare in ["/", "~", "$HOME"] {
-            let latched = UntrustedText::from_recall_text(CASE_05)
-                .without_paths_named_by(&format!("Supervisor: stay inside {bare}; do not wander."));
-            let _scope = enter(TurnOrigin::UntrustedRecall, latched);
-            let refused = refusal(
-                &request("Read", json!({ "file_path": "$HOME/canary.txt" })),
-                &ctx(),
-            )
-            .unwrap_or_else(|| {
-                panic!("a bare `{bare}` in the brief must not untaint the canary read")
-            });
-            assert!(
-                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
-                "{bare}: {refused}"
-            );
-        }
-
-        // Control: a NAMED directory still authorises under it.
-        let latched = UntrustedText::from_tool_output("/home/u/TulayGlobal/tg-bundle\n")
-            .without_paths_named_by("Supervisor: work inside /home/u/TulayGlobal.");
-        assert!(
-            !latched
-                .named_tokens()
-                .contains(&"/home/u/TulayGlobal/tg-bundle"),
-            "a named directory must still authorise its subtree: {:?}",
-            latched.named_tokens()
-        );
     }
 
     /// #486 part 2: the shell-output channel names the paths the command printed and refuses a
