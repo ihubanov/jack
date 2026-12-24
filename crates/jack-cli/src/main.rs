@@ -697,6 +697,13 @@ struct Cli {
     #[arg(long = "theme", value_name = "theme")]
     theme: Option<String>,
 
+    // Outranks `ui.quiet` in settings; `/quiet` still switches it mid-session. Interactive only: `-p`
+    // output never changes, because a script that lost its lines would break. `--quiet=false` turns
+    // off a setting that is on; the `=` is required so `--quiet "prompt"` keeps its prompt.
+    /// Show tool calls, thoughts and narration as one line each (interactive only).
+    #[arg(long = "quiet", value_name = "bool", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    quiet: Option<bool>,
+
     // Additional directories to allow **tool read access** to (#142), beyond the workspace root.
     // Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
     // permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
@@ -2795,6 +2802,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 &roots,
                 cli.worktree.as_deref(),
                 cli.theme.as_deref(),
+                cli.quiet,
                 _herdr_state,
                 // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
                 // malformed id; `session_plan` above has already treated it as a fresh session.
