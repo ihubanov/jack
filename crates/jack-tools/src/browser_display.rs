@@ -396,15 +396,11 @@ impl PrivateDisplay {
             return Err(display_died_error(self.number, Some(status), &stderr));
         }
         let stderr = read_stderr(&self.stderr_path);
-        Err(format!(
-            "WebSearch started its private display on :{} but it did not serve within {}s \
-             ({} was never listening). {XVFB_BIN} said: {}. The browser was not started, because \
-             running it without the private display would either show it to you or force it \
-             headless.",
+        Err(display_timeout_error(
             self.number,
             budget.as_secs(),
-            socket.display(),
-            stderr
+            &socket,
+            &stderr,
         ))
     }
 
@@ -624,6 +620,21 @@ fn display_number_from(name: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 #[must_use]
 fn locked_display_numbers() -> Vec<u32> {
+    locked_display_locks()
+        .into_iter()
+        .map(|(number, _)| number)
+        .collect()
+}
+
+/// Every lock in `/tmp` as the number it parses to **plus the path it was scanned at**.
+///
+/// The path travels with the number because the name is not always the canonical `.X<n>-lock`: an
+/// odd spelling (`.X0x63-lock`, a leading zero) parses to a number that does not re-derive that same
+/// path, so re-deriving it fails to find the file at all (#877 F4). The sweep reads and unlinks at
+/// the scanned path; only the socket is addressed by number.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn locked_display_locks() -> Vec<(u32, std::path::PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/tmp") else {
         return Vec::new();
     };
@@ -632,25 +643,40 @@ fn locked_display_numbers() -> Vec<u32> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            display_number_from(name.strip_prefix(".X")?.strip_suffix("-lock")?)
+            let number = display_number_from(name.strip_prefix(".X")?.strip_suffix("-lock")?)?;
+            Some((number, entry.path()))
         })
         .collect()
 }
 
 /// The pid a lock names, if it names one at all.
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 fn lock_holder(number: u32) -> Option<u32> {
+    lock_holder_at(&lock_path(number))
+}
+
+/// The pid a lock at `path` names — the form the sweep uses, so an odd-named lock is read where it
+/// actually is rather than at a re-derived path that does not exist (#877 F4).
+#[cfg(target_os = "linux")]
+fn lock_holder_at(path: &Path) -> Option<u32> {
     use std::io::Read as _;
     // A *bounded* read, gated on a regular file (#864 L1). `read_to_string` on a `mkfifo`'d
     // `/tmp/.X<n>-lock` blocks with no timeout — inside `sweep_stale_displays`, so every later launch
     // hangs behind it until the fifo's writer arrives. A lock is a handful of bytes, so the cap is
     // never reached by a real one, and a longer file is still parsed from its first token.
-    let meta = std::fs::symlink_metadata(lock_path(number)).ok()?;
+    //
+    // `metadata`, not `symlink_metadata` (#877 F3): a SYMLINKED lock was otherwise a type that is not
+    // a file, so the holder read as unknown, the display was kept for ever and the number leaked —
+    // where `read_to_string` had followed the link. Following it here restores that, while a link to
+    // a fifo still fails the `is_file` gate below. `lock_uid` keeps the symlink form on purpose: the
+    // sweep unlinks *the link*, not its target.
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let mut text = String::new();
-    std::fs::File::open(lock_path(number))
+    std::fs::File::open(path)
         .ok()?
         .take(4096)
         .read_to_string(&mut text)
@@ -692,8 +718,16 @@ fn holder_is_x_server(pid: u32) -> Option<bool> {
 /// A pid that is alive but no longer an X server is stale too (#864 M1) — that is a reused number,
 /// not a display.
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 fn lock_is_stale(number: u32) -> bool {
-    let Some(pid) = lock_holder(number) else {
+    lock_is_stale_at(&lock_path(number))
+}
+
+/// [`lock_is_stale`] for a lock at a given path, so the sweep can judge an odd-named lock where it
+/// actually is instead of at a canonical path that does not exist (#877 F4).
+#[cfg(target_os = "linux")]
+fn lock_is_stale_at(lock: &Path) -> bool {
+    let Some(pid) = lock_holder_at(lock) else {
         return false;
     };
     pid_is_dead_or_zombie(pid) || holder_is_x_server(pid) == Some(false)
@@ -816,7 +850,7 @@ fn sweep_stale_displays() {
 /// one number as somebody else's and the ownership gate has to be what spares it (#864 M1).
 #[cfg(target_os = "linux")]
 fn sweep_stale_displays_except(ours: impl Fn(u32) -> bool) {
-    for number in locked_display_numbers() {
+    for (number, lock) in locked_display_locks() {
         // Below the picker's floor is the operator's own `:0`/`:1` — never swept, however it reads.
         if number < OPERATOR_DISPLAY_FLOOR {
             continue;
@@ -824,13 +858,15 @@ fn sweep_stale_displays_except(ours: impl Fn(u32) -> bool) {
         if !ours(number) {
             continue;
         }
-        if socket_is_served(number) || !lock_is_stale(number) {
+        // `lock`, not `lock_path(number)`: an odd-named lock (`.X0x63-lock`) parses to `number` but
+        // does not re-derive to its own path, so the canonical path would not be found (#877 F4).
+        if socket_is_served(number) || !lock_is_stale_at(&lock) {
             continue;
         }
         // Re-verify immediately before each unlink (L1): the number can be claimed in the window
         // between the decision above and the removal below, and a fresh claim is a live server.
-        if !socket_is_served(number) && lock_is_stale(number) {
-            let _ = std::fs::remove_file(lock_path(number));
+        if !socket_is_served(number) && lock_is_stale_at(&lock) {
+            let _ = std::fs::remove_file(&lock);
         }
         if !socket_is_served(number) {
             let _ = std::fs::remove_file(socket_path(number));
@@ -892,6 +928,24 @@ fn display_died_error(
         "WebSearch started its private display on :{number} but {how}, before it served anything. \
          {XVFB_BIN} said: {}. The browser was not started, because running it without the \
          private display would either show it to you or force it headless.",
+        quote_words(stderr)
+    )
+}
+
+/// The message for a display that was still alive at the deadline but never served.
+///
+/// #877 F1: this branch and [`display_died_error`] carried the same shaping until the refactor moved
+/// it into `quote_words` and left it applied to one caller only. Both now go through that one helper,
+/// so the server's words reach the caller the same way whichever way the start fails.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn display_timeout_error(number: u32, budget_secs: u64, socket: &Path, stderr: &str) -> String {
+    format!(
+        "WebSearch started its private display on :{number} but it did not serve within \
+         {budget_secs}s ({} was never listening). {XVFB_BIN} said: {}. The browser was not started, \
+         because running it without the private display would either show it to you or force it \
+         headless.",
+        socket.display(),
         quote_words(stderr)
     )
 }
@@ -1268,22 +1322,43 @@ mod tests {
         );
     }
 
-    /// A display number well clear of the ones a developer box really has, derived per test so two
-    /// tests in the same run cannot collide — and walked up past whatever the host already holds.
+    /// A display number well clear of the ones a developer box really has, taken from a process-wide
+    /// **cursor** so that an allocation is a reservation rather than an observation (#864 M3, #877 F2).
     ///
-    /// The derivation alone only separates tests *within* this binary (#864 M3): a real session at
-    /// that number makes the bind fail `EADDRINUSE`, or the lock write fail `EACCES`, and `/tmp`'s
-    /// sticky bit means the test cannot recover by unlinking a foreign uid's file.
+    /// Neither the derivation nor a walk over the host's files is enough on its own. The harness runs
+    /// tests as parallel threads of one process, so two allocations made at the same moment both see
+    /// a clean number and both take it — and two tests that share an offset collide even when they run
+    /// one after the other (#877 F2). Every number handed out here is therefore a `fetch_add`, which
+    /// two threads cannot both receive, and the offset survives only as the **seed** of the
+    /// allocation that starts the sequence, which is all an offset can honestly be once the cursor
+    /// owns it. A number is never released on drop: a number that has been used is the one most
+    /// likely to still have litter at it.
+    ///
+    /// The walk past the host cannot be folded into that, because a real session at the number makes
+    /// the bind fail `EADDRINUSE`, or the lock write fail `EACCES`, and `/tmp`'s sticky bit means the
+    /// test cannot recover by unlinking a foreign uid's file. Each step of the walk is itself a
+    /// `fetch_add` for the same reason: stepping over a taken number reserves it too, so a walker can
+    /// never land on a number a neighbour is about to be handed.
     #[cfg(target_os = "linux")]
     fn scratch_number(offset: u32) -> u32 {
-        let mut n = 300 + (std::process::id() % 200) + offset;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CURSOR: AtomicU32 = AtomicU32::new(0);
+        // Seed once, from the first caller's offset; a caller that loses the race keeps its offset
+        // only as a guess and takes whatever the cursor gives it.
+        let _ = CURSOR.compare_exchange(
+            0,
+            300 + (std::process::id() % 200) + offset,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         for _ in 0..200 {
+            let n = CURSOR.fetch_add(1, Ordering::Relaxed);
             if !socket_path(n).exists() && !lock_path(n).exists() {
                 return n;
             }
-            n += 1;
         }
-        n
+        CURSOR.fetch_add(1, Ordering::Relaxed)
     }
 
     /// A scratch number plus the files a test left at it, cleaned up even when an assertion panics
@@ -1702,6 +1777,55 @@ mod tests {
         );
     }
 
+    /// A timed-out start must shape the server's words exactly as a died start does (#877 F1).
+    ///
+    /// `quote_words` was extracted for `display_died_error` and, in the same refactor, the deadline
+    /// branch was left interpolating the raw stderr — untrimmed, unbounded, unwrapped, and on an
+    /// empty one "said: .", the cosmetic defect #864 L2 had already removed one branch over. The
+    /// shaping must not depend on *which way* the start failed, so this exercises the real deadline
+    /// branch through `await_ready` rather than calling a helper.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timeout_shapes_the_servers_words_like_a_death_does() {
+        let mut scratch = Scratch::new(13);
+        let number = scratch.number;
+        leave_stale_socket(number);
+        scratch.adopt(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("/bin/sleep must run"),
+        );
+        let stderr_path = std::env::temp_dir().join(format!("jack-xvfb-shape-{number}.log"));
+        std::fs::write(
+            &stderr_path,
+            "_XSERVTransmkdir: ERROR\nfailed to bind\n(repeating)\na\nb\nc\nd\ne\nf\n",
+        )
+        .expect("the stderr file must be writable");
+        let mut display = PrivateDisplay {
+            child: scratch.take_child().expect("a child was adopted"),
+            number,
+            stderr_path: stderr_path.clone(),
+            auth_dir: std::env::temp_dir().join(format!("jack-xvfb-auth-{number}")),
+        };
+
+        let refused = display.await_ready();
+        let _ = std::fs::remove_file(&stderr_path);
+        let why = refused.expect_err("a socket nothing serves must not read as ready");
+        assert!(
+            why.contains("(repeating) / a / b / c"),
+            "the server's lines must be joined, not appended raw: {why}"
+        );
+        assert!(
+            !why.contains("ERROR\n"),
+            "no newline may survive into the one-line message: {why}"
+        );
+        assert!(
+            !why.contains("d / e / f"),
+            "the words must stay bounded to their first lines: {why}"
+        );
+    }
+
     /// A **live foreign server** must not mask our own child's death (#864 H3).
     ///
     /// A successful connect proves only that something listens on the number, never that it is ours.
@@ -1891,6 +2015,177 @@ mod tests {
         assert!(
             silent.contains("went away"),
             "an unknown status must be described, not guessed: {silent}"
+        );
+    }
+
+    /// #877 F1: the deadline message must shape the server's words exactly as the death message does.
+    ///
+    /// The refactor that introduced `quote_words` applied it to one caller and left the deadline
+    /// branch interpolating the raw stderr — untrimmed, unbounded, unwrapped, and with an empty
+    /// stderr it said "said: .", which is the very defect #864 L2 had removed one branch over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_timeout_text_shapes_the_servers_words_the_same_way() {
+        let socket = socket_path(77);
+        let noisy = "_XSERVTransmkdir: ERROR\nfailed to bind\n(repeating)\na\nb\nc\nd\ne\nf\n";
+        let text = display_timeout_error(77, 10, &socket, noisy);
+        assert!(
+            text.contains("(repeating) / a / b / c"),
+            "the lines must be joined, not appended raw: {text}"
+        );
+        assert!(
+            !text.contains("ERROR\n"),
+            "no newline may survive into the one-line message: {text}"
+        );
+        assert!(
+            text.contains(":77") && text.contains("10s") && text.contains(XVFB_BIN),
+            "the number, the budget and the binary must be named: {text}"
+        );
+        assert!(
+            text.contains("force it headless"),
+            "the fallback must still be stated as a prohibition: {text}"
+        );
+
+        let silent = display_timeout_error(78, 10, &socket, "   \n");
+        assert!(
+            silent.contains("printed nothing"),
+            "a silent deadline must say so rather than quote blanks: {silent}"
+        );
+    }
+
+    /// #877 F2: a scratch number must be RESERVED by the allocator, not merely observed free.
+    ///
+    /// The harness runs tests as parallel threads of one process, so two allocations made at the same
+    /// moment both see a clean number and take it — and two tests that share an offset then collide.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scratch_number_is_reserved_and_not_merely_observed() {
+        let first = Scratch::new(3);
+        let second = Scratch::new(3);
+        assert_ne!(
+            first.number, second.number,
+            "two allocations on the same offset must not share a number"
+        );
+    }
+
+    /// #877 F2: the reservation must hold under concurrency, not only in a sequence.
+    ///
+    /// This is the form the finding was actually reported in: an allocator that only *observes* `/tmp`
+    /// hands every thread the same clean number, because none of them has created a file yet when the
+    /// others probe. Only a number taken from a shared cursor, which two threads cannot both receive,
+    /// closes it — so the allocations are released together by a barrier rather than one after another.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_scratch_allocations_do_not_collide() {
+        const THREADS: usize = 8;
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let numbers: Vec<u32> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let gate = std::sync::Arc::clone(&gate);
+                    scope.spawn(move || {
+                        gate.wait();
+                        Scratch::new(3).number
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("an allocation thread must not panic"))
+                .collect()
+        });
+        let unique: std::collections::BTreeSet<u32> = numbers.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            THREADS,
+            "every one of {THREADS} simultaneous allocations must get its own number, got {numbers:?}"
+        );
+        assert!(
+            numbers.iter().all(|&n| n >= 300),
+            "the cursor must start clear of a real box's displays, got {numbers:?}"
+        );
+    }
+
+    /// #877 F2: the offset is a **hint**, the cursor is the number, so an allocation never steps back.
+    ///
+    /// A reservation that merely blacklists what this process has already taken still derives the
+    /// number from the caller's offset, so a lower offset issued *later* gets a *lower* number — the
+    /// sequence zig-zags through the range and an allocation can be handed a number a previous
+    /// allocation passed over. With a cursor the numbers come from one monotone sequence, so a later
+    /// allocation is always above every earlier one whatever offset it names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scratch_allocation_never_steps_back_to_a_later_offset() {
+        let high = Scratch::new(150);
+        let low = Scratch::new(0);
+        assert!(
+            low.number > high.number,
+            "an allocation after another must come from further up the cursor, not back down its \
+             offset: {} then {}",
+            high.number,
+            low.number
+        );
+    }
+
+    /// #877 F3: a symlinked lock must still be FOLLOWED, so its dead display is reclaimed.
+    ///
+    /// Gating the read on `is_file()` is false for a symlink, which made the holder unknown and the
+    /// display kept forever — a leak against the `read_to_string` it replaced — while `lock_uid` still
+    /// described unlinking "the link it is", so the two disagreed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlinked_lock_is_followed_so_its_display_is_still_swept() {
+        let _serialised = sweep_serial();
+        let scratch = Scratch::new(11);
+        leave_stale_socket(scratch.number);
+        let target = std::path::PathBuf::from(format!(
+            "/tmp/.X{}-lock-target-{}",
+            scratch.number,
+            std::process::id()
+        ));
+        std::fs::write(&target, format!("{}\n", certainly_dead_pid()))
+            .expect("the symlink target must be writable");
+        std::os::unix::fs::symlink(&target, lock_path(scratch.number))
+            .expect("the lock symlink must be creatable");
+        assert!(
+            lock_path(scratch.number).is_symlink(),
+            "precondition: the lock must be a symlink"
+        );
+
+        sweep_stale_displays_except(|number| number == scratch.number);
+
+        assert!(
+            !lock_path(scratch.number).exists(),
+            "a symlinked stale lock names a leak and must be reclaimed, the link itself"
+        );
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// #877 F4: a lock whose NAME is an odd spelling must be swept at that name.
+    ///
+    /// `display_number_from` strips `0x`, so `.X0x<n>-lock` is read as number `n` — but every path
+    /// was then re-derived as `.X<n>-lock`, which does not exist, so the holder was unknown, the lock
+    /// kept for ever, and its socket still counted. Carrying the scanned path to the read and the
+    /// unlink closes the leak L6 named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_is_read_and_unlinked_at_the_name_it_was_scanned_at() {
+        let _serialised = sweep_serial();
+        let scratch = Scratch::new(12);
+        let odd = std::path::PathBuf::from(format!("/tmp/.X0x{}-lock", scratch.number));
+        leave_stale_socket(scratch.number);
+        std::fs::write(&odd, format!("{}\n", certainly_dead_pid()))
+            .expect("the odd-named lock must be writable");
+        assert!(
+            !lock_path(scratch.number).exists(),
+            "precondition: only the odd-named lock exists, not the canonical one"
+        );
+
+        sweep_stale_displays_except(|number| number == scratch.number);
+
+        assert!(
+            !odd.exists(),
+            "the lock must be swept at the name it was scanned at, not left behind"
         );
     }
 }

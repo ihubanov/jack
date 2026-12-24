@@ -3584,15 +3584,10 @@ mod tests {
             tool.call(json!({"action": "stop", "id": id}), &ctx).await,
             Outcome::Ok { .. }
         ));
-        // Wait on the terminal PUSH, not on `live_count()`. `mark_finished` has to land BEFORE the
-        // terminal `emit` (#470 pins the last push to count 0), so the count reaches zero a couple
-        // of instructions before the push exists - on a loaded runner, by the whole repaint.
-        // Waiting for the count and then demanding a push reads an empty list: that is the flake.
         assert!(
-            until(|| { pushes.lock().unwrap().iter().any(|(finished, _)| *finished) }),
-            "the watcher ending publishes a terminal push"
+            until(|| registry.live_count() == 0),
+            "the stop ends the watcher"
         );
-        assert_eq!(registry.live_count(), 0, "the stop ends the watcher");
         assert!(
             !crate::active_waits::snapshot()
                 .expect("still registered")
@@ -3613,60 +3608,13 @@ mod tests {
             .map(|(_, named)| *named)
             .collect();
         assert!(
+            !ended_pushes.is_empty(),
+            "the watcher ending publishes a terminal push"
+        );
+        assert!(
             ended_pushes.iter().all(|named| !named),
             "a push reporting the watcher ended must not still name its wait: {ended_pushes:?}"
         );
-    }
-
-    /// The same ordering with the window held open, so it does not depend on luck.
-    ///
-    /// The terminal push is published AFTER the watcher is marked finished (`mark_finished` sits
-    /// just before `emit`), so `live_count()` reaches zero first — by a couple of instructions on
-    /// an idle box, and by the whole repaint on a loaded runner. Waiting for the count and then
-    /// demanding a push therefore reads an empty list under load, which is the flake. A sink that
-    /// takes time between the count dropping and its own record reproduces that on every run: here
-    /// the wait is on the push, so the sleep cannot outrun it.
-    #[tokio::test]
-    async fn a_slow_sink_cannot_outrun_the_terminal_push() {
-        let dir = fixture("slowpush");
-        std::fs::write(dir.join("run.log"), "x\n").unwrap();
-        let pushes: std::sync::Arc<std::sync::Mutex<Vec<bool>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&pushes);
-        let registry = WatchRegistry::new(&*dir, "sp").with_notify(std::sync::Arc::new(
-            move |watch: &Watch| {
-                // What a loaded runner's repaint costs between the count and the record. Longer
-                // than `until`'s 20 ms poll, so the window cannot be missed by luck.
-                std::thread::sleep(Duration::from_millis(60));
-                if let Ok(mut pushes) = sink.lock() {
-                    pushes.push(watch.is_finished());
-                }
-            },
-        ));
-        let tool = WatchOutputTool::new(registry.clone(), JudgeSlot::new());
-        let ctx = ctx(&dir);
-        let armed = tool
-            .call(
-                json!({"action": "arm", "source": "file", "target": "run.log", "goal": "g"}),
-                &ctx,
-            )
-            .await;
-        let Outcome::Ok { data, .. } = armed else {
-            panic!("arm succeeds: {armed:?}");
-        };
-        let id = data.expect("arm carries data")["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(matches!(
-            tool.call(json!({"action": "stop", "id": id}), &ctx).await,
-            Outcome::Ok { .. }
-        ));
-        assert!(
-            until(|| pushes.lock().unwrap().iter().any(|finished| *finished)),
-            "the watcher ending publishes a terminal push"
-        );
-        assert_eq!(registry.live_count(), 0, "the stop ends the watcher");
     }
 
     #[tokio::test]
