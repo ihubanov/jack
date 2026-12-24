@@ -555,11 +555,11 @@ impl jack_perm::PermissionEngine for Hitl {
             };
         }
         let request_id = next_request_id("p");
-        // The park is registered BEFORE the prompt goes out, so a viewer that answers instantly
+        // The prompt goes out BEFORE the park is registered, so a viewer that answers instantly
         // still finds its waiter.
         let Some(rx) = self.inbound.park_permission(&request_id) else {
             return jack_perm::Decision::Deny {
-                reason: format!("{reason} (the viewer is gone; denied)"),
+                reason: format!("{reason} (the client is gone; denied)"),
             };
         };
         self.inbound

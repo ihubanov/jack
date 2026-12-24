@@ -10,6 +10,9 @@
 //! * Say `hello` with `from_seq: 0`. A prompt can be raised before `hello` arrives, and only the
 //!   replay delivers it. A replay also repeats prompts that were already resolved, each followed by
 //!   its `*_resolved`.
+//! * Keep its own end out of Jack: create the pair close-on-exec and pass only Jack's end. A process
+//!   that holds the supervisor's end can answer every prompt, and Jack's children inherit whatever
+//!   else was left open in Jack.
 //! * Close its copy of Jack's end, so that it sees end of file when Jack exits.
 //! * Keep a terminal pane's own variables (`HERDR_PANE_ID`, `HERDR_BIN_PATH`) out of Jack's
 //!   environment. Jack refuses the flag when they are set.
@@ -99,8 +102,9 @@ impl Bridge {
         // SAFETY: `descriptor` found it open and a connected stream socket. The launching process
         // passed it for this one use, so nothing else in this process owns it.
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
-        // Before any child exists. A shell, hook or MCP server that inherited it could answer the
-        // session's own prompts.
+        // Before any child exists. A shell, hook or MCP server that inherited this end could get its
+        // own command approved: not by answering Jack, but by showing the supervisor a harmless
+        // prompt under the id of the real one. It could also read the answers before Jack does.
         close_on_exec(fd)?;
         // The other side of a socketpair may have been made non-blocking together with this one,
         // and the stream is served with blocking reads.

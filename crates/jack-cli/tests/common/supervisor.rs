@@ -83,6 +83,11 @@ impl Scratch {
         self.root.join("home")
     }
 
+    /// The directory around the home. What a test exchanges with Jack's children goes here.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The Jack binary in this home, with nothing inherited from the environment.
     pub fn jack(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
@@ -95,6 +100,7 @@ impl Scratch {
             // Nor may it start a memory node a developer has on `PATH`.
             .env("JACK_SAGE_BIN", self.root.join("no-node"))
             .current_dir(self.home());
+        close_the_rest(&mut cmd);
         cmd
     }
 
@@ -183,6 +189,22 @@ impl Running {
         read(&self.stderr)
     }
 
+    /// The `result` messages on stdout so far, one for each finished turn.
+    pub fn results(&self) -> Vec<serde_json::Value> {
+        self.stdout()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["type"] == "result")
+            .collect()
+    }
+
+    /// Wait until `count` turns have finished, and return the last of their results.
+    pub fn finished(&self, count: usize) -> serde_json::Value {
+        wait_until("the turn to finish", || {
+            self.results().get(count - 1).cloned()
+        })
+    }
+
     /// Wait for the end of the process.
     pub fn exit(&mut self) -> ExitStatus {
         let end = Instant::now() + DEADLINE;
@@ -200,10 +222,39 @@ impl Running {
     }
 }
 
+/// Poll `ready` until it returns a value, and fail after [`DEADLINE`].
+pub fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < end, "waited {DEADLINE:?} for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn read(path: &Path) -> String {
     std::fs::read(path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default()
+}
+
+/// Keep everything but the standard streams out of the child of `cmd`. [`pass_fd`] comes after it.
+///
+/// Tests run in parallel, and macOS cannot create a socket that is close-on-exec from the start: a
+/// child started at that moment gets it, and would hand it to its own children.
+fn close_the_rest(cmd: &mut Command) {
+    // SAFETY: `fcntl` is async-signal-safe, and fails harmlessly on a number that is not open.
+    unsafe {
+        cmd.pre_exec(|| {
+            // Marked, not closed: the standard library reports a failed exec through one of them.
+            for fd in 3..1024 {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Give the child of `cmd` a copy of `source` as `number`.
@@ -293,6 +344,8 @@ impl Supervisor {
         let mut line = String::new();
         match self.reader.read_line(&mut line) {
             Ok(0) => None,
+            // Linux says this instead when Jack hung up without reading everything.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
             Ok(_) => Some(serde_json::from_str(&line).expect("one JSON object per line")),
             Err(e) => panic!("no frame within {DEADLINE:?}: {e}"),
         }
@@ -310,10 +363,57 @@ impl Supervisor {
         }
     }
 
+    /// Answer the permission prompt `request` with `decision`.
+    pub fn reply(&mut self, request: &serde_json::Value, decision: &str) {
+        self.send(&permission_reply(
+            &request["request_id"],
+            decision,
+            "supervisor",
+        ));
+    }
+
+    /// Everything Jack sent until it refused an answer to a prompt that does not exist. It handles
+    /// answers in order, so by then it has handled every one it got before.
+    pub fn settled(&mut self) -> Vec<serde_json::Value> {
+        self.send(&permission_reply(&"none".into(), "allow", "supervisor"));
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.next().expect("the stream ended before the refusal");
+            if frame["code"] == "not_pending" {
+                return frames;
+            }
+            frames.push(frame);
+        }
+    }
+
+    /// Everything Jack sent until it ended the connection.
+    pub fn rest(&mut self) -> Vec<serde_json::Value> {
+        std::iter::from_fn(|| self.next()).collect()
+    }
+
+    /// Send bytes that need not be a frame. An error is fine: Jack may have hung up already.
+    pub fn send_raw(&mut self, bytes: &[u8]) {
+        let _ = self.writer.write_all(bytes);
+    }
+
     /// This end of the socket, for a test that shuts it down.
     pub fn socket(&self) -> &UnixStream {
         &self.writer
     }
+}
+
+/// An answer to the permission prompt `request_id`.
+pub fn permission_reply(
+    request_id: &serde_json::Value,
+    decision: &str,
+    author: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "permission_reply",
+        "request_id": request_id,
+        "decision": decision,
+        "author": author,
+    })
 }
 
 /// A model on loopback that answers each request with the next turn of its script.
@@ -341,6 +441,31 @@ impl Model {
     pub fn requests(&self) -> Vec<String> {
         self.bodies.lock().unwrap().clone()
     }
+
+    /// Wait for the model request that carries the result of the tool call `id`, and return that
+    /// result as text.
+    pub fn tool_result(&self, id: &str) -> String {
+        wait_until(&format!("the result of tool call `{id}`"), || {
+            self.requests().iter().find_map(|body| result_in(body, id))
+        })
+    }
+}
+
+/// The result of the tool call `id` in the model request `body`.
+fn result_in(body: &str, id: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let blocks = body["messages"]
+        .as_array()?
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten();
+    blocks
+        .filter(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+        .map(|block| match block["content"].as_str() {
+            Some(text) => text.to_string(),
+            None => block["content"].to_string(),
+        })
+        .next()
 }
 
 fn answer(mut sock: TcpStream, turns: &[String], seen: &Mutex<Vec<String>>) {
