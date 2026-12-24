@@ -1395,6 +1395,7 @@ fn help_exposes_the_held_session_surface() {
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
     assert!(stdout.contains("--input-format"), "{stdout:?}");
+    assert!(stdout.contains("--bridge-fd <n>"), "{stdout:?}");
     assert!(stdout.contains("--print"), "{stdout:?}");
 }
 

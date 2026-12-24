@@ -31,6 +31,8 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
+use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 use std::os::unix::io::AsRawFd;
@@ -153,6 +155,19 @@ struct Inner {
     /// prompt run twice, once down each socket.
     #[cfg(unix)]
     seen_says: Mutex<VecDeque<String>>,
+    /// Whether the one connection of an inherited descriptor is still there. Never `Ended` for a
+    /// bound [`Server`]: its connections come and go.
+    #[cfg(unix)]
+    link: Mutex<Link>,
+}
+
+/// The state of an inherited descriptor's only connection.
+#[cfg(unix)]
+enum Link {
+    /// Not ended, with what to run when it does.
+    Open(Option<Box<dyn FnOnce() + Send>>),
+    /// Gone for good: nothing can connect again.
+    Ended,
 }
 
 impl Producer {
@@ -167,7 +182,73 @@ impl Producer {
                 inbound: Mutex::new(None),
                 #[cfg(unix)]
                 seen_says: Mutex::new(VecDeque::new()),
+                #[cfg(unix)]
+                link: Mutex::new(Link::Open(None)),
             }),
+        }
+    }
+
+    /// Serve this stream on `stream`, a connected socket the process was handed at launch.
+    ///
+    /// One connection, and it may drive the session: the launching process holds the other end, and
+    /// there is no path anything else could connect to. That holds only while no child inherits the
+    /// descriptor, so the caller must have set close-on-exec before starting any.
+    ///
+    /// The connection cannot be replaced, so its end is final: see [`Self::on_disconnect`].
+    #[cfg(unix)]
+    pub fn serve_inherited(
+        stream: UnixStream,
+        agent: &str,
+        session: &str,
+    ) -> std::io::Result<Self> {
+        let producer = Self::new(agent.to_string(), session.to_string(), 1024);
+        let lifeline = Lifeline {
+            producer: producer.clone(),
+            stream: Arc::new(stream.try_clone()?),
+        };
+        let served = producer.clone();
+        // `Builder`, not `thread::spawn`: a launch that cannot serve must fail, not panic.
+        thread::Builder::new().spawn(move || {
+            let access = Access::Inherited {
+                _lifeline: lifeline,
+            };
+            let _ = serve_connection(served, stream, access);
+        })?;
+        Ok(producer)
+    }
+
+    /// No inherited descriptor can be served on this target yet (#365).
+    #[cfg(windows)]
+    pub fn serve_inherited(_agent: &str, _session: &str) -> std::io::Result<Self> {
+        Err(unsupported())
+    }
+
+    /// Run `f` once the connection of [`Self::serve_inherited`] has ended, or now if it already
+    /// has. A second call replaces the first. Never runs for a bound [`Server`].
+    #[cfg(unix)]
+    pub fn on_disconnect(&self, f: impl FnOnce() + Send + 'static) {
+        {
+            let mut link = lock_link(&self.inner.link);
+            if let Link::Open(slot) = &mut *link {
+                *slot = Some(Box::new(f));
+                return;
+            }
+        }
+        f();
+    }
+
+    /// Mark the inherited connection as ended and run what [`Self::on_disconnect`] registered.
+    #[cfg(unix)]
+    fn disconnect(&self) {
+        let before = std::mem::replace(&mut *lock_link(&self.inner.link), Link::Ended);
+        // The subscriber goes too, so the streaming thread stops waiting for a frame.
+        self.inner
+            .subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Link::Open(Some(f)) = before {
+            f();
         }
     }
 
@@ -395,7 +476,7 @@ impl Server {
             for stream in listener.incoming().flatten() {
                 let p = accept_producer.clone();
                 thread::spawn(move || {
-                    let _ = serve_connection(p, stream, driver);
+                    let _ = serve_connection(p, stream, Access::Peer(driver));
                 });
             }
         });
@@ -726,6 +807,66 @@ fn may_drive_session(stream: &UnixStream, driver: Option<DriverIdentity>) -> boo
     may_drive(peer, driver, std::process::id())
 }
 
+/// What lets a connection drive the session.
+#[cfg(unix)]
+#[derive(Clone)]
+enum Access {
+    /// A peer of the bound socket: decided per frame, by [`may_drive_session`].
+    Peer(Option<DriverIdentity>),
+    /// The descriptor inherited at launch: holding its other end is the permission.
+    /// Kept only for its `Drop`.
+    Inherited { _lifeline: Lifeline },
+}
+
+#[cfg(unix)]
+impl Access {
+    fn may_drive(&self, stream: &UnixStream) -> bool {
+        match self {
+            Self::Peer(driver) => may_drive_session(stream, *driver),
+            Self::Inherited { .. } => true,
+        }
+    }
+
+    fn is_inherited(&self) -> bool {
+        matches!(self, Self::Inherited { .. })
+    }
+}
+
+/// Ends an inherited connection when dropped. The streaming thread and the reading thread each hold
+/// one, so whichever stops first, for whatever reason (a panic included), ends it for both.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Lifeline {
+    producer: Producer,
+    stream: Arc<UnixStream>,
+}
+
+#[cfg(unix)]
+impl Drop for Lifeline {
+    fn drop(&mut self) {
+        // Shut down, not only closed: this also wakes the other thread out of a blocked read or
+        // write, and it does not need the writer lock that thread may be holding.
+        let _ = self.stream.shutdown(Shutdown::Both);
+        self.producer.disconnect();
+    }
+}
+
+/// Lock the link state, recovering from a poisoned mutex: a panic elsewhere must not keep the end
+/// of the connection from being recorded.
+#[cfg(unix)]
+fn lock_link(link: &Mutex<Link>) -> std::sync::MutexGuard<'_, Link> {
+    link.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The write half both threads of a connection share.
+#[cfg(unix)]
+struct FrameWriter {
+    stream: UnixStream,
+    /// Whether a failed write ends the connection. Only for an inherited one, where a peer that
+    /// cannot be answered must not leave a prompt waiting.
+    ends_on_error: bool,
+}
+
 /// Serve one connection: read `hello`, send `ready` + replay, then stream live frames (§4–§6).
 ///
 /// After the handshake the connection keeps **reading** as well as writing (§4): an inbound
@@ -734,14 +875,11 @@ fn may_drive_session(stream: &UnixStream, driver: Option<DriverIdentity>) -> boo
 /// no two threads can interleave halves of a line on the same socket — `try_clone` hands out a
 /// second fd, which is *not* write atomicity.
 #[cfg(unix)]
-fn serve_connection(
-    producer: Producer,
-    stream: UnixStream,
-    driver: Option<DriverIdentity>,
-) -> std::io::Result<()> {
+fn serve_connection(producer: Producer, stream: UnixStream, access: Access) -> std::io::Result<()> {
     // #383: the peer's kernel credential is read here and the driver verdict is RE-DERIVED per
     // driving frame inside `serve_inbound` (see below) — a connection may render the session as a
-    // viewer, but only the herdr recorded at launch may drive it.
+    // viewer, but only the herdr recorded at launch may drive it. An inherited descriptor is the
+    // exception: whoever holds its other end launched this process.
     let read_half = stream.try_clone()?;
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
@@ -749,7 +887,7 @@ fn serve_connection(
     // First client frame is `hello` (§10). A non-hello first frame → `error` + close.
     // Capped like every other read (#855 review): `hello` is tiny, but it is the peer's first
     // chance to send something unbounded and the connection is not even established yet.
-    let line = match read_capped_line(&mut reader)? {
+    let line = match read_client_line(&mut reader, &access)? {
         ClientLine::Frame(line) => line,
         ClientLine::Eof => return Ok(()), // client disconnected before hello
         // An oversized hello is a malformed hello: same answer, same close.
@@ -795,7 +933,10 @@ fn serve_connection(
 
     // From here two threads write: this one streams, the reader answers. The mutex spans each
     // complete line, which is what keeps a `pong` from being spliced into the middle of a `frame`.
-    let writer = Arc::new(Mutex::new(writer));
+    let writer = Arc::new(Mutex::new(FrameWriter {
+        stream: writer,
+        ends_on_error: access.is_inherited(),
+    }));
     let inbound_writer = Arc::clone(&writer);
     // Resolved once per connection, not per frame: a frame already being read belongs to the
     // destination that was bound when the connection opened.
@@ -805,7 +946,15 @@ fn serve_connection(
     // into the connection made that first turn unroutable forever: the turn ran, and the client got
     // no frames for it at all.
     let inbound_producer = producer.clone();
-    thread::spawn(move || serve_inbound(&inbound_writer, &mut reader, inbound_producer, driver));
+    let inbound_access = access.clone();
+    thread::spawn(move || {
+        serve_inbound(
+            &inbound_writer,
+            &mut reader,
+            inbound_producer,
+            inbound_access,
+        )
+    });
 
     // Live: stream frames until the client disconnects. A catch-up connection subscribed
     // before the snapshot, so frames at or below the high-water mark can also arrive on the
@@ -815,10 +964,10 @@ fn serve_connection(
             continue;
         }
         let mut w = lock_writer(&writer);
-        if w.write_all(encode(&frame)?.as_bytes()).is_err() {
+        if w.stream.write_all(encode(&frame)?.as_bytes()).is_err() {
             break;
         }
-        let _ = w.flush();
+        let _ = w.stream.flush();
     }
     Ok(())
 }
@@ -830,19 +979,23 @@ fn serve_connection(
 /// can never answer again. The stream itself carries no invariant the panic could have corrupted,
 /// so taking the guard back out of the poison is correct.
 #[cfg(unix)]
-fn lock_writer(writer: &Mutex<UnixStream>) -> std::sync::MutexGuard<'_, UnixStream> {
+fn lock_writer(writer: &Mutex<FrameWriter>) -> std::sync::MutexGuard<'_, FrameWriter> {
     writer.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Write one frame through the shared writer, as a whole line (§3 newline framing).
 #[cfg(unix)]
-fn write_shared(writer: &Mutex<UnixStream>, frame: &AgentFrame) {
+fn write_shared(writer: &Mutex<FrameWriter>, frame: &AgentFrame) {
     let Ok(line) = encode(frame) else { return };
     let mut w = lock_writer(writer);
-    if w.write_all(line.as_bytes()).is_err() {
+    if w.stream.write_all(line.as_bytes()).is_err() {
+        if w.ends_on_error {
+            // The reader sees end of file and ends the connection.
+            let _ = w.stream.shutdown(Shutdown::Both);
+        }
         return;
     }
-    let _ = w.flush();
+    let _ = w.stream.flush();
 }
 
 /// A named `error` (§5). `code` is an open string; `ref` is echoed **only** when the offending
@@ -930,17 +1083,34 @@ fn read_capped_line(reader: &mut BufReader<UnixStream>) -> std::io::Result<Clien
     }
 }
 
+/// [`read_capped_line`] for a connection with this `access`.
+///
+/// On an inherited descriptor a line the peer did not finish is dropped: it may be the start of an
+/// answer to a prompt, and the end of the connection denies that prompt.
+#[cfg(unix)]
+fn read_client_line(
+    reader: &mut BufReader<UnixStream>,
+    access: &Access,
+) -> std::io::Result<ClientLine> {
+    match read_capped_line(reader)? {
+        ClientLine::Frame(line) if access.is_inherited() && !line.ends_with('\n') => {
+            Ok(ClientLine::Eof)
+        }
+        other => Ok(other),
+    }
+}
+
 #[cfg(unix)]
 fn serve_inbound(
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &Arc<Mutex<FrameWriter>>,
     reader: &mut BufReader<UnixStream>,
     producer: Producer,
-    driver: Option<DriverIdentity>,
+    access: Access,
 ) {
     loop {
         // #855 review: capped, so one giant line cannot grow the buffer without limit. An overrun is
         // refused by NAME, and the stream is already realigned behind it, so the session survives.
-        let line = match read_capped_line(reader) {
+        let line = match read_client_line(reader, &access) {
             Ok(ClientLine::Frame(line)) => line,
             Ok(ClientLine::TooLong) => {
                 write_shared(
@@ -1052,7 +1222,7 @@ fn serve_inbound(
                 // merely alive cannot drive, and neither can a detached tool child — that is why
                 // the gate is positive identity, not "not a descendant". `author` is advisory and
                 // is never what decides this.
-                if !may_drive_session(reader.get_ref(), driver) {
+                if !access.may_drive(reader.get_ref()) {
                     write_shared(
                         writer,
                         &error_frame(
@@ -1167,6 +1337,176 @@ mod tests {
             Ok(_) => serde_json::from_str(line.trim_end()).expect("parse frame"),
             Err(e) => panic!("read frame: the server wrote nothing within the test timeout: {e}"),
         }
+    }
+
+    /// A producer on one end of a socketpair, the other end, a routed queue, and a channel that
+    /// hears the end of the connection.
+    fn inherited() -> (Producer, UnixStream, Receiver<InboundFrame>, Receiver<()>) {
+        let (ours, theirs) = UnixStream::pair().expect("socketpair");
+        ours.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ours.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let producer = Producer::serve_inherited(theirs, "jack", "s-fd").expect("serve");
+        let (tx, routed) = mpsc::channel();
+        producer.route_inbound(tx);
+        let (tx, ended) = mpsc::channel();
+        producer.on_disconnect(move || tx.send(()).unwrap());
+        (producer, ours, routed, ended)
+    }
+
+    fn say_hello(mut stream: &UnixStream, from_seq: Option<u64>) -> AgentFrame {
+        let hello = ClientFrame::Hello {
+            proto: PROTO,
+            client: "supervisor".into(),
+            from_seq,
+            id: None,
+        };
+        stream
+            .write_all(encode(&hello).unwrap().as_bytes())
+            .unwrap();
+        read_frame(&mut BufReader::new(stream.try_clone().unwrap()))
+    }
+
+    const ALLOW: &str =
+        r#"{"type":"permission_reply","request_id":"p1","decision":"allow","author":"alice"}"#;
+
+    const SOON: Duration = Duration::from_secs(2);
+
+    /// The inherited connection may drive, and what was published before `hello` is replayed.
+    #[test]
+    fn an_inherited_connection_drives_and_gets_what_came_before_hello() {
+        let (producer, ours, routed, _ended) = inherited();
+        producer.publish(json!({"type": "assistant"}), None);
+        match say_hello(&ours, Some(0)) {
+            AgentFrame::Ready { seq, replay, .. } => assert!(seq == 1 && replay),
+            other => panic!("expected ready, got {other:?}"),
+        }
+        (&ours).write_all(format!("{ALLOW}\n").as_bytes()).unwrap();
+        let got = routed.recv_timeout(SOON).expect("the reply is routed");
+        assert!(matches!(got.frame, ClientFrame::PermissionReply { .. }));
+    }
+
+    /// Holding the descriptor is what permits driving, not who the peer is: a peer the bound socket
+    /// refuses is not asked for its identity here.
+    #[test]
+    fn only_the_bound_socket_asks_who_the_peer_is() {
+        let (stream, _peer) = UnixStream::pair().expect("socketpair");
+        let access = Access::Inherited {
+            _lifeline: Lifeline {
+                producer: Producer::new("jack".into(), "s".into(), 1),
+                stream: Arc::new(stream.try_clone().unwrap()),
+            },
+        };
+        assert!(access.may_drive(&stream));
+        assert!(!may_drive(
+            PeerIdentity {
+                uid: current_uid(),
+                pid: 1
+            },
+            None,
+            std::process::id()
+        ));
+    }
+
+    /// Every way the connection can end is reported, before and after `hello`.
+    #[test]
+    fn the_end_of_an_inherited_connection_is_reported() {
+        type End = fn(UnixStream);
+        let ends: [(&str, End); 5] = [
+            ("closed before hello", drop),
+            ("not a hello", |mut s| {
+                s.write_all(b"{\"type\":\"ping\"}\n").unwrap();
+                // Kept open: here it is this side that ends the connection.
+                std::mem::forget(s);
+            }),
+            ("hello too long", |mut s| {
+                let line = vec![b'x'; MAX_FRAME_BYTES as usize + 1];
+                s.write_all(&line).unwrap();
+                s.write_all(b"\n").unwrap();
+                std::mem::forget(s);
+            }),
+            ("closed", |s| {
+                say_hello(&s, None);
+            }),
+            ("half-closed", |s| {
+                say_hello(&s, None);
+                s.shutdown(Shutdown::Write).unwrap();
+                std::mem::forget(s);
+            }),
+        ];
+        for (name, end) in ends {
+            let (producer, ours, _routed, ended) = inherited();
+            end(ours);
+            ended
+                .recv_timeout(SOON)
+                .unwrap_or_else(|_| panic!("`{name}` was not reported"));
+            // The session goes on: publishing to nobody is not an error.
+            producer.publish(json!({"type": "assistant"}), None);
+            // And whoever asks later is told at once.
+            let (tx, late) = mpsc::channel();
+            producer.on_disconnect(move || tx.send(()).unwrap());
+            assert!(late.try_recv().is_ok(), "`{name}`: a late caller waits");
+        }
+    }
+
+    /// An answer that cannot be written ends an inherited connection, and only that one: the reader
+    /// sees end of file.
+    #[test]
+    fn a_failed_answer_ends_only_an_inherited_connection() {
+        for ends_on_error in [true, false] {
+            let (ours, _peer) = UnixStream::pair().expect("socketpair");
+            let mut reader = ours.try_clone().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            ours.shutdown(Shutdown::Write).unwrap();
+            let writer = Mutex::new(FrameWriter {
+                stream: ours,
+                ends_on_error,
+            });
+            write_shared(&writer, &AgentFrame::Pong);
+            let ended = matches!(reader.read(&mut [0]), Ok(0));
+            assert_eq!(ended, ends_on_error);
+        }
+    }
+
+    /// A peer that stopped reading fills the socket, so a write is blocked when it hangs up.
+    #[test]
+    fn a_blocked_write_does_not_hide_the_end() {
+        let (producer, ours, _routed, ended) = inherited();
+        say_hello(&ours, None);
+        for _ in 0..64 {
+            producer.publish(json!({"text": "x".repeat(64 * 1024)}), None);
+        }
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+        ours.shutdown(Shutdown::Write).unwrap();
+        ended.recv_timeout(SOON).expect("the end is reported");
+    }
+
+    /// An answer cut off by the end of the connection is not an answer.
+    #[test]
+    fn half_a_line_before_the_end_is_dropped() {
+        let (_producer, ours, routed, ended) = inherited();
+        say_hello(&ours, None);
+        (&ours).write_all(ALLOW.as_bytes()).unwrap();
+        ours.shutdown(Shutdown::Write).unwrap();
+        ended.recv_timeout(SOON).expect("the end is reported");
+        assert!(routed.try_recv().is_err(), "nothing was routed");
+    }
+
+    /// Viewers of the bound socket come and go, so none of them leaving means anything.
+    #[test]
+    fn a_viewer_leaving_the_bound_socket_is_not_an_end() {
+        let path = tmp_sock("viewer-leaves");
+        let server = Server::bind(&path, "jack", "s").expect("bind");
+        let (tx, ended) = mpsc::channel();
+        server
+            .producer()
+            .on_disconnect(move || tx.send(()).unwrap());
+        let client = connect(&path);
+        say_hello(&client, None);
+        drop(client);
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]

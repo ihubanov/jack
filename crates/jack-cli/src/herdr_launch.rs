@@ -121,6 +121,13 @@ impl StreamPublisher {
         self.producer.route_inbound(responder);
     }
 
+    /// Run `f` when the only connection of a `--bridge-fd` stream has ended. Never for a stream
+    /// served on the pane's socket, where a viewer can always connect again.
+    #[cfg(unix)]
+    pub fn on_disconnect(&self, f: impl FnOnce() + Send + 'static) {
+        self.producer.on_disconnect(f);
+    }
+
     /// Publish one already-built **seq'd** frame (§7). The §7 prompts and their `*_resolved`
     /// pairs are variants of their own rather than a `frame` message, so [`Self::publish_line`]
     /// cannot carry them.
@@ -175,6 +182,9 @@ struct HitlWaiters {
     perms: HashMap<String, tokio::sync::oneshot::Sender<HitlAnswer>>,
     /// request id → the parked question ask.
     questions: HashMap<String, tokio::sync::oneshot::Sender<HitlQuestions>>,
+    /// Set once nobody can answer any more. It lives beside the maps so that one lock covers both:
+    /// an ask either registers before the mark, and is drained, or sees it and never waits.
+    closed: bool,
 }
 
 /// A human's answer to a `permission_request` (§7).
@@ -273,6 +283,41 @@ impl Inbound {
         // here, so "the turn is over" is the one condition that always dismisses them.
         self.cancel_pending();
         self.busy.store(false, Ordering::SeqCst);
+    }
+
+    /// Nobody can answer from here on: deny what is parked, and every later ask without waiting.
+    #[cfg(unix)]
+    pub fn close(&self) {
+        self.hitl.lock().unwrap().closed = true;
+        self.cancel_pending();
+    }
+
+    /// Park a permission ask, or `None` when nobody can answer it any more.
+    fn park_permission(
+        &self,
+        request_id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<HitlAnswer>> {
+        let mut waiters = self.hitl.lock().unwrap();
+        if waiters.closed {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiters.perms.insert(request_id.to_string(), tx);
+        Some(rx)
+    }
+
+    /// [`Self::park_permission`] for a question.
+    fn park_question(
+        &self,
+        request_id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<HitlQuestions>> {
+        let mut waiters = self.hitl.lock().unwrap();
+        if waiters.closed {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiters.questions.insert(request_id.to_string(), tx);
+        Some(rx)
     }
 
     /// Resolve every prompt still parked by DISMISSING it (#855 review).
@@ -506,19 +551,17 @@ impl jack_perm::PermissionEngine for Hitl {
             // No viewer: deny, exactly as a launch with no approver does. Reporting `Ask` upward
             // would only be turned into a denial further down with a worse reason.
             return jack_perm::Decision::Deny {
-                reason: format!("{reason} (no herdr viewer attached; denied)"),
+                reason: format!("{reason} (no viewer attached; denied)"),
             };
         }
         let request_id = next_request_id("p");
-        // The prompt goes out BEFORE the park is registered, so a viewer that answers instantly
+        // The park is registered BEFORE the prompt goes out, so a viewer that answers instantly
         // still finds its waiter.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inbound
-            .hitl
-            .lock()
-            .unwrap()
-            .perms
-            .insert(request_id.clone(), tx);
+        let Some(rx) = self.inbound.park_permission(&request_id) else {
+            return jack_perm::Decision::Deny {
+                reason: format!("{reason} (the viewer is gone; denied)"),
+            };
+        };
         self.inbound
             .publish_frame(|seq| AgentFrame::PermissionRequest {
                 request_id: request_id.clone(),
@@ -537,7 +580,7 @@ impl jack_perm::PermissionEngine for Hitl {
                 jack_perm::Decision::Allow
             }
             Ok(answer) => jack_perm::Decision::Deny {
-                reason: format!("denied over herdr by {}", answer.by),
+                reason: format!("denied by {}", answer.by),
             },
             // The waiter was dropped: the stream went away, or the turn was stopped.
             Err(_) => jack_perm::Decision::Deny {
@@ -561,13 +604,7 @@ impl jack_tools::Asker for Hitl {
     async fn ask(&self, questions: Vec<jack_tools::Question>) -> Option<jack_tools::Answer> {
         self.inbound.stream.as_ref()?;
         let request_id = next_request_id("q");
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inbound
-            .hitl
-            .lock()
-            .unwrap()
-            .questions
-            .insert(request_id.clone(), tx);
+        let rx = self.inbound.park_question(&request_id)?;
         // Asked by `q<n>` on the wire, but answered by TEXT below — that is the model-facing
         // contract `Answer` carries, and `Question` has no id of its own.
         let wire: Vec<serde_json::Value> = questions
@@ -619,7 +656,8 @@ impl jack_tools::Asker for Hitl {
     }
 }
 
-/// The inbound queue for a held session, when this launch has a herdr viewer (#855).
+/// The inbound queue for a held session, when this launch has a herdr viewer (#855) or a
+/// `--bridge-fd`.
 ///
 /// `None` for every other launch: a non-herdr `-p` run, or a plain interactive one. Returning
 /// `None` there is what keeps those paths byte-identical — no emitter, no asker, no extra thread.
@@ -635,6 +673,11 @@ pub fn inbound_for(
     let (say_tx, say_rx) = std::sync::mpsc::channel::<jack_herdr::server::SayRequest>();
     let inbound = Inbound::new(say_tx, cancel.clone()).with_stream(Some(stream.clone()));
     stream.route_inbound(inbound.responder());
+    #[cfg(unix)]
+    {
+        let closing = inbound.clone();
+        stream.on_disconnect(move || closing.close());
+    }
     Some((inbound, say_rx))
 }
 
@@ -1721,6 +1764,111 @@ mod tests {
             inbound.hitl.lock().unwrap().perms.is_empty(),
             "the drained map is empty: nothing is left parked"
         );
+    }
+
+    /// A session on an inherited descriptor, and the supervisor's end of it.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    fn bridge_rig() -> (Inbound, std::os::unix::net::UnixStream) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let producer = jack_herdr::server::Producer::serve_inherited(theirs, "jack", "sess-fd")
+            .expect("serve the descriptor");
+        let stream = StreamPublisher::new(producer);
+        let (inbound, say_rx) = inbound_for(&jack_core::CancelToken::default(), Some(&stream))
+            .expect("a stream routes inbound");
+        std::mem::forget(say_rx);
+        (inbound, ours)
+    }
+
+    /// Park one question the way [`park_evaluate`] parks one permission ask.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    fn park_ask(inbound: &Inbound) -> std::sync::mpsc::Receiver<Option<jack_tools::Answer>> {
+        let hitl = inbound.hitl(std::sync::Arc::new(AskEngine));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let questions = vec![a_question("Which?")];
+            let _ = tx.send(rt.block_on(jack_tools::Asker::ask(&hitl, questions)));
+        });
+        rx
+    }
+
+    /// The supervisor hangs up: what is pending is denied, and what comes later is denied without
+    /// waiting for anybody.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_bridge_denies_pending_and_later_asks() {
+        let (inbound, supervisor) = bridge_rig();
+        let decision = park_evaluate(&inbound);
+        let answer = park_ask(&inbound);
+        let parked = || {
+            let waiters = inbound.hitl.lock().unwrap();
+            waiters.perms.len() + waiters.questions.len()
+        };
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while parked() < 2 {
+            assert!(std::time::Instant::now() < give_up, "both asks must park");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        drop(supervisor);
+
+        for (when, decision, answer) in [
+            ("pending", decision, answer),
+            ("later", park_evaluate(&inbound), park_ask(&inbound)),
+        ] {
+            let decision = decision
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("the {when} ask waits for ever"));
+            assert!(
+                matches!(decision, jack_perm::Decision::Deny { .. }),
+                "{when}: {decision:?}"
+            );
+            let answer = answer
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("the {when} question waits for ever"));
+            assert!(answer.is_none(), "{when}: a question nobody answered");
+        }
+        assert_eq!(parked(), 0, "nothing is left parked");
+    }
+
+    /// An ask raised at the very moment of the close either registers first and is drained, or sees
+    /// the mark. The rounds vary which side wins.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn an_ask_at_the_moment_of_the_close_is_denied() {
+        for round in 0..200u64 {
+            let (inbound, supervisor) = bridge_rig();
+            let decision = park_evaluate(&inbound);
+            std::thread::sleep(Duration::from_micros(round * 3));
+            drop(supervisor);
+            let decision = decision
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("round {round}: the ask slipped through"));
+            assert!(
+                matches!(decision, jack_perm::Decision::Deny { .. }),
+                "round {round}: {decision:?}"
+            );
+        }
+    }
+
+    /// A viewer that leaves the pane's socket can come back, so its asks stay open.
+    #[cfg(feature = "live-transport")]
+    #[cfg(unix)]
+    #[test]
+    fn a_viewer_leaving_the_pane_leaves_the_ask_pending() {
+        let (inbound, sock) = hitl_rig("hitlleave");
+        drop(viewer(&sock));
+        let decision = park_evaluate(&inbound);
+        assert!(decision.recv_timeout(Duration::from_millis(200)).is_err());
+        inbound.turn_finished();
+        assert!(decision.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     /// An `interrupt` drains too. `busy` alone cannot be waited on here — a turn blocked ON the
