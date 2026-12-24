@@ -1,0 +1,25 @@
+Relates to #868 M1-M5: probe the word's own offset, canonicalise the root, name the codes
+
+M1: the exec probe came from probes.first(), not the command word's own, so a
+HOME-led word with a root var as its argument stat'd the argument and refused a
+plugin that runs clean. The probe is now indexed by the word's own offset.
+
+M2: a relative root gave a relative cwd and a relative value for both exported
+names, so a root-addressing hook compounded while the static probe, resolved
+against Jack's own cwd, passed and proved the file existed. The root is
+canonicalised once and everything derives from it.
+
+M3: exit 126 and exit 127 were reported naming no cause. Every hook is a
+bin-sh -c child, so the wrapper answers 127 for a word absent from PATH and 126
+for one it cannot execute; the bare code sent the reader hunting a fault in the
+plugin. Both now name the word and say where to look.
+
+M4: the budget is the entry's own timeout field, with HOOK_BUDGET only the floor,
+matching the runtime's 600 s default instead of a flat 10 s its own doc denied.
+
+M5: the hooks file is read through the runtime reader, so a file the session
+drops whole is a finding rather than a green report over hooks that never fire.
+
+Every one is pinned by a test. The two code tests assert the message rather than
+the number, because dash and bash disagree on the code for an unresolvable
+shebang.
