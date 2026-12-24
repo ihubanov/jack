@@ -317,30 +317,6 @@ pub struct LoadedCommand {
     pub usage: Option<String>,
 }
 
-/// Collapse duplicate menu rows by name, keeping the FIRST occurrence — the one discovery order
-/// places highest.
-///
-/// A discovered skill can appear in more than one layer (the operator's 12 `dkg-*` skills live at
-/// both the user and project tier, and the compatibility roots can repeat a layer skill). The menu
-/// must offer each ONCE, and the winner is the first copy in discovery order (`SkillSet::get`'s
-/// rule), so the row a skill invocation reaches is the row the menu shows — the same winner the
-/// `/skills` listing names in its `shadowed_by` column.
-#[must_use]
-pub fn dedupe_loaded(commands: Vec<LoadedCommand>) -> Vec<LoadedCommand> {
-    let mut seen: Vec<String> = Vec::new();
-    commands
-        .into_iter()
-        .filter(|command| {
-            if seen.contains(&command.name) {
-                false
-            } else {
-                seen.push(command.name.clone());
-                true
-            }
-        })
-        .collect()
-}
-
 /// The registry row for `name`, whether typed with or without its leading `/` (#253).
 ///
 /// The one lookup behind `/help <command>` and the menu's detail line, so both speak the same
@@ -768,57 +744,6 @@ mod tests {
                 "the menu withholds the served command {name}"
             );
         }
-    }
-
-    /// A discovered skill (a session-supplied name) is offered by `matches_with` exactly as a
-    /// built-in is — and a built-in still outranks it when both match: the static registry is listed
-    /// first, so at equal rank it stays ahead, and a shorter built-in ranks ahead by length too.
-    #[test]
-    fn a_session_supplied_skill_is_offered_but_a_builtin_outranks_it() {
-        let skills = vec!["/dkg-issue-triage".to_string(), "/dkg-deploy".to_string()];
-        assert_eq!(
-            matches_with("/dkg-", &skills),
-            vec!["/dkg-deploy", "/dkg-issue-triage"],
-            "both discovered skills are offered once the input narrows past the slash"
-        );
-        // `/sk`: the built-in `/skills` (7) outranks the longer `/skillzz` (8) — both prefix hits,
-        // so this is the length tie-break, which is the one a skill must never win.
-        let overlapping = vec!["/skillzz".to_string()];
-        let ranked = matches_with("/sk", &overlapping);
-        assert_eq!(ranked.first().map(String::as_str), Some("/skills"));
-        assert!(ranked.contains(&"/skillzz".to_string()));
-    }
-
-    /// Each discovered skill appears ONCE. A skill present at both the user and project tier (and
-    /// the compatibility roots) is deduped by name, keeping the first in discovery order — the same
-    /// winner `SkillSet::get` resolves, so the menu row and the loaded body cannot disagree.
-    #[test]
-    fn duplicate_skill_rows_collapse_to_the_first_in_discovery_order() {
-        let rows = vec![
-            LoadedCommand {
-                name: "/dkg-issue-triage".to_string(),
-                description: "USER TIER — triage an issue".to_string(),
-                usage: None,
-            },
-            LoadedCommand {
-                name: "/dkg-deploy".to_string(),
-                description: "deploy the thing".to_string(),
-                usage: None,
-            },
-            LoadedCommand {
-                name: "/dkg-issue-triage".to_string(),
-                description: "PROJECT TIER — shadowed copy".to_string(),
-                usage: None,
-            },
-        ];
-        let deduped = dedupe_loaded(rows);
-        assert_eq!(deduped.len(), 2);
-        assert_eq!(deduped[0].name, "/dkg-issue-triage");
-        assert!(
-            deduped[0].description.starts_with("USER TIER"),
-            "the first (user tier) copy wins: {}",
-            deduped[0].description
-        );
     }
 
     /// #519: the built-in that views the SAGE memory queue is `/review-queue`, not `/review` — the

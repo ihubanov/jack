@@ -9,15 +9,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ## Unreleased
 
-### Added
-
-- **Skills on disk now complete in the `/` menu.** Only built-in commands were offered, so a skill
-  the session discovered was invisible unless you already knew its name and typed it. Discovered
-  skills are now offered from the completion menu with their own description, ranked below a
-  built-in of the same name, and de-duplicated against each other by discovery order. Discovery is
-  skipped for a bare `/` so the menu stays short until you type: the rows appear once the prefix can
-  match them. (thanks @grudev, #506)
-
 ### Changed
 
 - **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
