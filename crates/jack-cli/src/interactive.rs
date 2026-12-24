@@ -5630,11 +5630,7 @@ pub async fn run_interactive(
     if resume_picker {
         match crate::takeover::resume_rows(&store, Some(&plan.id)) {
             Ok(rows) if rows.is_empty() => {
-                ui.emit(UiEvent::Notice {
-                    level: jack_tui::NoticeLevel::Info,
-                    message: "no past sessions here".into(),
-                })
-                .await;
+                ui.reply("no past sessions here".into());
             }
             Ok(rows) => {
                 session_open = Some(PickerSurface::Resume);
@@ -6094,18 +6090,10 @@ pub async fn run_interactive(
                             let shown = out.combined();
                             let shown = shown.trim_end_matches('\n');
                             if shown.is_empty() {
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: "(no output)".into(),
-                                })
-                                .await;
+                                ui.reply("(no output)".into());
                             } else {
                                 for line in shown.lines() {
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: line.to_string(),
-                                    })
-                                    .await;
+                                    ui.reply(line.to_string());
                                 }
                             }
                             // #547: the review runs in the BACKGROUND over a CHEAP context and
@@ -6275,11 +6263,7 @@ pub async fn run_interactive(
                                 jack_core::exit_reason::record(
                                     jack_core::exit_reason::Cause::ExplicitExit,
                                 );
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: "exiting".into(),
-                                })
-                                .await;
+                                ui.reply("exiting".into());
                                 break;
                             }
                             // #212: the help must tell the TRUTH. `/notacommand` is now
@@ -6349,15 +6333,11 @@ pub async fn run_interactive(
                                 let (choices, list_error) =
                                     model_choices(&settings_layers, &current).await;
                                 if let Some(reason) = list_error {
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: format!(
-                                            "model: could not read the gateway's model list \
-                                             ({reason}); offering the models this session \
-                                             configures"
-                                        ),
-                                    })
-                                    .await;
+                                    ui.reply(format!(
+                                        "model: could not read the gateway's model list \
+                                         ({reason}); offering the models this session \
+                                         configures"
+                                    ));
                                 }
                                 if args.is_empty() {
                                     model_open = Some(jack_tui::ModelPicker::new(
@@ -6430,11 +6410,7 @@ pub async fn run_interactive(
                                     if !args.is_empty() {
                                         match crate::assets::plugins_command(args, &cwd) {
                                             Ok(message) => {
-                                                ui.emit(UiEvent::Notice {
-                                                    level: jack_tui::NoticeLevel::Info,
-                                                    message,
-                                                })
-                                                .await;
+                                                ui.reply(message);
                                             }
                                             Err(err) => {
                                                 ui.emit(UiEvent::Error { message: err }).await;
@@ -6532,11 +6508,7 @@ pub async fn run_interactive(
                                                 false,
                                                 Some(&cwd),
                                             );
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message,
-                                            })
-                                            .await;
+                                            ui.reply(message);
                                         }
                                         Ok(rows) => {
                                             session_open = Some(PickerSurface::Takeover);
@@ -6585,11 +6557,7 @@ pub async fn run_interactive(
                                                             all,
                                                             Some(&cwd),
                                                         );
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message,
-                                                    })
-                                                    .await;
+                                                    ui.reply(message);
                                                 }
                                                 Ok(rows) => {
                                                     session_open = Some(PickerSurface::Takeover);
@@ -6641,11 +6609,7 @@ pub async fn run_interactive(
                                         Ok(rows) if rows.is_empty() => {
                                             // A finding, not a failure (§6.2): an empty folder must
                                             // say so rather than show an empty box.
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message: "no past sessions here".into(),
-                                            })
-                                            .await;
+                                            ui.reply("no past sessions here".into());
                                         }
                                         Ok(rows) => {
                                             session_open = Some(PickerSurface::Resume);
@@ -6661,11 +6625,7 @@ pub async fn run_interactive(
                                         // re-reading the file it is writing would drop this
                                         // terminal's unsaved handle onto its own transcript.
                                         Some(id) if id == plan.id => {
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message: format!("already in session {id}"),
-                                            })
-                                            .await;
+                                            ui.reply(format!("already in session {id}"));
                                         }
                                         Some(id) => {
                                             let left =
@@ -6782,23 +6742,15 @@ pub async fn run_interactive(
                                         ("cancel", "all") => {
                                             match schedule_store::remove_mine(&config_home, &sid) {
                                                 Ok(0) => {
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message:
-                                                            "cancelled nothing — this session \
-                                                                  has no schedules"
-                                                                .into(),
-                                                    })
-                                                    .await;
+                                                    ui.reply(
+                                                        "cancelled nothing — this session has no schedules"
+                                                            .into(),
+                                                    );
                                                 }
                                                 Ok(n) => {
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: format!(
-                                                            "cancelled {n} schedule(s) of this session"
-                                                        ),
-                                                    })
-                                                    .await;
+                                                    ui.reply(format!(
+                                                        "cancelled {n} schedule(s) of this session"
+                                                    ));
                                                 }
                                                 Err(reason) => {
                                                     ui.emit(UiEvent::Error { message: reason })
@@ -6830,11 +6782,7 @@ pub async fn run_interactive(
                                                             removed.id
                                                         ),
                                                     };
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: said,
-                                                    })
-                                                    .await;
+                                                    ui.reply(said);
                                                 }
                                                 Err(reason) => {
                                                     ui.emit(UiEvent::Error { message: reason })
@@ -6888,11 +6836,7 @@ pub async fn run_interactive(
                                                     format!("could not read the name: {err}")
                                                 }
                                             };
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message,
-                                            })
-                                            .await;
+                                            ui.reply(message);
                                         } else {
                                             // The guard `lock_ok()` returns is a TEMPORARY: in a
                                             // `match` scrutinee it lives until the whole match
@@ -6922,13 +6866,9 @@ pub async fn run_interactive(
                                                         &plan.id,
                                                         &history,
                                                     );
-                                                    ui.emit(UiEvent::Notice {
-                                                        level: jack_tui::NoticeLevel::Info,
-                                                        message: format!(
-                                                            "renamed this session to `{arg}`"
-                                                        ),
-                                                    })
-                                                    .await;
+                                                    ui.reply(format!(
+                                                        "renamed this session to `{arg}`"
+                                                    ));
                                                 }
                                                 Err(err) => {
                                                     ui.emit(UiEvent::Error {
@@ -6991,11 +6931,7 @@ pub async fn run_interactive(
                             }
                         };
                         if let Some(message) = reply {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message,
-                            })
-                            .await;
+                            ui.reply(message);
                         }
                         // The turn is already answered for a DOOR command (it rewrote the text and
                         // wants the model to run it), so only a plain in-line command stops here.
@@ -8383,19 +8319,11 @@ pub async fn run_interactive(
                                 agent.set_model(&name);
                                 // The status line is the header row: rewrite its model segment.
                                 ui.set_model(&name);
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message: format!("model: {name}"),
-                                })
-                                .await;
+                                ui.reply(format!("model: {name}"));
                             }
                         }
                         jack_tui::ModelChoice::Cancel => {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: "/model — cancelled".into(),
-                            })
-                            .await;
+                            ui.reply("/model — cancelled".into());
                         }
                     }
                 }
@@ -8506,11 +8434,7 @@ pub async fn run_interactive(
                             match store.delete(&id) {
                                 Ok(()) => {
                                     ui.session_deleted(&id);
-                                    ui.emit(UiEvent::Notice {
-                                        level: jack_tui::NoticeLevel::Info,
-                                        message: format!("deleted session {id}"),
-                                    })
-                                    .await;
+                                    ui.reply(format!("deleted session {id}"));
                                 }
                                 // A live pid is the ordinary refusal, and it has its own words —
                                 // the pid, terminal and the way out.
@@ -8540,11 +8464,7 @@ pub async fn run_interactive(
                                 PickerSurface::Takeover => "/takeover session — cancelled",
                                 PickerSurface::Resume => "/resume — cancelled",
                             };
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: message.into(),
-                            })
-                            .await;
+                            ui.reply(message.into());
                         }
                     }
                 }
@@ -8591,11 +8511,7 @@ pub async fn run_interactive(
                                     Ok(()) => format!("{server} — reconnected"),
                                     Err(e) => format!("{server} — reconnect failed: {e}"),
                                 };
-                                ui.emit(UiEvent::Notice {
-                                    level: jack_tui::NoticeLevel::Info,
-                                    message,
-                                })
-                                .await;
+                                ui.reply(message);
                             }
                             RowAction::Disable | RowAction::Enable => {
                                 crate::assets::mcp_toggle(&server);
@@ -8647,11 +8563,7 @@ pub async fn run_interactive(
                         .await;
                     }
                 } else {
-                    ui.emit(UiEvent::Notice {
-                        level: jack_tui::NoticeLevel::Info,
-                        message: "/restart — declined; nothing was restarted".into(),
-                    })
-                    .await;
+                    ui.reply("/restart — declined; nothing was restarted".into());
                 }
             }
         }
@@ -11597,15 +11509,11 @@ async fn rewind_restore<B: Backend + Send>(
 ) {
     match h.restore(turn) {
         Ok(report) => {
-            ui.emit(UiEvent::Notice {
-                level: jack_tui::NoticeLevel::Info,
-                message: format!(
-                    "/rewind {turn} — restored {} file(s); removed {} created after the turn",
-                    report.written.len(),
-                    report.removed.len()
-                ),
-            })
-            .await;
+            ui.reply(format!(
+                "/rewind {turn} — restored {} file(s); removed {} created after the turn",
+                report.written.len(),
+                report.removed.len()
+            ));
         }
         Err(err) => {
             ui.emit(UiEvent::Error {
@@ -11676,11 +11584,7 @@ async fn rewind_begin<B: Backend + Send>(
 /// Emit one `/rewind` info line (one `Notice` per line — the renderer welds an embedded `\n` into a
 /// single row, so multi-line output must go out as separate notices).
 async fn rewind_notice<B: Backend + Send>(ui: &TuiUi<B>, message: &str) {
-    ui.emit(UiEvent::Notice {
-        level: jack_tui::NoticeLevel::Info,
-        message: message.to_string(),
-    })
-    .await;
+    ui.reply(message.to_string());
 }
 
 /// The built-in + MCP tool dispatcher for the interactive session (the `-p` `McpRunner` shape).
