@@ -3249,10 +3249,14 @@ pub async fn run_interactive(
     // `JACK_SANDBOX=1`). So widening THIS cell is what makes the file tools usable on the sibling
     // task worktrees a lane actually edits — paths `Bash` already reached unguarded.
     //
-    // Seeded with `--add-dir` plus the worktrees of the repository this session launched in; a
-    // path the session neither launched in, added, nor entered stays refused (`#406`).
+    // Seeded with `--add-dir`, the `--add-write-dir` grants (#862), plus the worktrees of the
+    // repository this session launched in. The write grant is folded in because a tree the
+    // operator authorised writing is a tree they authorised reading: `Write`/`Edit` already accept
+    // it, and `Edit` needs a `Read` first, so without this a write-granted tree could be written
+    // into but its existing files never fetched. A path the session neither launched in, added,
+    // granted, nor entered stays refused (`#406`).
     let allowed_roots = {
-        let mut roots = add_dir.to_vec();
+        let mut roots = jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir);
         roots.extend(crate::subagents::worktree_family(&cwd));
         Arc::new(std::sync::Mutex::new(roots))
     };
@@ -4274,7 +4278,10 @@ pub async fn run_interactive(
         cwd.clone(),
         trust,
     )
-    .with_workspace_roots(add_dir.to_vec());
+    .with_workspace_roots(jack_perm::peer_origin::authorised_roots(
+        add_dir,
+        add_write_dir,
+    ));
 
     let mut agent_config = AgentConfig {
         // Cloned, not moved: the `prompt` hook transport below names this same resolved model
@@ -4554,7 +4561,12 @@ pub async fn run_interactive(
         agent_config.clone(),
         cwd.clone(),
         engine.clone(),
-        add_dir.to_vec(),
+        // #862 N1: the UNION, never `add_dir` alone. A child's runtime gets these as its
+        // `extra_roots`, so passing only `add_dir` left a child of a `--add-write-dir` launch with an
+        // empty list and refused it every subtree the lead was just cleared to touch. The list is
+        // also the child's read scope (`PermittedRunner::new`), so the union is fed once for both —
+        // matching the lead, whose own scope cell the write grant already widens.
+        jack_perm::peer_origin::authorised_roots(add_dir, add_write_dir),
         // #749 F3: the operator's resolved write roots (workspace + `--add-write-dir`), so the tree
         // fence allows a child's write into a directory the lead was granted. A child cannot widen
         // this set itself — it only inherits the lead's launch flags.

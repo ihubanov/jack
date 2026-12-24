@@ -1153,6 +1153,121 @@ mod tests {
         );
     }
 
+    /// #862 (RED, the wiring): a session launched with `--add-write-dir` alone must get that grant
+    /// into the #419 guard. The arm already honours an `extra_roots` entry, but both call sites
+    /// passed `add_dir` alone, so the write grant never reached the guard and every call on a
+    /// subdirectory the agent's own `ls` had printed was refused — 5 refusals in one turn, live.
+    ///
+    /// Driven through the real `invoke` seam: the SAME runtime roots, once as the pre-fix wiring
+    /// (empty, because `--add-dir` was not given) and once as the fix composes them.
+    #[tokio::test]
+    async fn a_listed_subtree_of_an_add_write_dir_root_is_not_tainted_at_the_invoke_seam() {
+        use jack_perm::peer_origin::{authorised_roots, enter, TurnOrigin, UntrustedText};
+        let base = std::env::temp_dir().join(format!("jack-862-seam-{}", std::process::id()));
+        let root = base.join("tulay");
+        let sub = root.join("tg-bundle");
+        std::fs::create_dir_all(&sub).unwrap();
+        let _ = std::fs::write(sub.join("handoff.md"), "hi");
+        let listing = format!("drwxr-xr-x 3 u u 4096 Dec 23 tg-bundle\n{} ", sub.display());
+        // A workspace that does NOT contain the granted root, so only the `--add-write-dir` grant
+        // can authorise the subtree — exactly the reported launch (`cwd` elsewhere).
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut seam_ctx = ctx();
+        seam_ctx.workspace_root = ws.clone();
+        seam_ctx.cwd = ws.clone();
+        // The `Read` tool carries its OWN scope cell (`permits_read`), seeded exactly as production
+        // seeds it (#862) — without this the latch passes and the tool still refuses.
+        seam_ctx.allowed_roots = authorised_roots(&[], std::slice::from_ref(&root));
+
+        let build = |roots: Vec<std::path::PathBuf>| {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let mut set = ToolSet::new();
+            set.register(Arc::new(StubShell {
+                name: "Bash",
+                runs: runs.clone(),
+            }));
+            (
+                ToolRuntime::new(
+                    set,
+                    Arc::new(Fixed(Decision::Allow)),
+                    ws.clone(),
+                    WorkspaceTrust::Trusted,
+                )
+                .with_workspace_roots(roots),
+                runs,
+            )
+        };
+        // The refused form from the report: `cd <abs> && ls`, 5 of these in one turn. The absolute
+        // token keeps the recall exemption reachable, and the only thing that can grant it is the
+        // `--add-write-dir` root — which the pre-fix wiring never handed the guard. (A `Glob` on the
+        // same path is not a RED: `directory_name_collision` already exempts a directory-vs-directory
+        // name match, and a Read of `handoff.md` matches no arm at all — the issue's own split.)
+        let glob = json!({ "command": format!("cd {} && ls", sub.display()) });
+
+        // Pre-fix wiring: `--add-write-dir` was not folded in, so the guard has no root for it.
+        let (old, old_runs) = build(Vec::new());
+        let _scope = enter(
+            TurnOrigin::UntrustedToolOutput,
+            UntrustedText::from_tool_output(&listing),
+        );
+        let denied = old.invoke("Bash", glob.clone(), &seam_ctx).await;
+        match denied {
+            Outcome::Denied { reason, .. } => assert!(
+                reason.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{reason}"
+            ),
+            other => {
+                panic!("with `--add-dir` unset the listed subtree must be refused, got {other:?}")
+            }
+        }
+        assert_eq!(
+            old_runs.load(Ordering::SeqCst),
+            0,
+            "a refused glob never runs"
+        );
+
+        // The fix: the same launch, composed through `authorised_roots`.
+        let (new, new_runs) = build(authorised_roots(&[], std::slice::from_ref(&root)));
+        let allowed = new.invoke("Bash", glob, &seam_ctx).await;
+        assert_eq!(
+            allowed,
+            Outcome::ok("stub-shell-ran"),
+            "the operator's --add-write-dir grant must authorise the listed subtree"
+        );
+        assert_eq!(new_runs.load(Ordering::SeqCst), 1);
+
+        // The task's OWN artifact, served then FETCHED. Writing it is not the check: the work
+        // needed the review's `handoff.md` back, through the real `Read` tool, on the same grant.
+        // Its basename matches no named arm — which is why it survived pre-fix — so this pins that
+        // the fetch returns the actual bytes rather than merely not being refused.
+        let mut fetch_set = ToolSet::new();
+        fetch_set.register(Arc::new(crate::Read::new(crate::new_ledger())));
+        let fetcher = ToolRuntime::new(
+            fetch_set,
+            Arc::new(Fixed(Decision::Allow)),
+            ws.clone(),
+            WorkspaceTrust::Trusted,
+        )
+        .with_workspace_roots(authorised_roots(&[], std::slice::from_ref(&root)));
+        let fetched = fetcher
+            .invoke(
+                "Read",
+                json!({ "file_path": sub.join("handoff.md").to_string_lossy() }),
+                &seam_ctx,
+            )
+            .await;
+        match fetched {
+            Outcome::Ok { content, .. } => assert!(
+                content.contains("hi"),
+                "the fetched handoff.md must carry its content, got {content:?}"
+            ),
+            other => panic!("the task artifact must be readable under the grant, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// Review finding A on #469: `Glob`'s `pattern` was not read by `request_path_tokens`, so an
     /// absolute or `..` pattern reached `glob::glob` with no scope gate. Driven through the real
     /// runtime with an allow-all engine, the executor must never be reached for an outside pattern

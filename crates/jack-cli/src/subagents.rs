@@ -763,6 +763,10 @@ struct ChildFactory {
     /// previous task's worktree while the lead's own tree stayed clean.
     session_cwd: Option<Arc<std::sync::Mutex<PathBuf>>>,
     engine: Arc<dyn PermissionEngine>,
+    /// #862 N1: the child's `extra_roots` for the `#419` latch AND its read scope
+    /// (`PermittedRunner::new`), so both launch paths pass `authorised_roots(add_dir, add_write_dir)`
+    /// — the union. Passing `add_dir` alone left a child of a `--add-write-dir` launch with an empty
+    /// list that refused every subtree its lead had just been cleared to touch.
     allowed_roots: Vec<PathBuf>,
     /// #749 F3: the lead's `--add-write-dir` grants, resolved once by the session and threaded
     /// here so the tree fence allows a child's write into a directory the operator granted. A child
@@ -5408,6 +5412,204 @@ mod tests {
             "a child spawned inside an untrusted scope must inherit the #419 refusal, got {refused:?}"
         );
         let _ = std::fs::remove_file(&command_path);
+    }
+
+    /// #862 N1 (security review of #867, must-fix): a sub-agent spawned in a session launched with
+    /// `--add-write-dir X` can read AND write under `X/sub/`.
+    ///
+    /// The child runtime is a third `with_workspace_roots` site and both launch paths fed it
+    /// `add_dir` alone, so with `--add-dir` unset the list was EMPTY: the child of exactly the
+    /// reported launch was refused the subtree its lead had just been cleared to touch, and the bug
+    /// stayed live one level down. The two arms differ ONLY in that wiring — `[]` is the old
+    /// `add_dir.to_vec()`, `authorised_roots(&[], [X])` is the fix — so the row fails on the old
+    /// path rather than merely re-calling the helper.
+    ///
+    /// The child is BUILT inside an untrusted parent scope naming `X/tg-bundle` and RUN after the
+    /// scope is dropped, so only a child that actually inherited the taint — and the roots — can
+    /// pass. The `cd <abs> && cat` read is the shape that is refused pre-fix: its token resolves
+    /// TO the named directory, so it matches the named basename.
+    #[tokio::test]
+    async fn a_child_inherits_the_write_grant_so_a_listed_subtree_is_readable_and_writable() {
+        use jack_perm::peer_origin::{authorised_roots, enter, TurnOrigin, UntrustedText};
+
+        let base = std::env::temp_dir().join(format!("jack-862-n1-{}", std::process::id()));
+        let granted = base.join("tulay");
+        let sub = granted.join("tg-bundle");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&sub).expect("fixture subtree");
+        std::fs::create_dir_all(&ws).expect("fixture ws");
+        std::fs::write(sub.join("handoff.md"), "HANDOFF_862\n").expect("fixture file");
+        let listing = format!(
+            "total 4\ndrwxr-xr-x 3 u u 4096 Dec 23 tg-bundle\n{} ",
+            sub.display()
+        );
+
+        /// A `general-purpose` child, scripted to `cat` the handoff through a `cd` into the listed
+        /// subtree and then to write a file there. Not run here: the caller decides when.
+        ///
+        /// `roots` is the ONLY arm variable — the child's `extra_roots` and read scope. `write_roots`
+        /// is the production composition (`child_fence_write_roots`, the #749 fence) and is the same
+        /// in both arms, so a failure is the wiring and never the fence.
+        fn build_child(
+            roots: Vec<PathBuf>,
+            ws: &std::path::Path,
+            sub: &std::path::Path,
+            write_roots: &[PathBuf],
+        ) -> Agent {
+            let stub = Arc::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: "r1".into(),
+                            name: Some("Bash".into()),
+                            arguments_json: json!({
+                                "command": format!("cd {} && cat handoff.md", sub.display())
+                            })
+                            .to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::ToolCallDelta {
+                            id: "w1".into(),
+                            name: Some("Write".into()),
+                            arguments_json: json!({
+                                "file_path": sub.join("written.md").to_string_lossy(),
+                                "content": "w"
+                            })
+                            .to_string(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::ToolUse,
+                        },
+                    ])
+                    .with_script(vec![
+                        Event::TextDelta {
+                            text: "done".into(),
+                        },
+                        Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]),
+            );
+            let provider: Arc<dyn Provider> = stub.clone();
+            let factory = ChildFactory {
+                provider,
+                config: AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+                cwd: ws.to_path_buf(),
+                engine: Arc::new(RulesEngine::allow_all()),
+                allowed_roots: roots,
+                write_roots: write_roots.to_vec(),
+                trust: WorkspaceTrust::Trusted,
+                facts: facts(),
+                denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                dynmem: None,
+                plugin_agents: Vec::new(),
+                skill_names: Vec::new(),
+                local_build_forbidden: false,
+                local_build_allow: None,
+                verify_judge: None,
+                reports: jack_core::NotificationChannel::new(),
+                prompts: jack_core::PromptQueue::new(),
+                monitor_sink: None,
+                write_set_violations: Arc::new(AtomicU32::new(0)),
+                api_ms: Arc::new(AtomicU64::new(0)),
+                children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+                models: tokio::sync::OnceCell::new(),
+                session_cwd: None,
+            };
+            let spec = SubagentSpec {
+                description: "write-grant probe".into(),
+                prompt: "read then write".into(),
+                subagent_type: Some("general-purpose".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            factory.build(&spec)
+        }
+
+        /// Spawn inside the latched scope, drop it, then RUN — so nothing is read from the ambient
+        /// thread-local at tool time. Returns every tool-result text the child produced.
+        async fn run_latched(
+            roots: Vec<PathBuf>,
+            ws: &std::path::Path,
+            sub: &std::path::Path,
+            listing: &str,
+            write_roots: &[PathBuf],
+        ) -> String {
+            let child = {
+                let _scope = enter(
+                    TurnOrigin::UntrustedToolOutput,
+                    UntrustedText::from_tool_output(listing),
+                );
+                build_child(roots, ws, sub, write_roots)
+            };
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "read then write".into(),
+                }],
+                is_meta: false,
+            }];
+            let result = child.run(messages).await.expect("child run");
+            result
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(format!("{content:?}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        // The #749 fence list production resolves for this launch (workspace + the grant); the same
+        // in both arms, so the fence is held constant and only the `allowed_roots` wiring varies.
+        let write = jack_perm::write_roots_of(&ws, std::slice::from_ref(&granted));
+
+        // (1) The OLD wiring: `--add-dir` unset, so the child's roots are empty.
+        let written = sub.join("written.md");
+        let _ = std::fs::remove_file(&written);
+        let old = run_latched(Vec::new(), &ws, &sub, &listing, &write).await;
+        assert!(
+            old.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "with `add_dir` alone the child must be refused the listed subtree, got {old:?}"
+        );
+
+        // (2) The FIX: the child inherits the write grant, so it reads and writes under the subtree.
+        let _ = std::fs::remove_file(&written);
+        let fixed = run_latched(
+            authorised_roots(&[], std::slice::from_ref(&granted)),
+            &ws,
+            &sub,
+            &listing,
+            &write,
+        )
+        .await;
+        assert!(
+            !fixed.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "a child of a `--add-write-dir` launch must inherit the grant, got {fixed:?}"
+        );
+        assert!(
+            fixed.contains("HANDOFF_862"),
+            "the child must be able to READ under the granted subtree, got {fixed:?}"
+        );
+        assert!(
+            written.exists(),
+            "the child must be able to WRITE under the granted subtree"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #756 NEW-1 (security review of PR #756, HIGH): the `#719 Q1` shape of the row above.
