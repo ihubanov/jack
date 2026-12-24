@@ -2053,6 +2053,14 @@ mod tests {
     /// operator's home carries `user.example` and the repo's two layers carry hosts of their own.
     #[test]
     fn a_cloned_repo_cannot_widen_the_allowlist() {
+        // #874: this test builds a policy, which reads the process-global variable and can fire a
+        // once-per-process notice. Without the lock it is the one lasting racer against the three
+        // notice cases below: it can `swap(true)` the latch between a guarded case's `store(false)`
+        // and its assertion, so that case's notice never fires and it fails on `got []` — a red that
+        // names the wrong file and a PR that does not touch this module.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let layers = scratch_layers("cloned-repo");
         write_layer_env(&layers.user, "user.example");
         write_layer_env(&layers.project, "project.example");

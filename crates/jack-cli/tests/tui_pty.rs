@@ -2089,6 +2089,22 @@ impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
             libc::kill(self.pid, libc::SIGKILL);
+            // REAP before releasing the frame (#874). `flock(2)` is released when the kernel tears
+            // the holder down, and SIGKILL alone only STARTS that teardown: without the wait, a
+            // gate that resumes the same home on its next line (gate18's `--continue`) can open
+            // while the killed child still holds the session lock and die on the `"…" is open in
+            // pid N` refusal. Reaping is the point at which the lock provably exists no longer.
+            // ECHILD (`-1`) is fine — a gate that already called `wait_exit` reaped it first. Bounded
+            // so a child wedged in uninterruptible sleep cannot hold the suite open.
+            let mut status = 0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let r = libc::waitpid(self.pid, &mut status, libc::WNOHANG);
+                if r == self.pid || r == -1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             libc::close(self.master);
         }
     }
