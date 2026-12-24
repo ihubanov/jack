@@ -217,6 +217,16 @@ pub const ENV_REASONING_EVAL: &str = "JACK_REASONING_EVAL";
 /// [`ENV_REASONING_EVAL`] is truthy.
 pub const ENV_REASONING_TRAINING: &str = "JACK_REASONING_TRAINING";
 
+/// #880 item 2: the **explicit borrow opt-out**, so "this scope must not borrow" is stated rather
+/// than inferred from a role string.
+///
+/// The #869 gate asks whether the scope's role *equals* [`DEFAULT_SCOPE_ROLE`], which is a value and
+/// not an origin (review 880 item 2): an arm that legitimately tags its role `actor` is then
+/// indistinguishable from an ordinary launch, and an arm started without `ARM_KEYS` silently borrows
+/// the store's history — the two arms stop being comparable. Naming the intent here removes the
+/// inference. Falsy or absent leaves the borrow on, so no existing launch changes.
+pub const ENV_LESSONS_BORROW: &str = "JACK_LESSONS_BORROW";
+
 /// #640 note 36788: the BEHAVIOUR switch for the inert consult — arm the decision call on a
 /// directive-less choice. Default **off**, and separate from the recording, which is unconditional.
 ///
@@ -423,6 +433,17 @@ pub struct ReasoningSettings {
     /// so a stray `JACK_REASONING_EXPLORE=1` cannot force a never-tried option onto a real task.
     /// `explore` is still the switch — a run that never arms it cannot explore whatever this says.
     pub run_kind: RunKind,
+    /// #880 item 2: whether a COLD scope may borrow another project's lessons at all ([`ENV_LESSONS_BORROW`]).
+    ///
+    /// The positive opt-out beside the role-value gate. "Untagged" in #869 is inferred from the scope
+    /// role equalling [`DEFAULT_SCOPE_ROLE`], which cannot tell an arm that deliberately tagged
+    /// `actor` from an ordinary launch — and a bench cell started without `ARM_KEYS` silently borrows
+    /// the store's history, so the two arms stop being comparable. An arm says `0` here and its cold
+    /// start stays cold whatever its role is called.
+    ///
+    /// [`RunKind::Evaluation`] also never borrows, from [`Self::may_borrow_lessons`]: a scored run is
+    /// a measurement, and a measurement must not be steered by a neighbour's history.
+    pub lessons_borrow: bool,
     /// #318 (fix E): **refuse a give-up on a signature the evidence proves fixable**
     /// ([`crate::reasoning_stops::ENV_REASONING_STOPS`]). Off by default.
     ///
@@ -475,6 +496,7 @@ impl Default for ReasoningSettings {
             count_fill_rewrite: true,
             explore: false,
             run_kind: RunKind::Interactive,
+            lessons_borrow: true,
             stops: false,
             stops_swap: false,
             stops_force: false,
@@ -549,6 +571,11 @@ impl ReasoningSettings {
         // same value the write half takes: one environment, one reading, no chance of a run that
         // explores as training and writes as evaluation.
         settings.run_kind = run_kind_from_get(&get);
+        // #880 item 2: the explicit borrow opt-out, so an arm STATES its intent rather than having
+        // it inferred from whatever its role string is called. Absent keeps the default on.
+        if let Some(value) = get(ENV_LESSONS_BORROW) {
+            settings.lessons_borrow = truthy(&value);
+        }
         settings
     }
 
@@ -561,6 +588,24 @@ impl ReasoningSettings {
     #[must_use]
     pub fn is_on(self) -> bool {
         self.gate
+    }
+
+    /// #880 item 2: may a cold scope borrow at all, given the run kind and the switch.
+    ///
+    /// Two independent refusals, either of which is enough:
+    ///
+    /// * a [`RunKind::Evaluation`] run **never** borrows. It writes nothing (§5.1), so its lesson
+    ///   counts come from elsewhere; taking a neighbour's set would compare one arm's cold start
+    ///   against another arm's history, and the scored number would measure the borrow.
+    /// * [`Self::lessons_borrow`] off — the arm said so. This is the explicit half: "untagged" in
+    ///   #869 is a role *value*, which cannot tell a launch that means to be alone from one that
+    ///   merely happens to wear `actor`.
+    ///
+    /// The role test itself stays in the window (both sides must be untagged); this answers only
+    /// whether the run is allowed to borrow in principle.
+    #[must_use]
+    pub fn may_borrow_lessons(self) -> bool {
+        self.lessons_borrow && self.run_kind != RunKind::Evaluation
     }
 }
 
@@ -964,6 +1009,14 @@ pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
 
 /// The domain id — the third component of the lesson scope `(project, role, domain)` (§6.1).
 pub const RECOVERY_DOMAIN_ID: &str = "recovery";
+
+/// The `role` of a scope that NOBODY tagged — the derived default for an ordinary launch (#640).
+///
+/// It is the discriminator for the #869 cold-start borrow: a scope wearing this role came from the
+/// project-derived key, so it describes "a project" and may borrow. Any OTHER role was set
+/// explicitly — an A/B arm, a bench lane — and names a partition that must stay apart (§12.6), so a
+/// cold start there stays cold rather than reading a neighbouring project's set.
+pub const DEFAULT_SCOPE_ROLE: &str = "actor";
 
 /// The **closed** kind list, in the spec's order (§1.3): the four alternatives a run has after a bad
 /// step. Code assigns every kind; a model never chooses one (§3.3), which is what lets a lesson name
@@ -2663,6 +2716,35 @@ impl ReasoningWindow {
         &self.model
     }
 
+    /// The **write** seam's counterpart to [`Self::live_lessons`] (#880 item 1): the same set a
+    /// decision would be shown here, and the donor project when it had to be borrowed.
+    ///
+    /// Without this the two halves of a cold run disagreed — the decisions were shown a borrowed set
+    /// marked second-hand, while the rewrite that decides what to KEEP was shown the project's own
+    /// *empty* one (this called [`Self::live_lessons`], which does not borrow). The borrow is made
+    /// with `None` for the situation: no [`RecoveryState`] exists at task end, so relevance cannot
+    /// rank the donors and the stored order stands — exactly as the done-or-continue seam borrows.
+    ///
+    /// A store failure answers empty rather than failing the write, which is the same contract
+    /// [`Self::live_lessons`] keeps: lessons must never cost the run that was learning from them.
+    #[must_use]
+    pub fn lessons_for_write(&self) -> (Vec<Lesson>, Option<LessonScope>) {
+        if !self.settings.is_on() {
+            return (Vec::new(), Option::None);
+        }
+        match LessonSet::load(self.store.as_ref(), self.scope.clone()) {
+            Ok(set) if !set.is_empty() => (set.lessons().to_vec(), set.borrowed_from().cloned()),
+            Ok(_) => match self.borrowed_lessons(Option::None) {
+                Some(borrowed) => (
+                    borrowed.lessons().to_vec(),
+                    borrowed.borrowed_from().cloned(),
+                ),
+                None => (Vec::new(), Option::None),
+            },
+            Err(_) => (Vec::new(), Option::None),
+        }
+    }
+
     /// The lessons the rewrite should be shown as "the set going in" (§9.3), or empty when the
     /// scope is cold or the gate is off.
     ///
@@ -2679,6 +2761,121 @@ impl ReasoningWindow {
             .unwrap_or_default()
     }
 
+    /// #869 (b): a set borrowed from **another project** for a scope that holds none of its own.
+    ///
+    /// The cold-start half of the issue. A fresh project or a fresh container has written nothing
+    /// yet, so before this every decision skipped (`no-live-lessons`) and the agent reasoned about
+    /// nothing until that same project had failed enough tasks to write a set — which never happens
+    /// on a container thrown away between tasks.
+    ///
+    /// **The gate is the scope's origin, not role equality.** Only an untagged scope — one wearing
+    /// [`DEFAULT_SCOPE_ROLE`], which is what the project-derived key produces — borrows, and only
+    /// from another untagged scope. A role set explicitly (an A/B arm, a bench lane) is a partition
+    /// §12.6 scores separately, so its cold start stays cold. Keeping our own cold scope cold is
+    /// `another_arm_does_not_see_this_arms_lessons` in the CLI and
+    /// `an_arm_tagged_scope_borrows_nothing` here.
+    ///
+    /// Candidates are taken in a deterministic order (project, then role) rather than the order a
+    /// directory happens to enumerate in, so two runs on the same store borrow the same lessons. The
+    /// first scope that actually holds a live set wins, and its lessons are ranked by `stored_rank`
+    /// and capped at [`JACK_LESSONS_PER_SET`] — the same cap a live set is written under.
+    ///
+    /// `None` when there is no sibling with lessons, which is a genuinely cold store and skips
+    /// exactly as it did before.
+    fn borrowed_lessons(&self, current_situation: Option<&str>) -> Option<LessonSet> {
+        // #880 item 2: an evaluation run, or an arm that opted out, borrows nothing at all. Checked
+        // before the store is even listed.
+        if !self.settings.may_borrow_lessons() {
+            return None;
+        }
+        let situations = recovery_situations();
+        let mut candidates = self.store.scopes().ok()?;
+        candidates.sort_by(|a, b| a.project.cmp(&b.project).then(a.role.cmp(&b.role)));
+        // #880 item 3: relevance, not alphabetical order. A Rust systems repo lent its lessons to a
+        // Python web repo purely because its name sorted first, and whoever controls the first sort
+        // slot steered every borrow. Each eligible donor is scored by how many of its lessons name
+        // the situation this decision is actually happening in; the best score wins and ties stay
+        // alphabetical. A donor with no matching lesson is still usable (it is a cold start, and the
+        // unscoped lessons still apply) but it never outranks one that speaks to this situation.
+        let mut best: Option<(usize, LessonScope, LessonSet)> = None;
+        for scope in candidates {
+            if scope == self.scope {
+                continue;
+            }
+            // The borrow is for a COLD START in the default, project-derived key, and nothing else.
+            //
+            // §12.6 scores each arm against its own lessons, so an explicitly tagged scope — an A/B
+            // arm or a bench lane, any role that is not [`DEFAULT_SCOPE_ROLE`] — keeps its cold start
+            // cold; borrowing there would make an arm comparison measure its neighbour. Both sides
+            // must be untagged: our own scope, and the donor's. The domain must match too (M2) — 8
+            // lessons cannot be shared between two unrelated kinds of decision.
+            if self.scope.role != DEFAULT_SCOPE_ROLE
+                || scope.role != DEFAULT_SCOPE_ROLE
+                || scope.domain != self.scope.domain
+            {
+                continue;
+            }
+            let Ok(set) = LessonSet::load(self.store.as_ref(), scope.clone()) else {
+                continue;
+            };
+            if set.lessons().is_empty() {
+                continue;
+            }
+            let score = current_situation.map_or(0, |current| {
+                set.lessons()
+                    .iter()
+                    .filter(|lesson| {
+                        situation_match(&situations, current, &lesson.cue) == Some(true)
+                    })
+                    .count()
+            });
+            // Strictly greater, so the alphabetical order decides only between equals — never
+            // replacing an earlier donor that speaks to this situation as well as a later one does.
+            if best
+                .as_ref()
+                .is_some_and(|(best_score, ..)| *best_score >= score)
+            {
+                continue;
+            }
+            best = Some((score, scope, set));
+        }
+        let (score, scope, set) = best?;
+        // #880 item 3: name the donor in the decision record, so a contaminated run is diagnosable
+        // from the log alone without replaying the store.
+        jack_provider::debug::log(&format!(
+            "{DONOR_PREFIX} project={} role={} reused={} situation_matched={score} situation={}",
+            scope.project,
+            scope.role,
+            scope.domain,
+            current_situation.unwrap_or("none").trim(),
+        ));
+        // #880 item 3: only the lessons whose situation rule actually matched, plus the unscoped
+        // ones (`None` — a lesson naming no situation is free to apply anywhere, §5.1), ahead of the
+        // rest of the donor set. Truncation can then never drop a matching lesson for an unrelated
+        // one.
+        let mut lessons = set.lessons().to_vec();
+        lessons.sort_by_key(|lesson| {
+            let relevance = match current_situation
+                .map(|current| situation_match(&situations, current, &lesson.cue))
+            {
+                Some(Some(true)) => 0,
+                // No sighting of this situation at all — the cue names none, or this seam arms
+                // no situation rule — sits between a match and a mismatch.
+                Some(None) | None => 1,
+                Some(Some(false)) => 2,
+            };
+            (relevance, lesson.stored_rank)
+        });
+        lessons.truncate(JACK_LESSONS_PER_SET);
+        Some(LessonSet {
+            borrowed_from: Some(scope.clone()),
+            scope,
+            generation: set.generation,
+            best: set.best,
+            lessons,
+        })
+    }
+
     /// **Write the lessons from a failed task** — stage 5's entry point, called once per run with
     /// the run's own ending.
     ///
@@ -2689,8 +2886,11 @@ impl ReasoningWindow {
     ///
     /// `outcome` is the run's [`crate::stop::TurnOutcome`] and `verified` its `RunResult::verified`:
     /// the mapping to a wall lives in [`attempt_outcome`] and is applied here, so no caller has to
-    /// know the F-class table. An ending that maps to `None` is one of §5.2's three exclusions and
-    /// writes nothing — reported as [`LessonSkip::EndingExcluded`], not as a silent success.
+    /// know the F-class table. The session's own endings are written as [`Outcome::StoppedUnproven`]
+    /// rather than skipped (#869 — the exclusion used to fire on every ending a live session
+    /// actually records, so an armed lane stored nothing while every gate above said yes); an
+    /// infrastructure fault (`StopCondition(_)`, `JudgeUnreachable`) is still skipped, because a run
+    /// whose wire or judge failed is not comparable to its siblings (item 4).
     ///
     /// `kind` is the caller's declaration of what this run is for: a scored evaluation writes
     /// nothing (`RunKind::Evaluation`), which is the switch that keeps a measurement from teaching.
@@ -2715,13 +2915,31 @@ impl ReasoningWindow {
         if !kind.may_write() {
             return LessonWrite::Skipped(LessonSkip::NotTraining);
         }
+        // #869: the session's OWN endings still teach. §5.2 excluded them so a wire fault or an abort
+        // would not be blamed on the task, which left `Skipped(EndingExcluded)` — and these are not
+        // rare endings, they are the ones the live driver actually records. So an armed session
+        // consulted all day and stored nothing while every gate above said yes: the exclusion fired
+        // on every ending and the store starved. `attempt_outcome` now answers `StoppedUnproven` for
+        // them — the nearest WALL rather than `Completed`, because none of them proved its task: the
+        // trigger is `FailedOnly`, which fires on any non-`Completed`, so the row is written and the
+        // wall is recorded honestly.
+        //
+        // The `?`-style bail covers only what genuinely stays excluded (#869 item 4): a wire fault
+        // (`StopCondition(_)`) or `JudgeUnreachable`. Writing those teaches from a run whose
+        // infrastructure failed, so two arms would come back with different lesson counts and the
+        // flakier arm would look the more taught. Every OTHER ending now arrives as a `Some` —
+        // `attempt_outcome` answers `StoppedUnproven` for the session's own endings.
         let Some(ranked) = attempt_outcome(outcome, verified) else {
             return LessonWrite::Skipped(LessonSkip::EndingExcluded);
         };
         // The rewrite is shown the live set so it can be asked what to KEEP as well as what to
         // add; a cold scope passes an empty list rather than skipping the write, because a first
         // failed task is exactly the case this exists for.
-        let input = RewriteInput::new(choices, final_state, ranked, wasted, self.live_lessons())
+        // #880 item 1: on a cold scope that set is BORROWED, and `lessons_for_write` names the donor
+        // so the rewrite reads those lessons as second-hand — the decision calls were already told.
+        let (held, donor) = self.lessons_for_write();
+        let input = RewriteInput::new(choices, final_state, ranked, wasted, held)
+            .with_borrow(donor)
             // #752 candidate 1: attached only when the caller built one, which it does only with
             // its switch on. A `None` here is a rewrite that sees exactly what it saw before.
             .with_evidence(evidence)
@@ -2814,6 +3032,7 @@ impl ReasoningWindow {
                     seq,
                     Option::None,
                     &self.scope,
+                    Option::None,
                 );
                 jack_provider::debug::log(&line);
                 // #825: the per-choice line still appears, so "the store would not read" is a
@@ -2826,21 +3045,54 @@ impl ReasoningWindow {
                 return None;
             }
         };
-        if live.is_empty() {
-            // A cold scope is a skip, and it is REPORTED: an armed run against an empty pointer is
-            // the most common "the agent did nothing" case, and an unreported one is indis-
-            // tinguishable from an unarmed run.
-            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
-            jack_provider::debug::log(&decision_line(
-                DECISION_SKIPPED,
-                "no-live-lessons",
-                seq,
-                Option::None,
-                &self.scope,
-            ));
-            jack_provider::debug::log(&choice_skip_line(seq, "no-live-lessons", &self.scope));
-            return Option::None;
-        }
+        // #869 (b): a scope with no live set of its OWN borrows one written for another project.
+        //
+        // A fresh project or container has nothing yet, so before this it skipped EVERY decision
+        // (`reason=no-live-lessons`) and the agent reasoned about nothing at all until that same
+        // project had failed enough tasks to write a set — which on a benchmark container, thrown
+        // away between tasks, is never. A borrowed set is consulted exactly as a live one is; only
+        // the scope the lessons came from differs, and the borrow is REPORTED so a reader can tell
+        // it from a scope with nothing to borrow.
+        // `None` for the situation: this domain arms no situation rule of its own (§5's rule
+        // belongs to the recovery arm), so there is no sighting to rank the donors by. The
+        // borrow still happens; only the relevance tie-break loses its signal.
+        let live = if live.is_empty() {
+            match self.borrowed_lessons(None) {
+                Some(borrowed) => {
+                    jack_provider::debug::log(&decision_line(
+                        DECISION_SKIPPED,
+                        FALLBACK_LESSONS,
+                        seq,
+                        Option::None,
+                        &self.scope,
+                        borrowed.borrowed_from(),
+                    ));
+                    borrowed
+                }
+                // A cold scope with nothing to borrow is a skip, and it is REPORTED: an armed run
+                // against an empty pointer is the most common "the agent did nothing" case, and an
+                // unreported one is indistinguishable from an unarmed run.
+                None => {
+                    self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+                    jack_provider::debug::log(&decision_line(
+                        DECISION_SKIPPED,
+                        "no-live-lessons",
+                        seq,
+                        Option::None,
+                        &self.scope,
+                        Option::None,
+                    ));
+                    jack_provider::debug::log(&choice_skip_line(
+                        seq,
+                        "no-live-lessons",
+                        &self.scope,
+                    ));
+                    return Option::None;
+                }
+            }
+        } else {
+            live
+        };
         let Some(choice) = done_or_continue_choice(state, self.settings) else {
             self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
             jack_provider::debug::log(&decision_line(
@@ -2849,6 +3101,7 @@ impl ReasoningWindow {
                 seq,
                 Option::None,
                 &self.scope,
+                Option::None,
             ));
             jack_provider::debug::log(&choice_skip_line(seq, "no-choice", &self.scope));
             return Option::None;
@@ -2861,6 +3114,7 @@ impl ReasoningWindow {
             seq,
             &choice,
             live.lessons(),
+            live.borrowed_from(),
             &self.provider,
             &self.model,
             similarity,
@@ -2895,6 +3149,7 @@ impl ReasoningWindow {
                 seq,
                 Some(&consultation.record),
                 &self.scope,
+                live.borrowed_from(),
             ));
             // #825: the per-CHOICE outcome beside the per-decision one, whichever arm ran. A choice
             // whose directives were all abandoned is `answered=0` here and can still be
@@ -2948,6 +3203,7 @@ impl ReasoningWindow {
                     seq,
                     Option::None,
                     &self.scope,
+                    Option::None,
                 ));
                 // #825: the per-choice line still appears, so "the store would not read" is a
                 // counted choice rather than a gap in the series.
@@ -2959,18 +3215,42 @@ impl ReasoningWindow {
                 return None;
             }
         };
-        if live.is_empty() {
-            self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
-            jack_provider::debug::log(&decision_line(
-                DECISION_SKIPPED,
-                "no-live-lessons",
-                seq,
-                Option::None,
-                &self.scope,
-            ));
-            jack_provider::debug::log(&choice_skip_line(seq, "no-live-lessons", &self.scope));
-            return Option::None;
-        }
+        // #869 (b): the same borrow the done-or-continue seam makes, for the same reason — a fresh
+        // project has written nothing, and skipping every decision on it is the cold start.
+        let live = if live.is_empty() {
+            match self.borrowed_lessons(Some(state.current_situation)) {
+                Some(borrowed) => {
+                    jack_provider::debug::log(&decision_line(
+                        DECISION_SKIPPED,
+                        FALLBACK_LESSONS,
+                        seq,
+                        Option::None,
+                        &self.scope,
+                        borrowed.borrowed_from(),
+                    ));
+                    borrowed
+                }
+                None => {
+                    self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
+                    jack_provider::debug::log(&decision_line(
+                        DECISION_SKIPPED,
+                        "no-live-lessons",
+                        seq,
+                        Option::None,
+                        &self.scope,
+                        Option::None,
+                    ));
+                    jack_provider::debug::log(&choice_skip_line(
+                        seq,
+                        "no-live-lessons",
+                        &self.scope,
+                    ));
+                    return Option::None;
+                }
+            }
+        } else {
+            live
+        };
         let Some(choice) = recovery_choice(state, self.settings) else {
             self.counters.consults.fetch_add(1, AtomicOrdering::Relaxed);
             jack_provider::debug::log(&decision_line(
@@ -2979,6 +3259,7 @@ impl ReasoningWindow {
                 seq,
                 Option::None,
                 &self.scope,
+                Option::None,
             ));
             jack_provider::debug::log(&choice_skip_line(seq, "no-choice", &self.scope));
             return Option::None;
@@ -2998,6 +3279,7 @@ impl ReasoningWindow {
             seq,
             &choice,
             live.lessons(),
+            live.borrowed_from(),
             &self.provider,
             &self.model,
             similarity,
@@ -3033,6 +3315,7 @@ impl ReasoningWindow {
                 seq,
                 Some(&consultation.record),
                 &self.scope,
+                live.borrowed_from(),
             ));
             // #640: one line per EMITTED directive — the ones that survived the checks and reached
             // the decision call, which is the set the A/B weighs (`verdict.directives`; the refused
@@ -3453,9 +3736,15 @@ pub fn done_or_continue_rewrite_input(
     outcome: Outcome,
     wasted: String,
     lessons: Vec<Lesson>,
+    borrowed_from: Option<&LessonScope>,
 ) -> RewriteInput {
-    let block = record.render(&done_or_continue_track_record_wording(), &lessons);
-    let mut input = RewriteInput::new(choices, final_state, outcome, wasted, lessons);
+    let block = record.render(
+        &done_or_continue_track_record_wording(),
+        &lessons,
+        borrowed_from,
+    );
+    let mut input = RewriteInput::new(choices, final_state, outcome, wasted, lessons)
+        .with_borrow(borrowed_from.cloned());
     input.track_record = Some(block);
     input
 }
@@ -3938,6 +4227,7 @@ mod done_or_continue_tests {
             Outcome::OutOfBudget,
             "three turns".into(),
             lessons,
+            Option::None,
         );
         let block = input.track_record.clone().expect("the block is attached");
         assert!(
@@ -4039,6 +4329,7 @@ mod done_or_continue_tests {
             Outcome::Stuck,
             "four turns".into(),
             Vec::new(),
+            Option::None,
         );
         let block = input.track_record.expect("the block is attached");
         assert!(
@@ -4368,7 +4659,7 @@ mod done_or_continue_tests {
             }
         }
 
-        let block = record.render(&wording, &[]);
+        let block = record.render(&wording, &[], Option::None);
         let line_2 = block
             .lines()
             .find(|line| line.starts_with("Tasks: "))
@@ -5299,7 +5590,12 @@ impl TrackRecord {
     /// wording's no-record line rather than a row of zeros, which is the difference between "never
     /// applied" and "applied and never obeyed".
     #[must_use]
-    pub fn render(&self, wording: &TrackRecordWording, memories_held: &[Lesson]) -> String {
+    pub fn render(
+        &self,
+        wording: &TrackRecordWording,
+        memories_held: &[Lesson],
+        borrowed_from: Option<&LessonScope>,
+    ) -> String {
         let mut out = String::new();
 
         out.push_str(&fill(
@@ -5366,6 +5662,16 @@ impl TrackRecord {
         out.push('\n');
         out.push_str(&wording.lesson_heading);
         out.push('\n');
+        // #880 item 1: say WHERE a borrowed set came from before the lessons themselves. A lesson
+        // written in another project keeps directive force here — an AVOID removes an option — so
+        // the model has to be able to read it as second-hand and discount a stale one.
+        if let Some(donor) = borrowed_from {
+            out.push_str(&fill(
+                LESSONS_FROM_ANOTHER_PROJECT,
+                &[("project", donor.project.clone())],
+            ));
+            out.push('\n');
+        }
 
         if memories_held.is_empty() {
             out.push_str(&wording.no_memories_line);
@@ -7710,6 +8016,15 @@ pub trait LessonStorage: Send + Sync {
     /// The store could not be read, or a line is not a generation.
     fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError>;
 
+    /// Every scope this store holds, for the #869 cold-start fallback.
+    ///
+    /// Defaults to `Ok(vec![])` — "this store cannot enumerate", which makes a cold scope skip
+    /// exactly as it did before. A store that CAN enumerate overrides it, and only then can a
+    /// project with no lessons of its own borrow the ones written elsewhere.
+    fn scopes(&self) -> Result<Vec<LessonScope>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The pointer for `scope`, or `None` when the scope has never been written (§6.3: **no
     /// pointer = no lessons**).
     ///
@@ -8168,6 +8483,12 @@ impl LessonStorage for MemoryLessonStore {
 pub struct LessonSet {
     /// The scope this set was loaded for.
     scope: LessonScope,
+    /// #880 item 1: the scope the lessons were **borrowed from**, or `None` for this scope's own set.
+    ///
+    /// The model was told the lessons existed and never where they came from, so a stale lesson
+    /// written in another project carried directive force in code (an AVOID deletes an option) with
+    /// nothing on screen to discount it by. The renderer puts the donor project in the prompt.
+    borrowed_from: Option<LessonScope>,
     /// The generation number the lessons came from, or `None` when the scope has no pointer.
     generation: Option<u64>,
     /// The pointer's `best` at load time, carried so the pre-commit re-read can tell "the live set
@@ -8184,6 +8505,7 @@ impl LessonSet {
     pub fn empty(scope: LessonScope) -> Self {
         Self {
             scope,
+            borrowed_from: None,
             generation: None,
             best: None,
             lessons: Vec::new(),
@@ -8215,6 +8537,7 @@ impl LessonSet {
             })?;
         Ok(Self {
             scope,
+            borrowed_from: None,
             generation: Some(generation.gen),
             best: Some(pointer.best),
             lessons: generation.lessons,
@@ -8281,6 +8604,7 @@ impl LessonSet {
             })?;
         Ok(Self {
             scope,
+            borrowed_from: None,
             generation: Some(generation.gen),
             best,
             lessons: generation.lessons,
@@ -8318,6 +8642,13 @@ impl LessonSet {
 
     /// The set that was live when this one was loaded — the half of a paired trial that must stay
     /// fixed while the trial runs (§6.4 point 1).
+    ///
+    /// For a **borrowed** set this is the DONOR's scope, not the caller's ([`Self::borrowed_from`]
+    /// names it too): the field is the scope the lessons were read from, and the borrow is the only
+    /// way the two differ. A caller that logs or stamps this therefore reports the donor — the
+    /// task-end summary names it as the run's scope, and [`Self::stamp`] writes the donor's
+    /// generation into `live_generation` — so the window's own scope must be taken from the window
+    /// when the question is "whose run was this", not from the set.
     #[must_use]
     pub fn scope(&self) -> &LessonScope {
         &self.scope
@@ -8341,6 +8672,14 @@ impl LessonSet {
         &self.lessons
     }
 
+    /// #880 item 1: the scope these lessons were borrowed from, or `None` when they are this
+    /// scope's own. The renderer puts the donor's project name in front of the model, so a lesson
+    /// written in another project can be discounted as second-hand rather than read as local.
+    #[must_use]
+    pub fn borrowed_from(&self) -> Option<&LessonScope> {
+        self.borrowed_from.as_ref()
+    }
+
     /// Whether this scope has no live generation, the zero-cost case (§6.3, §13.2).
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -8357,6 +8696,13 @@ impl LessonSet {
     /// its candidate, number it, mark it `rejected-stale`, and **not** move the pointer. It is a
     /// distinct return value rather than a boolean so the caller cannot read "reloaded" as "the
     /// trial was valid".
+    ///
+    /// **A borrowed set loses its provenance here.** Both `Moved` arms build a fresh set through a
+    /// constructor that always sets `borrowed_from` to `None` — [`Self::load`] for the moved
+    /// pointer, [`Self::empty`] for the vanished one — so after a reload the returned set reports
+    /// the donor's scope as its own and the renderer drops the second-hand line. The reload is
+    /// correct as a STALENESS answer (all the caller is told), but a caller that renders the
+    /// returned set's lessons as this project's is describing a donor's set as local.
     ///
     /// # Errors
     ///
@@ -8375,7 +8721,7 @@ impl LessonSet {
             // adopted against a scope with no live set, so this is stale for the same reason a
             // moved pointer is.
             return Ok(Reload::Moved {
-                set: Self::empty(self.scope.clone()),
+                set: Box::new(Self::empty(self.scope.clone())),
                 previous: self.generation,
             });
         };
@@ -8384,7 +8730,7 @@ impl LessonSet {
         }
         let next = Self::load(store, self.scope.clone())?;
         Ok(Reload::Moved {
-            set: next,
+            set: Box::new(next),
             previous: self.generation,
         })
     }
@@ -8410,7 +8756,11 @@ pub enum Reload {
     /// reload — and a field that is always `true` is a field a reader would still branch on.
     Moved {
         /// The set now live, loaded.
-        set: LessonSet,
+        ///
+        /// Boxed because #880's `borrowed_from` grew `LessonSet` past the size clippy's
+        /// `large_enum_variant` tolerates beside the empty `Unchanged`. The variant is taken once
+        /// per phase, so the indirection costs a deref and nothing else.
+        set: Box<LessonSet>,
         /// The generation this lane had been running under.
         previous: Option<u64>,
     },
@@ -8500,6 +8850,30 @@ impl LessonFileStore {
             encode(&scope.domain)
         );
         self.root.join(format!("{name}.{LESSONS_FILE}"))
+    }
+
+    /// Undo [`Self::path_for`]'s escaping for ONE part (#869 b). Only `%XX` triples decode, and
+    /// only when the two digits are hex — a stray `%` that is not a triple stays literal, exactly as
+    /// it was written.
+    fn decode_scope_part(part: &str) -> String {
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                if let Some(byte) = hex {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// Read one scope's file as `(generations, pointer)`. A missing file is an empty scope; the
@@ -8756,6 +9130,41 @@ impl LessonFileStore {
 impl LessonStorage for LessonFileStore {
     fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
         Ok(with_trials(self.read_scope(scope)?))
+    }
+
+    /// #869 (b): every scope with a file in the root, decoded back from its name.
+    ///
+    /// A file name is `{project}~{role}~{domain}.lessons.jsonl` and [`Self::path_for`] escapes every
+    /// `~` inside a part, so splitting on `~` is exact: a part that decoded to something else would
+    /// have been written escaped. A name that does not split into exactly three parts is skipped
+    /// rather than guessed at.
+    fn scopes(&self) -> Result<Vec<LessonScope>, StoreError> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            // An unopened root is a store with nothing in it, exactly as a missing scope file is.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", self.root.display()))),
+        };
+        let suffix = format!(".{LESSONS_FILE}");
+        let mut scopes = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(&suffix)) else {
+                continue;
+            };
+            let mut parts = stem.split('~');
+            let (Some(project), Some(role), Some(domain), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            scopes.push(LessonScope {
+                project: Self::decode_scope_part(project),
+                role: Self::decode_scope_part(role),
+                domain: Self::decode_scope_part(domain),
+            });
+        }
+        Ok(scopes)
     }
 
     fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
@@ -9199,13 +9608,28 @@ fn call_under_deadline(
 /// ([`CallFrames`]), because they are part of the tested wording (review B2) — the closing
 /// `Instruction:` is what makes a 32-token, thinking-off reply come back as a directive line rather
 /// than a preamble, and the `When:` line is **omitted** when the cue is empty, exactly as tested.
-fn directive_user_text(choice: &Choice, lesson: &Lesson) -> String {
+fn directive_user_text(
+    choice: &Choice,
+    lesson: &Lesson,
+    borrowed_from: Option<&LessonScope>,
+) -> String {
     let frames = &choice.domain.prompts.frames;
     let mut text = format!("{}\n", frames.directive_options);
     for option in &choice.options {
         text.push_str(&format!("{}: {}\n", option.label, option.description));
     }
     text.push_str(&format!("\n{}\n", frames.directive_memory));
+    // #880 item 1: this is the call where a lesson is actually READ — one lesson per call — so a
+    // borrowed one is marked second-hand HERE and not only in the decision call. The decision call
+    // can be skipped entirely (a standing AVOID can empty the option list), which would otherwise
+    // leave the only read of the lesson unmarked.
+    if let Some(donor) = borrowed_from {
+        text.push_str(&fill(
+            LESSONS_FROM_ANOTHER_PROJECT,
+            &[("project", donor.project.clone())],
+        ));
+        text.push('\n');
+    }
     if !lesson.cue.trim().is_empty() {
         text.push_str(&format!("{} {}\n", frames.directive_when, lesson.cue));
     }
@@ -9225,7 +9649,12 @@ fn directive_user_text(choice: &Choice, lesson: &Lesson) -> String {
 /// `Map:` heading — NOT a `- fact` bullet list: the tested state is a multi-line map, and bulleting
 /// it would print a string the model was never shown (review B2). Option lines carry their label,
 /// and the closing cue is the domain's (review B1, B2).
-fn decision_user_text(choice: &Choice, remaining: &[String], standing: &[&Directive]) -> String {
+fn decision_user_text(
+    choice: &Choice,
+    remaining: &[String],
+    standing: &[&Directive],
+    borrowed_from: Option<&LessonScope>,
+) -> String {
     let frames = &choice.domain.prompts.frames;
     let mut text = format!("{}\n{}\n", frames.decision_state, choice.goal.summary);
     if !choice.known.is_empty() {
@@ -9244,6 +9673,16 @@ fn decision_user_text(choice: &Choice, remaining: &[String], standing: &[&Direct
         }
     }
     text.push_str(&format!("\n{}\n", frames.decision_instructions));
+    // #880 item 1: mark a borrowed set as second-hand in the prompt itself. The directives below
+    // come from another project's lessons, and an AVOID among them deletes an option here, so the
+    // model has to be told where they came from before it reads them.
+    if let Some(donor) = borrowed_from {
+        text.push_str(&fill(
+            LESSONS_FROM_ANOTHER_PROJECT,
+            &[("project", donor.project.clone())],
+        ));
+        text.push('\n');
+    }
     if standing.is_empty() {
         // Not an omission: the tested control arm was exactly this call with `(none)` as the
         // instructions (§8.1 / N1), so "no directive" must be a state the call can see.
@@ -9648,6 +10087,23 @@ pub const DECISION_DECLINED: &str = "declined";
 pub const DECISION_ABANDONED: &str = "abandoned";
 /// The lesson store could not be READ, which is not the same as a store with nothing in it.
 pub const DECISION_STORE_FAILED: &str = "store-failed";
+/// #869 (b): this scope holds no LESSONS of its own and is consulting another project's.
+///
+/// Reported as a skip of the own-scope read rather than as `consulted`, because the own scope
+/// genuinely produced nothing — a reader diffing the reasons still sees which decisions borrowed.
+pub const FALLBACK_LESSONS: &str = "no-live-lessons-fallback";
+/// #880 item 3: the decision-record line naming the donor a cold scope borrowed from.
+///
+/// Its own marker rather than a `FALLBACK_LESSONS` suffix, so the donor is greppable on its own —
+/// the point of the line is that a contaminated run can be diagnosed from the log alone.
+pub const DONOR_PREFIX: &str = "borrow-donor";
+
+/// #880 item 1: the prompt line marking a borrowed set as second-hand, with `{project}` filled in.
+///
+/// It sits under the memory heading and above the lessons themselves, so every lesson below it is
+/// read as coming from that project rather than from this one.
+pub const LESSONS_FROM_ANOTHER_PROJECT: &str =
+    "(lessons from another project: {project} — second-hand, discount a stale one)";
 
 /// The per-run decision counts, shared between the loop that consults and the driver that reports.
 ///
@@ -9961,18 +10417,32 @@ fn decision_kind(record: &ChoiceRecord) -> (DecisionKind, String) {
 ///
 /// A function rather than inline `format!`s so a test can pin the line's exact shape: the line IS
 /// the deliverable, and asserting on it through a captured sink would couple the test to the sink.
+///
+/// `donor` is the project a **borrowed** set came from (#880 item 3), `None` for a decision on this
+/// scope's own lessons.
 fn decision_line(
     kind: &str,
     reason: &str,
     seq: u64,
     record: Option<&ChoiceRecord>,
     scope: &LessonScope,
+    donor: Option<&LessonScope>,
 ) -> String {
     let mut line = format!(
         "{DECISION_PREFIX} kind={kind} reason={reason} seq={seq} domain={} scope={}",
         scope.domain,
         scope.lesson_domain()
     );
+    // #880 item 3: a decision taken against a BORROWED set names the project it borrowed from, on
+    // this line rather than on a line of its own. `donor=` beside `reason=no-live-lessons-fallback`
+    // is the whole question — was this decision steered from another project, and which one? —
+    // answered from one record, joinable by `seq=` with no proximity guess.
+    if let Some(donor) = donor {
+        line.push_str(&format!(
+            " donor={} donor_role={}",
+            donor.project, donor.role
+        ));
+    }
     if let Some(record) = record {
         line.push_str(&format!(
             " matched={} calls={} pick={} inert={}",
@@ -10106,6 +10576,7 @@ pub fn consult(
     seq: u64,
     choice: &Choice,
     lessons: &[Lesson],
+    borrowed_from: Option<&LessonScope>,
     provider: &Arc<dyn Provider>,
     model: &str,
     similarity: &dyn Similarity,
@@ -10266,7 +10737,7 @@ pub fn consult(
             let provider = Arc::clone(provider);
             let model = model.to_string();
             let system = domain.prompts.directive.clone();
-            let user = directive_user_text(choice, &lesson);
+            let user = directive_user_text(choice, &lesson, borrowed_from);
             let cap = domain.bounds.tokens.directive;
             let lesson_id = lesson.id.clone();
             // Kept for the spawn-failure arm: `lesson_id` itself is moved into the worker.
@@ -10561,7 +11032,7 @@ pub fn consult(
     if should_ask {
         let remaining = remaining_labels(choice, &verdict);
         if !remaining.is_empty() {
-            let user = decision_user_text(choice, &remaining, &standing);
+            let user = decision_user_text(choice, &remaining, &standing, borrowed_from);
             // Only a domain that declares a latency bound gets a deadline; the maze declares none
             // and keeps an unbounded call (review A4's note on that path).
             let deadline = match domain.bounds.latency {
@@ -10893,16 +11364,33 @@ pub const WASTEFUL_SUCCESS_FACTOR_TENTHS: u32 = 15;
 /// mapping from the outcome alone would record an unproved turn as `Completed` and the run would
 /// teach nothing from exactly the failure §5.1 rates highest.
 ///
-/// ## The three endings that teach nothing, each for its own reason (§5.2)
+/// ## The session's own endings — unproved, so a wall (#869 item 4)
 ///
-/// * `Aborted` — the user interrupted. Teaching from it is how a system learns to avoid doing what
-///   it was asked.
+/// * `Aborted` — the user interrupted. Teaching from the *contents* is how a system learns to avoid
+///   doing what it was asked, but the task still stopped unproved, and that is the row's claim.
+/// * `Waiting { .. }` — a pipeline had not concluded (#833); not a fact about the work, but again the
+///   run stopped with its task unproved.
+///
+/// These are what a live driver actually records as its REAL ending (`interactive.rs`), so answering
+/// `None` for them is what left `Skipped(EndingExcluded)` on every armed session that consulted all
+/// day and stored nothing. They map to [`Outcome::StoppedUnproven`] — the nearest wall, since none of
+/// them IS one of the four — and it keeps `UNAVAILABLE_MARKER`, so §5.2's real requirement (an
+/// unproved task is not scored as a graded failure) still holds.
+///
+/// ## The endings that stay excluded — the run is not comparable (#869 item 4)
+///
 /// * `StopCondition(_)` — a wire/harness fault (`StreamedToolCallLost`, `NarratedToolCall`,
 ///   `NoProgress`). The last of those is F6 stagnation, which §5.1 and §5.3 make **evidence the
 ///   rewrite is shown, never a trigger**; the first two are not a property of the task at all.
 /// * `JudgeUnreachable` — no judge answered. §5.2 excludes `UNAVAILABLE_MARKER` explicitly: "we
 ///   could not tell" and "it was wrong" must not be scored together, and reward or blame here would
 ///   be the harness's fault recorded as the task's.
+///
+/// Both answer `None` and the write site bails on it. The line between the two groups is not "rare"
+/// against "common" but **whether the run can be compared to its siblings**: two arms of an A/B
+/// would otherwise come back with different lesson counts because one had a flaky wire, and the arm
+/// that dropped more calls would look the more taught — infrastructure measured as learning. A
+/// `JudgeUnreachable` stretches it furthest of all, since no judge answered to be wrong.
 #[must_use]
 pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Option<Outcome> {
     use crate::stop::TurnOutcome;
@@ -10923,14 +11411,18 @@ pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Op
         // domain's word for "no progress and no better explanation", which is what a discarded
         // reply is.
         TurnOutcome::Degenerate(_) | TurnOutcome::MalformedToolCalls { .. } => Some(Outcome::Stuck),
-        // §5.2: never a lesson. Each has its reason above.
+        // #869 item 4: the SESSION's own endings. Not one of the four walls, but the run stopped
+        // unproved all the same, and these are the endings a live driver really records — excluding
+        // them is what left an armed lane storing nothing. `StoppedUnproven` keeps
+        // `UNAVAILABLE_MARKER`, so the task is not scored as a graded failure (§5.2).
         //
-        // #833: nor is a WAITING turn — the run stopped because a pipeline had not concluded, which
-        // is not a fact about the work and would be re-learned as one if it counted.
-        TurnOutcome::Aborted
-        | TurnOutcome::StopCondition(_)
-        | TurnOutcome::JudgeUnreachable
-        | TurnOutcome::Waiting { .. } => None,
+        // #833: a WAITING turn belongs here rather than with the exclusions: the work did stop
+        // unproved. What must not happen is the *content* of a half-done pipeline being learned as a
+        // fact about the task, and the row's wall does not claim it is.
+        TurnOutcome::Aborted | TurnOutcome::Waiting { .. } => Some(Outcome::StoppedUnproven),
+        // §5.2/#869 item 4: never a lesson — the run is not comparable to its siblings while the
+        // wire or the judge is what failed, so the write site bails on this `None`.
+        TurnOutcome::StopCondition(_) | TurnOutcome::JudgeUnreachable => None,
     }
 }
 
@@ -11004,10 +11496,14 @@ pub enum LessonSkip {
     /// The trigger did not fire: the task did not end, it already spent its one rewrite, or its
     /// ending is not a wall.
     TriggerSilent,
-    /// The task's ending is one of the three §5.2 exclusions — an abort, a wire/harness fault, or an
-    /// unreachable judge. Distinct from [`Self::TriggerSilent`] because it is **not** a near miss:
+    /// The task's ending is an infrastructure fault — a wire/harness fault or an unreachable judge
+    /// (#869 item 4). Distinct from [`Self::TriggerSilent`] because it is **not** a near miss:
     /// no change to `rewrites_this_task` or the timing would make this ending teach, and a trace
     /// that conflated the two would read as "the trigger is too strict".
+    ///
+    /// The session's own endings (`Aborted`, `Waiting`) are **not** here since #869: they teach as
+    /// [`Outcome::StoppedUnproven`], because the task did stop unproved. What stays excluded is the
+    /// run whose infrastructure failed, so it cannot be compared to its sibling arm.
     EndingExcluded,
 }
 
@@ -11363,8 +11859,9 @@ fn count_fill_give_up<'a>(
 /// The caller does not hand this function a [`Outcome`] it made up: it calls [`attempt_outcome`] on
 /// the run's own [`crate::stop::TurnOutcome`] and `verified` bit, and passes that. The note's F1–F4
 /// are walls, not `Outcome` variants, so the mapping is documented once, in [`attempt_outcome`], and
-/// the three endings that teach nothing (abort, wire fault, unreachable judge) arrive here as
-/// `None` — which the caller turns into "no write" before calling at all. Nothing is guessed here.
+/// the two infrastructure endings that still teach nothing (wire fault, unreachable judge) arrive
+/// here as `None` — which the caller turns into "no write" before calling at all. Nothing is guessed
+/// here.
 ///
 /// ## Why the pointer moves only from a COLD start
 ///
@@ -12165,6 +12662,14 @@ pub struct RewriteInput {
     pub wasted: String,
     /// The lessons that were live going in.
     pub lessons: Vec<Lesson>,
+    /// #880 item 1: the **donor project** when [`Self::lessons`] were borrowed rather than this
+    /// project's own, or `None` for a local set.
+    ///
+    /// The write seam takes the same set the decisions took, so it has to mark the set second-hand
+    /// for the same reason — the rewrite is asked what to KEEP, and a lesson from another project
+    /// read as local gets kept as if it had been earned here. An owned scope rather than a
+    /// `&LessonScope` because the input outlives the borrow that produced it.
+    pub borrowed_from: Option<LessonScope>,
     /// A free-text **track record** rendered after the lessons held, or `None` for nothing.
     ///
     /// Left empty deliberately (review, "one request, not built"): the research follow-up may show
@@ -12211,10 +12716,18 @@ impl RewriteInput {
             final_state,
             wasted,
             lessons,
+            borrowed_from: None,
             track_record: None,
             evidence: None,
             progressed: None,
         }
+    }
+
+    /// #880 item 1: attach the **donor project** when the held lessons were borrowed.
+    #[must_use]
+    pub fn with_borrow(mut self, borrowed_from: Option<LessonScope>) -> Self {
+        self.borrowed_from = borrowed_from;
+        self
     }
 
     /// Attach the run's outcome-grounded evidence (#752 candidate 1).
@@ -12857,6 +13370,17 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
         );
     }
     out.push_str("Lessons held:\n");
+    // #880 item 1: mark the set second-hand BEFORE the lessons it labels — the rewrite is asked
+    // what to KEEP, and a lesson from another project read as local is kept as if earned here.
+    // The maze layout is left alone (correctly): only Jack's own domains borrow, and the vendored
+    // maze fixtures build their input without a donor.
+    if let Some(donor) = &input.borrowed_from {
+        out.push_str(&fill(
+            LESSONS_FROM_ANOTHER_PROJECT,
+            &[("project", donor.project.clone())],
+        ));
+        out.push('\n');
+    }
     if input.lessons.is_empty() {
         // "(none yet)" rather than "(none)" (review, small item): the tested wording tells the
         // rewrite it is on a FIRST attempt, which is exactly when a whole-set rewrite is expected.
@@ -14427,7 +14951,7 @@ mod tests {
             !shown.iter().any(|d| d.verb == DirectiveVerb::Avoid),
             "no AVOID line names an option that is no longer on the table"
         );
-        let frame = decision_user_text(&choice, &remaining, &shown);
+        let frame = decision_user_text(&choice, &remaining, &shown, Option::None);
         assert!(
             frame.contains("\nOptions:\nA: "),
             "the survivors lead the list under their own letters; got:\n{frame}"
@@ -14572,7 +15096,7 @@ mod tests {
             stored_rank: 1,
         };
         assert_eq!(
-            directive_user_text(&directive_choice, &directive_lesson),
+            directive_user_text(&directive_choice, &directive_lesson, Option::None),
             pinned["examples"]["directive"]["rendered_user"]
                 .as_str()
                 .unwrap_or_default(),
@@ -14626,7 +15150,7 @@ mod tests {
         }];
         let standing_refs: Vec<&Directive> = standing.iter().collect();
         assert_eq!(
-            decision_user_text(&decision_choice, &remaining, &standing_refs),
+            decision_user_text(&decision_choice, &remaining, &standing_refs, Option::None),
             pinned["examples"]["decision"]["rendered_user"]
                 .as_str()
                 .unwrap_or_default(),
@@ -16658,6 +17182,479 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// **#869 (b): a scope with no lessons of its own borrows another project's rather than skipping.**
+    ///
+    /// The cold-start defect. A fresh project has written nothing, so `live.is_empty()` was true on
+    /// every decision and the consultation answered `None` — reason `no-live-lessons` — for the whole
+    /// run. Lessons written for a DIFFERENT project sat in the same store the entire time and were
+    /// unreadable, because the load is keyed on our own scope.
+    ///
+    /// The assertion is on the consultation and the spend, not on the skip line: pre-fix this answers
+    /// `None` and spends no call, post-fix it reaches the decision call with the borrowed lesson in
+    /// the prompt.
+    #[test]
+    fn a_scope_with_no_lessons_borrows_another_projects() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-869-borrow-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        // A lesson that survives the eligibility filter and the pre-filter, written for a project
+        // that is NOT ours. Both scopes are UNTAGGED (the derived default role), which is the case
+        // the borrow exists for; `an_arm_tagged_scope_borrows_nothing` covers the other side.
+        let foreign = LessonScope {
+            project: "some-other-project".into(),
+            role: DEFAULT_SCOPE_ROLE.into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        store
+            .put_generation(
+                &foreign,
+                &Generation::new(
+                    1,
+                    vec![a_recovery_lesson(
+                        "r0",
+                        "after a repetition loop",
+                        "narrow",
+                        Some("retry"),
+                    )],
+                    None,
+                    JACK_LESSONS_PER_SET,
+                )
+                .expect("one lesson is within the cap"),
+            )
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: foreign.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("AVOID A: retrying this call loops")),
+            ("Your choice", Ok("B")),
+        ]));
+        let concrete: Arc<SideProvider> = Arc::clone(&provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        // Our own scope is COLD: nothing was ever written for it. Untagged, so the borrow applies.
+        let ours = LessonScope {
+            project: "our-fresh-project".into(),
+            role: DEFAULT_SCOPE_ROLE.into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        let window = ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            ours,
+            on(),
+        );
+
+        let consultation = window
+            .consult_recovery(0, &a_recovery_state())
+            .expect("a borrowed live set must reach a consultation, not skip");
+        assert!(
+            !provider.calls().is_empty(),
+            "a skip spends no call; a borrow reaches the decision call — record: {:?}",
+            consultation.record
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **#869 (b), the other side: an ARM-TAGGED scope borrows nothing.**
+    ///
+    /// The rule is origin, not role equality. A scope that came from the default project-derived key
+    /// borrows (the test above); one whose role was set explicitly — an A/B arm or a bench lane — is
+    /// a partition §12.6 scores separately, so its cold start stays cold. Borrowing there would let
+    /// arm-b answer with arm-a's lessons and make the arm comparison measure the neighbour.
+    ///
+    /// `reasoning_lesson_scope_640::another_arm_does_not_see_this_arms_lessons` guards the same
+    /// property end to end through the CLI; this one pins the decision itself, where it is made.
+    #[test]
+    fn an_arm_tagged_scope_borrows_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-869-no-borrow-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let foreign = LessonScope {
+            project: "some-other-project".into(),
+            role: "arm-b".into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        store
+            .put_generation(
+                &foreign,
+                &Generation::new(
+                    1,
+                    vec![a_recovery_lesson(
+                        "r0",
+                        "after a repetition loop",
+                        "narrow",
+                        Some("retry"),
+                    )],
+                    None,
+                    JACK_LESSONS_PER_SET,
+                )
+                .expect("one lesson is within the cap"),
+            )
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: foreign.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let provider = Arc::new(SideProvider::new(vec![(
+            "Options:",
+            Ok("AVOID A: retrying this call loops"),
+        )]));
+        let concrete: Arc<SideProvider> = Arc::clone(&provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        // Our own scope is COLD **and tagged**, so nothing may be borrowed for it.
+        let ours = LessonScope {
+            project: "our-fresh-project".into(),
+            role: "arm-b".into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        let window = ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            ours,
+            on(),
+        );
+
+        assert!(
+            window.consult_recovery(0, &a_recovery_state()).is_none(),
+            "an arm-tagged cold scope must skip, not borrow arm-a's set"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "a skip spends no call — a borrow here would reach the decision call"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Write one live lesson for a foreign project: the donor side of a borrow.
+    ///
+    /// The role is the derived default, because that is the only shape the borrow admits — a tagged
+    /// donor is its own arm and is covered by `an_arm_tagged_scope_borrows_nothing`.
+    fn seed_donor(store: &LessonFileStore, project: &str, cue: &str) {
+        let scope = LessonScope {
+            project: project.into(),
+            role: DEFAULT_SCOPE_ROLE.into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        store
+            .put_generation(
+                &scope,
+                &Generation::new(
+                    1,
+                    vec![a_recovery_lesson("r0", cue, "narrow", Some("retry"))],
+                    None,
+                    JACK_LESSONS_PER_SET,
+                )
+                .expect("one lesson is within the cap"),
+            )
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope,
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+    }
+
+    /// A window on a COLD, untagged scope of `project`, over a store that already holds donors.
+    fn cold_window(
+        provider: &Arc<SideProvider>,
+        store: Arc<dyn LessonStorage>,
+        project: &str,
+        settings: ReasoningSettings,
+    ) -> ReasoningWindow {
+        let concrete: Arc<SideProvider> = Arc::clone(provider);
+        let seam: Arc<dyn Provider> = concrete;
+        ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            store,
+            LessonScope {
+                project: project.into(),
+                role: DEFAULT_SCOPE_ROLE.into(),
+                domain: RECOVERY_DOMAIN_ID.into(),
+            },
+            settings,
+        )
+    }
+
+    /// **#880 items 1 and 3: the borrow is named in the prompt, and the donor is the one that speaks
+    /// to this situation rather than the one whose name sorts first.**
+    ///
+    /// Review 880's must-fix 1: the model was told the lessons existed and never where they came
+    /// from — and a borrowed AVOID deletes an option here, so a stale lesson is invisible steering
+    /// unless the prompt marks the set second-hand. Must-confirm 3: the first cut took the
+    /// alphabetically-first donor, so a repo named `aaa…` lent its lessons to every borrow whatever
+    /// the decision was about.
+    ///
+    /// Two donors are written. `aaa-rust-systems` sorts first and its only lesson names a situation
+    /// this decision is NOT in; `zzz-python-web` sorts last and names the one it IS in. Relevance has
+    /// to win, and whichever donor wins has to be named on screen and in the record.
+    #[test]
+    fn a_borrow_names_its_donor_and_prefers_the_one_that_speaks_to_the_situation() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-880-relevance-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        // Mismatching first alphabetically: `verify axis A` is a situation, not this one.
+        seed_donor(&store, "aaa-rust-systems", "verify axis A");
+        // Matching, and last alphabetically.
+        seed_donor(&store, "zzz-python-web", "after a repetition loop");
+
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("AVOID A: retrying this call loops")),
+            ("Your choice", Ok("B")),
+        ]));
+        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        let window = cold_window(&provider, storage, "our-fresh-project", on());
+
+        // The decision itself: the set names its donor rather than wearing our own scope.
+        let borrowed = window
+            .borrowed_lessons(Some(a_recovery_state().current_situation))
+            .expect("a donor with a live set exists");
+        assert_eq!(
+            borrowed.borrowed_from().map(|scope| scope.project.as_str()),
+            Some("zzz-python-web"),
+            "relevance must beat the alphabetical slot: aaa sorts first but does not speak to a \
+             repetition loop"
+        );
+
+        // And the model is told, before it reads the directives, which project they came from.
+        let consultation = window
+            .consult_recovery(0, &a_recovery_state())
+            .expect("a borrowed live set reaches the consultation");
+        let asked: Vec<String> = provider
+            .calls()
+            .into_iter()
+            .map(|(text, ..)| text)
+            .collect();
+        assert!(
+            asked
+                .iter()
+                .any(|text| text.contains("lessons from another project: zzz-python-web")),
+            "the decision call must mark the set second-hand and name the donor — asked: {asked:?}, \
+             record: {:?}",
+            consultation.record
+        );
+
+        // The done-or-continue renderer carries the same line, so the second seam cannot be forgotten.
+        let donor = LessonScope {
+            project: "zzz-python-web".into(),
+            role: DEFAULT_SCOPE_ROLE.into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        let record = TrackRecord::new(&done_or_continue_track_record_wording());
+        let input = done_or_continue_rewrite_input(
+            Vec::new(),
+            &record,
+            "the page never came up".into(),
+            Outcome::Stuck,
+            "no turns".into(),
+            Vec::new(),
+            Some(&donor),
+        );
+        assert!(
+            input
+                .track_record
+                .as_deref()
+                .is_some_and(|block| block.contains("lessons from another project: zzz-python-web")),
+            "the track-record block must carry the donor line too"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **#880 item 1, the WRITE seam:** a cold run's rewrite is shown the borrowed set *and* told it
+    /// is second-hand.
+    ///
+    /// The consult half was marked and the write half was not: `record_task_end` built its input from
+    /// `live_lessons`, which loads the project's own set and never borrows, so on a fresh project the
+    /// rewrite that decides what to KEEP was shown an empty list while the decisions had been shown a
+    /// borrowed one. A donor lesson the rewrite cannot see is a donor lesson it drops.
+    #[test]
+    fn a_cold_rewrite_is_shown_the_borrowed_set_marked_second_hand() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-880-write-seam-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        seed_donor(&store, "zzz-python-web", "after a repetition loop");
+
+        let provider = Arc::new(SideProvider::new(vec![(
+            "Options:",
+            Ok("AVOID A: retrying this call loops"),
+        )]));
+        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        let window = cold_window(&provider, storage, "our-fresh-project", on());
+
+        // The write seam gets the donor's lessons AND says whose they are.
+        let (held, donor) = window.lessons_for_write();
+        assert!(
+            !held.is_empty(),
+            "a cold scope must write against the borrowed set, not an empty one"
+        );
+        assert_eq!(
+            donor.as_ref().map(|scope| scope.project.as_str()),
+            Some("zzz-python-web"),
+            "the write seam must name the donor, since it borrowed"
+        );
+
+        // And the rendered rewrite marks them before it lists them.
+        let input = RewriteInput::new(
+            Vec::new(),
+            "the page never came up".into(),
+            Outcome::Stuck,
+            "no turns".into(),
+            held,
+        )
+        .with_borrow(donor);
+        let message = rewrite_user_message(&input);
+        assert!(
+            message.contains("lessons from another project: zzz-python-web"),
+            "the rewrite must read the set as second-hand: {message}"
+        );
+        assert!(
+            message
+                .find("lessons from another project")
+                .is_some_and(|at| message
+                    .find("Lessons held:")
+                    .is_some_and(|heading| heading < at)),
+            "the mark belongs after the heading and before the lessons it labels: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **#880 item 2: the borrow is refused by an explicit opt-out and by a scored run.**
+    ///
+    /// The #869 gate asks whether the role *equals* the default, which is a value and not an origin:
+    /// an arm that legitimately tags itself `actor`, or one started without `ARM_KEYS`, silently
+    /// borrows the store's history and the two arms stop being comparable. Two independent refusals
+    /// close that — [`ENV_LESSONS_BORROW`] so the intent can be STATED, and an evaluation run, which
+    /// writes nothing and must not be steered by a neighbour's history.
+    ///
+    /// Both are asserted through the window rather than only through the settings struct: a refusal
+    /// that is not read at the store is not a refusal.
+    #[test]
+    fn an_opted_out_arm_and_an_evaluation_run_borrow_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-880-optout-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        seed_donor(&store, "zzz-python-web", "after a repetition loop");
+
+        let provider = Arc::new(SideProvider::new(vec![(
+            "Options:",
+            Ok("AVOID A: retrying this call loops"),
+        )]));
+        let concrete_store: Arc<LessonFileStore> = Arc::new(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+
+        // (a) the arm said so, in the shape the environment sets it.
+        let opted_out = ReasoningSettings {
+            lessons_borrow: false,
+            ..on()
+        };
+        let window = cold_window(
+            &provider,
+            Arc::clone(&storage),
+            "our-fresh-project",
+            opted_out,
+        );
+        assert!(
+            window.consult_recovery(0, &a_recovery_state()).is_none(),
+            "an opted-out cold scope must skip, not borrow"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "a refusal is before the store is listed, so it spends no call"
+        );
+
+        // (b) a scored run, whatever the switch says.
+        let evaluation = ReasoningSettings {
+            run_kind: RunKind::Evaluation,
+            ..on()
+        };
+        assert!(
+            !evaluation.may_borrow_lessons(),
+            "an evaluation run never borrows: a measurement must not be steered"
+        );
+        let window = cold_window(
+            &provider,
+            Arc::clone(&storage),
+            "our-fresh-project",
+            evaluation,
+        );
+        assert!(
+            window.consult_recovery(0, &a_recovery_state()).is_none(),
+            "an evaluation run's cold start stays cold"
+        );
+        assert!(provider.calls().is_empty(), "and spends no call either");
+
+        // The armed control, so neither refusal can pass by the borrow being broken outright.
+        let window = cold_window(&provider, Arc::clone(&storage), "our-fresh-project", on());
+        assert!(
+            window.consult_recovery(0, &a_recovery_state()).is_some(),
+            "the same store and scope DO borrow with the defaults on"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The borrow is readable from the store side too: enumeration decodes the escaped triple back
+    /// into the scope it was written for, so `project~role~domain` survives a round trip.
+    #[test]
+    fn the_store_lists_the_scopes_it_holds() {
+        let root =
+            std::env::temp_dir().join(format!("jack-869-list-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let scope = LessonScope {
+            // A `~` in a part, which the file name escapes and the decode must undo.
+            project: "a~b".into(),
+            role: "dev".into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert_eq!(store.scopes().unwrap(), vec![scope]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// §6.1: one file per scope is what stops one lane's pointer being read as another's. A pointer
     /// line written for a different scope is ignored rather than adopted.
     #[test]
@@ -16974,6 +17971,7 @@ mod tests {
             seq,
             choice,
             lessons,
+            Option::None,
             &seam,
             "m",
             &TokenOverlap,
@@ -17063,7 +18061,7 @@ mod tests {
         };
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
 
-        let directive = directive_user_text(&choice, &lesson);
+        let directive = directive_user_text(&choice, &lesson, Option::None);
         assert_eq!(
             directive,
             "Options:\n\
@@ -17083,7 +18081,7 @@ mod tests {
             ..lesson
         };
         assert!(
-            !directive_user_text(&choice, &no_cue).contains("When:"),
+            !directive_user_text(&choice, &no_cue, Option::None).contains("When:"),
             "an empty cue must drop the `When:` line, not print it empty"
         );
 
@@ -17098,6 +18096,7 @@ mod tests {
             &choice,
             &["A".to_string(), "B".to_string()],
             &[&standing[0]],
+            Option::None,
         );
         assert_eq!(
             decision,
@@ -17115,7 +18114,7 @@ mod tests {
         );
 
         // Nothing standing is the tested CONTROL arm: `(none)`, not an omitted section (§8.1 / N1).
-        let control = decision_user_text(&choice, &["A".to_string()], &[]);
+        let control = decision_user_text(&choice, &["A".to_string()], &[], Option::None);
         assert!(control.contains("\nInstructions from your past experience:\n(none)\n"));
     }
 
@@ -17754,6 +18753,82 @@ mod tests {
         assert!(
             line.contains("5 ms group ceiling"),
             "the diagnostic must name the number the operator has to raise; got {line:?}"
+        );
+    }
+
+    /// **#880 item 3: a decision taken on a BORROWED set names its donor on the decision line.**
+    ///
+    /// The review's must-confirm was "at minimum log the donor project in the decision record so a
+    /// contaminated run is diagnosable". A separate `borrow-donor` line is not the record: it is
+    /// emitted from `borrowed_lessons` once per borrow, not once per decision, and the one line a
+    /// reader finds on the borrow itself is `reason=no-live-lessons-fallback`, which named nothing.
+    /// `donor=` now rides the decision line next to that reason, so the pair answers "was this
+    /// decision steered from another project, and which one?" from one grep on `seq=`.
+    ///
+    /// The twin is the control: a decision on the scope's OWN set must not grow a `donor=` field,
+    /// or every line reads second-hand and the marker stops meaning anything.
+    #[test]
+    fn a_borrowed_decision_line_names_its_donor_and_an_own_set_line_does_not() {
+        let scope = LessonScope {
+            project: "our-fresh-project".into(),
+            role: "actor".into(),
+            domain: "done-or-continue".into(),
+        };
+        let donor = LessonScope {
+            project: "zzz-python-web".into(),
+            role: "actor".into(),
+            domain: "done-or-continue".into(),
+        };
+
+        let borrowed = decision_line(
+            DECISION_SKIPPED,
+            FALLBACK_LESSONS,
+            4,
+            Option::None,
+            &scope,
+            Some(&donor),
+        );
+        assert!(
+            borrowed.starts_with(DECISION_PREFIX),
+            "it is a decision record, so it keeps the decision prefix; got {borrowed:?}"
+        );
+        assert!(
+            borrowed.contains(&format!("reason={FALLBACK_LESSONS}")),
+            "the borrow is reported as a skip of the OWN-scope read, not as a successful consult; \
+             got {borrowed:?}"
+        );
+        assert!(
+            borrowed.contains("seq=4"),
+            "the line must join on the decision's own seq; got {borrowed:?}"
+        );
+        assert!(
+            borrowed.contains("donor=zzz-python-web"),
+            "the donor project must be on the record, or a contaminated run is not diagnosable \
+             from the log alone; got {borrowed:?}"
+        );
+        assert!(
+            borrowed.contains("donor_role=actor"),
+            "the donor's role travels with it, because eligibility is role-qualified; got \
+             {borrowed:?}"
+        );
+        assert!(
+            borrowed.contains(&format!("scope={}", scope.lesson_domain())),
+            "the scope stays the CALLER's — the donor is a separate field, not a replacement, or \
+             the line would claim the lessons were read from our own scope; got {borrowed:?}"
+        );
+
+        // The control: our own set. No donor, so no field and no ambiguity.
+        let own = decision_line(
+            DECISION_CONSULTED,
+            "-",
+            5,
+            Option::None,
+            &scope,
+            Option::None,
+        );
+        assert!(
+            !own.contains("donor="),
+            "an own-set decision must not be marked second-hand; got {own:?}"
         );
     }
 
@@ -20782,7 +21857,12 @@ mod tests {
         assert_eq!(choice.goal.summary, map, "the summary is the map, verbatim");
         assert!(choice.known.is_empty(), "and `known` is empty");
 
-        let text = decision_user_text(&choice, &["A".to_string(), "B".to_string()], &[]);
+        let text = decision_user_text(
+            &choice,
+            &["A".to_string(), "B".to_string()],
+            &[],
+            Option::None,
+        );
         assert!(
             text.contains(map),
             "every map line survives, unbulleted and in order; got:\n{text}"
@@ -21129,7 +22209,7 @@ mod tests {
                 .collect();
 
             assert_eq!(
-                record.render(&wording, &memories),
+                record.render(&wording, &memories, Option::None),
                 example["rendered_block"].as_str().expect("rendered_block"),
                 "{name}: the block must be reproduced character for character"
             );
@@ -21392,7 +22472,7 @@ mod tests {
         record.add_attempt(attempt_of(1, "unexplored", Outcome::Completed, 0));
 
         assert_eq!(record.attempts(), 31, "the counts see all 31 attempts");
-        let block = record.render(&wording, &[]);
+        let block = record.render(&wording, &[], Option::None);
         assert!(
             block.starts_with(
                 "BIGGER PICTURE — track record over all 31 attempts so far (counted by code):"
@@ -21456,7 +22536,7 @@ mod tests {
             "the two kinds are tied on taken, which is the case this test is about"
         );
 
-        let block = record.render(&wording, &[]);
+        let block = record.render(&wording, &[], Option::None);
         let beacon_at = block.find("- beacon:").expect("beacon renders");
         let one_way_at = block.find("- one-way:").expect("one-way renders");
         assert!(
@@ -21511,8 +22591,8 @@ mod tests {
             "one row keyed by text, not one per set number"
         );
         assert_eq!(
-            record.render(&wording, &[]),
-            record.render(&wording, &[]),
+            record.render(&wording, &[], Option::None),
+            record.render(&wording, &[], Option::None),
             "rendering this record is deterministic"
         );
     }
@@ -22850,6 +23930,155 @@ mod tests {
             store.reads() > 0,
             "the live set was loaded, so this is not the off path again"
         );
+    }
+
+    /// #869: a session's OWN ending still writes a generation.
+    ///
+    /// `Aborted` is what the operator's interrupt records, and it is not rare: it is a real ending
+    /// the live driver carries into the write site. Item 4 keeps it teaching — the *contents* are
+    /// worth not learning from, but the task did stop unproved, which is what the row claims.
+    ///
+    /// The observable is the STORE, not the return alone: a `Stored` that numbered nothing would be
+    /// the same inert the issue reports.
+    #[test]
+    fn a_session_own_ending_still_writes_a_generation() {
+        let provider = Arc::new(SideProvider::new(vec![(
+            "Final state",
+            Ok("[{\"when\":\"a call was lost on the wire\",\"lesson\":\"PREFER retry: re-send the \
+                 call once\",\"prefer\":\"retry\",\"avoid\":null}]"),
+        )]));
+        let store = Arc::new(CountingStore::default());
+        let scope = recovery_scope();
+        let concrete: Arc<SideProvider> = Arc::clone(&provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let concrete_store: Arc<CountingStore> = Arc::clone(&store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        let window = ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            scope,
+            on(),
+        );
+
+        let write = window.record_task_end(
+            RunKind::Interactive,
+            &crate::stop::TurnOutcome::Aborted,
+            false,
+            true,
+            0,
+            "the operator interrupted".into(),
+            String::new(),
+            Vec::new(),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(write, LessonWrite::Stored { .. }),
+            "an abort must still teach; got {write:?}"
+        );
+        assert!(
+            !provider.calls().is_empty(),
+            "the ladder must actually be walked — a `Stored` that spent no call cannot have written"
+        );
+        assert!(
+            store.writes() > 0,
+            "the generation must reach the store, not only the return value"
+        );
+    }
+
+    /// #869 item 4: an INFRASTRUCTURE ending is still excluded, and spends nothing.
+    ///
+    /// A wire fault and an unreachable judge mean the run is not comparable to its sibling arm, so
+    /// the write bails exactly as it did before #869. Both are asserted from the write site, not from
+    /// `attempt_outcome`, because the bail is the consequence and `EndingExcluded` is its shape.
+    #[test]
+    fn an_infrastructure_ending_is_still_excluded() {
+        for outcome in [
+            crate::stop::TurnOutcome::StopCondition(
+                crate::stop::StopCondition::StreamedToolCallLost,
+            ),
+            crate::stop::TurnOutcome::JudgeUnreachable,
+        ] {
+            let provider = Arc::new(SideProvider::new(vec![(
+                "Final state",
+                Ok("[{\"when\":\"a call was lost on the wire\",\"lesson\":\"PREFER retry: re-send the \
+                 call once\",\"prefer\":\"retry\",\"avoid\":null}]"),
+            )]));
+            let store = Arc::new(CountingStore::default());
+            let concrete: Arc<SideProvider> = Arc::clone(&provider);
+            let seam: Arc<dyn Provider> = concrete;
+            let concrete_store: Arc<CountingStore> = Arc::clone(&store);
+            let storage: Arc<dyn LessonStorage> = concrete_store;
+            let window = ReasoningWindow::new(
+                seam,
+                "window-model",
+                Box::new(TokenOverlap),
+                storage,
+                recovery_scope(),
+                on(),
+            );
+
+            let write = window.record_task_end(
+                RunKind::Interactive,
+                &outcome,
+                false,
+                true,
+                0,
+                "the harness failed".into(),
+                String::new(),
+                Vec::new(),
+                None,
+                None,
+            );
+
+            assert!(
+                matches!(write, LessonWrite::Skipped(LessonSkip::EndingExcluded)),
+                "{outcome:?} must stay excluded; got {write:?}"
+            );
+            assert!(
+                provider.calls().is_empty(),
+                "an excluded ending must not spend a rewrite call"
+            );
+            assert_eq!(store.writes(), 0, "and must not reach the store");
+        }
+    }
+
+    /// #869 item 4, the table itself: the split is between the session's endings and the
+    /// infrastructure's, and neither may drift into the other.
+    #[test]
+    fn the_exclusion_line_is_drawn_between_abort_and_infrastructure() {
+        use crate::stop::TurnOutcome;
+        // The session's own endings: written as the nearest wall, never `Completed`.
+        assert_eq!(
+            attempt_outcome(&TurnOutcome::Aborted, false),
+            Some(Outcome::StoppedUnproven)
+        );
+        assert_eq!(
+            attempt_outcome(
+                &TurnOutcome::Waiting {
+                    runs: Vec::new(),
+                    on: crate::stop::WaitingOn::Operator,
+                },
+                false,
+            ),
+            Some(Outcome::StoppedUnproven)
+        );
+        // The infrastructure's: still `None`, whatever the wire did or did not answer.
+        for condition in [
+            crate::stop::StopCondition::StreamedToolCallLost,
+            crate::stop::StopCondition::NarratedToolCall,
+            crate::stop::StopCondition::NoProgress,
+        ] {
+            assert_eq!(
+                attempt_outcome(&TurnOutcome::StopCondition(condition.clone()), false),
+                None,
+                "{condition:?} is a harness fault"
+            );
+        }
+        assert_eq!(attempt_outcome(&TurnOutcome::JudgeUnreachable, false), None);
     }
 }
 

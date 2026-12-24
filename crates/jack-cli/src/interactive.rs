@@ -8583,9 +8583,10 @@ pub async fn run_interactive(
     // having it overwritten by the exit.
     //
     // The ending carried here is `EndTurn` with `verified: false`, which `attempt_outcome` maps to
-    // `Outcome::StoppedUnproven` — NOT `Aborted`, which that same table EXCLUDES (§5.2) and which
-    // would therefore run the tail and still write no row. That would have made the fix look done
-    // while the store stayed empty, which is the defect itself.
+    // `Outcome::StoppedUnproven`. `TurnOutcome::Aborted` reaches the same wall now that #869 item 4
+    // keeps the session's own endings writable, but `EndTurn` is the closer description: these exits
+    // are not all aborts — `Fatal` is the terminal dying under the session — and none of them has a
+    // turn to attach an abort to.
     //
     // `EndTurn`/unverified is the honest description of every arm this covers: the session stopped
     // with its last task's acceptance unproved, because the human stopped it (`^D`, `^C^C`) or the

@@ -448,7 +448,7 @@ pub(crate) fn reasoning_scope(
     let role = configured
         .or_else(|| jack_config::env_first_set(jack_config::ARM_KEYS))
         .or_else(|| jack_config::env_first_set(&["JACK_SAGE_ROLE"]))
-        .unwrap_or_else(|| "actor".to_string());
+        .unwrap_or_else(|| jack_core::reasoning::DEFAULT_SCOPE_ROLE.to_string());
     jack_core::reasoning::LessonScope {
         project,
         role,
