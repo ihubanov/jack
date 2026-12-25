@@ -1027,15 +1027,82 @@ pub fn write_set_violation(
     input: &Value,
     cwd: &std::path::Path,
 ) -> Option<String> {
-    if !WRITE_TOOL_NAMES.contains(&tool) {
-        return None;
+    if WRITE_TOOL_NAMES.contains(&tool) {
+        // A malformed call is the tool's own error to report, not a write-set violation: refusing
+        // here would tell the model to fix its claim when what it got wrong was the argument.
+        let raw = input
+            .get("file_path")
+            .or_else(|| input.get("notebook_path"))
+            .and_then(Value::as_str)?;
+        return write_path_violation(declared, raw, cwd);
     }
-    // A malformed call is the tool's own error to report, not a write-set violation: refusing here
-    // would tell the model to fix its claim when what it got wrong was the argument.
-    let raw = input
-        .get("file_path")
-        .or_else(|| input.get("notebook_path"))
-        .and_then(Value::as_str)?;
+    // #837 (B): a shell call that PROVES it writes is judged by the identical rule. Before this,
+    // `python3 -c "open('…','w')"` was no kind of write to the guard at all, so a subtask could
+    // step around a set it had been refused on by writing through `Bash`.
+    //
+    // #875: the detector is three arms of token matching, not a shell parser, and reading it as
+    // `shell_write_paths(..)?` made every gap a silent PASS — the wrong way round for a fence the
+    // child has already been refused on `Edit` over. So when the detector cannot classify the
+    // command, the call is treated as a WRITE and every target its text does show is judged.
+    //
+    // #875 N1: decide by "may this call write", NOT by "did the parser fail". A proven READ must
+    // stay a read here — judging it refused `cat f`, `ls d`, `git diff f` and `cd d && cat f`
+    // whenever the operand sat outside the set, and a subtask whose plan declared an empty set
+    // could read nothing at all, not even `cat Cargo.toml`. So a call the shell arm proves writes
+    // nothing, and that the read arm calls read-only, passes outright. What is left is the genuine
+    // unknown: a program no arm knows (`node bin/x.mjs`), or a write whose target its own text
+    // leaves unbound.
+    //
+    // A path outside `cwd` is also allowed here, which is a deliberate difference from the
+    // structured tools: "which tree" is `TreeFenceRunner`'s question and `Bash` has always been
+    // outside it, so `cargo test > /tmp/out.log` must keep working. The write SET is about which
+    // files inside the project two workers may share, and only those are compared.
+    if crate::read_budget::is_shell_tool(tool) {
+        if !crate::read_budget::has_shell_write(tool, input)
+            && crate::read_budget::is_read_only_call(tool, input)
+        {
+            return None;
+        }
+        let paths = crate::read_budget::shell_write_paths(tool, input)
+            .unwrap_or_else(|| crate::read_budget::visible_targets(tool, input));
+        // Every offending target is reported, not only the first: the call is judged as a whole, so
+        // one refusal should name everything the model has to fix (#875 ML3).
+        let mut refusals: Vec<String> = Vec::new();
+        for raw in &paths {
+            // #875 ML3: a token carrying a `$` is a shell VARIABLE, not a filename. Its value is in
+            // no text the guard can see, so comparing it as a literal path refuses a call whose
+            // real target may be properly declared. It stays refused — the write is real and
+            // unjudged — but the message names the variable instead of implying a file called `$F`.
+            if raw.contains('$') {
+                refusals.push(format!(
+                    "`{raw}` is a shell variable, so its value is not in the command text and the \
+                     write set cannot be checked against it. Spell the path literally in the call \
+                     if it is declared; it was refused so two workers cannot silently collide."
+                ));
+                continue;
+            }
+            let absolute = if std::path::Path::new(raw).is_absolute() {
+                std::path::PathBuf::from(raw)
+            } else {
+                cwd.join(raw)
+            };
+            if !absolute.starts_with(cwd) {
+                continue;
+            }
+            if let Some(refusal) = write_path_violation(declared, raw, cwd) {
+                refusals.push(refusal);
+            }
+        }
+        if !refusals.is_empty() {
+            return Some(refusals.join("\n"));
+        }
+    }
+    None
+}
+
+/// Whether one written path is inside the set `declared` — the rule both the structured tools and
+/// (through [`write_set_violation`]) the shell share, so the two cannot disagree.
+fn write_path_violation(declared: &[String], raw: &str, cwd: &std::path::Path) -> Option<String> {
     let path = std::path::Path::new(raw);
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -1060,8 +1127,15 @@ pub fn write_set_violation(
         ));
     };
     let inside = declared.iter().any(|entry| {
-        let entry = entry.trim();
-        let Some(entry) = normalise_relative(entry) else {
+        // A declared entry is repo-relative by contract (the `TodoWrite` adapter normalises it), but
+        // a caller may hand an ABSOLUTE one — the graph fixtures declare `cwd.join(..)`. Relativise
+        // the claim the same way the written path is relativised, or an absolute claim matches
+        // nothing and every legitimate write to it is refused.
+        let entry = match std::path::Path::new(entry.trim()).strip_prefix(cwd) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => entry.trim().to_string(),
+        };
+        let Some(entry) = normalise_relative(&entry) else {
             return false;
         };
         // The SAME rule the scheduler uses to decide whether two nodes may share a round: a plan
@@ -9977,6 +10051,441 @@ mod tests {
             )
             .is_some(),
             "a path climbing above the root cannot be inside any claim"
+        );
+    }
+
+    /// #837 (B): the shell was a complete hole in this guard — `python3 -c "open(…,'w')"` was no
+    /// kind of write to it at all, so a subtask refused on an `Edit` wrote the same file through
+    /// `Bash` and nothing noticed. A shell write whose own text binds the path is now judged by the
+    /// identical claim rule.
+    #[test]
+    fn a_shell_write_is_judged_by_the_same_rule_as_an_edit() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        let bash = |command: &str| serde_json::json!({ "command": command });
+
+        // The 837 log's exact escape: an interpreter script writing a file outside the set.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &bash("python3 -c \"open('crates/other/x.rs','w').write(s)\""),
+                cwd
+            )
+            .is_some(),
+            "a python script writing an undeclared file is the same collusion an Edit would be"
+        );
+        // A redirect, and a `sed -i`, are writes for the same reason.
+        assert!(
+            write_set_violation(&declared, "Bash", &bash("echo x > crates/other/x.rs"), cwd)
+                .is_some(),
+            "a redirect to an undeclared file is a write"
+        );
+        assert!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &bash("sed -i s/a/b/ crates/other/x.rs"),
+                cwd
+            )
+            .is_some(),
+            "`sed -i` edits in place, so it is a write to the path it names"
+        );
+        // Inside the set: allowed, and the SAME file the equivalent Edit would be allowed for.
+        assert_eq!(
+            write_set_violation(&declared, "Bash", &bash("echo x > crates/peer/x.rs"), cwd),
+            None,
+            "a redirect inside the declared subtree is inside the set"
+        );
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &bash("python3 -c \"open('crates/peer/x.rs','w').write(s)\""),
+                cwd
+            ),
+            None,
+            "a script writing an allowed file is allowed"
+        );
+    }
+
+    /// #875, the core flaw: the detector is token matching, and reading it as `…?` made every gap a
+    /// silent PASS. Where it cannot classify the command, the call is a WRITE and every target the
+    /// text does show is judged — a subagent that may not `Edit` must not write through a shell hole.
+    #[test]
+    fn an_unparsed_shell_command_is_judged_on_every_visible_target() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        let bash = |command: &str| serde_json::json!({ "command": command });
+
+        // H3: a nested shell's payload is hidden behind its own quoting.
+        for command in [
+            "sh -c 'echo x > crates/other/x.rs'",
+            "bash -c \"echo x > crates/other/x.rs\"",
+            "xargs -I{} sh -c 'echo x > crates/other/x.rs'",
+        ] {
+            assert!(
+                write_set_violation(&declared, "Bash", &bash(command), cwd).is_some(),
+                "`{command}` writes an undeclared file through a nested shell"
+            );
+        }
+        // M3/M4: a channel reached through a wrapper, which used to fall through `_ => None`.
+        for command in [
+            "timeout 300 touch crates/other/x.rs",
+            "env FOO=1 rm crates/other/x.rs",
+            "/usr/bin/tee crates/other/x.rs",
+            "perl -pi -e s/a/b/ crates/other/x.rs",
+        ] {
+            assert!(
+                write_set_violation(&declared, "Bash", &bash(command), cwd).is_some(),
+                "`{command}` is an unjudged write channel"
+            );
+        }
+        // H4: `cd` moves what a later relative path means. `x.rs` collides with the declared name,
+        // so comparing against the dispatch cwd would wrongly allow it.
+        assert!(
+            write_set_violation(
+                &[String::from("x.rs")],
+                "Bash",
+                &bash("cd crates/other && echo x > x.rs"),
+                cwd
+            )
+            .is_some(),
+            "after a `cd`, `x.rs` is crates/other/x.rs, not the cwd's own"
+        );
+        // H5: `2> f` is a redirect with a space, so the target is the NEXT token.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &bash("cargo test 2> crates/other/e.log"),
+                cwd
+            )
+            .is_some(),
+            "a spaced descriptor redirect names its target in the next token"
+        );
+        // M1: with a colliding name, `cd` must also be right in the ALLOWED direction.
+        assert_eq!(
+            write_set_violation(
+                &[String::from("crates/other/x.rs")],
+                "Bash",
+                &bash("cd crates/other && echo x > x.rs"),
+                cwd
+            ),
+            None,
+            "the same `cd` call is allowed once the real target is declared"
+        );
+    }
+
+    /// #875 H6: `2>&1` copies a DESCRIPTOR, so `&1` was pushed as a path, matched no claim, and the
+    /// doc's own worked example `cargo test > /tmp/out.log 2>&1` was refused.
+    #[test]
+    fn a_descriptor_copy_is_not_a_path_and_tmp_stays_free() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        let bash = |command: &str| serde_json::json!({ "command": command });
+        for command in [
+            "cargo test > /tmp/out.log 2>&1",
+            "cargo test > /tmp/out.log 2> &1",
+            "cargo test > /tmp/out.log >&2",
+            "cargo test &> /tmp/out.log",
+        ] {
+            assert_eq!(
+                write_set_violation(&declared, "Bash", &bash(command), cwd),
+                None,
+                "`{command}` writes only under /tmp, which the set does not judge"
+            );
+        }
+    }
+
+    /// A declared entry may be ABSOLUTE — the graph fixtures declare `cwd.join(..)` — and the claim
+    /// is relativised against `cwd` before comparison, exactly as the written path is. Without that
+    /// an absolute claim matched nothing, so a subtask that HAD declared the file was still refused
+    /// and the fence read as a blanket lockdown (#875: `subagents::tests::a_declared_empty_write_set_
+    /// fences_bash_even_with_no_subagent_type`, its writer control).
+    #[test]
+    fn an_absolute_declared_entry_still_covers_its_file() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["/work/repo/crates/peer/x.rs".to_string()];
+        let bash = |command: &str| serde_json::json!({ "command": command });
+
+        for command in [
+            "echo x > crates/peer/x.rs",
+            "echo x > /work/repo/crates/peer/x.rs",
+            "python3 -c \"open('/work/repo/crates/peer/x.rs','w').write(s)\"",
+        ] {
+            assert_eq!(
+                write_set_violation(&declared, "Bash", &bash(command), cwd),
+                None,
+                "`{command}` writes the file the set declares absolutely, so it is inside the set"
+            );
+        }
+        // The absolute claim is no wider than a relative one: a NEIGHBOUR is still refused.
+        assert!(
+            write_set_violation(&declared, "Bash", &bash("echo x > crates/peer/y.rs"), cwd)
+                .is_some(),
+            "an absolute claim covers its own file, not the directory around it"
+        );
+    }
+
+    /// The other half of the same boundary: shell calls whose text binds NOTHING stay as free as
+    /// they were, and a path outside the project is the tree fence's business, not the set's —
+    /// `cargo test` writing to `/tmp` must keep working.
+    #[test]
+    fn a_shell_call_with_no_bindable_path_is_not_a_violation() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        for command in [
+            "cargo test -p jack-peer inbox",
+            "git status --short",
+            "grep -rn timeout crates/peer/src/inbox.rs",
+            "cargo test > /tmp/out.log",
+        ] {
+            assert_eq!(
+                write_set_violation(
+                    &declared,
+                    "Bash",
+                    &serde_json::json!({ "command": command }),
+                    cwd
+                ),
+                None,
+                "`{command}` binds no in-project write path, so the set cannot judge it"
+            );
+        }
+        // A SCRIPT FILE is a write channel we cannot see into (`node bin/vz.mjs` may write anything),
+        // so its visible in-project operand is judged — fail-closed. `./sources` is not under the
+        // declared `crates/peer/**`, so the call is refused rather than waved through. The script
+        // path is judged as well, so the refusal names both (#875 ML3 reports every target).
+        let refusal = write_set_violation(
+            &declared,
+            "Bash",
+            &serde_json::json!({ "command": "node bin/vz.mjs sources status ./sources" }),
+            cwd,
+        )
+        .expect("an unreadable script with an undeclared operand is refused");
+        assert!(
+            refusal.contains("`sources` is outside the write set"),
+            "the operand the command shows must be the one judged: {refusal}"
+        );
+        assert!(
+            refusal.contains("`bin/vz.mjs` is outside the write set"),
+            "the script path is a target in its own right too: {refusal}"
+        );
+        // …and with no operand at all the SCRIPT PATH is the only thing shown, so that is what is
+        // judged. `bin/vz.mjs` sits outside `crates/peer/**` too, so this one is refused as well:
+        // fail-closed means the script file is a target in its own right, not silently exempt.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &serde_json::json!({ "command": "node bin/vz.mjs status" }),
+                cwd
+            ),
+            Some(String::from(
+                "`bin/vz.mjs` is outside the write set this subtask declared (crates/peer/**). The \
+                 write was refused so two workers cannot silently collide; amend the plan's \
+                 `files` for this subtask if the file really is its to write."
+            )),
+            "a script with no operand is judged on its own path"
+        );
+        // A script that lives INSIDE the set and is handed nothing else passes.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &serde_json::json!({ "command": "node crates/peer/tool.mjs status" }),
+                cwd
+            ),
+            None,
+            "a script inside the set binds no path it does not cover"
+        );
+    }
+
+    /// #875 N1: a shell READ whose operand sits outside the declared set is allowed. The rework
+    /// briefly judged every command the write detector could not classify, which is every read, so
+    /// `cat crates/other/x.rs` — allowed at `70e73d6af` — became a refusal. These are the executed
+    /// rows from the v2 review, in both directions so the fix cannot simply wave the arm through.
+    #[test]
+    fn a_shell_read_outside_the_set_is_not_a_violation() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        for command in [
+            "cat crates/other/x.rs",
+            "ls crates/other",
+            "git diff crates/other/x.rs",
+            "cd crates/other && cat x.rs",
+        ] {
+            assert_eq!(
+                write_set_violation(
+                    &declared,
+                    "Bash",
+                    &serde_json::json!({ "command": command }),
+                    cwd
+                ),
+                None,
+                "`{command}` only reads, so a path outside the set cannot refuse it"
+            );
+        }
+        // …and the same command with an operand INSIDE the set stays allowed, so the pair is not
+        // satisfied by refusing nothing.
+        for command in [
+            "cat crates/peer/src/lib.rs",
+            "git diff crates/peer/src/lib.rs",
+        ] {
+            assert_eq!(
+                write_set_violation(
+                    &declared,
+                    "Bash",
+                    &serde_json::json!({ "command": command }),
+                    cwd
+                ),
+                None,
+                "`{command}` reads a declared path"
+            );
+        }
+    }
+
+    /// #875 N1, the case that made the regression unliveable: a subtask whose plan declared it
+    /// writes NOTHING could read nothing, not even `cat Cargo.toml`, because the empty set matches
+    /// no claim and every read was judged. Reads must not be held to a write set.
+    #[test]
+    fn a_reader_that_declares_an_empty_set_can_still_read() {
+        let cwd = std::path::Path::new("/work/repo");
+        for command in [
+            "cat Cargo.toml",
+            "ls crates/peer",
+            "cat crates/peer/src/lib.rs",
+            "grep -rn foo crates/peer",
+            "git status --short",
+        ] {
+            assert_eq!(
+                write_set_violation(&[], "Bash", &serde_json::json!({ "command": command }), cwd),
+                None,
+                "`{command}` is a read, and an empty set fences writes only"
+            );
+        }
+    }
+
+    /// The other half of N1: writes stay fail-closed with the same empty set, so the read allowance
+    /// did not cost the fence its teeth.
+    #[test]
+    fn a_write_still_fails_closed_on_an_empty_set() {
+        let cwd = std::path::Path::new("/work/repo");
+        for command in [
+            "echo x > Cargo.toml",
+            "touch Cargo.toml",
+            "sed -i s/a/b/ Cargo.toml",
+        ] {
+            assert!(
+                write_set_violation(&[], "Bash", &serde_json::json!({ "command": command }), cwd)
+                    .is_some(),
+                "`{command}` writes, so an empty set must refuse it"
+            );
+        }
+    }
+
+    /// #875 ML3: a `$`-carrying token is a shell variable, whose value is in no text the guard can
+    /// see. A WRITE to one is still refused — the write is real and unjudged — but named as a
+    /// variable rather than compared as a literal file, and one unresolvable target does not stop
+    /// the loop, so the other targets are still judged.
+    ///
+    /// A `$` READ is not refused at all under N1: `cat $F` writes nothing, so the set cannot judge
+    /// it and the variable never has to resolve.
+    #[test]
+    fn a_variable_target_is_named_and_does_not_stop_the_loop() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        // A read through a variable is simply allowed.
+        for command in ["cat $F", "ls $D", "grep -rn x \"$F\""] {
+            assert_eq!(
+                write_set_violation(
+                    &declared,
+                    "Bash",
+                    &serde_json::json!({ "command": command }),
+                    cwd
+                ),
+                None,
+                "`{command}` reads through a variable, which the write set cannot judge"
+            );
+        }
+        // A WRITE to a variable is refused, and refused as a variable.
+        for command in ["echo x > $F", "echo x > \"$F\"", "echo x > ${F}"] {
+            let refusal = write_set_violation(
+                &declared,
+                "Bash",
+                &serde_json::json!({ "command": command }),
+                cwd,
+            )
+            .unwrap_or_else(|| panic!("`{command}` names an unresolvable target"));
+            assert!(
+                refusal.contains("shell variable"),
+                "`{command}` should say the target is a variable, got: {refusal}"
+            );
+            assert!(
+                !refusal.contains("is outside the write set"),
+                "`{command}` must not be judged as a literal path, got: {refusal}"
+            );
+        }
+        // The variable does NOT stop the loop: a second, real offending target is reported too.
+        let refusal = write_set_violation(
+            &declared,
+            "Bash",
+            &serde_json::json!({ "command": "cp $SRC crates/other/x.rs" }),
+            cwd,
+        )
+        .expect("both targets are unjudged or outside the set");
+        assert!(
+            refusal.contains("shell variable"),
+            "the variable target must still be named: {refusal}"
+        );
+        assert!(
+            refusal.contains("crates/other/x.rs"),
+            "the loop must not stop at the first target: {refusal}"
+        );
+    }
+
+    /// #875 L3: `sed -i` writes EVERY file operand, so every one is judged — taking only the last
+    /// let an undeclared first file through unjudged.
+    #[test]
+    fn a_multi_file_sed_in_place_judges_every_operand() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/peer/**".to_string()];
+        let refusal = write_set_violation(
+            &declared,
+            "Bash",
+            &serde_json::json!({
+                "command": "sed -i s/a/b/ crates/other/a.rs crates/peer/b.rs"
+            }),
+            cwd,
+        )
+        .expect("the first operand is outside the set");
+        assert!(
+            refusal.contains("crates/other/a.rs"),
+            "the undeclared first operand must be the one named: {refusal}"
+        );
+        // Both inside the set is allowed, so this is not a blanket refusal.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &serde_json::json!({
+                    "command": "sed -i s/a/b/ crates/peer/a.rs crates/peer/b.rs"
+                }),
+                cwd
+            ),
+            None,
+            "both operands are declared"
+        );
+        // The expression is not a path: it must not be claimed as a file and refuse the call.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Bash",
+                &serde_json::json!({ "command": "sed -i s/a/b/ crates/peer/a.rs" }),
+                cwd
+            ),
+            None,
+            "a single declared file with an expression is allowed"
         );
     }
 

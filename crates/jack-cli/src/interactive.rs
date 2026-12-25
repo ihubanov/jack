@@ -124,18 +124,6 @@ fn startup_step_label_mcp<'a>(servers: impl Iterator<Item = &'a str>) -> String 
 /// composer, so this second gate catches it. Anything multi-line, or longer than this, is "large".
 const PASTE_INLINE_MAX_CHARS: usize = 200;
 
-/// #850 (LOW 2): how many images a QUEUED (mid-turn) prompt may carry.
-///
-/// The composer clears its own copy at submit, but a queued prompt lives until the running turn
-/// ends, so every paste made while the model is busy is held a second time. A paste burst is
-/// otherwise unbounded in RAM: eight 10 MB screenshots is 80 MB twice over.
-const QUEUED_IMAGE_MAX_COUNT: usize = 8;
-
-/// #850 (LOW 2): the byte total for those queued images, in DECODED bytes — the same cap the
-/// clipboard uses for one request (`clipboard::MAX_HARD_BYTES` is 10 MB), so a full queue is at
-/// most one request's worth rather than an arbitrary multiple of it.
-const QUEUED_IMAGE_MAX_BYTES: usize = 10_000_000;
-
 /// Rewrite every line break in a pasted payload to `\n` (#740).
 ///
 /// A terminal that pastes CRLF, or a lone CR (old Mac line ends, some editors), hands the bytes
@@ -256,72 +244,6 @@ fn paste_placeholder(id: u32, blob: &str) -> String {
         paste_line_count(blob),
         paste_size_label(blob.len())
     )
-}
-
-/// #850 (LOW 3): does `text` still name `label` as a WHOLE label?
-///
-/// A bare `contains` was the rule before, and it is wrong twice over:
-///
-/// * a paste blob stored in the prompt can quote `[Image #1]` in its own body, so deleting the
-///   label from the composer still left the image attached — it came back out of the blob;
-/// * `[Image #1]` is a prefix of `[Image #10]`, so deleting the tenth image left the first one
-///   attachable off the tenth's label.
-///
-/// Both are settled by requiring the label to start a word and end one: the character before it
-/// must not be label-ish (so `[` directly before rules out a nested `[Image #11]`) and the
-/// character after must not be a digit or `]`.
-fn names_label(text: &str, label: &str) -> bool {
-    let mut from = 0;
-    while let Some(at) = text[from..].find(label) {
-        let start = from + at;
-        let end = start + label.len();
-        let before_ok = !matches!(
-            text[..start].chars().next_back(),
-            Some(c) if c == '[' || c.is_ascii_digit()
-        );
-        let after_ok =
-            !matches!(text[end..].chars().next(), Some(c) if c.is_ascii_digit() || c == ']');
-        if before_ok && after_ok {
-            return true;
-        }
-        from = start + label.len().max(1);
-    }
-    false
-}
-
-/// #850 (854.md F2): what a QUEUED prompt may carry, and the labels of those refused.
-///
-/// The composer's own copy is cleared at submit, but a queued prompt lives until the running turn
-/// ends, so every paste made mid-turn is a second in-memory copy held for that whole time. Past the
-/// count or the byte total the image is refused rather than queued.
-///
-/// The refused LABELS come back rather than a count (854.md F2), and the caller writes them into
-/// the prompt text as omission markers. A bare count was not enough: the `[Image #N]` label alone
-/// does not say the picture is missing, so the model answered as though it had seen one, and the
-/// record — written a turn later, having never seen these blocks — replayed that label over
-/// nothing on `--resume`. Marked in the text, the one string reaches the model AND the record.
-fn bound_queued_images(
-    images: &[jack_tui::ComposerImage],
-) -> (Vec<jack_core::QueuedImage>, Vec<String>) {
-    let mut kept = Vec::new();
-    let mut bytes = 0usize;
-    let mut refused: Vec<String> = Vec::new();
-    for image in images {
-        let fits =
-            kept.len() < QUEUED_IMAGE_MAX_COUNT && bytes + image.bytes <= QUEUED_IMAGE_MAX_BYTES;
-        if fits {
-            bytes += image.bytes;
-            kept.push(jack_core::QueuedImage {
-                label: image.label.clone(),
-                data: image.data.clone(),
-                media_type: image.media_type.clone(),
-                bytes: image.bytes,
-            });
-        } else {
-            refused.push(image.label.clone());
-        }
-    }
-    (kept, refused)
 }
 
 /// #718: how long the input loop waits for a key before it re-checks the terminal.
@@ -7418,14 +7340,10 @@ pub async fn run_interactive(
                         // #846: the record must hold what the model was handed — the payload, not
                         // just the `[Image #N]` label — or a `--resume` replays prose to a model
                         // that can no longer see the picture.
-                        // #850 (LOW 5): and it must keep the row's PROVENANCE. `promote_meta` is
-                        // the same flag the in-memory message carries, so a team-inbox drain or a
-                        // due schedule is not filed as the operator's own words.
-                        if let Err(err) = session.lock_ok().record_prompt_with_images_meta(
-                            &text,
-                            &image_blocks,
-                            promote_meta,
-                        ) {
+                        if let Err(err) = session
+                            .lock_ok()
+                            .record_prompt_with_images(&text, &image_blocks)
+                        {
                             // #746: this runs with the pane live, between the operator's prompt and
                             // the model call. stderr here lands in the composer row and stays.
                             crate::notice_sink::emit(&format!("error: session: {err}"));
@@ -8036,7 +7954,6 @@ pub async fn run_interactive(
                             // note itself still does not echo the prompt: a second copy would be a
                             // row to keep in step with the first.
                             Some(InputEvent::Submit { text, images, .. }) => {
-                                let mut text = text;
                                 if !text.trim().is_empty() {
                                     // #497: the submit arrived mid-turn, so it took the QUEUED
                                     // path rather than opening a turn — the first question a
@@ -8054,44 +7971,22 @@ pub async fn run_interactive(
                                     // #846: the images RIDE THE PROMPT. The submit arm used to
                                     // discard them with `..`, so a paste made while the turn was
                                     // busy reached the model as a bare `[Image #1]`.
-                                    // #850 (LOW 2): the queue is the SECOND in-memory copy of the
-                                    // payload — the composer's is cleared at submit, but a queued
-                                    // prompt lives until the running turn ends, so a burst of
-                                    // pastes is held twice. Bound it: past the count or the byte
-                                    // total the image stays on the composer's own turn-taking path
-                                    // carrying only its label, and the notice says so at once
-                                    // rather than the model silently answering "I can't read it".
-                                    let (queued_images, refused) = bound_queued_images(&images);
-                                    if !refused.is_empty() {
-                                        // #850 (854.md F2): say it in the TEXT. The notice is
-                                        // transient and the composer copy is already cleared, so
-                                        // the model used to be handed a bare label for a picture
-                                        // it never received.
-                                        for label in &refused {
-                                            text.push('\n');
-                                            text.push_str(&format!(
-                                                "[{label} omitted from the queued prompt (over \
-                                                 {QUEUED_IMAGE_MAX_COUNT} queued or {} KiB \
-                                                 total): NOT sent to the model]",
-                                                QUEUED_IMAGE_MAX_BYTES / 1024,
-                                            ));
-                                        }
-                                        ui.emit(jack_tui::UiEvent::Notice {
-                                            level: jack_tui::NoticeLevel::Warn,
-                                            message: format!(
-                                                "{} queued image(s) NOT sent: the queue holds \
-                                                 {QUEUED_IMAGE_MAX_COUNT} at most",
-                                                refused.len()
-                                            ),
-                                        })
-                                        .await;
-                                    }
                                     let prompt = if names_known_command(&text, &plugin_commands) {
                                         jack_core::QueuedPrompt::command(text.clone())
                                     } else {
                                         jack_core::QueuedPrompt::new(text.clone())
                                     }
-                                    .with_images(queued_images);
+                                    .with_images(
+                                        images
+                                            .iter()
+                                            .map(|image| jack_core::QueuedImage {
+                                                label: image.label.clone(),
+                                                data: image.data.clone(),
+                                                media_type: image.media_type.clone(),
+                                                bytes: image.bytes,
+                                            })
+                                            .collect(),
+                                    );
                                     let seq = prompt.seq();
                                     queued_prompts.enqueue(prompt);
                                     // #497: the mid-turn push is on the record, with the same
@@ -11242,27 +11137,20 @@ fn spawn_key_reader<
                                     // can check what they sent — bounded, so a huge paste cannot
                                     // scroll the turn off screen. Computed BEFORE the model-facing
                                     // expansion below, which replaces `text` with the full blob.
-                                    // #850 (LOW 3): bind each image to a WHOLE label match in the
-                                    // text AS THE OPERATOR LEFT IT — before the paste blobs are
-                                    // expanded in. An expanded blob can quote `[Image #1]` itself,
-                                    // and a plain `contains` then re-attaches an image the operator
-                                    // deleted from the composer. The whole-label rule also stops
-                                    // `[Image #1]` matching inside `[Image #10]`.
-                                    //
+                                    let display = expand_pastes_for_transcript(&text, &paste_store);
+                                    // T-15: THIS is where the request is built — expand every
+                                    // placeholder back to its stored blob so the model receives the
+                                    // real content; a dangling id is left verbatim (never panics).
+                                    let text = expand_pastes(&text, &paste_store);
                                     // #740: an image travels only while its label survives in the
                                     // prompt. Deleting the `[Image #N]` marker IS the removal, so
                                     // "removable before send" needs no second key: what the
                                     // composer no longer names is not attached.
                                     let attached: Vec<jack_tui::ComposerImage> = images
                                         .iter()
-                                        .filter(|image| names_label(&text, &image.label))
+                                        .filter(|image| text.contains(&image.label))
                                         .cloned()
                                         .collect();
-                                    let display = expand_pastes_for_transcript(&text, &paste_store);
-                                    // T-15: THIS is where the request is built — expand every
-                                    // placeholder back to its stored blob so the model receives the
-                                    // real content; a dangling id is left verbatim (never panics).
-                                    let text = expand_pastes(&text, &paste_store);
                                     images.clear();
                                     echo(&composer); // clear the composer on submit
                                     if tx
@@ -13164,82 +13052,6 @@ mod tests {
             "the payload survives verbatim"
         );
         assert_eq!(images[0].media_type, "image/png");
-    }
-
-    /// #850 (LOW 3): a DELETED image must never be attached, whatever is left in the prompt.
-    ///
-    /// Two collisions. The first is the PREFIX: `[Image #1` is a prefix of `[Image #10]`, so a
-    /// check that drops the closing bracket attaches #1 off the tenth's label. The second is that
-    /// a stored paste blob can quote a label in its own body, so expanding the paste first could
-    /// resurrect an image the operator had deleted — hence the text AS TYPED is what is asked.
-    #[test]
-    fn a_deleted_image_label_does_not_attach() {
-        // The trap: the bracket-less form really is a prefix of the next label.
-        assert!(
-            "[Image #10]".contains("[Image #1"),
-            "the prefix collision itself"
-        );
-        // With #1 deleted only #10 is named, so #1 must NOT attach.
-        assert!(
-            !names_label("[Image #10] look", "[Image #1]"),
-            "#1 must not attach off the tenth's label"
-        );
-        // ... while the tenth still does, and so does a genuinely present first.
-        assert!(names_label("[Image #10] look", "[Image #10]"));
-        assert!(names_label("[Image #10] and [Image #1]", "[Image #1]"));
-
-        // Nothing named at all — every image deleted.
-        assert!(!names_label("no images here", "[Image #1]"));
-        // #11 must not satisfy #1 either.
-        assert!(!names_label("[Image #11]", "[Image #1]"));
-        // A partial label in the text is not a match; the whole bracketed form is.
-        assert!(!names_label("see [Image #1", "[Image #1]"));
-    }
-
-    /// #850 (LOW 2, 854.md F2): the QUEUE copy of a payload burst is bounded, and each refusal
-    /// comes back as its LABEL so the caller can name the picture in the prompt text itself.
-    #[test]
-    fn a_queued_burst_is_bounded_and_the_refusal_is_named() {
-        let image = |n: usize, bytes: usize| jack_tui::ComposerImage {
-            label: format!("[Image #{n}]"),
-            data: "A".repeat(bytes.div_ceil(3) * 4),
-            media_type: "image/png".into(),
-            bytes,
-        };
-
-        // Under both bounds: all carried, nothing refused.
-        let small: Vec<_> = (0..3).map(|n| image(n, 1000)).collect();
-        let (kept, refused) = bound_queued_images(&small);
-        assert_eq!(kept.len(), 3);
-        assert!(refused.is_empty(), "nothing to name, was {refused:?}");
-
-        // Past the COUNT cap: the overflow is refused BY LABEL, so the caller can mark exactly
-        // the pictures it dropped and not some earlier one.
-        let many: Vec<_> = (0..QUEUED_IMAGE_MAX_COUNT + 2)
-            .map(|n| image(n, 1000))
-            .collect();
-        let (kept, refused) = bound_queued_images(&many);
-        assert_eq!(kept.len(), QUEUED_IMAGE_MAX_COUNT);
-        assert_eq!(refused.len(), 2);
-        assert_eq!(
-            refused,
-            vec![
-                format!("[Image #{}]", QUEUED_IMAGE_MAX_COUNT),
-                format!("[Image #{}]", QUEUED_IMAGE_MAX_COUNT + 1),
-            ],
-            "the labels must name the refused pictures, in order"
-        );
-
-        // Past the BYTE cap with few images: each is refused on the running total.
-        let huge = QUEUED_IMAGE_MAX_BYTES / 2 + 1;
-        let fat: Vec<_> = (0..3).map(|n| image(n, huge)).collect();
-        let (kept, refused) = bound_queued_images(&fat);
-        assert_eq!(kept.len(), 1, "one fits, the second would exceed the total");
-        assert_eq!(
-            refused,
-            vec!["[Image #1]".to_string(), "[Image #2]".to_string()],
-            "the two that did not fit are the ones named"
-        );
     }
 
     /// #469: a burst of plain prompts waiting when a turn is taken becomes ONE coalesced turn
