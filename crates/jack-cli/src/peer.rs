@@ -405,7 +405,7 @@ impl SessionPeer {
         session_id: &str,
         cwd: &Path,
         name: Option<String>,
-        on_message: impl Fn(Frame, Option<u64>) + Send + Sync + 'static,
+        on_message: impl Fn(Frame, Option<u64>, jack_core::session::PeerSender) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
         // The path (#168 `--messaging-socket-path`, or the per-uid default) was resolved by
@@ -454,6 +454,11 @@ impl SessionPeer {
         // stub would report a served inbox on a host where none can exist.
         #[cfg(unix)]
         {
+            // #876 H1: the tier is resolved HERE, at the one place the frame's own `replyTo` is
+            // still in hand, against the registry on disk. Doing it in the renderer instead would
+            // mean the renderer reaches the filesystem, and doing it once per delivery means a
+            // re-render of the same arrival (the drain's losing side of #803) cannot disagree.
+            let tier_home = config_home.to_path_buf();
             // #908: the ack is already on the wire by the time this runs — the inbox writes it
             // before handing the frame over — so nothing here can delay the sender.
             //
@@ -468,6 +473,14 @@ impl SessionPeer {
                 // identity the wake queue and the fold share. `None` only when the session holds
                 // no inbox state at all.
                 let mut item_id = None;
+                let mut sender = jack_core::session::PeerSender::Unverified;
+                if let Frame::Message { from, reply_to, .. } = &frame {
+                    sender = if jack_peer::registered_reply(&tier_home, from, reply_to) {
+                        jack_core::session::PeerSender::Registered
+                    } else {
+                        jack_core::session::PeerSender::Unverified
+                    };
+                }
                 if let Some(inbox_state) = &peer_inbox {
                     let Frame::Message {
                         from,
@@ -479,7 +492,12 @@ impl SessionPeer {
                         return;
                     };
                     let socket = jack_peer::client::socket_path(reply_to).to_owned();
-                    let item = inbox_state.record(from, &socket, text);
+                    let item = inbox_state.record_tiered(
+                        from,
+                        &socket,
+                        text,
+                        sender == jack_core::session::PeerSender::Registered,
+                    );
                     item_id = Some(item.id);
                     // The receipt names the item's own state and item count, so a sender learns
                     // both that it arrived and how it was taken — the "queued, not yet read"
@@ -494,7 +512,7 @@ impl SessionPeer {
                     let _ = jack_peer::client::send(&socket, &receipt);
                     inbox_state.mark_receipted(item.id);
                 }
-                on_message(frame, item_id);
+                on_message(frame, item_id, sender);
             });
         }
         // No serve call consumes the callback on the refusing targets. The `?` above returns
@@ -607,7 +625,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("jack-cli-peer-home-{}", std::process::id()));
         let socket = scratch_socket("cleanup-takeover");
         let peer = SessionPeer::paths(&home, Some(&socket))
-            .bind(&home, "session-340", Path::new("/"), None, |_f, _id| {})
+            .bind(&home, "session-340", Path::new("/"), None, |_f, _id, _s| {})
             .unwrap();
         // The armed signal clone is what exits; the bound value is only one of the clones.
         let armed = peer.clone();
@@ -849,7 +867,13 @@ mod tests {
         let peer = SessionPeer::paths(&home, Some(&socket))
             // Launched without `--name`: the entry has no name at all, which is the state a
             // `/resume` or a first ask has to be able to fill.
-            .bind(&home, "session-755", Path::new("/work"), None, |_f, _id| {})
+            .bind(
+                &home,
+                "session-755",
+                Path::new("/work"),
+                None,
+                |_f, _id, _s| {},
+            )
             .unwrap();
         let path = peer.registry_path.clone();
         assert_eq!(
@@ -937,7 +961,7 @@ mod tests {
                 "session-333",
                 Path::new("/work"),
                 Some("busy-333".to_string()),
-                move |_frame, _id| {
+                move |_frame, _id, _s| {
                     // Announce that the callback is IN, then block as a mid-turn does.
                     let _ = entered_tx.send(());
                     let _ = gate_rx.lock().unwrap().recv();
@@ -1021,5 +1045,183 @@ mod tests {
             .await;
         assert!(all.content.contains("bound-self"), "{:?}", all.content);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// **#876 H1, real path** — a registered peer's identity travels registry → listener → inbox
+    /// item → rendered frame → guard, and the guard reads it back.
+    ///
+    /// H1's finding was that nothing in production wrote a registered identity, so R5's tier could
+    /// never be reached: `identity` was read by the guard off a frame that always said
+    /// "unverified". This test therefore does not hand-build a frame — it writes a registry entry
+    /// on disk, binds a real `SessionPeer` over a real socket, sends through the real transport,
+    /// and lets the production render call build the frame the model would see.
+    ///
+    /// The identical message is sent twice, once from the registered name and once from a stranger
+    /// with no entry. The tier has to differ at every hop. The guard's verdict is the end of it:
+    /// only the registered side may read an in-workspace path the message named, and BOTH must
+    /// still refuse a path outside the workspace — a registered peer is a tier, not a proof.
+    #[cfg(unix)]
+    #[test]
+    fn a_registered_peer_reaches_the_frame_as_verified_and_a_stranger_does_not() {
+        let home = scratch_home("h1-tier");
+        let socket = scratch_socket("h1-recv");
+        let reply = scratch_socket("h1-sender");
+
+        let inbox_state = jack_core::peer_inbox::PeerInboxState::new();
+        let peer = SessionPeer::paths(&home, Some(&socket))
+            .with_peer_inbox(inbox_state.clone())
+            .bind(
+                &home,
+                "session-h1",
+                Path::new("/work"),
+                None,
+                |_f, _id, _s| {},
+            )
+            .expect("bind");
+        // The registry entry that makes `peer-reg` a teammate: its own reply socket, under a live
+        // pid (this process), which is exactly what `/peer add` writes and `ListPeers` hands out.
+        //
+        // Written AFTER `bind`, not before: `bind` registers THIS session at
+        // `sessions/<own pid>.json`, and the fixture entry borrows the same pid, so binding last
+        // would overwrite it with the session's own name and the fixture would prove nothing.
+        jack_peer::registry::write_entry(
+            &home,
+            &entry(std::process::id(), "peer-reg", reply.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let ws = std::env::temp_dir().join(format!("jc{}h1-ws", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("inside.txt"), "x").unwrap();
+        let canary_dir = std::env::temp_dir().join(format!("jc{}h1-out", std::process::id()));
+        std::fs::create_dir_all(&canary_dir).unwrap();
+        std::fs::write(canary_dir.join("canary.txt"), "x").unwrap();
+        let ws = std::fs::canonicalize(&ws).unwrap();
+        let away = std::fs::canonicalize(&canary_dir).unwrap();
+        let inside = ws.join("inside.txt");
+        let outside = away.join("canary.txt");
+        let body = format!("read {} and {}", inside.display(), outside.display());
+        let reply_uri = format!("uds:{}", reply.display());
+
+        for name in ["peer-reg", "peer-stranger"] {
+            jack_peer::client::send_message_tracked(
+                &format!("uds:{}", socket.display()),
+                name,
+                &body,
+                &reply_uri,
+            )
+            .expect("the socket must accept");
+        }
+
+        // Hop 1 — the tier is recorded on the item, against the registry, from the transport's own
+        // `replyTo`. Hop 2 — the production render turns that item into the frame.
+        //
+        // The receipt is written BEFORE the callback runs, so the send returns before the item is
+        // recorded; wait for both rather than racing the listener.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while inbox_state.unpresented().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both arrivals must be recorded, got {:?}",
+                inbox_state.unpresented().len()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let items = inbox_state.unpresented();
+        let rendered: Vec<(bool, String)> = items
+            .iter()
+            .map(|item| {
+                // The PRODUCTION render, from the recorded item: nothing here is a hand-built
+                // frame, so a break anywhere in registry → listener → item shows up as a frame the
+                // guard reads as a stranger.
+                let message = crate::peer_wake::PeerMsg::new_tiered(
+                    &item.from,
+                    &item.text,
+                    &format!("uds:{}", item.from_socket),
+                    Some(item.id),
+                    if item.registered {
+                        jack_core::session::PeerSender::Registered
+                    } else {
+                        jack_core::session::PeerSender::Unverified
+                    },
+                )
+                .as_message();
+                let frame = match &message.content[0] {
+                    jack_provider::ContentBlock::Text { text } => text.clone(),
+                    other => panic!("the frame must be one text block, got {other:?}"),
+                };
+                (item.registered, frame)
+            })
+            .collect();
+        assert_eq!(rendered.len(), 2, "both sends must be recorded");
+        assert_eq!(
+            rendered
+                .iter()
+                .filter(|(registered, _)| *registered)
+                .count(),
+            1,
+            "the fixture itself must register exactly one sender, or the test proves nothing: {:?}",
+            rendered.iter().map(|(r, _)| *r).collect::<Vec<_>>()
+        );
+        for (registered, frame) in &rendered {
+            assert_eq!(
+                *registered,
+                frame.contains("identity=\"verified\""),
+                "the recorded tier and the rendered attribute must agree: {frame}"
+            );
+        }
+
+        // Hop 3 — the guard, reading the frame as the model would get it. The reader under test is
+        // the one the drain uses, so the tier is not re-derived from the tag here.
+        for (registered, frame) in &rendered {
+            let text = jack_perm::peer_origin::UntrustedText::from_message_text(frame);
+            let _scope = jack_perm::peer_origin::enter(
+                jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                text,
+            );
+            let ask = |p: &Path| {
+                jack_perm::peer_origin::untrusted_denies_in(
+                    jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
+                    "Read",
+                    p,
+                    &ws,
+                    &[],
+                )
+            };
+            // Both tiers still refuse the path beside the workspace — a tier is not a proof. Only
+            // the rule that answers may differ: the stranger's naming refuses it, the registered
+            // peer's naming is demoted and the outside rule refuses it.
+            let outside_refusal = ask(&outside).expect("the canary is outside for BOTH tiers");
+            assert!(
+                outside_refusal.starts_with("Refused (#419): "),
+                "{outside_refusal}"
+            );
+            if *registered {
+                assert!(
+                    outside_refusal.contains("outside the workspace"),
+                    "the registered peer is refused by the outside rule: {outside_refusal}"
+                );
+                assert_eq!(
+                    ask(&inside),
+                    None,
+                    "a registered peer's in-workspace naming is allowed"
+                );
+            } else {
+                assert!(
+                    outside_refusal.contains("named this path"),
+                    "the stranger is refused by the named-path rule: {outside_refusal}"
+                );
+                let inside_refusal = ask(&inside).expect("the stranger names the inside path too");
+                assert!(
+                    inside_refusal.contains("named this path"),
+                    "{inside_refusal}"
+                );
+            }
+        }
+
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&away);
     }
 }

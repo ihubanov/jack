@@ -377,6 +377,9 @@ pub(crate) struct PeerMsg {
     /// retire keyed by their bytes would collapse them into one, so the second could be retired by
     /// the first's presented-mark. `None` when no inbox state existed at arrival.
     pub item_id: Option<u64>,
+    /// #876 H1: what the transport established about the sender, resolved at arrival against the
+    /// registry and carried so the body re-renders at the same tier wherever it is produced.
+    pub sender: jack_core::session::PeerSender,
 }
 
 impl PeerMsg {
@@ -387,12 +390,36 @@ impl PeerMsg {
     /// #844: the body is stamped with `item_id` so the fold can name this arrival by the item
     /// rather than by the words. Two identical sends from one peer render identical bodies, so a
     /// body-keyed fold drops the second; an item id is never shared by two arrivals (#474).
+    /// #876 H1: `sender` is the listener's registry verdict; the frame renders it as the `identity`
+    /// attribute the guard reads back.
     #[must_use]
+    #[allow(dead_code)] // #876 H1: production goes through `new_tiered`; tests keep the short form.
     pub(crate) fn new(from: &str, text: &str, reply_to: &str, item_id: Option<u64>) -> Self {
+        Self::new_tiered(
+            from,
+            text,
+            reply_to,
+            item_id,
+            jack_core::session::PeerSender::Unverified,
+        )
+    }
+
+    /// [`Self::new`] at a tier the transport already established.
+    #[must_use]
+    pub(crate) fn new_tiered(
+        from: &str,
+        text: &str,
+        reply_to: &str,
+        item_id: Option<u64>,
+        sender: jack_core::session::PeerSender,
+    ) -> Self {
         Self {
             from: from.to_string(),
-            body: jack_core::session::peer_message_text_for(from, text, reply_to, item_id),
+            body: jack_core::session::peer_message_text_for_sender(
+                from, text, reply_to, item_id, sender,
+            ),
             item_id,
+            sender,
         }
     }
 
@@ -548,12 +575,18 @@ pub(crate) fn drain(
     for item in state.unpresented() {
         if !queued.contains(&item.id) {
             // The state item carries the sender's recorded socket (scheme stripped), so the
-            // synthesized body renders the same reply instruction the queued one would have.
-            taken.push(PeerMsg::new(
+            // synthesized body renders the same reply instruction the queued one would have — and
+            // its recorded tier (#876 H1), so the race cannot decide the frame's `identity` either.
+            taken.push(PeerMsg::new_tiered(
                 &item.from,
                 &item.text,
                 &format!("uds:{}", item.from_socket),
                 Some(item.id),
+                if item.registered {
+                    jack_core::session::PeerSender::Registered
+                } else {
+                    jack_core::session::PeerSender::Unverified
+                },
             ));
         }
     }
@@ -568,9 +601,12 @@ pub(crate) fn drain(
         if let Some(id) = msg.item_id {
             ids.push(id);
         }
-        untrusted.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
-            &msg.body,
-        ));
+        untrusted.merge(
+            jack_perm::peer_origin::UntrustedText::from_message_text_tiered(
+                &msg.body,
+                msg.sender == jack_core::session::PeerSender::Registered,
+            ),
+        );
         messages.push(msg.as_message());
     }
     // #803 M1: NOT marked here. `mark_presented` is first-write-wins with no reset path, so a mark

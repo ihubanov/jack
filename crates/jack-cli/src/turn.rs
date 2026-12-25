@@ -2549,7 +2549,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         &prep.session_id,
         &prep.cwd,
         name.map(str::to_string),
-        move |frame, item_id| {
+        move |frame, item_id, sender| {
             let jack_peer::Frame::Message {
                 from,
                 text,
@@ -2589,8 +2589,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             // cannot exist before the body is drainable.
             peer_turn_inbox
                 .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(
-                    &from, &text, &reply_to, item_id,
+                .push(crate::peer_wake::PeerMsg::new_tiered(
+                    &from, &text, &reply_to, item_id, sender,
                 ));
             match &peer_journal {
                 Some(journal) => {

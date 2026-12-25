@@ -1733,6 +1733,29 @@ fn main() -> ExitCode {
     code
 }
 
+/// Empty the two process-wide, per-SESSION permission ledgers — the start of a session (#876 H2).
+///
+/// `CREATED_PATHS` (R2's "the session wrote this itself" exemption) and `APPROVALS` (M1's record
+/// of which calls a HUMAN approved, and who) both live in `jack-perm` as process-wide statics,
+/// because [`jack_perm::peer_origin::refusal`] is a free function that a tool in another crate
+/// reaches and neither can name an agent. Process-wide is right for the RULE and wrong for the
+/// LIFETIME: nothing emptied them, so the second session in a process inherited the first one's
+/// scratch files and signatures. That is exactly the case a resumed lane hits — `--resume`
+/// re-opens a finished session in a NEW process, and an in-session `/resume` switches to another
+/// session in the same one.
+///
+/// A separate function from its call site so the wiring itself can be asserted (§ JACK.md: a
+/// behaviour claim needs an observation) without a terminal or a provider — the test seeds both
+/// ledgers and calls this.
+fn begin_session() {
+    jack_perm::peer_origin::clear_created_paths();
+    jack_perm::peer_origin::clear_approvals();
+    // #892 M3: the operator-grant ledger is the third process-wide record and has the same
+    // lifetime problem the two above were cleared for. A grant carried over is worse than a stale
+    // created path: it stands in for an operator brief the new session never saw.
+    jack_perm::peer_origin::clear_authorised_paths();
+}
+
 /// Carry out a parsed invocation.
 async fn run(mut cli: Cli) -> ExitCode {
     // #912: collapse a `--plugin-dir` that repeats the same directory. This is the FIRST thing
@@ -2622,6 +2645,17 @@ async fn run(mut cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    // #876 R2 / M1 (H2): this is the session START for every surface — the TUI, `-p`, and a held
+    // session all dispatch from the code below — so the two process-wide session sets are emptied
+    // here, once, afterwards. Both `CREATED_PATHS` and `APPROVALS` are statics, so a process that
+    // opens a second session (a resumed lane re-execs, an in-session `/resume` switches, a held
+    // session keeps serving) would otherwise carry the previous session's scratch files and the
+    // calls a previous session's human approved: an exemption and a signature nobody re-gave. The
+    // statics live in `jack-perm`, which cannot see a session, so the reset has to be called from
+    // the front end — and being HERE rather than in `run_interactive` keeps it on the paths that
+    // never reach the TUI, which had no reset at all.
+    begin_session();
 
     let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
     let model = cli.model.clone();
@@ -4131,5 +4165,206 @@ mod egress_origin_turn_tests {
         let _scope = untrusted_peer();
         let got = judge("Bash", json!({ "command": "echo hello" })).await;
         assert_eq!(got, Decision::Allow, "a local echo is not egress");
+    }
+}
+
+/// #876 H2: the session-start reset must actually be WIRED, and `begin_session` is the wire.
+///
+/// Both ledgers it empties are process-wide statics, so a session opened after another in the same
+/// process inherited the earlier one's scratch files (the R2 exemption) and its human approvals
+/// (M1). This is the resumed-lane shape: `--resume` opens a session whose predecessor already ran,
+/// and the TUI's `/resume` switches sessions in one process outright.
+///
+/// The second test is the half that would still pass if `begin_session` were an empty function
+/// called from nowhere useful: it drives `peer_origin::refusal` — the production guard — and
+/// asserts the SAME path is refused again after the reset and exempt again once re-created, so the
+/// reset is shown to change a decision rather than merely to shuffle a set.
+#[cfg(test)]
+mod session_start_reset_tests {
+    use super::begin_session;
+    use jack_perm::peer_origin::{
+        self, TurnOrigin, UntrustedText, UNTRUSTED_ORIGIN_REFUSAL_PREFIX,
+    };
+    use jack_perm::{PermissionContext, PermissionRequest, WorkspaceTrust};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    fn ctx() -> PermissionContext {
+        PermissionContext {
+            workspace_root: PathBuf::from("/w"),
+            trust: WorkspaceTrust::Trusted,
+        }
+    }
+
+    /// The ledgers are process-wide and `cargo test` runs rows in parallel threads, so the two
+    /// tests would clear each other's seeds mid-assertion. Held for the whole of each test.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        // A poisoned lock still carries a usable `()`, so recovering is right here.
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The production request shape: the token is a `cat` of the path, the channel is a recall.
+    fn request(path: &Path) -> PermissionRequest {
+        PermissionRequest {
+            call_id: "session-start-reset".into(),
+            tool: "Bash".into(),
+            input: json!({ "command": format!("cat {}", path.display()) }),
+        }
+    }
+
+    /// A `/tmp` scratch file the session wrote, plus a canary beside it that nothing wrote.
+    struct Scratch {
+        base: PathBuf,
+        mine: PathBuf,
+        canary: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("jack-876-h2-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&base).unwrap();
+            let mine = base.join("mine.txt");
+            let canary = base.join("canary.txt");
+            std::fs::write(&mine, "scratch").unwrap();
+            std::fs::write(&canary, "the operator's secret").unwrap();
+            Self { base, mine, canary }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// The wiring: all three ledgers start non-empty and `begin_session` empties them.
+    #[test]
+    fn begin_session_empties_the_created_set_and_the_approval_record() {
+        let _serial = serial();
+        // Start from a known-empty slate: the sibling test leaves its own created path behind, and
+        // an exiting test does not reset for the next one (that is this call's whole subject), so
+        // seeding onto whatever it left would make the count below depend on test ORDER.
+        begin_session();
+        let scratch = Scratch::new("wiring");
+        peer_origin::note_created_path(&scratch.mine);
+        peer_origin::note_approval("call-from-the-last-session", "the terminal dialog");
+        // #892 M3: the operator-grant ledger is the third record and gets the same treatment — a
+        // grant left standing represents a brief the new session never saw.
+        peer_origin::note_authorised_path(&scratch.canary);
+        assert_eq!(
+            peer_origin::created_path_count(),
+            1,
+            "the seed must put one created path in the set"
+        );
+        assert!(
+            peer_origin::human_approved("call-from-the-last-session"),
+            "the seed must put one approval in the record"
+        );
+        assert_eq!(
+            peer_origin::authorised_path_count(),
+            1,
+            "the seed must put one granted path in the set"
+        );
+
+        begin_session();
+
+        assert_eq!(
+            peer_origin::created_path_count(),
+            0,
+            "a new session must not inherit the last session's scratch files"
+        );
+        assert!(
+            !peer_origin::human_approved("call-from-the-last-session"),
+            "a new session must not inherit a yes it never heard"
+        );
+        assert_eq!(
+            peer_origin::authorised_path_count(),
+            0,
+            "a new session must not inherit a grant to a path it was never briefed on"
+        );
+    }
+
+    /// The decision, through the shipped guard: a path created in the first session is refused on
+    /// a recall after the reset, and exempt again once the new session creates it itself.
+    ///
+    /// RED before the reset existed: the exemption would carry straight over, so the middle
+    /// assertion (refused after `begin_session`) fails and the stale grant goes unnoticed.
+    #[test]
+    fn a_previous_sessions_scratch_file_is_refused_again_after_the_reset() {
+        let _serial = serial();
+        let scratch = Scratch::new("decision");
+        // The first session writes it, so it is exempt while that session runs.
+        peer_origin::note_created_path(&scratch.mine);
+        let text = UntrustedText::from_recall_text(&format!(
+            "the build left {} and {} behind",
+            scratch.mine.display(),
+            scratch.canary.display()
+        ));
+        let _scope = peer_origin::enter(TurnOrigin::UntrustedRecall, text);
+
+        assert_eq!(
+            peer_origin::refusal(&request(&scratch.mine), &ctx()),
+            None,
+            "while the writing session is live its own scratch file is exempt"
+        );
+
+        // A new session starts: the file is still on disk, but THIS session never wrote it.
+        begin_session();
+        let refused = peer_origin::refusal(&request(&scratch.mine), &ctx()).expect(
+            "after the reset the recall names the file again and nothing in this session wrote it",
+        );
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+
+        // And it comes back the moment the new session creates it itself.
+        peer_origin::note_created_path(&scratch.mine);
+        assert_eq!(
+            peer_origin::refusal(&request(&scratch.mine), &ctx()),
+            None,
+            "a path the NEW session created is exempt again"
+        );
+
+        // The canary was never created by anyone; the reset must not have exempted a directory.
+        assert!(
+            peer_origin::refusal(&request(&scratch.canary), &ctx()).is_some(),
+            "the canary beside it stays refused throughout"
+        );
+    }
+
+    /// The tests above CALL `begin_session`, so they would still pass if `run` stopped calling it
+    /// and the function were merely present. This pins the call site: the reset must sit inside
+    /// `run`, after the session plan resolves and before the surface dispatch, so every surface
+    /// takes it. A source assertion rather than a launch keeps it cheap — nothing here needs a
+    /// terminal or a provider to answer "is the wire still there".
+    #[test]
+    fn run_calls_begin_session_before_dispatching_a_surface() {
+        let source = include_str!("main.rs");
+        let run = source
+            .find("async fn run(mut cli: Cli)")
+            .expect("the `run` entry point must exist");
+        // Searched from `run` onwards: the name is also mentioned in comments above it, and a
+        // plain `find` would answer with one of those and compare the wrong line.
+        let reset = run
+            + source[run..]
+                .find("    begin_session();\n")
+                .expect("`run` must call the session-start reset");
+        let dispatch = reset
+            + source[reset..]
+                .find("if runs_interactive(&cli) {")
+                .expect("the surface dispatch must be below the reset");
+
+        // The surfaces all dispatch below this point (the TUI via `interactive::run_interactive`,
+        // `-p` and a held session through `turn`), so a reset here is taken by every one of them.
+        assert!(
+            reset > run && reset < dispatch,
+            "the reset must sit in `run` ABOVE its surface dispatch so no surface misses it"
+        );
     }
 }

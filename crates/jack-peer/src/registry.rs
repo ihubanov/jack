@@ -494,6 +494,35 @@ fn discover_location(location: &PeerLocation) -> Vec<Peer> {
     peers
 }
 
+/// Whether `reply_to` is the socket of a LIVE registry entry that answers to `from` (#876 H1).
+///
+/// The tier behind the `identity="verified"` frame attribute, and deliberately not a proof: every
+/// field it reads was written by the sender itself, so a process that can write the config home can
+/// claim to be anyone. What it does establish is that the claim is the one this machine already
+/// addresses that peer by — the socket `/peer add` and `ListPeers` hand out, in a record a bare
+/// message body cannot reach — rather than a word typed into the message.
+///
+/// Both keys must match: the name the entry declares AND the socket it declares, and the entry's
+/// pid must be running. An entry whose pid is gone is a ghost and vouches for nothing, which is the
+/// same rule discovery applies.
+#[must_use]
+pub fn registered_reply(config_home: &Path, from: &str, reply_to: &str) -> bool {
+    let Some(socket) = reply_to.strip_prefix("uds:") else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(sessions_dir(config_home)) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(reg) = read_entry(entry.path()) else {
+            return false;
+        };
+        reg.name.as_deref() == Some(from)
+            && reg.messaging_socket_path == socket
+            && pid_is_running(reg.pid)
+    })
+}
+
 /// Discover live peers under `config_home` only: scan `sessions/*.json`, keep entries whose
 /// **pid is running**, and return them as addressable [`Peer`]s.
 ///
