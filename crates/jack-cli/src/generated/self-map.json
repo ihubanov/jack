@@ -1116,6 +1116,10 @@
           "path": "crates/jack-core/src/stall_terminate.rs"
         },
         {
+          "name": "JACK_SUBTASK_STALL_SECS",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
           "name": "JACK_SYSTEM_PLACEMENT",
           "path": "crates/jack-config/src/lib.rs"
         },
