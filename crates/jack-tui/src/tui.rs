@@ -50,8 +50,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod quiet;
-
 /// #363: set when the terminal takeover was re-asserted outside the renderer (a tool-call
 /// re-assert, the ctrl-l chord, the raw-mode self-heal). `TERMINAL_MODES_ON` includes the
 /// alternate-screen enter (`ESC[?1049h`), which CLEARS the screen, while ratatui still diffs
@@ -832,10 +830,6 @@ struct ToolCard {
     call_id: String,
     /// The one-line call header (`$ cargo test`, `» read src/lib.rs`).
     summary: String,
-    /// The call's name and target for quiet mode's single row.
-    quiet: tool_render::QuietCall,
-    /// The call's arguments in full, for quiet mode's expanded row.
-    args: Vec<String>,
     /// When the call was requested — the card's clock starts here, before the permission pause,
     /// so the elapsed figure matches what the operator waited.
     started: Instant,
@@ -1271,12 +1265,6 @@ struct TaskItem {
 /// One finished tool call inside a [`ToolRun`] (#358).
 #[derive(Debug, Clone)]
 struct ToolMember {
-    /// Quiet mode's single row for this call.
-    quiet: tool_render::QuietCall,
-    /// The call's arguments in full, for quiet mode's expanded row.
-    args: Vec<String>,
-    /// Whether quiet mode draws this call expanded.
-    open: bool,
     /// The call's own header row (`$ cargo test  ✔ ok 0.4s · 3 lines`).
     header: Line<'static>,
     /// The result rows, each behind the `↳` lead-in — the call's expanded detail.
@@ -1334,8 +1322,6 @@ struct ToolRun {
     full: Vec<Line<'static>>,
     /// Whether the transcript currently holds the expanded (inline) form.
     expanded: bool,
-    /// Quiet mode's toggleable rows inside the run; empty in the ordinary layout.
-    slots: Vec<quiet::Slot>,
 }
 
 /// A row-count budget for an **inline** expansion (#358): enough to read a file head or a diff
@@ -1422,17 +1408,6 @@ pub enum BlockRef {
     Run(usize),
     /// One reasoning block.
     Think(usize),
-    /// Quiet mode: one call of a run, or the reasoning block `pre` before it.
-    Call {
-        /// Index into `tool_runs`.
-        run: usize,
-        /// Which call of that run.
-        member: usize,
-        /// Which of the thoughts preceding the call, or `None` for the call itself.
-        pre: Option<usize>,
-    },
-    /// Quiet mode: one block of narration, an index into `prose_blocks`.
-    Prose(usize),
 }
 
 /// The collapsed-row bullet of a reasoning block (#358).
@@ -1440,8 +1415,6 @@ const THINK_GLYPH: char = '\u{25b8}';
 /// The bullet the focused block wears (#358): same width as every other bullet, so the focus
 /// marker never changes a row's wrapped height.
 const FOCUS_GLYPH: char = '\u{25b6}';
-/// The bullet of an expanded quiet-mode row, the counterpart of [`THINK_GLYPH`].
-const OPEN_GLYPH: char = '\u{25be}';
 
 /// A selection endpoint in **transcript** coordinates (#351): the logical transcript line, the
 /// soft-wrap row inside it, and the column inside that wrapped row. Transcript coordinates are what
@@ -1856,18 +1829,6 @@ pub struct TuiUi<B: Backend> {
     /// pieces of prose, each with the rows it expands to. The transcript stores the form in force;
     /// the `ctrl+o` view splices every run's full detail in place.
     tool_runs: Mutex<Vec<ToolRun>>,
-    /// Every sealed assistant text block, so quiet mode can draw narration as one row.
-    prose_blocks: Mutex<Vec<quiet::ProseBlock>>,
-    /// The first of [`TuiUi::prose_blocks`] that belongs to the turn in progress.
-    turn_prose: Mutex<usize>,
-    /// Transcript rows the open assistant block occupies.
-    assistant_rows: Mutex<usize>,
-    /// Quiet mode ([`quiet`]).
-    quiet: AtomicBool,
-    /// The width quiet rows were last cut to; 0 before the first measurement.
-    quiet_columns: Mutex<u16>,
-    /// The quiet row the toggle key last opened.
-    row_target: Mutex<Option<BlockRef>>,
     /// When the live reasoning block's first delta arrived (#358), so its collapsed row can name
     /// how long the model thought. Cleared when the block is sealed.
     thinking_started: Mutex<Option<Instant>>,
@@ -2402,12 +2363,6 @@ impl<B: Backend> TuiUi<B> {
             tool_cards: Mutex::new(Vec::new()),
             finished_cards: Mutex::new(HashMap::new()),
             tool_runs: Mutex::new(Vec::new()),
-            prose_blocks: Mutex::new(Vec::new()),
-            turn_prose: Mutex::new(0),
-            assistant_rows: Mutex::new(0),
-            quiet: AtomicBool::new(false),
-            quiet_columns: Mutex::new(0),
-            row_target: Mutex::new(None),
             thinking_started: Mutex::new(None),
             focus: Mutex::new(None),
             last_finished_card: Mutex::new(None),
@@ -2823,9 +2778,7 @@ impl<B: Backend> TuiUi<B> {
         // (e.g. a path source), the full match set behaves exactly as before.
         let prefixed: Vec<String> = ms
             .iter()
-            .filter(|candidate| {
-                candidate.starts_with(token) && !crate::slash_menu::yields_to_quit(token, candidate)
-            })
+            .filter(|candidate| candidate.starts_with(token))
             .cloned()
             .collect();
         let ms = if prefixed.is_empty() { ms } else { prefixed };
@@ -2980,7 +2933,6 @@ impl<B: Backend> TuiUi<B> {
     /// #809: a replay finished. Only the replay marker clears, so the one-row mark the resume was
     /// given survives until the operator's own turn takes it down.
     pub fn end_replay(&self) {
-        self.settle_prose();
         self.replay_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.draw();
@@ -3644,12 +3596,9 @@ impl<B: Backend> TuiUi<B> {
     /// view keeps the operator's place: the scroll offset moves down by the height of what landed
     /// above, so the rows they were reading do not jump under them.
     pub fn hoist_paged(&self, mark: usize) {
-        // The page's last turn has no `TurnFinished` of its own.
-        self.settle_prose();
         let width = self.heights_valid.lock().unwrap().0.max(1);
         let mut thoughts = self.thinking_blocks.lock().unwrap();
         let mut runs = self.tool_runs.lock().unwrap();
-        let mut proses = self.prose_blocks.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
@@ -3686,9 +3635,6 @@ impl<B: Backend> TuiUi<B> {
         for run in runs.iter_mut() {
             run.start = shift(run.start);
         }
-        for block in proses.iter_mut() {
-            block.start = shift(block.start);
-        }
         *assistant_start = shift(*assistant_start);
         *thinking_start = shift(*thinking_start);
         for note in self.notice_blocks.lock().unwrap().iter_mut() {
@@ -3716,7 +3662,6 @@ impl<B: Backend> TuiUi<B> {
         drop(assistant_start);
         drop(fr);
         drop(t);
-        drop(proses);
         drop(runs);
         drop(thoughts);
         self.bump_transcript();
@@ -3746,9 +3691,6 @@ impl<B: Backend> TuiUi<B> {
         }
         for run in self.tool_runs.lock().unwrap().iter_mut() {
             run.start += n;
-        }
-        for block in self.prose_blocks.lock().unwrap().iter_mut() {
-            block.start += n;
         }
         *self.assistant_start.lock().unwrap() += n;
         *self.thinking_start.lock().unwrap() += n;
@@ -5283,19 +5225,17 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// Append a fresh plain line.
-    fn push_line(&self, line: impl Into<String>) -> usize {
+    fn push_line(&self, line: impl Into<String>) {
         // #295/U8: the fold table is written under the SAME guard as the rows, so a reader can
         // never find the two tables out of step.
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
-        let row = t.len();
         t.push(Line::from(line.into()));
         // A row nobody folded is its own logical line.
         fr.push(FoldKind::Line);
         drop(fr);
         drop(t);
         self.bump_transcript_append();
-        row
     }
 
     /// Append a styled line.
@@ -5307,6 +5247,24 @@ impl<B: Backend> TuiUi<B> {
         drop(fr);
         drop(t);
         self.bump_transcript_append();
+    }
+
+    /// Answer something the operator typed or picked: one Info notice row.
+    ///
+    /// This is the whole of the `ui.emit(UiEvent::Notice { level: Info, message }).await`
+    /// boilerplate a slash handler used to spell out at every reply — the seal either side of the
+    /// row and the repaint included, exactly as the `UiEvent::Notice` arm orders them. A reply is
+    /// drawn like a notice because to the renderer it IS one: dimming, shortening and grouping all
+    /// apply, and the caller no longer has to know that. `Info` is the level this verb stands for;
+    /// a site that means `Warn` or `Error` still spells the event out.
+    ///
+    /// Synchronous, like [`Self::push_notice`] and for the same reason: the key reader and the
+    /// slash handlers are plain contexts that must reach the pane without `Ui::emit`.
+    pub fn reply(&self, message: String) {
+        self.seal_thinking_block();
+        self.push_notice(&message);
+        self.seal_assistant_block();
+        self.draw();
     }
 
     /// #685: a notice is a report **about** the session, never part of the answer.
@@ -5324,16 +5282,6 @@ impl<B: Backend> TuiUi<B> {
     /// Synchronous on purpose: the key reader is a plain thread with no async context, so it
     /// reaches the pane through here rather than through `Ui::emit` (#178).
     pub fn push_notice(&self, message: &str) {
-        self.push_alert(
-            quiet::Source::Notice,
-            crate::NoticeLevel::Info,
-            message,
-            || self.append_notice(message),
-        );
-    }
-
-    /// Write a notice's row.
-    fn append_notice(&self, message: &str) -> quiet::Pushed {
         let theme = self.theme.lock().unwrap().clone();
         let color = theme.resolve(Token::DimDetail);
         // #738: the `irc` theme draws a notice as `-!- text`, the classic client's server-message
@@ -5475,11 +5423,7 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 self.record_notice_detail(row, 1, message);
             }
-            return quiet::Pushed {
-                row,
-                len: 1,
-                rewrote: true,
-            };
+            return;
         }
         let row = t.len();
         let shown = note_text(irc, &short);
@@ -5503,11 +5447,6 @@ impl<B: Backend> TuiUi<B> {
         drop(plain_slot);
         self.record_notice_detail(row, 1, message);
         self.bump_transcript_append();
-        quiet::Pushed {
-            row,
-            len: 1,
-            rewrote: false,
-        }
     }
 
     /// #685: keep a notice row's FULL message for the full-detail view, replacing any detail
@@ -6438,30 +6377,19 @@ impl<B: Backend> TuiUi<B> {
         let message = format!("delivered at {clock}");
         let short = crate::notice::shorten(&message);
         let shown = note_text(theme.is_irc(), &short);
-        let line = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
-        let held = self.rewrite_held_notice(notice_row, &written, &line, &message);
-        if held == Some(false) {
-            return;
-        }
         let mut t = self.transcript.lock().unwrap();
-        let ours = held.is_some()
-            || t.get(notice_row).is_some_and(|row| {
-                row.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-                    == written
-            });
+        let ours = t.get(notice_row).is_some_and(|row| {
+            row.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                == written
+        });
         if !ours {
             return;
         }
-        if held.is_none() {
-            t[notice_row] = line;
-        }
+        t[notice_row] = Line::from(Span::styled(shown.clone(), Style::default().fg(color)));
         drop(t);
-        if held.is_none() {
-            self.restate_notice(notice_row, &message);
-        }
         // The full-detail view is keyed by the same row and must carry what the row now says.
         self.record_notice_detail(notice_row, 1, &message);
         if let Some(entry) = self.queued_rows.lock().unwrap().get_mut(&seq) {
@@ -6733,7 +6661,6 @@ impl<B: Backend> TuiUi<B> {
                 let _ = folds.pop();
             }
         }
-        *self.assistant_rows.lock().unwrap() = out.len();
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
         // #478: the row the rewrite actually starts from — `start` when the block still exists,
@@ -6776,17 +6703,16 @@ impl<B: Backend> TuiUi<B> {
     /// interleaved output and erases it — the tool-call line between two text messages, the defect
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
-        let source = {
+        {
             // #550: the answer has stopped streaming, so `assistant_buf` is the model's markdown
             // byte-for-byte — before any gutter glyph, fold join or band padding the pane draws.
             // Record it as the copy source; `Ctrl-Shift-C` must paste the model's text, not the
             // screen's, and a streaming frame's clipped tail must never become the payload.
             let source = self.assistant_buf.lock().unwrap().clone();
             if !source.trim().is_empty() {
-                *self.last_answer_source.lock().unwrap() = source.clone();
+                *self.last_answer_source.lock().unwrap() = source;
             }
-            source
-        };
+        }
         // #478: a deferred render still owed for this block must land before the buffer it reads
         // is cleared, or the streamed text would be sealed away unrendered.
         self.flush_stream_render();
@@ -6802,8 +6728,6 @@ impl<B: Backend> TuiUi<B> {
         // time the guard classifies the reply, `assistant_start` has already moved PAST them, so
         // the anchor alone could never find them.
         *self.draft_span.lock().unwrap() = (start < end).then_some((start, end));
-        let rows = std::mem::take(&mut *self.assistant_rows.lock().unwrap());
-        self.record_prose(start, rows.min(end.saturating_sub(start)), &source);
     }
 
     /// #790: whether the block-end spacer row is owed at all — one theme decision, in one place,
@@ -6843,22 +6767,10 @@ impl<B: Backend> TuiUi<B> {
                 }
             }
         }
-        *self.assistant_rows.lock().unwrap() = 0;
         if let Some(start) = from {
-            self.forget_prose_from(start);
             self.bump_transcript_from(start);
         }
-        let message = format!("[discarded] {cause} — redoing the answer");
-        self.push_alert(
-            quiet::Source::Notice,
-            crate::NoticeLevel::Warn,
-            &message,
-            || quiet::Pushed {
-                row: self.push_line(message.clone()),
-                len: 1,
-                rewrote: false,
-            },
-        );
+        self.push_line(format!("[discarded] {cause} — redoing the answer"));
         self.seal_assistant_block();
     }
 
@@ -6885,13 +6797,7 @@ impl<B: Backend> TuiUi<B> {
             .lock()
             .unwrap()
             .map(|started| started.elapsed());
-        let lines = quiet::think_rows(
-            text,
-            collapsed,
-            &self.theme.lock().unwrap(),
-            elapsed,
-            self.quiet_width(),
-        );
+        let lines = thinking_lines(text, collapsed, &self.theme.lock().unwrap(), elapsed);
         let start = *self.thinking_start.lock().unwrap();
         let n = lines.len();
         let mut t = self.transcript.lock().unwrap();
@@ -6968,12 +6874,7 @@ impl<B: Backend> TuiUi<B> {
         // the recorded range by `rerender_committed_thinking` below.
         let live = !self.thinking_buf.lock().unwrap().is_empty();
         self.render_thinking(live);
-        if self.quiet() {
-            self.set_absorbed_thinking(now_collapsed);
-            self.relayout(quiet::Scope::All);
-        } else {
-            self.rerender_committed_thinking();
-        }
+        self.rerender_committed_thinking();
         self.draw();
     }
 
@@ -6985,13 +6886,6 @@ impl<B: Backend> TuiUi<B> {
 
     /// Every collapsible block as `(first transcript row, ref)`, in reading order (#358).
     fn block_anchors(&self) -> Vec<(usize, BlockRef)> {
-        if self.quiet() {
-            return self
-                .quiet_anchors()
-                .into_iter()
-                .map(|(start, _, which)| (start, which))
-                .collect();
-        }
         let mut out: Vec<(usize, BlockRef)> = self
             .thinking_blocks
             .lock()
@@ -7015,13 +6909,6 @@ impl<B: Backend> TuiUi<B> {
     /// The collapsible block whose rows contain transcript line `row` (#358) — what a click on the
     /// pane resolves through
     fn block_at(&self, row: usize) -> Option<BlockRef> {
-        if self.quiet() {
-            return self
-                .quiet_anchors()
-                .into_iter()
-                .find(|(start, len, _)| (*start..start + len).contains(&row))
-                .map(|(_, _, which)| which);
-        }
         let thoughts = self.thinking_blocks.lock().unwrap();
         if let Some((i, _)) = thoughts
             .iter()
@@ -7048,24 +6935,15 @@ impl<B: Backend> TuiUi<B> {
                 .unwrap()
                 .get(i)
                 .map(|block| block.start),
-            BlockRef::Call { .. } | BlockRef::Prose(_) => self
-                .quiet_anchors()
-                .into_iter()
-                .find(|(_, _, b)| *b == which)
-                .map(|(start, _, _)| start),
         }
     }
 
     /// Expand or collapse ONE block (#358) — the effect behind a click on its row, or `Enter` on a
     /// focused block. Returns `false` when `which` does not exist.
     pub fn toggle_block(&self, which: BlockRef) -> bool {
-        if self.quiet() {
-            return self.toggle_quiet(which);
-        }
         match which {
             BlockRef::Run(i) => self.toggle_run(i),
             BlockRef::Think(i) => self.toggle_think(i),
-            BlockRef::Call { .. } | BlockRef::Prose(_) => false,
         }
     }
 
@@ -7077,7 +6955,6 @@ impl<B: Backend> TuiUi<B> {
         // anchors. Never the reverse.
         let mut thoughts = self.thinking_blocks.lock().unwrap();
         let mut runs = self.tool_runs.lock().unwrap();
-        let mut proses = self.prose_blocks.lock().unwrap();
         let mut thinking_start = self.thinking_start.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
         // #295/U8: the fold table is spliced in lockstep with the transcript, always after it.
@@ -7117,11 +6994,6 @@ impl<B: Backend> TuiUi<B> {
                     run.start = (run.start as isize + delta) as usize;
                 }
             }
-            for block in proses.iter_mut() {
-                if block.start >= end {
-                    block.start = (block.start as isize + delta) as usize;
-                }
-            }
             if *assistant_start >= end {
                 *assistant_start = (*assistant_start as isize + delta).max(0) as usize;
             }
@@ -7155,7 +7027,6 @@ impl<B: Backend> TuiUi<B> {
         drop(assistant_start);
         drop(t);
         drop(thinking_start);
-        drop(proses);
         drop(runs);
         drop(thoughts);
         *self.selection.lock().unwrap() = None;
@@ -7268,7 +7139,6 @@ impl<B: Backend> TuiUi<B> {
         // BEFORE the transcript, the order [`TuiUi::toggle_block`] uses — two threads holding these
         // in opposite orders is a deadlock, not a slowdown.
         let mut tool_runs = self.tool_runs.lock().unwrap();
-        let mut proses = self.prose_blocks.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
@@ -7304,16 +7174,10 @@ impl<B: Backend> TuiUi<B> {
                         run.start = (run.start as isize + delta) as usize;
                     }
                 }
-                for block in proses.iter_mut() {
-                    if block.start >= end {
-                        block.start = (block.start as isize + delta) as usize;
-                    }
-                }
             }
         }
         drop(assistant_start);
         drop(t);
-        drop(proses);
         drop(tool_runs);
         drop(blocks);
         self.bump_transcript();
@@ -7337,16 +7201,12 @@ impl<B: Backend> TuiUi<B> {
         let card = ToolCard {
             call_id: call_id.to_string(),
             summary: tool_render::card_summary(name, input),
-            quiet: tool_render::QuietCall::new(name, input),
-            args: tool_render::arg_lines(input),
             started: Instant::now(),
             full: String::new(),
         };
         let mut cards = self.tool_cards.lock().unwrap();
         if let Some(existing) = cards.iter_mut().find(|c| c.call_id == call_id) {
             existing.summary = card.summary;
-            existing.quiet = card.quiet;
-            existing.args = card.args;
             existing.started = card.started;
         } else {
             cards.push(card);
@@ -7524,9 +7384,6 @@ impl<B: Backend> TuiUi<B> {
             )));
         }
         let member = ToolMember {
-            quiet: card.quiet.finished(outcome),
-            args: card.args,
-            open: false,
             header,
             body: body_rows,
             error_preview: preview_rows,
@@ -7561,10 +7418,6 @@ impl<B: Backend> TuiUi<B> {
     /// `◌ interrupted` marker and present the abandoned call as part of a finished run.
     fn commit_member(&self, mut member: ToolMember, merge_adjacent: bool) {
         let theme = self.theme.lock().unwrap().clone();
-        let quiet = self.quiet_width();
-        // Which reasoning blocks were absorbed into which call. The follow-up moves the focus and
-        // the open row along with the content, instead of leaving them pointing at nothing.
-        let absorbed_by: Option<(Vec<usize>, usize, usize)>;
         // #358: consecutive calls between two pieces of prose become ONE run with one summary row.
         // A run starts where the previous one ended and nothing has been drawn since — any prose,
         // notice or error ends adjacency, which is exactly what "between two pieces of Jack prose"
@@ -7605,8 +7458,11 @@ impl<B: Backend> TuiUi<B> {
             run.collapsed = run_collapsed(&run.members, &theme);
             run.inline = run_inline(&run.members, &theme);
             run.full = run_full(&run.members, &theme);
-            absorbed_by = Some((indices, i, run.members.len() - 1));
-            let next = quiet::run_rows(run, &theme, quiet);
+            let next = if run.expanded {
+                run.inline.clone()
+            } else {
+                run.collapsed.clone()
+            };
             let start = run.start;
             drop(t.splice(start..tail, next.iter().cloned()));
             // A merged run's rows are tool cards, never a reply fold (#295/U8).
@@ -7661,23 +7517,11 @@ impl<B: Backend> TuiUi<B> {
                 member.pre = leading.iter().rev().map(|k| thoughts.remove(*k)).collect();
                 member.pre.reverse();
             }
-            absorbed_by = Some((leading, runs.len(), 0));
             let members = vec![member];
+            let collapsed = run_collapsed(&members, &theme);
             let start = cursor;
-            let mut run = ToolRun {
-                start,
-                len: 0,
-                collapsed: run_collapsed(&members, &theme),
-                inline: run_inline(&members, &theme),
-                full: run_full(&members, &theme),
-                expanded: false,
-                members,
-                slots: Vec::new(),
-            };
-            let rows = quiet::run_rows(&mut run, &theme, quiet);
-            let len = rows.len();
-            run.len = len;
-            drop(t.splice(start..tail, rows));
+            let len = collapsed.len();
+            drop(t.splice(start..tail, collapsed.iter().cloned()));
             // Tool-run rows are never a reply fold (#295/U8).
             drop(fr.splice(start..tail, vec![FoldKind::Line; len]));
             let delta = len as isize - (tail - start) as isize;
@@ -7694,16 +7538,21 @@ impl<B: Backend> TuiUi<B> {
                     *thinking_start = (*thinking_start as isize + delta).max(0) as usize;
                 }
             }
-            runs.push(run);
+            runs.push(ToolRun {
+                start,
+                len,
+                collapsed,
+                inline: run_inline(&members, &theme),
+                full: run_full(&members, &theme),
+                expanded: false,
+                members,
+            });
         }
         drop(assistant_start);
         drop(t);
         drop(thinking_start);
         drop(runs);
         drop(thoughts);
-        if let Some((taken, run, member)) = absorbed_by {
-            self.follow_absorbed(&taken, run, member);
-        }
         self.bump_transcript();
     }
 
@@ -7756,9 +7605,6 @@ impl<B: Backend> TuiUi<B> {
             ));
             self.commit_member(
                 ToolMember {
-                    quiet: card.quiet,
-                    args: card.args,
-                    open: false,
                     header,
                     body: body_rows,
                     error_preview: Vec::new(),
@@ -8578,7 +8424,6 @@ impl<B: Backend> TuiUi<B> {
             .composer_binding(ComposerKey::ToggleTranscript)
             .map(|key| key.label());
         let mut blocks: Vec<Vec<Line<'static>>> = Vec::with_capacity(cards.len());
-        let quiet = self.quiet();
         for card in &cards {
             let rule = "\u{2500}".repeat(w.saturating_sub(2));
             let elapsed = card.started.elapsed();
@@ -8590,20 +8435,6 @@ impl<B: Backend> TuiUi<B> {
                 crate::status::spinner_mark(elapsed.as_millis() as u64),
                 elapsed.as_secs_f64()
             );
-            // Quiet mode: a running call is one row too, the one it will finish as.
-            if quiet {
-                let clock = format!(" {:.0}s", elapsed.as_secs_f64());
-                let mark = crate::status::spinner_mark(elapsed.as_millis() as u64);
-                let (name, target) = card
-                    .quiet
-                    .fit(w.saturating_sub(3 + text_width(mark) + clock.len()));
-                let gap = if target.is_empty() { "" } else { " " };
-                blocks.push(vec![row(
-                    format!("  {mark} {name}{gap}{target}{clock}"),
-                    accent,
-                )]);
-                continue;
-            }
             let mut block: Vec<Line<'static>> =
                 Vec::with_capacity(CARD_CHROME + CARD_CMD_MAX + CARD_TAIL);
             block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
@@ -8854,9 +8685,8 @@ impl<B: Backend> TuiUi<B> {
         let runs = self.tool_runs.lock().unwrap();
         // #685: a notice's FULL message is kept for exactly this view — the default row carries the
         // shortened form, and the operator must still be able to reach the path or id it hid.
-        let prose = self.held_prose(&theme);
         let notes = self.notice_blocks.lock().unwrap();
-        if runs.is_empty() && thoughts.is_empty() && notes.is_empty() && prose.is_empty() {
+        if runs.is_empty() && thoughts.is_empty() && notes.is_empty() {
             return transcript.to_vec();
         }
         // Both collapsible tables splice their FULL form: a run every member's header and body, a
@@ -8870,13 +8700,8 @@ impl<B: Backend> TuiUi<B> {
             ));
         }
         for run in runs.iter() {
-            let full = match self.quiet_width() {
-                Some(width) => quiet::quiet_full(&run.members, &theme, width),
-                None => run.full.clone(),
-            };
-            pieces.push((run.start, run.start + run.len, full));
+            pieces.push((run.start, run.start + run.len, run.full.clone()));
         }
-        pieces.extend(prose);
         for note in notes.iter() {
             // Same dim ink as the live row, so the detail reads as the same notice, unshortened.
             let style = Style::default().fg(theme.resolve(Token::DimDetail));
@@ -9082,7 +8907,6 @@ impl<B: Backend> TuiUi<B> {
         // transcript is read, so this frame carries the text every held delta left in the buffer
         // and the render cost is paid once per frame instead of once per delta.
         self.flush_stream_render();
-        self.sync_quiet_width();
         let mut term = self.terminal.lock().unwrap();
         // #387: the transcript pane renders the ACTIVE view. Main's rows are the default; an agent
         // view renders that agent's own captured lines. A selected id that has vanished falls back
@@ -13161,19 +12985,7 @@ fn mark_focus_row(mut line: Line<'static>) -> Line<'static> {
             }
             if matches!(
                 c,
-                '\u{00bb}'
-                    | '\u{25b8}'
-                    | '\u{22ef}'
-                    | '\u{25b6}'
-                    | '\u{25cf}'
-                    | '$'
-                    | OPEN_GLYPH
-                    // The quiet row's state markers; the row keeps its tone, so its state still reads.
-                    | '\u{2714}'
-                    | '\u{2718}'
-                    | '\u{2298}'
-                    | '\u{25cc}'
-                    | '!'
+                '\u{00bb}' | '\u{25b8}' | '\u{22ef}' | '\u{25b6}' | '\u{25cf}' | '$'
             ) {
                 lead = Some((index, i, c.len_utf8()));
             }
@@ -14145,8 +13957,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // autonomous turn, a replay — drops it. No `draw()`: `emit` repaints the frame once
                 // at its own end, so a second one here would paint the same frame twice.
                 self.suggestion.lock().unwrap().take();
-                self.settle_prose();
-                *self.row_target.lock().unwrap() = None;
                 self.push_user_turn(&text);
             }
             // #799: an inbound peer message opened this turn. It is an EXCHANGE (a rule opens it,
@@ -14156,38 +13966,21 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::PeerTurn { from, text, .. } => {
                 self.yield_splash();
                 self.seal_thinking_block();
-                self.settle_prose();
                 self.push_exchange_rule();
                 let theme = self.theme.lock().unwrap().clone();
                 let style = Style::default().fg(theme.resolve(Token::SpeakerUser));
-                let message = format!("<peer:{from}> {text}");
-                self.push_alert(
-                    quiet::Source::Peer,
-                    crate::NoticeLevel::Info,
-                    &message,
-                    || {
-                        let row = self.transcript.lock().unwrap().len();
-                        let mut len = 0;
-                        // Continuations hang under the body, past the `<peer:>` attribution.
-                        let indent = " ".repeat(7 + from.chars().count());
-                        for line in text.split('\n') {
-                            self.push_styled(vec![if len == 0 {
-                                Span::styled(
-                                    format!("<peer:{from}> {line}"),
-                                    style.add_modifier(Modifier::BOLD),
-                                )
-                            } else {
-                                Span::styled(format!("{indent}{line}"), style)
-                            }]);
-                            len += 1;
-                        }
-                        quiet::Pushed {
-                            row,
-                            len,
-                            rewrote: false,
-                        }
-                    },
-                );
+                let mut lines = text.split('\n');
+                if let Some(first) = lines.next() {
+                    self.push_styled(vec![Span::styled(
+                        format!("<peer:{from}> {first}"),
+                        style.add_modifier(Modifier::BOLD),
+                    )]);
+                }
+                // Continuations hang under the body, past the `<peer:>` attribution.
+                let indent = " ".repeat(7 + from.chars().count());
+                for cont in lines {
+                    self.push_styled(vec![Span::styled(format!("{indent}{cont}"), style)]);
+                }
                 self.seal_assistant_block();
             }
             // #891: a message submitted mid-turn. Drawn AT ONCE as the operator's own row, dimmed
@@ -14347,9 +14140,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // push of its kind in the file.
                 if self.seal_assistant_spacer() {
                     self.push_line(String::new());
-                    let mut rows = self.assistant_rows.lock().unwrap();
-                    // The spacer belongs to the block it follows, unless there is no block.
-                    *rows += usize::from(*rows > 0);
                 }
                 self.seal_assistant_block();
             }
@@ -14412,7 +14202,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // one badge line when the call finishes, and the full output is one key away.
                 self.card_start(&call_id, &name, &input);
                 self.seal_assistant_block();
-                self.mark_narration();
             }
             // #437: a call is EXECUTING — the model is not. The row names the command for the
             // call's whole duration; the count is what the draw reads, so a nested/multiple call
@@ -14639,11 +14428,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     agent.finished_at = agent.finished_at.or_else(|| Some(Instant::now()));
                 }
             }
-            UiEvent::Notice { level, message } => {
+            UiEvent::Notice { message, .. } => {
                 self.seal_thinking_block();
-                self.push_alert(quiet::Source::Notice, level, &message, || {
-                    self.append_notice(&message)
-                });
+                self.push_notice(&message);
                 self.seal_assistant_block();
             }
             // #757: a BLOCK notice keeps one row per SOURCE line. It is a separate event because
@@ -14671,16 +14458,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             }
             UiEvent::Error { message } => {
                 self.seal_thinking_block();
-                self.push_alert(
-                    quiet::Source::Notice,
-                    crate::NoticeLevel::Error,
-                    &message,
-                    || quiet::Pushed {
-                        row: self.push_line(format!("[error] {message}")),
-                        len: 1,
-                        rewrote: false,
-                    },
-                );
+                self.push_line(format!("[error] {message}"));
                 self.seal_assistant_block();
             }
             UiEvent::TurnFinished {
@@ -14712,7 +14490,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // reaches the transcript, so its header — the only row saying what Jack was doing
                 // when the turn stopped — would be lost. Commit it now, marked interrupted.
                 self.flush_interrupted_calls();
-                self.settle_prose();
                 // #290: the specific cause wins over the generic label — a failed turn must say
                 // WHY, not just "failed". Both are plain English; the wire spelling (`end_turn`,
                 // …) is never drawn (#145), and a normal end renders an empty line.
@@ -23264,10 +23041,7 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(60, 12));
         ui.set_composer("/q");
         // `/review-queue` also contains a `q`, so it is offered too; the first row is `/quit`.
-        assert_eq!(
-            ui.slash_menu_matches(),
-            vec!["/quit", "/quiet", "/review-queue"]
-        );
+        assert_eq!(ui.slash_menu_matches(), vec!["/quit", "/review-queue"]);
         assert_eq!(ui.slash_accept().as_deref(), Some("/quit"));
         ui.set_composer("hello");
         assert!(
@@ -23460,7 +23234,7 @@ mod tests {
         ui.set_composer("/q");
         assert_eq!(
             ui.slash_menu_matches(),
-            vec!["/quit", "/quiet", "/review-queue"]
+            vec!["/quit".to_string(), "/review-queue".to_string()]
         );
         // Accept replaces ONLY the trailing token, keeping the prose before it.
         ui.set_composer("look @Car");
@@ -25492,9 +25266,6 @@ mod tests {
             tone_style(Tone::Plain, &theme),
         ))];
         let member = ToolMember {
-            quiet: tool_render::QuietCall::new("", &Value::Null),
-            args: Vec::new(),
-            open: false,
             header: Line::from("Grep  \u{2714} ok 0.1s"),
             body,
             error_preview: Vec::new(),
@@ -25545,9 +25316,6 @@ mod tests {
             body.push(Line::from(Span::styled(format!("line {i}"), tone)));
         }
         let member = ToolMember {
-            quiet: tool_render::QuietCall::new("", &Value::Null),
-            args: Vec::new(),
-            open: false,
             header: Line::from("Grep  \u{2714} ok 0.1s"),
             body,
             error_preview: Vec::new(),

@@ -48,16 +48,6 @@ jack
 That's a real decision about the folder (Jack can read, edit and run things in it), so don't
 put it in a shell profile.
 
-### Quiet mode
-
-`jack --quiet` gives every tool call, thought and notice one row, and keeps your messages and Jack's
-answers in full. `ctrl+o` expands or collapses a row, `ctrl+f` shows the whole transcript, and
-`/quiet` switches the mode mid-session. To make it the default, put this in your settings:
-
-```json
-{ "ui": { "quiet": true } }
-```
-
 ## Build from source
 
 ```bash

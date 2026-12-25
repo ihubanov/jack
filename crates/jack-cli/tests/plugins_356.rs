@@ -111,31 +111,6 @@ fn plugin_root(dir: &Path, name: &str) {
     .expect("mcp");
 }
 
-/// Record the given scratch directories as TRUSTED workspaces in the shape a real operator's record
-/// has — a JSON array of canonical paths under the config home.
-///
-/// Needed since #866 gated the cwd's own plugin stores on workspace trust. Each case here runs the
-/// child with a scratch PROJECT dir as its cwd and expects that project's `.jack` record to load,
-/// which only happens once that tree is trusted — the posture an operator reaches by answering the
-/// prompt. Without it the record is still written and still read by `plugin disable`/`enable`, so
-/// only the cases that go on to DUMP the loaded set go red.
-///
-/// Both projects are trusted, matching what an operator doing this by hand would answer for each:
-/// the cases then grade the project record, not the trust posture (which `_866`'s own gate holds).
-fn trust_workspace(home: &Path, dirs: &[&Path]) {
-    let paths: Vec<String> = dirs
-        .iter()
-        .map(|d| {
-            fs::canonicalize(d)
-                .expect("canonicalise a scratch cwd")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    let body = serde_json::to_string(&paths).expect("trust record is JSON");
-    fs::write(home.join(jack_config::TRUST_RECORD_NAME), body).expect("write trust record");
-}
-
 /// Run `jack` with a scratch config home, in `cwd` (always a scratch project dir).
 ///
 /// `cwd` is the child's own `current_dir` and the config home is the child's env, so nothing here
@@ -233,7 +208,6 @@ fn widget_enabled_user_wide(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
     plugin_root(&source, "widget");
     install_user_wide(&home, &project_a, &source, "widget");
     set_user_enabled(&home, &project_a, "widget", true);
-    trust_workspace(&home, &[&project_a, &project_b]);
     (home, project_a, project_b)
 }
 
@@ -245,7 +219,6 @@ fn widget_disabled_user_wide(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
     let source = scratch.path.join("widget-src");
     plugin_root(&source, "widget");
     install_user_wide(&home, &project_a, &source, "widget");
-    trust_workspace(&home, &[&project_a, &project_b]);
     (home, project_a, project_b)
 }
 

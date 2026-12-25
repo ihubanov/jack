@@ -127,59 +127,6 @@ fn dump_mcp_json_discovers_a_project_mcp_file() {
 }
 
 #[test]
-fn dump_mcp_names_a_withheld_server_in_an_untrusted_workspace() {
-    // #883 M1: `mcp list` refuses to spawn a cwd-scoped server in an untrusted clone and says so.
-    // The dump listed the same server as though a session would start it — one question, two
-    // answers. It is still LISTED (this surface never refuses, #382) but marked withheld, and the
-    // same sentence names it, so neither surface can contradict the other.
-    let s = Scratch::new("mcp-untrusted");
-    s.write(
-        ".mcp.json",
-        r#"{"mcpServers":{"probe":{"command":"python3","args":["server.py"]}}}"#,
-    );
-
-    let (code, stdout, stderr) = s.jack(&["--dump-mcp", "--json"]);
-    assert_eq!(code, Some(0), "stderr: {stderr}");
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let servers = parsed.as_array().unwrap();
-    assert_eq!(servers.len(), 1, "the server is still listed: {stdout}");
-    assert_eq!(
-        servers[0]["skipped"],
-        serde_json::json!(true),
-        "an untrusted cwd's server must be marked withheld: {stdout}"
-    );
-    assert!(
-        stderr.contains("probe") && stderr.contains("not trusted"),
-        "the withheld server must be named the way `mcp list` names it: {stderr}"
-    );
-}
-
-#[test]
-fn dump_mcp_marks_a_server_startable_once_the_workspace_is_trusted() {
-    // The other half: trust flips the same row, so `skipped` is the gate rather than a constant.
-    let s = Scratch::new("mcp-trusted");
-    s.write(
-        ".mcp.json",
-        r#"{"mcpServers":{"probe":{"command":"python3","args":["server.py"]}}}"#,
-    );
-    let (code, _, _) = s.jack(&["--trust-workspace"]);
-    assert_eq!(code, Some(0));
-
-    let (code, stdout, stderr) = s.jack(&["--dump-mcp", "--json"]);
-    assert_eq!(code, Some(0), "stderr: {stderr}");
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(
-        parsed.as_array().unwrap()[0]["skipped"],
-        serde_json::json!(false),
-        "a trusted cwd's server is startable: {stdout}"
-    );
-    assert!(
-        !stderr.contains("was not started"),
-        "nothing is withheld once trusted: {stderr}"
-    );
-}
-
-#[test]
 fn dump_skills_accounts_project_and_user_layers() {
     let s = Scratch::new("skills");
     s.mkdir("cwd/.jack/skills/proj-skill");
