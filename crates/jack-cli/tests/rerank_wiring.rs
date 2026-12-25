@@ -197,6 +197,7 @@ if not (operator_ok(_operator_probe(
 
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
 s.bind((host, int(port)))
 s.listen(16)
 held = []
@@ -325,14 +326,89 @@ fn sentinel(dir: &Path) -> PathBuf {
     dir.join("sage").join("jack-node.json")
 }
 
-/// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
-/// port selection uses). #716: gives each test its own node port instead of a shared :8097.
+/// Ports this test binary holds, kept for the life of the process (#922).
+///
+/// The descriptor is held here rather than at the call site so every user of [`free_port`] is
+/// covered without threading a guard through: a port whose test has finished is quite dead, and
+/// the process ends with the descriptors.
+static HELD_PORTS: std::sync::Mutex<Vec<std::os::unix::io::RawFd>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Take `port` for this process: bound with `SO_REUSEPORT`, and deliberately NEVER listening.
+///
+/// Both halves are load-bearing. A *plain*-held port REFUSES the stub's `SO_REUSEPORT` bind with
+/// `EADDRINUSE`, so the stub must set the same option; and a hold that also *listened* would
+/// swallow about half the connections into a backlog nobody drains. Bound-but-not-listening hands
+/// every connection to the stub while still refusing a dial, so Jack's `addr_answers` reads
+/// "nothing there yet" instead of "a foreign brain".
+fn hold_port(port: u16) {
+    // SAFETY: ordinary socket(2)/setsockopt(2)/bind(2) on a descriptor this process then owns;
+    // every error is a panic naming the step, and the descriptor is stashed (never closed early).
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        // SOCK_CLOEXEC: the hold outlives several `Jack` children in a gate — without it every
+        // one of them inherits the descriptor.
+        assert!(fd >= 0, "socket(2) for the port hold failed");
+        let on: libc::c_int = 1;
+        // `SO_REUSEPORT` ONLY: `std`'s `TcpListener::bind` also sets `SO_REUSEADDR`, and two
+        // `SO_REUSEADDR` binds on a not-yet-listening socket both succeed on Linux, so the
+        // stranger this hold exists to refuse would get in. Measured both ways.
+        assert!(
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                std::ptr::from_ref(&on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0,
+            "setsockopt(SO_REUSEPORT) on the port hold failed"
+        );
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        assert!(
+            libc::bind(
+                fd,
+                std::ptr::from_ref(&addr).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) == 0,
+            "bind(2) of {port} for the port hold failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        // Deliberately NOT listen(2): see the doc above.
+        HELD_PORTS.lock().expect("held-port registry").push(fd);
+    }
+}
+
+/// A loopback port this test HOLDS, drawn below the ephemeral range rather than from it (#922).
+///
+/// `bind(0)` draws from `ip_local_port_range` (32768-60999), the pool every other client on the
+/// box draws from, and drops that draw at once, so a stranger can take the port between the pick
+/// and the stub's bind — the stub then dies on `EADDRINUSE`, which is how #854 went red on public
+/// CI. Below the range the two sources are disjoint by construction (the #720 rule), and
+/// [`hold_port`] keeps the port reserved for the whole pick-to-bind window. The cursor is seeded
+/// per process so two test binaries do not both start on the same port.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind a loopback port")
-        .local_addr()
-        .expect("loopback address")
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let _ = NEXT.compare_exchange(
+        0,
+        20000 + (std::process::id() % 2000) as u16,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 32768, "ran out of ports below the ephemeral range");
+        // Bound into a LET, not the `if` condition: an `if` condition's temporary outlives the
+        // body, and a plain-held port refuses the hold's SO_REUSEPORT bind, so it must drop first.
+        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        if free {
+            hold_port(port);
+            return port;
+        }
+    }
 }
 
 fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {

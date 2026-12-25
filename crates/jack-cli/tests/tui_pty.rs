@@ -2137,7 +2137,9 @@ impl Session {
         for _ in 0..6 {
             self.send(b"\x1b");
             self.send(b"\r");
-            if self.wait_for(2, cleared) {
+            // The shared deadline, not a 2 s tick (#209): a per-gate integer measures the
+            // machine, and this is the last such site in the file.
+            if self.wait_until(cleared) {
                 return;
             }
         }
@@ -25258,12 +25260,188 @@ fn seed_tiny_judge_store(home: &std::path::Path) {
     .expect("fixture manifest");
 }
 
-/// A port free right now — bound, then released for the stub node to take.
+/// Ports this test binary has taken, held for the life of the process (#922).
+///
+/// Holding, rather than the probe-then-drop this replaced, is the point: a HELD port cannot be
+/// taken by another process between the pick and the stub bind, which is the whole #922 race.
+/// The descriptor is kept here instead of at the call site so that every user of the helper is
+/// covered without having to thread a guard through — the ports are quite dead once their test
+/// has finished, and the process ends with them.
+static HELD_PORTS: std::sync::Mutex<Vec<std::os::unix::io::RawFd>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Take `port` for this process: bound with `SO_REUSEPORT`, and deliberately NEVER listening.
+///
+/// Both halves are load-bearing and each was measured rather than assumed: a *plain*-held port
+/// REFUSES the stub's `SO_REUSEPORT` bind with `EADDRINUSE`, and a hold that also *listened*
+/// would swallow about half the connections into a backlog nobody drains. Bound-but-not-listening
+/// hands every connection to the stub while still refusing a dial, so Jack's `addr_answers` reads
+/// "nothing there yet" instead of "a foreign brain".
+fn hold_port(port: u16) {
+    // SAFETY: ordinary socket(2)/setsockopt(2)/bind(2) on a descriptor this process then owns;
+    // every error is a panic naming the step, and the descriptor is stashed (never closed early).
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        // SOCK_CLOEXEC: the hold outlives several `Jack` children in a gate — without it every
+        // one of them inherits the descriptor.
+        assert!(fd >= 0, "socket(2) for the port hold failed");
+        let on: libc::c_int = 1;
+        // `SO_REUSEPORT` ONLY. Adding `SO_REUSEADDR` here looks harmless and is not: `std`'s
+        // `TcpListener::bind` sets `SO_REUSEADDR` too, and two `SO_REUSEADDR` binds on a
+        // not-yet-listening socket both succeed on Linux — so the "stranger" the hold exists to
+        // refuse would get in. Measured both ways: with it, a plain bind returns Ok; without it,
+        // `EADDRINUSE`, while the stub's `SO_REUSEPORT` bind still succeeds.
+        assert!(
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                std::ptr::from_ref(&on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0,
+            "setsockopt(SO_REUSEPORT) on the port hold failed"
+        );
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        assert!(
+            libc::bind(
+                fd,
+                std::ptr::from_ref(&addr).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) == 0,
+            "bind(2) of {port} for the port hold failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        // Deliberately NOT listen(2): see the doc above.
+        HELD_PORTS.lock().expect("held-port registry").push(fd);
+    }
+}
+
+/// A port this test HOLDS, drawn below the ephemeral range rather than from it (#922).
+///
+/// `bind(0)` draws from `ip_local_port_range` (32768-60999), the pool every other client on the
+/// box draws from, and drops that draw at once, so a stranger can take the port before the stub
+/// binds it and the stub dies on `EADDRINUSE`. Below the range the two sources are disjoint by
+/// construction (the #720 rule); [`hold_port`] additionally keeps the port reserved for the whole
+/// pick-to-bind window. The cursor is seeded per process so two test binaries do not both start
+/// on the same port.
 fn a_free_port_881() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind for a free port");
-    let port = listener.local_addr().expect("free port addr").port();
-    drop(listener);
-    port
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let _ = NEXT.compare_exchange(
+        0,
+        20000 + (std::process::id() % 2000) as u16,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 32768, "ran out of ports below the ephemeral range");
+        // Bound into a LET, not the `if` condition: an `if` condition's temporary outlives the
+        // body, and a plain-held port refuses the hold's SO_REUSEPORT bind, so it must drop first.
+        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        if free {
+            hold_port(port);
+            return port;
+        }
+    }
+}
+
+/// The helper hands out a port BELOW the ephemeral pool, and HOLDS it (#922).
+///
+/// Two rules, and the second is the one #922 is about:
+///
+/// 1. below `ip_local_port_range` — `bind(0)` draws from the pool every other client on the box
+///    draws from, so a draw-then-drop there is exactly the race below (the #720 rule).
+/// 2. for the whole pick-to-bind window the port stays held: a stranger's PLAIN bind must lose
+///    while the stub's own `SO_REUSEPORT` bind still wins. Both halves are asserted on every port,
+///    because a hold that stopped the stranger but also stopped the stub would hang every caller,
+///    and a merely FREE port stops neither.
+///
+/// RED against the pre-#922 helper, which bound to test, dropped at once and returned a bare
+/// port: rule 1 holds, rule 2's `SO_REUSEPORT` assertion is what fails once a stranger lands.
+#[test]
+fn gate945_a_stub_port_is_drawn_outside_the_ephemeral_pool() {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("the kernel publishes its ephemeral range");
+    let low: u16 = range
+        .split_whitespace()
+        .next()
+        .expect("a lower bound")
+        .parse()
+        .expect("a numeric lower bound");
+
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        let port = a_free_port_881();
+        assert!(
+            port < low,
+            "the helper handed out {port}, inside the ephemeral pool from {low}: a stranger can take it before the stub binds"
+        );
+        assert!(
+            seen.insert(port),
+            "{port} handed out twice; the cursor must not rescan"
+        );
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the helper handed out {port} but did not hold it: a stranger can take it before the stub binds"
+        );
+        // The hold must not cost the stub its port: SO_REUSEPORT is how the stub still gets in.
+        let stub = socket_with_reuseport_881(port);
+        assert!(
+            stub.is_ok(),
+            "the stub cannot bind {port} over the hold ({:?}); every caller would hang",
+            stub.as_ref().err()
+        );
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "a plain bind of {port} succeeded while the stub held it with SO_REUSEPORT"
+        );
+        // `stub` drops here and releases only its own descriptor; the hold must outlive it.
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the hold was released when the stub dropped; {port} must stay reserved for the process"
+        );
+    }
+}
+
+/// Bind `port` the way a stub does, with `SO_REUSEPORT` so it may join the hold.
+fn socket_with_reuseport_881(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: a socket(2) descriptor owned here and handed to `TcpListener` exactly once.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let on: libc::c_int = 1;
+        for opt in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                std::ptr::from_ref(&on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        if libc::bind(
+            fd,
+            std::ptr::from_ref(&addr).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(std::net::TcpListener::from_raw_fd(fd))
+    }
 }
 
 /// A managed-node stub that takes [`NODE_LAG_881`] to exist, modelled on
@@ -25278,6 +25456,7 @@ fn write_slow_node_881(home: &std::path::Path) -> std::path::PathBuf {
          host, _, port = sys.argv[1].rpartition(\":\")\n\
          s = socket.socket()\n\
          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n\
          s.bind((host, int(port)))\n\
          s.listen(64)\n\
          body = b\"{}\"\n\
