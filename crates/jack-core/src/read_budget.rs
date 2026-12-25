@@ -696,12 +696,11 @@ fn read_only_command(command: &str) -> bool {
         // #907: this splitter knows nothing of redirections, so `2>&1` leaves a bare `1` and
         // `&>/dev/null` leaves `>/dev/null` as segments of their own. Neither is a program. The
         // helper above has already judged the redirect itself, so drop these rather than refuse a
-        // read over them. The descriptor test is `jack-perm`'s, so a closed descriptor's residue
-        // (`2>&-x` leaves `-x`) is dropped by the same shape rule that allowed it (#877).
+        // read over them.
         .filter(|segment| {
             !segment.is_empty()
+                && !segment.bytes().all(|b| b.is_ascii_digit())
                 && !segment.starts_with('>')
-                && !jack_perm::is_descriptor_word(segment)
         })
         .all(segment_is_read_only)
 }
@@ -714,17 +713,13 @@ fn segment_is_read_only(segment: &str) -> bool {
         // `1 1>` as a segment whose first token is the leaked descriptor `1`, never a program — and
         // `1>` is a redirect tail besides, and a closed descriptor leaves the bare `-` of `2>&-`.
         // The helper above already judged the redirect itself, so drop such residue; a segment that
-        // is nothing but residue has nothing left to check. The descriptor shape is `jack-perm`'s,
-        // so a close's residue (`2>&-x` leaves `-x`) is dropped by the same rule that allowed it —
-        // but only in FIRST position, where residue lands, since a later `-la` is a real flag.
-        .enumerate()
-        .filter(|(i, token)| {
+        // is nothing but residue has nothing left to check.
+        .filter(|token| {
             !token.is_empty()
+                && token != "-"
                 && !token.contains('>')
-                && !(token.bytes().all(|b| b.is_ascii_digit())
-                    || (*i == 0 && jack_perm::is_descriptor_word(token)))
+                && !token.bytes().all(|b| b.is_ascii_digit())
         })
-        .map(|(_, token)| token)
         .collect();
     if tokens.is_empty() {
         return true;

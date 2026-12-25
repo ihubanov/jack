@@ -62,7 +62,7 @@ pub use no_local_build::{
     LOCAL_BUILD_POLICY, LOCAL_BUILD_REMOTE_PATH,
 };
 pub use readonly::{
-    git_is_read_only, has_write_option, is_descriptor_word, is_read_only_command, ssh_is_read_only,
+    git_is_read_only, has_write_option, is_read_only_command, ssh_is_read_only,
     writes_via_redirection, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
     READ_ONLY_COMMANDS,
 };

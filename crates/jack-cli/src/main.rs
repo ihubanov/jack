@@ -238,18 +238,6 @@ mod herdr_launch;
 // caller, so a default build compiles it nowhere.
 #[cfg(feature = "live-transport")]
 mod adopt_probe;
-// #860: the live session's added roots (`/add-dir`, `/add-write-dir`), shared by the slash
-// handlers and every reader that has to honour them.
-//
-// #895 L3: NOT gated behind `live-transport`. The handler above it is, but the module is plain
-// `std` + `jack_perm`, and gating it meant the only unit tests for it compiled out of a default
-// build — a plain `cargo test` proved nothing about it. In a build that has no handler the module
-// is simply unreferenced, which is what the `dead_code` allow covers.
-#[cfg_attr(
-    not(all(feature = "live-transport", feature = "tui")),
-    allow(dead_code)
-)]
-mod added_dirs;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]

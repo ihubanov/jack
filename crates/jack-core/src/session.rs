@@ -55,9 +55,6 @@ enum Record {
     LastPrompt,
     /// The `custom-title` record (the session's name, #693).
     CustomTitle,
-    /// An `added-dir` record — a directory the operator added with `/add-dir` or `/add-write-dir`
-    /// (#860), replayed into the scope on a resume.
-    AddedDir,
     /// Any other observed record type, kept only so resume does not choke on it.
     Other,
 }
@@ -1656,67 +1653,6 @@ impl Session {
         Ok(title)
     }
 
-    /// Append the `added-dir` record for a directory the operator added (#860).
-    ///
-    /// The `/rename` route, for the same reasons: an append-only transcript makes the add a new
-    /// FACT rather than a rewrite, and the reader below replays every record, so a resumed session
-    /// gets its scope back without a flag. `write` marks which half — a `/add-write-dir` grant is
-    /// restored as a grant, not silently demoted to a read.
-    ///
-    /// # Errors
-    ///
-    /// [`io::Error`] if the record cannot be durably written.
-    pub fn record_added_dir(&mut self, path: &Path, write: bool) -> io::Result<()> {
-        self.write_line(&json!({
-            "type": "added-dir",
-            "path": path.display().to_string(),
-            "write": write,
-            "sessionId": self.id,
-            "timestamp": now_rfc3339_millis(),
-        }))
-    }
-
-    /// The directories this transcript records as added, in order, each with its grant flag (#860).
-    ///
-    /// Read back from the transcript rather than held in memory, exactly as `custom_title` is: a
-    /// resumed session's scope is whatever the store says, and there is no second store to drift.
-    /// A path added twice is returned once, keeping the LAST flag — a later `/add-write-dir` on an
-    /// earlier `/add-dir` root upgrades it, and the reverse leaves the grant in place.
-    ///
-    /// # Errors
-    ///
-    /// [`io::Error`] if the transcript cannot be read.
-    pub fn added_dirs(&self) -> io::Result<Vec<(PathBuf, bool)>> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        };
-        let mut added: Vec<(PathBuf, bool)> = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if value.get("type").and_then(Value::as_str) != Some("added-dir") {
-                continue;
-            }
-            let Some(path) = value.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            let write = value.get("write").and_then(Value::as_bool).unwrap_or(false);
-            let path = PathBuf::from(path);
-            match added.iter_mut().find(|(seen, _)| *seen == path) {
-                Some((_, seen_write)) => *seen_write |= write,
-                None => added.push((path, write)),
-            }
-        }
-        Ok(added)
-    }
-
     /// Build the shared `user`/`assistant` envelope; `uuid`/tool-result extras are set by callers.
     fn envelope(&self, kind: &str, message: &Message) -> Value {
         json!({
@@ -1814,12 +1750,8 @@ impl Session {
                     messages.push(message);
                 }
                 // Bookkeeping: named by `parse_record` for the external reader's contract, but
-                // none of it is a message, so resume replays none of it. `AddedDir` (#860) is
-                // replayed by `added_dirs`, not by the message list.
-                Record::QueueOperation
-                | Record::LastPrompt
-                | Record::CustomTitle
-                | Record::AddedDir => {}
+                // none of it is a message, so resume replays none of it.
+                Record::QueueOperation | Record::LastPrompt | Record::CustomTitle => {}
                 Record::Other => {}
             }
         }
@@ -1850,7 +1782,6 @@ fn parse_record(value: &Value) -> Record {
         Some("queue-operation") => Record::QueueOperation,
         Some("last-prompt") => Record::LastPrompt,
         Some("custom-title") => Record::CustomTitle,
-        Some("added-dir") => Record::AddedDir,
         _ => Record::Other,
     }
 }

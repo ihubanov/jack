@@ -155,10 +155,7 @@ pub fn write_roots_of(workspace_root: &Path, extra_write_roots: &[PathBuf]) -> V
 pub struct WriteScopeEngine {
     inner: Arc<dyn PermissionEngine>,
     /// The explicit `--add-write-dir` roots: under one of these a write needs no prompt.
-    ///
-    /// A cell (#860): `/add-write-dir` grants a root mid-session, and the very next write must
-    /// already be inside it rather than waiting for a relaunch.
-    extra_roots: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    extra_roots: Vec<PathBuf>,
     /// `false` for a launch whose permission mode is `bypassPermissions`/`--no-guardrails`: the
     /// operator turned every prompt off, so asking about a path would convert "bypass" into a
     /// refusal (Ask with no approver fails closed). Defaults to `true`.
@@ -174,16 +171,9 @@ impl WriteScopeEngine {
     pub fn new(inner: Arc<dyn PermissionEngine>, extra_roots: Vec<PathBuf>) -> Self {
         Self {
             inner,
-            extra_roots: Arc::new(std::sync::Mutex::new(extra_roots)),
+            extra_roots,
             enabled: true,
         }
-    }
-
-    /// Share a root cell the session widens later (#860) — `/add-write-dir`.
-    #[must_use]
-    pub fn with_shared_roots(mut self, roots: Arc<std::sync::Mutex<Vec<PathBuf>>>) -> Self {
-        self.extra_roots = roots;
-        self
     }
 
     /// Arm or disarm the gate. Disarmed only where the launch's mode already answers every prompt
@@ -316,13 +306,7 @@ impl WriteScopeEngine {
         // receive the same list — the gate gets `[cwd] + add_write_dir`, `bash.rs` only `[cwd]` —
         // so the shell is the stricter of the two (see `write_roots_of`); that asymmetry is the
         // safe direction and is not a claim of parity.
-        // #860: read through the cell, so a `/add-write-dir` grant made earlier this session is
-        // already in force here.
-        let granted = self
-            .extra_roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let roots = write_roots_of(&ctx.workspace_root, &granted);
+        let roots = write_roots_of(&ctx.workspace_root, &self.extra_roots);
         if roots.iter().any(|root| target.starts_with(root)) {
             return None;
         }
