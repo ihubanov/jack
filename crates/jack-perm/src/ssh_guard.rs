@@ -1592,9 +1592,7 @@ fn copy_remote_operands(
         // DESTINATION only. As a SOURCE, `host:path` with a bare path is the ordinary remote form —
         // `scp build:notes /tmp/y` means "fetch `~/notes` off `build`" — so applying it to sources
         // loses the source entirely. The destination is the last operand.
-        let is_destination = !segment.words[(position + 1)..]
-            .iter()
-            .any(|later| !later.text.starts_with('-'));
+        let is_destination = !has_later_operand(program, &segment.words, position);
         if let Some(host) = remote_host_of_spec(&word.text) {
             // A LOOPBACK target runs on this machine (`scp localhost:/x /tmp/y`), exactly as a
             // loopback `ssh` destination does, so its path is a LOCAL path.
@@ -1605,6 +1603,33 @@ fn copy_remote_operands(
         }
         position += 1;
     }
+}
+
+/// Whether a non-option OPERAND follows `position`, skipping options and the values they consume.
+///
+/// #890 L2: "no later word that is not an option" counted an option's VALUE as an operand, so a
+/// trailing option after the destination (`scp a:/x b:notes -o Foo`) made the destination read as a
+/// SOURCE and ranged a local path. An option is skipped together with the value it consumes, and
+/// the shared [`copy_option_takes_value`] rule keeps "consumes" agreeing with the operand walk
+/// above — one rule, the same one that decides whether a word after an option is a value.
+fn has_later_operand(program: &str, words: &[WordSpan], position: usize) -> bool {
+    let mut later = position + 1;
+    while let Some(word) = words.get(later) {
+        if word.text == "--" {
+            later += 1;
+            continue;
+        }
+        if word.text.starts_with('-') && word.text.len() > 1 {
+            later += if copy_option_takes_value(program, &word.text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Range one remote word, unless a substitution in it is expanded LOCALLY.
@@ -2038,6 +2063,42 @@ mod tests {
             ["build.example:/srv/x"]
         );
         let _ = std::fs::remove_file(&fixture);
+    }
+
+    /// #890 L1: `-Si /key host cmd` is getopt BUNDLING — `S` carrying the attached value `i` — so the
+    /// bundle consumes no word and the remote command behind the destination stays ranged. Pinned
+    /// because the reading before it stepped over `/key`, leaving it an operand and the destination
+    /// only one word away from being read as a source.
+    #[test]
+    fn an_attached_bundle_value_leaves_the_remote_command_ranged() {
+        assert_eq!(
+            ranged("ssh -Si /key build.example /etc/shadow"),
+            ["build.example", "/etc/shadow"]
+        );
+        // The spaced control: here `S` really DOES take the next word, so `/key` is consumed and
+        // `build.example` is the destination — only the command behind it is ranged.
+        assert_eq!(
+            ranged("ssh -S /key build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+    }
+
+    /// #890 L2: a TRAILING option after the destination counted its VALUE as an operand, so the
+    /// destination was read as a SOURCE and F7's strict source rule ranged a local path. An option
+    /// is now skipped together with the value it consumes when looking for a later operand.
+    #[test]
+    fn a_trailing_option_value_is_not_read_as_an_operand() {
+        assert_eq!(
+            ranged("scp build.example:/srv/x nothere:notes -o Foo"),
+            ["build.example:/srv/x"]
+        );
+        // Controls: an option BETWEEN the operands already worked and still does, and a plain
+        // two-operand copy keeps ranging its remote source.
+        assert_eq!(
+            ranged("scp -o Foo build.example:/srv/x nothere:notes"),
+            ["build.example:/srv/x"]
+        );
+        assert_eq!(ranged("rsync build:notes /tmp/y"), ["build:notes"]);
     }
 
     /// #890 F2: a joined `-oKEY=value` carries its value inline, so it consumes no following word.
