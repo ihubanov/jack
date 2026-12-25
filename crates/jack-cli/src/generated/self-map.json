@@ -186,6 +186,7 @@
         "status",
         "schedules",
         "part",
+        "quiet",
         "quit",
         "exit",
         "restart",
@@ -1043,6 +1044,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_SCRATCH_ROOT",
+          "path": "crates/jack-core/src/scratch.rs"
+        },
+        {
           "name": "JACK_SCRATCH_TMPDIR",
           "path": "crates/jack-core/src/scratch.rs"
         },
@@ -1811,6 +1816,15 @@
           ]
         },
         {
+          "action": "full-transcript",
+          "chords": [
+            "ctrl+f"
+          ],
+          "hints": [
+            "^F"
+          ]
+        },
+        {
           "action": "toggle-thinking",
           "chords": [
             "ctrl+r"
@@ -2441,6 +2455,7 @@
         "--plugin-dir": "Load plugins from a directory for this session. Repeatable",
         "--print": "Print the response and exit (non-interactive)",
         "--provider": "Provider wire adapter: openai-compat, or the default Messages API",
+        "--quiet": "Show tool calls, thoughts and narration as one line each (interactive only)",
         "--replay-user-messages": "Re-emit user messages read from stdin back onto stdout (only with `--input-format=stream-json` + `--output-format=stream-json`)",
         "--resume": "Resume a session by ID, or (with no ID) pick one from this folder",
         "--session-id": "Use a specific session ID (must be a valid UUID)",

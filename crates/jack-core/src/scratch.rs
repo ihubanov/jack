@@ -7,6 +7,12 @@
 //! temp directory lands there "without the model choosing it". Instruction-only was explicitly
 //! rejected: this is enforced in code, the same shape as #515 (a judge decides, the code acts).
 //!
+//! **#886 — the root is disk-first.** `<temp root>` used to be `std::env::temp_dir()`, which is
+//! tmpfs on a stock Linux host: every scratch byte was RAM in the session's cgroup, and one 4.4 GB
+//! file from a Bash child OOM-killed a 5 GB lane. [`scratch_root_with`] now refuses a tmpfs root by
+//! default and answers a disk one (`/var/tmp`, then the cache home); `JACK_SCRATCH_ROOT` overrides
+//! it. The layout below the root, and every cleanup path, are unchanged.
+//!
 //! ## Stage scope
 //!
 //! This module carries the **stage-1** half — the resolver and the flag — and the **session-end
@@ -674,7 +680,123 @@ fn safe_segment(raw: &str, fallback: &str) -> String {
 /// unreachable.
 #[must_use]
 pub fn temp_root_from_process() -> PathBuf {
-    std::env::temp_dir()
+    scratch_root_from_process()
+}
+
+/// The environment variable that overrides the scratch root outright (#886).
+pub const ROOT_ENV: &str = "JACK_SCRATCH_ROOT";
+
+/// The segment appended to the cache home for the disk fallback (#886).
+const CACHE_SCRATCH: &str = "jack/scratch";
+
+/// Pick the root the session scratch tree hangs under (#886).
+///
+/// #886: `/tmp` is **tmpfs** on a stock Linux host, so every byte a tool process writes there is
+/// RAM charged to the session's own cgroup. One unbounded `mktemp` file — 4.4 GB of voice-gate rows
+/// from a single Bash child — filled a 5 GB lane cap and the OOM killer ended a 31 h session
+/// mid-push. So the root moves to disk by default, and the temp dir is used only where it is *not*
+/// tmpfs: the rule is about the mount, never about the name.
+///
+/// Decision order, each candidate skipped when it is unusable:
+///
+/// 1. `JACK_SCRATCH_ROOT`, used verbatim when it is absolute;
+/// 2. the temp dir, when it is not tmpfs — a host that already points `TMPDIR` at disk keeps the
+///    pre-#886 behaviour byte for byte, and macOS (whose `TMPDIR` is disk) is unaffected;
+/// 3. `/var/tmp`, the conventional disk-backed temporary directory. FHS has it surviving reboots,
+///    which is what the `jack gc` backstop wants; skipped when it is tmpfs (a container may mount it
+///    so) or absent;
+/// 4. `$XDG_CACHE_HOME/jack/scratch`, or `~/.cache/jack/scratch`, on the operator's own disk;
+/// 5. the temp dir regardless — a RAM scratch still beats no scratch.
+///
+/// **Pure**: every probe is injected, so no case depends on what the machine running the tests has
+/// mounted. The environment reads that are genuinely needed live in
+/// [`scratch_root_from_process`].
+///
+/// The layout *below* the root is unchanged — [`resolve`] still appends `jack-<uid>/s/<leaf>` — so
+/// the `jack gc` walk-up and the socket shortening keep working against any root answered here.
+#[must_use]
+pub fn scratch_root_with(
+    temp_dir: Option<PathBuf>,
+    override_root: Option<PathBuf>,
+    is_tmpfs: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+    cache_home: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(root) = override_root {
+        if root.is_absolute() {
+            return root;
+        }
+    }
+    let temp_is_tmpfs = temp_dir.as_deref().is_some_and(&is_tmpfs);
+    if let Some(temp) = temp_dir.as_deref() {
+        if !temp_is_tmpfs {
+            return temp.to_path_buf();
+        }
+    }
+    let disk_var_tmp = Path::new("/var/tmp");
+    if !is_tmpfs(disk_var_tmp) && exists(disk_var_tmp) {
+        return disk_var_tmp.to_path_buf();
+    }
+    if let Some(cache) = cache_home {
+        if cache.is_absolute() {
+            return cache.join(CACHE_SCRATCH);
+        }
+    }
+    temp_dir.unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// [`scratch_root_with`] over the live environment and filesystem (#886).
+#[must_use]
+pub fn scratch_root_from_process() -> PathBuf {
+    let override_root = std::env::var_os(ROOT_ENV).map(PathBuf::from);
+    let cache_home = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    scratch_root_with(
+        Some(std::env::temp_dir()),
+        override_root,
+        on_tmpfs_mount,
+        Path::exists,
+        cache_home,
+    )
+}
+
+/// Whether `path` sits on a tmpfs mount, from its filesystem magic (#886).
+///
+/// A path that cannot be probed answers `false`: an unreadable candidate is treated as ordinary
+/// disk, so a permissions blip cannot flap the root to a worse one.
+/// Public so a test can run the REAL probe against a genuine tmpfs — otherwise nothing
+/// would prove the probe detects tmpfs at all.
+#[cfg(target_os = "linux")]
+pub fn on_tmpfs_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `statfs` fills a plain struct, and `c` is a valid NUL-terminated path.
+    let mut out = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(c.as_ptr(), out.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: the zero return means `statfs` initialised the struct.
+    let fs = unsafe { out.assume_init() };
+    // `TMPFS_MAGIC` from `linux/magic.h`; spelled out because not every `libc` version exports it.
+    const TMPFS_MAGIC: i128 = 0x0102_1994;
+    // Compare in one fixed type: `f_type` is `i64` on gnu but `u64` on musl (and `i32` on a 32-bit
+    // target), so a bare `==` against the constant does not even typecheck on musl — that was the
+    // red arm64-musl release build. An `as` cast would fix musl and then trip clippy's
+    // `unnecessary_cast` on gnu, where the cast is a no-op. `i128` is the one width wider than all
+    // three, and `From` into it exists for every narrower integer of BOTH signs (`u128` would not
+    // do: it has no `From<i64>`, so the gnu side would not compile either), so this widens on every
+    // target with no cast to deny and no sign to reconcile.
+    i128::from(fs.f_type) == TMPFS_MAGIC
+}
+
+/// Off Linux the temp dir is already on disk, so nothing is probed (#886).
+#[cfg(not(target_os = "linux"))]
+pub fn on_tmpfs_mount(_path: &Path) -> bool {
+    false
 }
 
 /// Point **this process's** `TMPDIR`/`TMP` at `dir`.
@@ -806,8 +928,9 @@ pub fn session_scratch() -> Option<PathBuf> {
 ///
 /// The operator ruling on #743: "a helper put 36 scratch files in /tmp (laptop RAM) instead of its
 /// tree. … Write scratch into the worktree's `.tmp-*` dir, never `/tmp`." The session scratch of
-/// [#session_scratch] lives under the **temp root**, which is `/tmp` on a stock Linux box (a small
-/// tmpfs); a child that needs a scratch space is therefore given one inside the checkout it edits,
+/// [#session_scratch] lives under the **temp root**, which since #886 is a disk directory rather
+/// than a tmpfs one; a child that needs a scratch space is still given one inside the checkout it
+/// edits,
 /// named `.tmp-*` so the repository's own `/.tmp-*/` ignore rule keeps it out of `git status`.
 ///
 /// `root` is the root the child's tools actually run in (the lead's live working tree, or the

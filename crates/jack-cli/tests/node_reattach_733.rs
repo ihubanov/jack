@@ -661,11 +661,9 @@ fn a_served_memory_is_carried_and_still_stops_at_the_tag() {
 /// The last marker is the answer: an earlier round's result must not be picked.
 #[test]
 fn the_newest_result_wins_over_an_earlier_round() {
-    let body = [
-        r#"{"text":"[[SAGE:MEMORY]]\n- EARLIER round memory\n</tool_output>"}"#,
-        r#"{"text":"sage_recall failed: unreachable at http://127.0.0.1:20000: connect refused\n</tool_output>"}"#,
-    ]
-    .concat();
+    let body = format!(
+        r#"{{"text":"[[SAGE:MEMORY]]\n- EARLIER round memory\n</tool_output>"}}{{"text":"sage_recall failed: unreachable at http://127.0.0.1:20000: connect refused\n</tool_output>"}}"#
+    );
     let window = recall_window(&body).expect("the newest result is in the body");
     assert!(window.starts_with("sage_recall failed:"));
     assert!(!window.contains("EARLIER"));

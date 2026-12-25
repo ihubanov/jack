@@ -572,7 +572,9 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 pub(crate) fn sweep_stale_scratch() {
     let summary = sweep_stale_scratch_with(
-        real_temp_root(std::env::temp_dir()),
+        // #886: the root is no longer `std::env::temp_dir()` verbatim — it is disk-first, and a
+        // sweep that scanned the temp dir would miss every tree under the new root.
+        real_temp_root(jack_core::scratch::scratch_root_from_process()),
         &crate::config_home(),
         STALE_GRACE,
         &Live::discover(&crate::config_home()),
