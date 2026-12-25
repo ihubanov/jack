@@ -379,21 +379,63 @@ impl SessionStore {
         self.project_dir().join(format!("{id}.{TRANSCRIPT_EXT}"))
     }
 
-    /// #850 (854.md F1): what the records of `id` already hold against the image budget —
+    /// #850 (854.md F1): what the records of `id` already hold against the OPERATOR image budget —
     /// `(image count, decoded image bytes)`. Counted from the same parsed records `admit_image`
     /// writes, so a resumed session is handed the allowance actually LEFT, not a fresh one.
     ///
     /// On the STORE rather than on a session because the session does not exist yet when it is
     /// needed: `Session::open` is an associated function, and the budget has to be seeded before
     /// the value is built.
+    ///
+    /// #920: the USER rows only. A top-level image on an assistant row is a sampling answer and is
+    /// recounted by [`Session::recorded_tool_image_totals`] instead; without this guard a resume
+    /// would charge that one picture against BOTH allowances.
     fn recorded_image_totals(&self, id: &str) -> io::Result<(usize, usize)> {
         let mut count = 0usize;
         let mut bytes = 0usize;
         for message in Session::read_records(&self.transcript_path(id))?.0 {
             for block in &message.content {
                 if let ContentBlock::Image { data, .. } = block {
+                    if message.role != Role::User {
+                        continue;
+                    }
                     count += 1;
                     bytes = bytes.saturating_add(decoded_len(data));
+                }
+            }
+        }
+        Ok((count, bytes))
+    }
+
+    /// #920: what the records of `id` hold against the TOOL image allowance, the other half of the
+    /// recount. Counted is exactly what [`Session::bound_tool_images`] charges: an image inside a
+    /// tool result, and a top-level image on an ASSISTANT row (an MCP sampling answer). A top-level
+    /// image on a user row belongs to the operator allowance and is not counted here, so the two
+    /// cannot double-charge the same picture on a resume.
+    ///
+    /// The two shapes must stay in step. A shape charged to write but not recounted here is a hole
+    /// a resume drives through: the allowance refills and the same images are filed again.
+    fn recorded_tool_image_totals(&self, id: &str) -> io::Result<(usize, usize)> {
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        let mut charge = |data: &str| {
+            count += 1;
+            bytes = bytes.saturating_add(decoded_len(data));
+        };
+        for message in Session::read_records(&self.transcript_path(id))?.0 {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolResult { content, .. } => {
+                        for item in tool_images(content) {
+                            if let Some((data, _)) = image_payload(item) {
+                                charge(data);
+                            }
+                        }
+                    }
+                    ContentBlock::Image { data, .. } if message.role == Role::Assistant => {
+                        charge(data);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1126,18 +1168,134 @@ pub fn resolve_session(
     })
 }
 
-/// #850: the whole session's image budget for the RECORD, in decoded bytes. 32 MiB is roughly two
+/// #850: the OPERATOR's image budget for the RECORD, in decoded bytes. 32 MiB is roughly two
 /// dozen full-size screenshots — past that the jsonl is a liability rather than a record. The live
 /// request is untouched by this; it is only the on-disk copy that is bounded.
+///
+/// #920: this is NOT the record's whole budget — it bounds what the OPERATOR pastes, and only
+/// that. A tool result and an MCP sampling answer have their own
+/// [`IMAGE_RECORD_TOOL_BUDGET_BYTES`], so neither producer can starve the other. The count cap
+/// below is the operator's too; [`IMAGE_RECORD_MAX_IMAGE_BYTES`] is the one that holds for every
+/// producer.
 pub const IMAGE_RECORD_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
-/// #850: how many images a single session record keeps, as a hard count cap beside the byte
+/// #850: how many OPERATOR images a session record keeps, as a hard count cap beside the byte
 /// budget — a flood of tiny images must not get through just because it is small.
+///
+/// #920: the operator's count only. Tool images have [`IMAGE_RECORD_TOOL_MAX_COUNT`].
 pub const IMAGE_RECORD_MAX_COUNT: usize = 64;
 
 /// #850: one image's hard cap IN THE RECORD, in decoded bytes. Larger than this and the payload is
 /// not written even into an empty budget: a single 10 MB paste must not blow the file on its own.
+///
+/// #920: this one DOES hold for every producer — it is enforced in [`admit_image_shape`], which
+/// both allowances run before they judge anything, so it is a property of the picture rather than
+/// of who sent it. The two cues above it are the ones that split.
 pub const IMAGE_RECORD_MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// #920: the tool-image allowance, on the same magnitudes as the operator's and deliberately
+/// SEPARATE from it. A tool result or an MCP sampling answer is not the operator's paste, so a
+/// session full of tool screenshots must not leave the operator's own image refused — which is
+/// what one shared counter did once the tool path was bounded at all.
+pub const IMAGE_RECORD_TOOL_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// #920: how many tool images a session record keeps, the count half of the tool allowance.
+pub const IMAGE_RECORD_TOOL_MAX_COUNT: usize = 64;
+
+/// #920: validate an image payload and return its decoded size — the checks EVERY producer shares.
+///
+/// Hoisted so the operator path and the tool path cannot drift: both refuse an empty or truncated
+/// payload, an unsupported media type and an over-cap image, and only afterwards differ in which
+/// allowance they charge. The per-image cap lives here because it is a property of the picture, not
+/// of who sent it.
+fn admit_image_shape(data: &str, media_type: &str) -> Result<usize, String> {
+    if data.is_empty() {
+        return Err("empty payload".to_string());
+    }
+    // Base64 alphabet only, and 4 characters per 3 bytes means a length not divisible by 4 is
+    // truncated. `=` padding only ever trails, so the alphabet check covers it.
+    if data.len() % 4 != 0
+        || !data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err("payload is not valid base64".to_string());
+    }
+    if !matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        // 854.md: the one RAW interpolation in the marker, and on the MCP sampling path the media
+        // type comes from a server. Escaped and bounded it can neither carry a newline that splits
+        // the marker across record lines nor pad the row.
+        let shown: String = media_type
+            .chars()
+            .take(48)
+            .flat_map(char::escape_default)
+            .collect();
+        return Err(format!("unsupported media type {shown}"));
+    }
+    let size = decoded_len(data);
+    // The hard per-image cap. A ~10 MB paste is attachable to the LIVE request, which is why the
+    // downscaler may legitimately leave one that size (clipboard.rs) — it just must not be written
+    // into every transcript that mentions it.
+    if size > IMAGE_RECORD_MAX_IMAGE_BYTES {
+        return Err(human_size(size));
+    }
+    Ok(size)
+}
+
+/// #920: the image blocks inside one tool-result `content` value, in the stored Messages shape.
+fn tool_images(content: &Value) -> impl Iterator<Item = &Value> {
+    let items: &[Value] = match content {
+        Value::Array(items) => items,
+        _ => &[],
+    };
+    items.iter().filter(|item| image_payload(item).is_some())
+}
+
+/// #920: the `(data, media_type)` of one stored image block. Reads the same shape
+/// `block_from_wire` reads, including its `mimeType` spelling, so the two cannot disagree.
+///
+/// #927: borrowed. A payload is megabytes, and most callers only ask *whether* the block is an
+/// image (`tool_images(..).next().is_some()`), so copying the base64 to answer that was waste.
+fn image_payload(value: &Value) -> Option<(&str, &str)> {
+    if value.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let source = value.get("source")?;
+    let data = source.get("data").and_then(Value::as_str)?;
+    let media_type = source
+        .get("media_type")
+        .or_else(|| source.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    Some((data, media_type))
+}
+
+/// #927: the transcript-only side field of a tool result, with its image base64 dropped but its
+/// metadata kept — `type`, media type, original size, and the decoded bytes the base64 stood for.
+///
+/// Measured on 14 days of real transcripts: 159 tool results carried an image in `content` and
+/// 124 carried the SAME image again in `toolUseResult`, 38.3 MB of it. The bytes are needed once,
+/// and the content block is the copy resume, the viewer and the #841 rows already read.
+///
+/// Stripped for an ADMITTED image and a REFUSED one alike. A refusal replaces the content block
+/// with a text marker, so the payload is in neither copy; keeping the base64 in the side field
+/// would leave the whole 12 MiB in the file the refusal was meant to shrink.
+///
+/// Gated on the payload's own `type`: a document Read rides the same `file.base64` shape and its
+/// short string content is the ONLY other copy, so a pdf's bytes must survive.
+fn strip_side_payload(tool_use_result: Option<Value>, decoded: usize) -> Option<Value> {
+    let mut value = tool_use_result?;
+    if value.get("type").and_then(Value::as_str) != Some("image") {
+        return Some(value);
+    }
+    let file = value.get_mut("file")?.as_object_mut()?;
+    file.remove("base64");
+    file.insert("bytes".into(), Value::from(decoded));
+    Some(value)
+}
 
 /// #850: the DECODED size of a base64 payload, without decoding it. Every 4 characters carry 3
 /// bytes, less the `=` padding (one byte per `=`, of which base64 has at most two).
@@ -1206,6 +1364,9 @@ pub struct Session {
     /// The totals belong to the TRANSCRIPT: `open` recounts them from the records (854.md F1), so a
     /// `--resume` continues the budget instead of refilling it.
     image_bytes_recorded: usize,
+    /// #920: the TOOL allowance's own spend, never the operator's.
+    tool_image_bytes_recorded: usize,
+    tool_images_recorded: usize,
     /// #850: attachments past this count never enter the record, whatever the byte budget says.
     images_recorded: usize,
     /// #753: this session's exclusive open lock, held for as long as this handle lives.
@@ -1267,18 +1428,23 @@ impl Session {
         // bounded the file's growth RATE and not its size — measured at 35,100,000 decoded bytes
         // against a 33,554,432 budget after a single resume. Recount what the records being opened
         // already hold, so a resumed session CONTINUES the budget instead of refilling it.
-        let (last_uuid, last_assistant_uuid, images_recorded, image_bytes_recorded): (
-            Option<String>,
-            Option<String>,
-            usize,
-            usize,
-        ) = match existing {
+        let (
+            last_uuid,
+            last_assistant_uuid,
+            images_recorded,
+            image_bytes_recorded,
+            tool_images_recorded,
+            tool_image_bytes_recorded,
+        ): (Option<String>, Option<String>, usize, usize, usize, usize) = match existing {
             Some(_) if path.is_file() => {
                 let (_, last, last_asst) = Self::read_records(&path)?;
                 let (count, bytes) = store.recorded_image_totals(id)?;
-                (last, last_asst, count, bytes)
+                // #920: the tool half is recounted on its own, in the same pass of the same
+                // records, so a resumed session continues BOTH allowances from what it holds.
+                let (tool_count, tool_bytes) = store.recorded_tool_image_totals(id)?;
+                (last, last_asst, count, bytes, tool_count, tool_bytes)
             }
-            _ => (None, None, 0, 0),
+            _ => (None, None, 0, 0, 0, 0),
         };
 
         // #896: a session with NO transcript leaves no file behind here. A launch that is exited
@@ -1319,6 +1485,8 @@ impl Session {
             turn_stop_reason: None,
             image_bytes_recorded,
             images_recorded,
+            tool_image_bytes_recorded,
+            tool_images_recorded,
             lock,
         })
     }
@@ -1451,11 +1619,13 @@ impl Session {
         let mut content = vec![ContentBlock::Text {
             text: text.to_string(),
         }];
-        // #850 (MEDIUM): every attachment is checked against the per-image cap, the session's
-        // image count and its byte budget BEFORE it reaches the file. An image that does not make
-        // it is not silently dropped: its label is already in `text`, so the omission is recorded
-        // beside it and the transcript shows the picture was sent live and merely not filed. The
-        // live request is built from the same blocks and is untouched by any of this.
+        // #850 (MEDIUM): every OPERATOR attachment is checked against the per-image cap, the
+        // image count and the byte budget BEFORE it reaches the file. #920: that is the OPERATOR
+        // allowance only — a tool result or a sampling answer reaches the file by `record_message`,
+        // which `bound_tool_images` bounds separately on the TOOL allowance. An image that does not
+        // make it is not silently dropped: its label is already in `text`, so the omission is
+        // recorded beside it and the transcript shows the picture was sent live and merely not
+        // filed. The live request is built from the same blocks and is untouched by any of this.
         let mut spent_bytes = self.image_bytes_recorded;
         let mut spent_count = self.images_recorded;
         for block in images {
@@ -1509,43 +1679,141 @@ impl Session {
         spent_bytes: usize,
         spent_count: usize,
     ) -> Result<usize, String> {
-        if data.is_empty() {
-            return Err("empty payload".to_string());
-        }
-        // Base64 alphabet only, and 4 characters per 3 bytes means a length not divisible by 4 is
-        // truncated. `=` padding only ever trails, so the alphabet check covers it.
-        if data.len() % 4 != 0
-            || !data
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-        {
-            return Err("payload is not valid base64".to_string());
-        }
-        if !matches!(
-            media_type,
-            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-        ) {
-            // 854.md: the one RAW interpolation in the marker, and on the MCP sampling path the
-            // media type comes from a server. Escaped and bounded it can neither carry a newline
-            // that splits the marker across record lines nor pad the row.
-            let shown: String = media_type
-                .chars()
-                .take(48)
-                .flat_map(char::escape_default)
-                .collect();
-            return Err(format!("unsupported media type {shown}"));
-        }
-        let size = decoded_len(data);
-        // The hard per-image cap. A ~10 MB paste is attachable to the LIVE request, which is why
-        // the downscaler may legitimately leave one that size (clipboard.rs) — it just must not be
-        // written into every transcript that mentions it.
-        if size > IMAGE_RECORD_MAX_IMAGE_BYTES {
-            return Err(human_size(size));
-        }
+        // #920: the shape checks are shared with the tool path; only the caps differ.
+        let size = admit_image_shape(data, media_type)?;
         if spent_count >= IMAGE_RECORD_MAX_COUNT {
             return Err(human_size(size));
         }
         if spent_bytes.saturating_add(size) > IMAGE_RECORD_BUDGET_BYTES {
+            return Err(human_size(size));
+        }
+        Ok(size)
+    }
+
+    /// #920: bound the images a LOOP-PRODUCED message carries, replacing each over-allowance
+    /// payload with the same named marker the operator path writes. `None` when the message
+    /// carries no image, so an ordinary tool result is never cloned.
+    ///
+    /// Two shapes reach the file here and neither used to be looked at: an image inside a
+    /// `ContentBlock::ToolResult` (a Read tool, an MCP call), and a top-level
+    /// `ContentBlock::Image` on an ASSISTANT message, which is what an MCP sampling answer
+    /// records. A top-level image on a `Role::User` message is NOT charged here — it arrived
+    /// through [`Session::record_prompt_with_images`], has already been judged by the operator
+    /// path and has already spent the operator allowance. That split is what keeps the two
+    /// allowances from consuming each other.
+    fn bound_tool_images(&mut self, message: &Message) -> Option<Message> {
+        let charges_top_level = message.role == Role::Assistant;
+        let carries = message.content.iter().any(|block| match block {
+            ContentBlock::ToolResult { content, .. } => tool_images(content).next().is_some(),
+            ContentBlock::Image { .. } => charges_top_level,
+            _ => false,
+        });
+        if !carries {
+            return None;
+        }
+        let mut spent_bytes = self.tool_image_bytes_recorded;
+        let mut spent_count = self.tool_images_recorded;
+        let mut out = message.clone();
+        let mut judged = Vec::with_capacity(out.content.len());
+        for block in std::mem::take(&mut out.content) {
+            match block {
+                // A top-level image is judged in place, and the marker takes its slot.
+                ContentBlock::Image { data, media_type } if charges_top_level => {
+                    match self.admit_tool_image(&data, &media_type, spent_bytes, spent_count) {
+                        Ok(size) => {
+                            spent_bytes = spent_bytes.saturating_add(size);
+                            spent_count += 1;
+                            judged.push(ContentBlock::Image { data, media_type });
+                        }
+                        Err(why) => judged.push(ContentBlock::Text {
+                            text: format!("[image omitted from record ({why})]"),
+                        }),
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    tool_use_result,
+                    is_error,
+                } => {
+                    let serde_json::Value::Array(items) = content else {
+                        judged.push(ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            tool_use_result,
+                            is_error,
+                        });
+                        continue;
+                    };
+                    let mut kept = Vec::with_capacity(items.len());
+                    let mut side = tool_use_result;
+                    for item in items {
+                        let Some((data, media_type)) = image_payload(&item) else {
+                            kept.push(item);
+                            continue;
+                        };
+                        // #927: the bytes are kept ONCE. Whether the block below admits or
+                        // refuses the image, the side field keeps only its metadata — a refused
+                        // payload is in NO copy otherwise, which would leave the whole of an
+                        // over-allowance image in the file the refusal was meant to bound.
+                        if side
+                            .as_ref()
+                            .and_then(|v| v.get("file"))
+                            .is_some_and(|f| f.get("base64").is_some())
+                        {
+                            side = strip_side_payload(side.take(), decoded_len(data));
+                        } else if side.is_none() {
+                            // The result carried no side field, so the wire content was its only
+                            // copy: record the metadata here rather than copy the array wholesale
+                            // at the write below. On the BLOCK, because the reader reads this key
+                            // back from the block (`block_from_wire`), not from the record envelope.
+                            side = Some(json!({
+                                "type": "image",
+                                "file": { "type": media_type, "bytes": decoded_len(data) },
+                            }));
+                        }
+                        match self.admit_tool_image(data, media_type, spent_bytes, spent_count) {
+                            Ok(size) => {
+                                spent_bytes = spent_bytes.saturating_add(size);
+                                spent_count += 1;
+                                kept.push(item);
+                            }
+                            Err(why) => kept.push(json!({
+                                "type": "text",
+                                "text": format!("[image omitted from record ({why})]"),
+                            })),
+                        }
+                    }
+                    judged.push(ContentBlock::ToolResult {
+                        tool_use_id,
+                        content: serde_json::Value::Array(kept),
+                        tool_use_result: side,
+                        is_error,
+                    });
+                }
+                other => judged.push(other),
+            }
+        }
+        out.content = judged;
+        self.tool_image_bytes_recorded = spent_bytes;
+        self.tool_images_recorded = spent_count;
+        Some(out)
+    }
+
+    /// #920: as [`Session::admit_image`], against the TOOL allowance, so a tool image is refused
+    /// on its own merit without spending what the operator may still want.
+    fn admit_tool_image(
+        &self,
+        data: &str,
+        media_type: &str,
+        spent_bytes: usize,
+        spent_count: usize,
+    ) -> Result<usize, String> {
+        let size = admit_image_shape(data, media_type)?;
+        if spent_count >= IMAGE_RECORD_TOOL_MAX_COUNT {
+            return Err(human_size(size));
+        }
+        if spent_bytes.saturating_add(size) > IMAGE_RECORD_TOOL_BUDGET_BYTES {
             return Err(human_size(size));
         }
         Ok(size)
@@ -1579,6 +1847,11 @@ impl Session {
     ///
     /// [`io::Error`] if the record cannot be durably written.
     pub fn record_message(&mut self, message: &Message) -> io::Result<()> {
+        // #920: a tool result or an MCP sampling answer can carry images and reaches the file
+        // HERE, where nothing used to look at them. Bound before the envelope, so what is
+        // written is what was bounded; the caller's live request is untouched.
+        let bounded = self.bound_tool_images(message);
+        let message = bounded.as_ref().unwrap_or(message);
         match message.role {
             Role::Assistant => {
                 // #722: an assistant message with NO content blocks is the absence of a reply, not
@@ -1646,7 +1919,21 @@ impl Session {
                         // block; otherwise the wire content is recorded (#107).
                         record["toolUseResult"] = match tool_use_result {
                             Some(tur) => tur.clone(),
-                            None => json!({ "content": content, "is_error": is_error }),
+                            // #927: the wire content of an IMAGE result already carries the
+                            // bytes as its own content block, so copying that array here filed
+                            // the same 12 MiB twice — measured at 82 of 159 image results in 14
+                            // days. The side copy keeps the metadata and drops the payload.
+                            None => match content
+                                .as_array()
+                                .and_then(|items| items.iter().find_map(image_payload))
+                            {
+                                Some((data, media_type)) => json!({
+                                    "type": "image",
+                                    "file": { "type": media_type, "bytes": decoded_len(data) },
+                                    "is_error": is_error,
+                                }),
+                                None => json!({ "content": content, "is_error": is_error }),
+                            },
                         };
                     }
                     if let Some(source) = &self.last_assistant_uuid {
@@ -1686,6 +1973,9 @@ impl Session {
         // #850 (854.md F3): recount rather than copy. A by-value copy is a SNAPSHOT, so once
         // either side records the two diverge and the file can take roughly twice the budget.
         let (images_recorded, image_bytes_recorded) = self.store.recorded_image_totals(&self.id)?;
+        // #920: the tool allowance is recounted too, for the same #753 reason.
+        let (tool_images_recorded, tool_image_bytes_recorded) =
+            self.store.recorded_tool_image_totals(&self.id)?;
         Ok(Self {
             store: self.store.clone(),
             id: self.id.clone(),
@@ -1705,6 +1995,8 @@ impl Session {
             lock: self.lock.clone(),
             images_recorded,
             image_bytes_recorded,
+            tool_images_recorded,
+            tool_image_bytes_recorded,
         })
     }
 
