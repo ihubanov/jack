@@ -297,6 +297,51 @@ mod tests {
         assert!(reason.contains("user settings file"), "{reason}");
     }
 
+    /// #856: a private `JACK_CONFIG_DIR` must not leave the operator's real `~/.jack` open. The
+    /// guard used to resolve ONE home — the config dir — so the default home was covered by no arm
+    /// and this write passed as an ordinary file. RED before the fix.
+    #[tokio::test]
+    async fn the_default_home_is_refused_while_the_config_dir_is_elsewhere() {
+        let home = ScratchDir::scratch("jack-write-default-home");
+        let cfg = ScratchDir::scratch("jack-write-default-cfg");
+        let _inj = support::Injected::elsewhere(&home, &cfg);
+        std::fs::create_dir_all(home.join(".jack")).unwrap();
+        let target = home.join(".jack/settings.json");
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
+                &ctx(),
+            )
+            .await;
+        assert!(out.is_guard_refused(), "got {out:?}");
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("user settings file"), "{reason}");
+        assert!(!target.exists(), "{} was created", target.display());
+    }
+
+    /// …and the session's own state under that same default home is still writable, so the second
+    /// home cannot over-refuse the running session's files.
+    #[tokio::test]
+    async fn the_default_homes_session_state_is_still_writable() {
+        let home = ScratchDir::scratch("jack-write-default-state");
+        let cfg = ScratchDir::scratch("jack-write-default-state-cfg");
+        let _inj = support::Injected::elsewhere(&home, &cfg);
+        std::fs::create_dir_all(home.join(".jack/sessions")).unwrap();
+        let target = home.join(".jack/sessions/x.json");
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": "{}" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_ok(),
+            "state under the default home must be writable: {out:?}"
+        );
+    }
+
     /// The project layer, both files, is refused as well.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]

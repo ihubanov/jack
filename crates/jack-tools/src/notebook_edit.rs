@@ -934,6 +934,31 @@ mod tests {
         }
     }
 
+    /// #856: a private `JACK_CONFIG_DIR` left the operator's real `~/.jack` covered by no arm, because
+    /// the guard resolved one home. RED before the fix. The policy arm answers BEFORE the extension
+    /// gate, so the file need not really be a notebook.
+    #[tokio::test]
+    async fn the_default_home_is_refused_while_the_config_dir_is_elsewhere() {
+        use crate::policy_paths::test_support as support;
+        let home = crate::scratch::ScratchDir::scratch("jack-nb-default-home");
+        let cfg = crate::scratch::ScratchDir::scratch("jack-nb-default-cfg");
+        let _inj = support::Injected::elsewhere(&home, &cfg);
+        std::fs::create_dir_all(home.join(".jack")).unwrap();
+        let target = home.join(".jack/settings.json");
+        std::fs::write(&target, "{}").unwrap();
+        let out = NotebookEdit::new(ledger::new_ledger())
+            .call(
+                json!({ "notebook_path": target.to_str().unwrap(), "cell_id": "aaa111",
+                        "new_source": "x" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Denied { reason, .. } = &out else {
+            panic!("expected a guard denial, got {out:?}")
+        };
+        assert!(reason.contains("user settings file"), "{reason}");
+    }
+
     #[tokio::test]
     async fn an_unread_notebook_is_refused_with_the_pinned_string() {
         let file = nb("unread.ipynb", &body());
