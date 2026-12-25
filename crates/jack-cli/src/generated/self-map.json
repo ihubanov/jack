@@ -183,6 +183,8 @@
         "topic",
         "rename",
         "version",
+        "add-dir",
+        "add-write-dir",
         "status",
         "schedules",
         "part",
@@ -1042,6 +1044,10 @@
         {
           "name": "JACK_SCRATCHPAD_DIR",
           "path": "crates/jack-cli/src/session_facts.rs"
+        },
+        {
+          "name": "JACK_SCRATCH_GROWTH_BYTES",
+          "path": "crates/jack-core/src/scratch_growth.rs"
         },
         {
           "name": "JACK_SCRATCH_ROOT",

@@ -10211,6 +10211,22 @@ impl Agent {
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state),
                     );
+                    // #886 ask 2: a shell call is the one thing that grows a scratch tree, so this is
+                    // where the size is looked at. `check_session` carries its own throttle (a minute)
+                    // and its own silence (small, unreadable, already said at this doubling), so the
+                    // call site stays one branch. It never deletes — the line says so.
+                    //
+                    // `should_check` holds the skip rule: a REFUSED call never ran, so nothing was
+                    // written. The test is the refusal class, NOT `call_failed` — that is any nonzero
+                    // exit, and the writer this ask exists for usually dies on ENOSPC or a timeout,
+                    // so skipping every failure would stay silent in exactly the #886 case.
+                    if crate::scratch_growth::should_check(&name, failure_class.as_ref()) {
+                        if let Some(obs) = observer {
+                            if let Some(grown) = crate::scratch_growth::check_session() {
+                                obs.notice(&grown);
+                            }
+                        }
+                    }
                     // #318 (fix E): settle the previous recovery pick against THIS call, which is
                     // the only thing that can say whether it worked. A success is a fixable proof;
                     // a failure on the SAME signature is a try that did not clear it — the one count
@@ -52166,6 +52182,90 @@ mod tests {
             "the run ends WAITING around the watcher, got {:?}",
             run.outcome
         );
+    }
+
+    /// Run one `Bash` call through `runner` with the scratch pinned at `leaf` over `limit`, and
+    /// answer the harness notices the turn raised.
+    async fn notices_after(
+        runner: Box<dyn ToolRunner>,
+        leaf: &std::path::Path,
+        limit: u64,
+    ) -> Vec<String> {
+        crate::scratch_growth::pin_for_test(Some(leaf.to_path_buf()), limit);
+        let mut stub = StubProvider::new(Quirks::VANILLA);
+        for script in [
+            bash_round(&["seq 1 5"]),
+            vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+        ] {
+            stub = stub.with_script(script);
+        }
+        let provider = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], runner);
+        let observer = NoticeLog::default();
+        let run = agent
+            .run_with(wait_task(), Some(&observer))
+            .await
+            .expect("a tool error is not a failure");
+        assert!(
+            texts(&run).contains("done"),
+            "the turn ran on: {:?}",
+            texts(&run)
+        );
+        let raised = observer.notices.lock_ok().clone();
+        raised
+    }
+
+    /// **#886.** The warning is about a command that FILLS the disk, and such a command usually dies
+    /// on ENOSPC or a timeout. Gating the check on `!call_failed` — which is any nonzero exit — kept
+    /// it silent in exactly the case it exists for. What may be skipped is a call that never RAN: the
+    /// refusal class, which the loop already computed.
+    #[tokio::test]
+    async fn a_failed_shell_call_is_measured_and_a_refused_one_is_not() {
+        let leaf = std::env::temp_dir().join(format!("jack-886seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&leaf);
+        std::fs::create_dir_all(&leaf).expect("leaf");
+        // Four times the limit the rows pin, so the tree is over it with room to spare.
+        std::fs::write(leaf.join("runaway.bin"), vec![7u8; 4_096]).expect("big");
+
+        // `Exit code 1` is `NonzeroExit`, the writer that filled the disk and died.
+        let shown = notices_after(
+            Box::new(StubToolRunner::failing("Exit code 1")),
+            &leaf,
+            1_024,
+        )
+        .await;
+        assert!(
+            shown.iter().any(|notice| notice.contains("scratch:")),
+            "a nonzero exit still grew the tree, so the size is said: {shown:?}"
+        );
+
+        // The guard refused it, so it never ran and nothing was written.
+        let refused = notices_after(
+            Box::new(GuardRefusingRunner(UNTRUSTED_REFUSAL)),
+            &leaf,
+            1_024,
+        )
+        .await;
+        assert!(
+            refused.iter().all(|notice| !notice.contains("scratch:")),
+            "a refused call never ran, so there is nothing to measure: {refused:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&leaf);
     }
 
     /// The same wait twice in one run arms ONE watcher: the second reports the first's id.
