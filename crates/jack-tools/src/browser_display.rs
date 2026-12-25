@@ -402,11 +402,15 @@ impl PrivateDisplay {
             return Err(display_died_error(self.number, Some(status), &stderr));
         }
         let stderr = read_stderr(&self.stderr_path);
-        Err(display_timeout_error(
+        Err(format!(
+            "WebSearch started its private display on :{} but it did not serve within {}s \
+             ({} was never listening). {XVFB_BIN} said: {}. The browser was not started, because \
+             running it without the private display would either show it to you or force it \
+             headless.",
             self.number,
             budget.as_secs(),
-            &socket,
-            &stderr,
+            socket.display(),
+            stderr
         ))
     }
 
@@ -433,7 +437,7 @@ fn teardown_is_ours(number: u32, me: u32) -> bool {
     if socket_is_served(number) {
         return false;
     }
-    match lock_holder_at(&lock_path(number)) {
+    match lock_holder(number) {
         // A lock naming the server we are tearing down is ours even once that pid is gone — this
         // runs after the kill, so the holder is normally a zombie by now.
         Some(pid) => pid == me || pid_is_dead_or_zombie(pid),
@@ -694,21 +698,6 @@ fn display_number_from(name: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 #[must_use]
 fn locked_display_numbers() -> Vec<u32> {
-    locked_display_locks()
-        .into_iter()
-        .map(|(number, _)| number)
-        .collect()
-}
-
-/// Every lock in `/tmp` as the number it parses to **plus the path it was scanned at**.
-///
-/// The path travels with the number because the name is not always the canonical `.X<n>-lock`: an
-/// odd spelling (`.X0x63-lock`, a leading zero) parses to a number that does not re-derive that same
-/// path, so re-deriving it fails to find the file at all (#877 F4). The sweep reads and unlinks at
-/// the scanned path; only the socket is addressed by number.
-#[cfg(target_os = "linux")]
-#[must_use]
-fn locked_display_locks() -> Vec<(u32, std::path::PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/tmp") else {
         return Vec::new();
     };
@@ -717,40 +706,25 @@ fn locked_display_locks() -> Vec<(u32, std::path::PathBuf)> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            let number = display_number_from(name.strip_prefix(".X")?.strip_suffix("-lock")?)?;
-            Some((number, entry.path()))
+            display_number_from(name.strip_prefix(".X")?.strip_suffix("-lock")?)
         })
         .collect()
 }
 
 /// The pid a lock names, if it names one at all.
 #[cfg(target_os = "linux")]
-#[cfg(test)]
 fn lock_holder(number: u32) -> Option<u32> {
-    lock_holder_at(&lock_path(number))
-}
-
-/// The pid a lock at `path` names — the form the sweep uses, so an odd-named lock is read where it
-/// actually is rather than at a re-derived path that does not exist (#877 F4).
-#[cfg(target_os = "linux")]
-fn lock_holder_at(path: &Path) -> Option<u32> {
     use std::io::Read as _;
     // A *bounded* read, gated on a regular file (#864 L1). `read_to_string` on a `mkfifo`'d
     // `/tmp/.X<n>-lock` blocks with no timeout — inside `sweep_stale_displays`, so every later launch
     // hangs behind it until the fifo's writer arrives. A lock is a handful of bytes, so the cap is
     // never reached by a real one, and a longer file is still parsed from its first token.
-    //
-    // `metadata`, not `symlink_metadata` (#877 F3): a SYMLINKED lock was otherwise a type that is not
-    // a file, so the holder read as unknown, the display was kept for ever and the number leaked —
-    // where `read_to_string` had followed the link. Following it here restores that, while a link to
-    // a fifo still fails the `is_file` gate below. `lock_uid` keeps the symlink form on purpose: the
-    // sweep unlinks *the link*, not its target.
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(lock_path(number)).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let mut text = String::new();
-    std::fs::File::open(path)
+    std::fs::File::open(lock_path(number))
         .ok()?
         .take(4096)
         .read_to_string(&mut text)
@@ -792,16 +766,8 @@ fn holder_is_x_server(pid: u32) -> Option<bool> {
 /// A pid that is alive but no longer an X server is stale too (#864 M1) — that is a reused number,
 /// not a display.
 #[cfg(target_os = "linux")]
-#[cfg(test)]
 fn lock_is_stale(number: u32) -> bool {
-    lock_is_stale_at(&lock_path(number))
-}
-
-/// [`lock_is_stale`] for a lock at a given path, so the sweep can judge an odd-named lock where it
-/// actually is instead of at a canonical path that does not exist (#877 F4).
-#[cfg(target_os = "linux")]
-fn lock_is_stale_at(lock: &Path) -> bool {
-    let Some(pid) = lock_holder_at(lock) else {
+    let Some(pid) = lock_holder(number) else {
         return false;
     };
     pid_is_dead_or_zombie(pid) || holder_is_x_server(pid) == Some(false)
@@ -830,32 +796,14 @@ fn our_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The uid that owns the lock at `path`, read without following a symlink.
+/// The uid that owns the lock file itself, read without following a symlink.
 ///
 /// `symlink_metadata` is deliberate (#864 L2): a symlinked lock is unlinked as the *link* it is, so
 /// the link's own owner is the one that decides whether it is ours to remove.
-///
-/// Keyed by the PATH, not the number (#903 v2, #877 F4): an odd-named lock (`.X0x63-lock`) parses to
-/// a number that does not re-derive its own path, so a number-keyed read stat-ed the canonical
-/// sibling — a different file from the one the sweep then unlinked. That spared a dead odd lock for
-/// ever while answering for the sibling, and could credit our uid to a foreign file.
 #[cfg(target_os = "linux")]
-fn lock_uid_at(path: &Path) -> Option<u32> {
+fn lock_uid(number: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    Some(std::fs::symlink_metadata(path).ok()?.uid())
-}
-
-/// Whether the socket at `number` is ours to unlink — the same `symlink_metadata` rule as the lock.
-///
-/// The socket is judged on ITSELF rather than on the lock's owner (#903 v3), because the sweep also
-/// reclaims a socket whose lock has already gone: there is no lock left to stat, and `/tmp`'s sticky
-/// bit would refuse a foreign unlink with `EPERM` anyway. `None` (no socket) counts as ours, so a
-/// `remove_file` that then answers `ENOENT` is not an error worth distinguishing.
-#[cfg(target_os = "linux")]
-#[must_use]
-fn socket_is_ours(number: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(socket_path(number)).map_or(true, |meta| meta.uid() == our_uid())
+    Some(std::fs::symlink_metadata(lock_path(number)).ok()?.uid())
 }
 
 /// Whether anything is actually **listening** on `number`'s socket.
@@ -931,10 +879,8 @@ fn sweep_stale_displays() {
     #[cfg(test)]
     let _serialised = sweep_serial();
     // A lock some other uid owns is that uid's display, and an unprivileged unlink of it would only
-    // work by the luck of `/tmp`'s sticky bit. Keyed by the PATH the sweep will unlink (#903 v2):
-    // the scanned path travels with the number, so the gate stats the very file it removes rather
-    // than a canonical sibling that an odd spelling does not re-derive.
-    sweep_stale_displays_except(|lock| lock_uid_at(lock) == Some(our_uid()));
+    // work by the luck of `/tmp`'s sticky bit.
+    sweep_stale_displays_except(|number| lock_uid(number) == Some(our_uid()));
 }
 
 /// [`sweep_stale_displays`] with the "is this lock ours to touch" decision supplied.
@@ -942,57 +888,25 @@ fn sweep_stale_displays() {
 /// A fixture cannot `chown` its own lock without root, so every file it leaves is owned by this uid and
 /// a uid argument alone cannot stand in for a foreign owner. Injecting the decision can: the test marks
 /// one number as somebody else's and the ownership gate has to be what spares it (#864 M1).
-///
-/// The decision takes the **scanned path**, not the number (#903 v2): the sweep stats and unlinks one
-/// file, so a number-keyed gate could answer for a different one. The path is also the only thing a
-/// fixture can inject a uid for, without root and without `chown`.
 #[cfg(target_os = "linux")]
-fn sweep_stale_displays_except(ours: impl Fn(&Path) -> bool) {
-    for (number, lock) in locked_display_locks() {
+fn sweep_stale_displays_except(ours: impl Fn(u32) -> bool) {
+    for number in locked_display_numbers() {
         // Below the picker's floor is the operator's own `:0`/`:1` — never swept, however it reads.
         if number < OPERATOR_DISPLAY_FLOOR {
             continue;
         }
-        // `lock`, not `lock_path(number)`: an odd-named lock (`.X0x63-lock`) parses to `number` but
-        // does not re-derive to its own path, so the canonical path would not be found (#877 F4).
-        if socket_is_served(number) {
+        if !ours(number) {
             continue;
         }
-        // A lock is swept when it is OURS and stale — or when it has already GONE, which is the
-        // certainty case: nobody holds it. The gone test is taken AFTER the two reads, not before,
-        // because a peer sweep can remove the lock inside them (#903 v3, early window): the scan
-        // enumerates locks, so a number whose lock vanished never comes back to a later sweep and
-        // its socket would be stranded for ever. `lock_is_stale_at` answers `false` for a vanished
-        // file exactly as it does for a live display, so it cannot tell the two apart on its own.
-        let sweepable = ours(&lock) && lock_is_stale_at(&lock);
-        if !sweepable && lock.exists() {
+        if socket_is_served(number) || !lock_is_stale(number) {
             continue;
         }
         // Re-verify immediately before each unlink (L1): the number can be claimed in the window
-        // between the decision above and the removal below, and a fresh claim is a live server. The
-        // OWNERSHIP is re-taken for the same reason and against the same path (#903 v2) — the gate
-        // above decides on a file read one scan earlier, and a lock replaced in that window belongs
-        // to whoever wrote it.
-        let removed_lock = if !socket_is_served(number) && lock_is_stale_at(&lock) && ours(&lock) {
-            match std::fs::remove_file(&lock) {
-                Ok(()) => true,
-                // Already gone between the re-check above and this call — the case that must NOT
-                // strand the socket (#903 v3, late window).
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                // Survived: `EPERM` against a foreign lock on sticky `/tmp` is the ordinary one.
-                Err(_) => false,
-            }
-        } else {
-            // Not stale or not ours any more; gone is still gone, and only a lock that is really
-            // still there counts as surviving.
-            !lock.exists()
-        };
-        // Drop the socket once the lock is gone EITHER way — we removed it, `remove_file` said
-        // `NotFound`, or the checks above found no file at the scanned path. A lock that SURVIVED
-        // still names a display, so its socket would be left with nothing beside it. The socket has
-        // to be ours to unlink, judged on the socket itself: the lock's owner is not available in
-        // the gone case, and `/tmp`'s sticky bit fails a foreign unlink with `EPERM` either way.
-        if removed_lock && !socket_is_served(number) && socket_is_ours(number) {
+        // between the decision above and the removal below, and a fresh claim is a live server.
+        if !socket_is_served(number) && lock_is_stale(number) {
+            let _ = std::fs::remove_file(lock_path(number));
+        }
+        if !socket_is_served(number) {
             let _ = std::fs::remove_file(socket_path(number));
         }
     }
@@ -1052,24 +966,6 @@ fn display_died_error(
         "WebSearch started its private display on :{number} but {how}, before it served anything. \
          {XVFB_BIN} said: {}. The browser was not started, because running it without the \
          private display would either show it to you or force it headless.",
-        quote_words(stderr)
-    )
-}
-
-/// The message for a display that was still alive at the deadline but never served.
-///
-/// #877 F1: this branch and [`display_died_error`] carried the same shaping until the refactor moved
-/// it into `quote_words` and left it applied to one caller only. Both now go through that one helper,
-/// so the server's words reach the caller the same way whichever way the start fails.
-#[cfg(target_os = "linux")]
-#[must_use]
-fn display_timeout_error(number: u32, budget_secs: u64, socket: &Path, stderr: &str) -> String {
-    format!(
-        "WebSearch started its private display on :{number} but it did not serve within \
-         {budget_secs}s ({} was never listening). {XVFB_BIN} said: {}. The browser was not started, \
-         because running it without the private display would either show it to you or force it \
-         headless.",
-        socket.display(),
         quote_words(stderr)
     )
 }
@@ -1446,43 +1342,22 @@ mod tests {
         );
     }
 
-    /// A display number well clear of the ones a developer box really has, taken from a process-wide
-    /// **cursor** so that an allocation is a reservation rather than an observation (#864 M3, #877 F2).
+    /// A display number well clear of the ones a developer box really has, derived per test so two
+    /// tests in the same run cannot collide — and walked up past whatever the host already holds.
     ///
-    /// Neither the derivation nor a walk over the host's files is enough on its own. The harness runs
-    /// tests as parallel threads of one process, so two allocations made at the same moment both see
-    /// a clean number and both take it — and two tests that share an offset collide even when they run
-    /// one after the other (#877 F2). Every number handed out here is therefore a `fetch_add`, which
-    /// two threads cannot both receive, and the offset survives only as the **seed** of the
-    /// allocation that starts the sequence, which is all an offset can honestly be once the cursor
-    /// owns it. A number is never released on drop: a number that has been used is the one most
-    /// likely to still have litter at it.
-    ///
-    /// The walk past the host cannot be folded into that, because a real session at the number makes
-    /// the bind fail `EADDRINUSE`, or the lock write fail `EACCES`, and `/tmp`'s sticky bit means the
-    /// test cannot recover by unlinking a foreign uid's file. Each step of the walk is itself a
-    /// `fetch_add` for the same reason: stepping over a taken number reserves it too, so a walker can
-    /// never land on a number a neighbour is about to be handed.
+    /// The derivation alone only separates tests *within* this binary (#864 M3): a real session at
+    /// that number makes the bind fail `EADDRINUSE`, or the lock write fail `EACCES`, and `/tmp`'s
+    /// sticky bit means the test cannot recover by unlinking a foreign uid's file.
     #[cfg(target_os = "linux")]
     fn scratch_number(offset: u32) -> u32 {
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        static CURSOR: AtomicU32 = AtomicU32::new(0);
-        // Seed once, from the first caller's offset; a caller that loses the race keeps its offset
-        // only as a guess and takes whatever the cursor gives it.
-        let _ = CURSOR.compare_exchange(
-            0,
-            300 + (std::process::id() % 200) + offset,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        let mut n = 300 + (std::process::id() % 200) + offset;
         for _ in 0..200 {
-            let n = CURSOR.fetch_add(1, Ordering::Relaxed);
             if !socket_path(n).exists() && !lock_path(n).exists() {
                 return n;
             }
+            n += 1;
         }
-        CURSOR.fetch_add(1, Ordering::Relaxed)
+        n
     }
 
     /// A scratch number plus the files a test left at it, cleaned up even when an assertion panics
@@ -1813,7 +1688,7 @@ mod tests {
             );
         }
 
-        sweep_stale_displays_except(|lock| lock != lock_path(foreign.number));
+        sweep_stale_displays_except(|number| number != foreign.number);
 
         assert!(
             lock_path(foreign.number).exists() && socket_path(foreign.number).exists(),
@@ -1968,55 +1843,6 @@ mod tests {
         assert!(
             !why.contains("exited at once"),
             "the live child must not be reported dead, got: {why}"
-        );
-    }
-
-    /// A timed-out start must shape the server's words exactly as a died start does (#877 F1).
-    ///
-    /// `quote_words` was extracted for `display_died_error` and, in the same refactor, the deadline
-    /// branch was left interpolating the raw stderr — untrimmed, unbounded, unwrapped, and on an
-    /// empty one "said: .", the cosmetic defect #864 L2 had already removed one branch over. The
-    /// shaping must not depend on *which way* the start failed, so this exercises the real deadline
-    /// branch through `await_ready` rather than calling a helper.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_timeout_shapes_the_servers_words_like_a_death_does() {
-        let mut scratch = Scratch::new(13);
-        let number = scratch.number;
-        leave_stale_socket(number);
-        scratch.adopt(
-            std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .spawn()
-                .expect("/bin/sleep must run"),
-        );
-        let stderr_path = std::env::temp_dir().join(format!("jack-xvfb-shape-{number}.log"));
-        std::fs::write(
-            &stderr_path,
-            "_XSERVTransmkdir: ERROR\nfailed to bind\n(repeating)\na\nb\nc\nd\ne\nf\n",
-        )
-        .expect("the stderr file must be writable");
-        let mut display = PrivateDisplay {
-            child: scratch.take_child().expect("a child was adopted"),
-            number,
-            stderr_path: stderr_path.clone(),
-            auth_dir: std::env::temp_dir().join(format!("jack-xvfb-auth-{number}")),
-        };
-
-        let refused = display.await_ready();
-        let _ = std::fs::remove_file(&stderr_path);
-        let why = refused.expect_err("a socket nothing serves must not read as ready");
-        assert!(
-            why.contains("(repeating) / a / b / c"),
-            "the server's lines must be joined, not appended raw: {why}"
-        );
-        assert!(
-            !why.contains("ERROR\n"),
-            "no newline may survive into the one-line message: {why}"
-        );
-        assert!(
-            !why.contains("d / e / f"),
-            "the words must stay bounded to their first lines: {why}"
         );
     }
 
@@ -2209,479 +2035,6 @@ mod tests {
         assert!(
             silent.contains("went away"),
             "an unknown status must be described, not guessed: {silent}"
-        );
-    }
-
-    /// #877 F1: the deadline message must shape the server's words exactly as the death message does.
-    ///
-    /// The refactor that introduced `quote_words` applied it to one caller and left the deadline
-    /// branch interpolating the raw stderr — untrimmed, unbounded, unwrapped, and with an empty
-    /// stderr it said "said: .", which is the very defect #864 L2 had removed one branch over.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_timeout_text_shapes_the_servers_words_the_same_way() {
-        let socket = socket_path(77);
-        let noisy = "_XSERVTransmkdir: ERROR\nfailed to bind\n(repeating)\na\nb\nc\nd\ne\nf\n";
-        let text = display_timeout_error(77, 10, &socket, noisy);
-        assert!(
-            text.contains("(repeating) / a / b / c"),
-            "the lines must be joined, not appended raw: {text}"
-        );
-        assert!(
-            !text.contains("ERROR\n"),
-            "no newline may survive into the one-line message: {text}"
-        );
-        assert!(
-            text.contains(":77") && text.contains("10s") && text.contains(XVFB_BIN),
-            "the number, the budget and the binary must be named: {text}"
-        );
-        assert!(
-            text.contains("force it headless"),
-            "the fallback must still be stated as a prohibition: {text}"
-        );
-
-        let silent = display_timeout_error(78, 10, &socket, "   \n");
-        assert!(
-            silent.contains("printed nothing"),
-            "a silent deadline must say so rather than quote blanks: {silent}"
-        );
-    }
-
-    /// #877 F2: a scratch number must be RESERVED by the allocator, not merely observed free.
-    ///
-    /// The harness runs tests as parallel threads of one process, so two allocations made at the same
-    /// moment both see a clean number and take it — and two tests that share an offset then collide.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_scratch_number_is_reserved_and_not_merely_observed() {
-        let first = Scratch::new(3);
-        let second = Scratch::new(3);
-        assert_ne!(
-            first.number, second.number,
-            "two allocations on the same offset must not share a number"
-        );
-    }
-
-    /// #877 F2: the reservation must hold under concurrency, not only in a sequence.
-    ///
-    /// This is the form the finding was actually reported in: an allocator that only *observes* `/tmp`
-    /// hands every thread the same clean number, because none of them has created a file yet when the
-    /// others probe. Only a number taken from a shared cursor, which two threads cannot both receive,
-    /// closes it — so the allocations are released together by a barrier rather than one after another.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn concurrent_scratch_allocations_do_not_collide() {
-        const THREADS: usize = 8;
-        let gate = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
-        let numbers: Vec<u32> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..THREADS)
-                .map(|_| {
-                    let gate = std::sync::Arc::clone(&gate);
-                    scope.spawn(move || {
-                        gate.wait();
-                        Scratch::new(3).number
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("an allocation thread must not panic"))
-                .collect()
-        });
-        let unique: std::collections::BTreeSet<u32> = numbers.iter().copied().collect();
-        assert_eq!(
-            unique.len(),
-            THREADS,
-            "every one of {THREADS} simultaneous allocations must get its own number, got {numbers:?}"
-        );
-        assert!(
-            numbers.iter().all(|&n| n >= 300),
-            "the cursor must start clear of a real box's displays, got {numbers:?}"
-        );
-    }
-
-    /// #877 F2: the offset is a **hint**, the cursor is the number, so an allocation never steps back.
-    ///
-    /// A reservation that merely blacklists what this process has already taken still derives the
-    /// number from the caller's offset, so a lower offset issued *later* gets a *lower* number — the
-    /// sequence zig-zags through the range and an allocation can be handed a number a previous
-    /// allocation passed over. With a cursor the numbers come from one monotone sequence, so a later
-    /// allocation is always above every earlier one whatever offset it names.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_scratch_allocation_never_steps_back_to_a_later_offset() {
-        let high = Scratch::new(150);
-        let low = Scratch::new(0);
-        assert!(
-            low.number > high.number,
-            "an allocation after another must come from further up the cursor, not back down its \
-             offset: {} then {}",
-            high.number,
-            low.number
-        );
-    }
-
-    /// #877 F3: a symlinked lock must still be FOLLOWED, so its dead display is reclaimed.
-    ///
-    /// Gating the read on `is_file()` is false for a symlink, which made the holder unknown and the
-    /// display kept forever — a leak against the `read_to_string` it replaced — while `lock_uid` still
-    /// described unlinking "the link it is", so the two disagreed.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_symlinked_lock_is_followed_so_its_display_is_still_swept() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(11);
-        leave_stale_socket(scratch.number);
-        let target = std::path::PathBuf::from(format!(
-            "/tmp/.X{}-lock-target-{}",
-            scratch.number,
-            std::process::id()
-        ));
-        std::fs::write(&target, format!("{}\n", certainly_dead_pid()))
-            .expect("the symlink target must be writable");
-        std::os::unix::fs::symlink(&target, lock_path(scratch.number))
-            .expect("the lock symlink must be creatable");
-        assert!(
-            lock_path(scratch.number).is_symlink(),
-            "precondition: the lock must be a symlink"
-        );
-
-        sweep_stale_displays_except(|lock| lock == lock_path(scratch.number));
-
-        assert!(
-            !lock_path(scratch.number).exists(),
-            "a symlinked stale lock names a leak and must be reclaimed, the link itself"
-        );
-        let _ = std::fs::remove_file(&target);
-    }
-
-    /// #877 F4: a lock whose NAME is an odd spelling must be swept at that name.
-    ///
-    /// `display_number_from` strips `0x`, so `.X0x<n>-lock` is read as number `n` — but every path
-    /// was then re-derived as `.X<n>-lock`, which does not exist, so the holder was unknown, the lock
-    /// kept for ever, and its socket still counted. Carrying the scanned path to the read and the
-    /// unlink closes the leak L6 named.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_lock_is_read_and_unlinked_at_the_name_it_was_scanned_at() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(12);
-        let odd = std::path::PathBuf::from(format!("/tmp/.X0x{}-lock", scratch.number));
-        leave_stale_socket(scratch.number);
-        std::fs::write(&odd, format!("{}\n", certainly_dead_pid()))
-            .expect("the odd-named lock must be writable");
-        assert!(
-            !lock_path(scratch.number).exists(),
-            "precondition: only the odd-named lock exists, not the canonical one"
-        );
-
-        // Take everything: the gate is now fed the SCANNED path, and this fixture deliberately has no
-        // canonical sibling, so a `lock == lock_path(number)` comparison answers "not ours" for the
-        // very file the sweep is standing on. The uid gate has its own row through the real one,
-        // `probe_odd_named_lock_through_the_real_uid_gate`.
-        sweep_stale_displays_except(|_| true);
-
-        assert!(
-            !odd.exists(),
-            "the lock must be swept at the name it was scanned at, not left behind"
-        );
-    }
-
-    /// #903 v2 (the row the F4 test was missing): the ownership gate must read the **scanned** path.
-    ///
-    /// The test above injects its own decision, so it never runs `lock_uid` at all and passed while
-    /// production gate-kept on `/tmp/.X<n>-lock` — a file an odd spelling does not re-derive. Here the
-    /// odd lock has NO canonical sibling, exactly as in production, and the sweep runs its real gate:
-    /// `lock_uid` stats a file that does not exist, answers `None`, and the dead lock is skipped for
-    /// ever. That is the permanent leak F4 existed to close, one layer below where F4 fixed it.
-    ///
-    /// No `sweep_serial()` here: `sweep_stale_displays` takes it itself under `cfg(test)`, and an
-    /// outer guard would deadlock on the inner one.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_odd_named_lock_through_the_real_uid_gate() {
-        let scratch = Scratch::new(13);
-        let odd = std::path::PathBuf::from(format!("/tmp/.X0x{}-lock", scratch.number));
-        leave_stale_socket(scratch.number);
-        std::fs::write(&odd, format!("{}\n", certainly_dead_pid()))
-            .expect("the odd-named lock must be writable");
-        assert!(
-            !lock_path(scratch.number).exists(),
-            "precondition: no canonical sibling, so the gate can only answer for a missing file"
-        );
-
-        sweep_stale_displays();
-
-        assert!(
-            !odd.exists(),
-            "a dead odd-named lock of ours must be swept through the real gate, not skipped"
-        );
-        assert!(
-            !socket_path(scratch.number).exists(),
-            "its socket goes with it, or the display is left half reclaimed"
-        );
-        let _ = std::fs::remove_file(&odd);
-    }
-
-    /// #903 v2 Q1 sibling: the gate answers for the file it REMOVES, not for a sibling of that number.
-    ///
-    /// A fixture cannot `chown`, so the foreign owner is injected **by path**: the odd lock is declared
-    /// foreign while the canonical sibling of the same number counts as ours. On the old number-keyed
-    /// gate the sibling's owner decided for the odd file and the foreign one was removed. The sibling's
-    /// lock is left unparseable, so it is not stale and is not itself swept — that keeps the socket in
-    /// place and makes the odd lock's survival the only thing under test.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_odd_lock_moved_by_its_canonical_siblings_owner() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(14);
-        let odd = std::path::PathBuf::from(format!("/tmp/.X0x{}-lock", scratch.number));
-        leave_stale_socket(scratch.number);
-        std::fs::write(&odd, format!("{}\n", certainly_dead_pid()))
-            .expect("the odd-named lock must be writable");
-        std::fs::write(lock_path(scratch.number), "not-a-pid\n")
-            .expect("the canonical sibling must be writable");
-        assert!(
-            !lock_is_stale_at(&lock_path(scratch.number)),
-            "precondition: the sibling must not be stale, or it would take the socket with it"
-        );
-
-        sweep_stale_displays_except(|lock| {
-            if lock == odd {
-                false
-            } else {
-                lock_uid_at(lock) == Some(our_uid())
-            }
-        });
-
-        assert!(
-            odd.exists(),
-            "a foreign odd-named lock must be spared even though its number belongs to us"
-        );
-        assert!(
-            socket_path(scratch.number).exists(),
-            "and its socket must stay: nothing else in this pass removed the lock"
-        );
-        let _ = std::fs::remove_file(&odd);
-    }
-
-    /// #903 v2 Q2: a lock symlinked to a foreign file is READ, the LINK removed, the target kept.
-    ///
-    /// `lock_holder_at` follows the link, `lock_uid_at` does not — the split is deliberate, since the
-    /// link is what gets unlinked. A `metadata` on the link here would spare a link whose target owner
-    /// has nothing to do with it; the target must survive because only the link is removed.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_symlinked_lock_to_a_foreign_file_is_read_not_deleted() {
-        let scratch = Scratch::new(15);
-        let target = std::path::PathBuf::from(format!(
-            "/tmp/.X{}-lock-target-903-{}",
-            scratch.number,
-            std::process::id()
-        ));
-        leave_stale_socket(scratch.number);
-        std::fs::write(&target, format!("{}\n", certainly_dead_pid()))
-            .expect("the stand-in target must be writable");
-        std::os::unix::fs::symlink(&target, lock_path(scratch.number))
-            .expect("the lock symlink must be creatable");
-
-        sweep_stale_displays();
-
-        assert!(
-            !lock_path(scratch.number).exists(),
-            "the link is the lock and must be swept"
-        );
-        assert!(
-            target.exists(),
-            "the link's TARGET is not the lock and must be kept"
-        );
-        let _ = std::fs::remove_file(&target);
-    }
-
-    /// #903 v2 Q3: a fifo lock must not hang the sweep — a `mkfifo`'d `.X<n>-lock` with no writer.
-    ///
-    /// `read_to_string` on it blocks with no timeout, inside the sweep, so every later launch hangs
-    /// behind it. `lock_holder_at` gates on `metadata().is_file()` before the `open`. A fifo is also
-    /// not stale, so it must be KEPT as well as returned from.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_fifo_lock_does_not_block_the_sweep() {
-        let scratch = Scratch::new(16);
-        let fifo = lock_path(scratch.number);
-        leave_stale_socket(scratch.number);
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo must run");
-        assert!(
-            made.success(),
-            "precondition: the fifo lock must be created"
-        );
-
-        let started = std::time::Instant::now();
-        sweep_stale_displays();
-
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the sweep blocked on the fifo for {:?}",
-            started.elapsed()
-        );
-        assert!(fifo.exists(), "a fifo lock is not stale and must be kept");
-    }
-
-    /// #903 v2 Q3: the same for a lock symlinked to a fifo — `metadata` follows, so the `is_file`
-    /// gate has to reject it on the TARGET rather than the link.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_symlink_to_fifo_does_not_block() {
-        let scratch = Scratch::new(17);
-        let target = std::path::PathBuf::from(format!(
-            "/tmp/.X{}-lock-fifo-903-{}",
-            scratch.number,
-            std::process::id()
-        ));
-        leave_stale_socket(scratch.number);
-        let made = std::process::Command::new("mkfifo")
-            .arg(&target)
-            .status()
-            .expect("mkfifo must run");
-        assert!(
-            made.success(),
-            "precondition: the fifo target must be created"
-        );
-        std::os::unix::fs::symlink(&target, lock_path(scratch.number))
-            .expect("the lock symlink must be creatable");
-
-        let started = std::time::Instant::now();
-        sweep_stale_displays();
-
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "the sweep blocked on the symlink-to-fifo for {:?}",
-            started.elapsed()
-        );
-        assert!(
-            lock_path(scratch.number).exists(),
-            "the link points at a fifo, so it is not stale and must be kept"
-        );
-        let _ = std::fs::remove_file(&target);
-    }
-
-    /// #903 v3, EARLY window: a peer sweeper takes the lock before the staleness read.
-    ///
-    /// `lock_is_stale_at` answers `false` for a file that has vanished, exactly as it does for a live
-    /// display, so a lock removed between the directory scan and the read used to `continue` — and
-    /// because the scan enumerates *locks*, that number never came back to a later sweep, so the
-    /// socket was stranded for ever. A display with no lock is the certainty case: nobody holds it.
-    ///
-    /// The peer is injected through the gate, which is the call that runs between the scan and the
-    /// staleness read: it removes the lock and returns "ours" as if it had read one.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_socket_goes_when_a_peer_sweeper_took_the_lock_before_the_staleness_check() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(18);
-        let lock = lock_path(scratch.number);
-        leave_stale_socket(scratch.number);
-        std::fs::write(&lock, format!("{}\n", certainly_dead_pid()))
-            .expect("the stale lock must be writable");
-        assert!(
-            !socket_is_served(scratch.number),
-            "precondition: nothing may answer on the socket"
-        );
-
-        sweep_stale_displays_except(|path| {
-            if path == lock.as_path() {
-                let _ = std::fs::remove_file(path);
-            }
-            true
-        });
-
-        assert!(!lock.exists(), "precondition: the peer took the lock");
-        assert!(
-            !socket_path(scratch.number).exists(),
-            "a socket whose lock is gone must still be reclaimed, not stranded"
-        );
-    }
-
-    /// #903 v3, LATE window: a peer sweeper wins the unlink race, so ours answers `ENOENT`.
-    ///
-    /// `remove_file` answering `is_ok() == false` on a file that has *already gone* is the one case
-    /// where the display is certainly dead and the socket is certainly rubbish, so gating the socket
-    /// on the unlink result kept it — the regression v3 introduced. The gate is called a second time
-    /// immediately before the unlink, so advancing the lock at that second call sites the peer
-    /// between the staleness re-check and our own call.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_socket_goes_when_a_peer_sweeper_wins_the_unlink_race() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(19);
-        let lock = lock_path(scratch.number);
-        leave_stale_socket(scratch.number);
-        std::fs::write(&lock, format!("{}\n", certainly_dead_pid()))
-            .expect("the stale lock must be writable");
-        let gates = std::cell::Cell::new(0_u32);
-
-        sweep_stale_displays_except(|path| {
-            if path == lock.as_path() {
-                gates.set(gates.get() + 1);
-                if gates.get() == 2 {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            true
-        });
-
-        assert!(
-            gates.get() >= 2,
-            "precondition: the ownership gate must be reached again before the unlink, got {}",
-            gates.get()
-        );
-        assert!(!lock.exists(), "precondition: the peer took the lock");
-        assert!(
-            !socket_path(scratch.number).exists(),
-            "an unlink that lost the race to a peer must not strand the socket"
-        );
-    }
-
-    /// #903 v3: a lock that SURVIVED keeps its socket, so a display is never left lock-without-socket.
-    ///
-    /// On sticky `/tmp` an unprivileged unlink of a foreign lock fails `EPERM`, which is the ordinary
-    /// way a lock survives. It is injected the same way as the foreign-owner row: the first gate
-    /// answers "ours" so the sweep proceeds, and the re-check answers "not ours" for the same path as
-    /// a lock replaced in that window would, so no unlink is attempted and the lock is still there.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn probe_socket_stays_when_the_lock_survives_a_refused_unlink() {
-        let _serialised = sweep_serial();
-        let scratch = Scratch::new(20);
-        let lock = lock_path(scratch.number);
-        leave_stale_socket(scratch.number);
-        std::fs::write(&lock, format!("{}\n", certainly_dead_pid()))
-            .expect("the stale lock must be writable");
-        let gates = std::cell::Cell::new(0_u32);
-
-        // Ours at the first gate, foreign at the re-check — the refused-`EPERM` shape without root.
-        sweep_stale_displays_except(|path| {
-            if path == lock.as_path() {
-                gates.set(gates.get() + 1);
-                return gates.get() < 2;
-            }
-            true
-        });
-
-        assert!(
-            gates.get() >= 2,
-            "precondition: the re-check must be reached, got {}",
-            gates.get()
-        );
-        assert!(
-            lock.exists(),
-            "precondition: the lock must be the thing that survives"
-        );
-        assert!(
-            socket_path(scratch.number).exists(),
-            "a surviving lock still names a display, so its socket must stay beside it"
         );
     }
 }

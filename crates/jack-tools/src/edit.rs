@@ -528,6 +528,35 @@ mod tests {
         assert!(reason.contains("operator"), "{reason}");
     }
 
+    /// #856: a private `JACK_CONFIG_DIR` left the operator's real `~/.jack` covered by no arm,
+    /// because the guard resolved one home. RED before the fix: this edit went through.
+    #[tokio::test]
+    async fn the_default_home_is_refused_while_the_config_dir_is_elsewhere() {
+        use crate::policy_paths::test_support as support;
+        let home = crate::scratch::ScratchDir::scratch("jack-edit-default-home");
+        let cfg = crate::scratch::ScratchDir::scratch("jack-edit-default-cfg");
+        let _inj = support::Injected::elsewhere(&home, &cfg);
+        std::fs::create_dir_all(home.join(".jack")).unwrap();
+        let target = home.join(".jack/settings.json");
+        std::fs::write(&target, "{}").unwrap();
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "old_string": "a", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_guard_refused(),
+            "expected a guard denial, got {out:?}"
+        );
+        let Outcome::Denied { reason, .. } = &out else {
+            unreachable!()
+        };
+        assert!(reason.contains("user settings file"), "{reason}");
+        // Refused before the read, so the seeded bytes are untouched.
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+
     /// #856: the LOCAL layer on the Edit arm, on its own. It was untested here at all, and as a loop
     /// iteration elsewhere in RED it was shadowed by `settings.json` panicking first.
     #[allow(clippy::await_holding_lock)]

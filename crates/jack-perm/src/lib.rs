@@ -44,9 +44,6 @@ pub mod recall_origin;
 mod remote_shim;
 mod rules;
 mod ssh_guard;
-// #875: the read-budget classifier judges a shell command line and needs the same heredoc grammar
-// the guard already has, rather than a second parser that can drift from it.
-pub use ssh_guard::{split_heredocs, Heredoc};
 mod verification;
 mod write_scope;
 pub use builtin_redirect::{

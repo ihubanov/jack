@@ -183,8 +183,6 @@
         "topic",
         "rename",
         "version",
-        "add-dir",
-        "add-write-dir",
         "status",
         "schedules",
         "part",
@@ -1046,10 +1044,6 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "name": "JACK_SCRATCH_GROWTH_BYTES",
-          "path": "crates/jack-core/src/scratch_growth.rs"
-        },
-        {
           "name": "JACK_SCRATCH_ROOT",
           "path": "crates/jack-core/src/scratch.rs"
         },
@@ -1120,10 +1114,6 @@
         {
           "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-core/src/stall_terminate.rs"
-        },
-        {
-          "name": "JACK_SUBTASK_STALL_SECS",
-          "path": "crates/jack-tui/src/tui.rs"
         },
         {
           "name": "JACK_SYSTEM_PLACEMENT",

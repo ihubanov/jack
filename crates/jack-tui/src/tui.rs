@@ -870,22 +870,6 @@ struct AgentRow {
     children: Vec<String>,
     /// How many tools the child has called — the tree's count figure.
     tools: usize,
-    /// #872 (2): the child's LAST action, as `<Tool> <short target>` — already sanitized and cut
-    /// short at the event, never the whole command body.
-    ///
-    /// The row used to say only a duration and a tool COUNT, so a 40-minute firewall change and a
-    /// quick grep looked identical. Cleared never: the latest action is what the operator needs
-    /// until the next one replaces it, and a finished row keeps the action it ended on.
-    last_action: Option<String>,
-    /// #872 (3): when the child last called a tool — the clock the stall sweep reads.
-    ///
-    /// Taken at the start too, so a child that has been slow to its FIRST token can stall, which is
-    /// exactly the silent state the issue is about.
-    last_activity: Instant,
-    /// #872 (3): the stall has already been reported for this row, so it is reported ONCE. Never
-    /// cleared: a child that wakes, works, and stalls again would otherwise re-fire the notice on
-    /// every fresh silence, and on a long change that is a spam loop, not a signal.
-    stalled: bool,
 }
 
 impl AgentRow {
@@ -893,11 +877,6 @@ impl AgentRow {
     fn elapsed_secs(&self) -> f64 {
         let end = self.finished_at.unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started).as_secs_f64()
-    }
-
-    /// #872 (3): how long the child has been silent, drawn on its stall notice.
-    fn stall_secs(&self) -> f64 {
-        self.last_activity.elapsed().as_secs_f64()
     }
 }
 
@@ -1375,193 +1354,6 @@ fn truncate_label(label: &str) -> String {
     out
 }
 
-/// #872 (2): what the tree NAMES a child by.
-///
-/// A subtask's start label is `<prefix><node id> <title>`. The node id is a handle — `todo-ddda2…`
-/// names nothing — so the row drops it and shows the TITLE. The id stays in the raw label, which is
-/// what the footer's round row reads, so dropping it here costs the footer nothing.
-fn subtask_purpose(label: &str) -> String {
-    // The label is MODEL text, and the title is drawn straight onto the row — so it takes the
-    // terminal sanitizer first, exactly as the last action's target does below. Sanitizing
-    // before truncating also means the clip cannot land inside a sequence the renderer would
-    // then draw as its payload.
-    let label = sanitize_output_line(label);
-    let Some(rest) = label.strip_prefix(GRAPH_SUBTASK_LABEL) else {
-        return truncate_label(&label);
-    };
-    let mut parts = rest.splitn(2, ' ');
-    let _node = parts.next();
-    let title = parts.next().unwrap_or("").trim();
-    if title.is_empty() {
-        return truncate_label(rest);
-    }
-    truncate_label(title)
-}
-
-/// #872 (2): how long a last action's target may run, in cells.
-///
-/// Bounded because the target is a command line or a path: the row must stay one line so the title
-/// and the action are read together, and a whole command body would push the title off the pane.
-const LAST_ACTION_MAX: usize = 16;
-
-/// #872 (2): true when a word is shell setup rather than the program — the card's `$` prompt, or a
-/// leading `VAR=value` assignment.
-///
-/// `--flag=value` is NOT one: it starts with `-`, so it stays part of what the row shows.
-fn is_shell_prefix(word: &str) -> bool {
-    if word == "$" {
-        return true;
-    }
-    let Some((key, _)) = word.split_once('=') else {
-        return false;
-    };
-    !key.is_empty()
-        && !key.starts_with('-')
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// #872 (3): a path word reduced to its FILE NAME, keeping any `:from-to` line span.
-///
-/// The row's window is 16 cells and `crates/jack-core/src/parser.rs` would spend all of them on
-/// directories that every other row already shares — leaving nothing that identifies the file.
-fn path_leaf(word: &str) -> String {
-    let (path, span) = match word.split_once(':') {
-        Some((path, span))
-            if !span.is_empty() && span.chars().all(|c| c.is_ascii_digit() || c == '-') =>
-        {
-            (path, Some(span))
-        }
-        _ => (word, None),
-    };
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    match span {
-        Some(span) if !leaf.is_empty() => format!("{leaf}:{span}"),
-        _ if !leaf.is_empty() => leaf.to_string(),
-        _ => word.to_string(),
-    }
-}
-
-/// #872 (2)(3): a child's last action for its row — `<Tool> <short sanitized target>`.
-///
-/// The target is model- and filesystem-authored text, so the terminal sanitizer runs on it: a raw
-/// OSC in a filename would otherwise write the operator's clipboard the moment the row was drawn.
-/// Whitespace is flattened so a multi-line input stays one row, and the target is cut at a word
-/// boundary — half a token reads as damage, one extra word reads as noise.
-///
-/// #872 (3): the summary is the CARD's header, which already spells `» read <path>` / `$ <cmd>`.
-/// The row supplies the tool name itself, so the card's glyph and that repeated tool word are
-/// dropped, and a path is shown by its file name: the row reads `Read parser.rs` rather than the
-/// `Read » read…` that named nothing.
-///
-/// A command's first words are its LEAST telling and, worse, they are where a secret rides:
-/// `PGPASSWORD=hunter2 psql`, `curl -H Authorization: Bearer …`. The 16-cell window lands inside
-/// the credential, so the row showed `PGPASSWORD=hunt…` and named nothing. Leading setup words are
-/// therefore stepped over, and when what remains still carries a credential the row names only the
-/// PROGRAM. Detection is [`jack_core::redact::redact_secrets`] — the scrubber the `--debug` log
-/// already uses — so this crate cannot grow a second secret list that drifts from it.
-fn last_action_line(name: &str, summary: &str) -> String {
-    let name = sanitize_output_line(name);
-    let flat = sanitize_output_line(summary)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut words: Vec<String> = flat
-        .split(' ')
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect();
-    // The card's own one-glyph marker, then the tool spelling the row has already prefixed.
-    if words.first().is_some_and(|word| {
-        word.chars().count() == 1 && !word.chars().next().unwrap().is_alphanumeric()
-    }) {
-        words.remove(0);
-    }
-    if words
-        .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case(&name))
-    {
-        words.remove(0);
-    }
-    // A path is the one target worth abbreviating rather than eliding.
-    if let Some(first) = words.first().filter(|word| word.contains('/')) {
-        let leaf = path_leaf(first);
-        words[0] = leaf;
-    }
-    if words.is_empty() {
-        return name;
-    }
-    // Where the program starts. A credential is only ever shown when it rides the program word
-    // itself, which the shortest useful target then is.
-    let program = words
-        .iter()
-        .position(|word| !is_shell_prefix(word))
-        .unwrap_or(words.len() - 1);
-    let body = &words[program..];
-    let shown: &[String] = if jack_core::redact::redact_secrets(&body.join(" ")) == body.join(" ") {
-        body
-    } else {
-        &body[..1]
-    };
-    let mut target = String::new();
-    for word in shown {
-        let projected = target.chars().count() + 1 + word.chars().count();
-        if !target.is_empty() && projected > LAST_ACTION_MAX {
-            break;
-        }
-        if !target.is_empty() {
-            target.push(' ');
-        }
-        target.extend(word.chars().take(LAST_ACTION_MAX));
-    }
-    // The ellipsis says the row is a window on something longer. Only text dropped from the END
-    // counts: a stepped-over setup prefix was omitted from the FRONT, so an ellipsis after the
-    // last word would claim there is more to come.
-    let whole = shown.join(" ");
-    if target.chars().count() < whole.chars().count() {
-        target.push('\u{2026}');
-    }
-    format!("{name} {target}")
-}
-
-/// #872 (3): a silence duration as the notice spells it — minutes once it is a minute long.
-///
-/// The threshold is 5 minutes by default, so a bare seconds figure always read `300s` and never
-/// got shorter as the child stayed quiet. Below a minute the seconds form still reads best, and the
-/// count is floored (not rounded) so the notice can never claim more silence than elapsed.
-fn stall_age(secs: f64) -> String {
-    if secs < 60.0 {
-        return format!("{secs:.0}s");
-    }
-    format!("{}m", (secs / 60.0).floor() as u64)
-}
-
-/// #872 (3): the ONE stall notice row, as drawn.
-///
-/// Split from the draw site so the wording is pinned by a unit test: it says what is KNOWN — that
-/// nothing has happened for a while — and then names the last action, which is what lets the
-/// operator decide whether the silence is a long call or a wedged child.
-fn stall_notice(secs: f64, what: &str) -> String {
-    format!(
-        "  \u{26a0} no new action for {} \u{b7} last: {what}",
-        stall_age(secs)
-    )
-}
-
-/// #872 (3): how long a child may go with no tool call before it is reported as stalled.
-const DEFAULT_SUBTASK_STALL_SECS: u64 = 300;
-
-/// The stall threshold, from `JACK_SUBTASK_STALL_SECS`; a malformed or zero value falls back.
-///
-/// A knob rather than a constant because the right figure is a property of the work — a two-minute
-/// grep is idle, a twenty-minute firewall apply is not — and a test needs it short.
-fn subtask_stall_secs() -> u64 {
-    std::env::var("JACK_SUBTASK_STALL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_SUBTASK_STALL_SECS)
-}
-
 /// A committed thinking block's footprint in the transcript (**T-24**).
 ///
 /// The transcript is a flat `Vec<Line>`, so to let `Ctrl-R` expand a block after it finished there
@@ -1803,56 +1595,6 @@ impl PaneCache {
     }
 }
 
-/// #871: the transcript's wrapped geometry — the per-row heights and their `total` — keyed on the
-/// content, width and view it was measured from.
-///
-/// A frame needs three things from the height table: its `total`, the window over it, and a height
-/// per visible row. Deriving the first two re-walked the WHOLE history every frame — a full clone,
-/// a full sum and a scan from row 0 to the tail — so a keystroke that only moved the composer, and
-/// an idle tick that moved nothing at all, both cost O(conversation). Held here, they are O(1).
-///
-/// In an [`Arc`] so a frame takes the table by refcount instead of cloning it.
-struct GeometryBase {
-    /// The view the rows belong to. [`View`] compares by value — an `Agent` by its spawn id — so
-    /// two children that both sit at version 1 are still distinct keys here.
-    view: View,
-    /// The transcript version the rows were read at (main's own, or an agent/tail view's).
-    version: u64,
-    /// The width the rows were wrapped at.
-    width: u16,
-    /// Wrapped rows over the whole transcript.
-    total: usize,
-    /// The wrapped height of each transcript line, so a visible-row lookup needs no table read.
-    heights: Vec<u16>,
-}
-
-/// #871: the window a frame shows, keyed on the geometry it was cut from and the scroll it was cut
-/// at. A scroll is the one input that moves the window without changing the content, so it keys
-/// the window alone — scrolling re-derives the window and still hits the geometry above.
-#[derive(Clone)]
-struct GeometryWindow {
-    view: View,
-    version: u64,
-    width: u16,
-    /// The pane height the window was sized for.
-    view_rows: u16,
-    /// Rows scrolled back from the tail.
-    back: u16,
-    start: usize,
-    end: usize,
-    scroll: u16,
-    /// Wrapped rows the window actually draws (the tail-padding arithmetic, minus `scroll`).
-    drawn: usize,
-}
-
-/// #871: the last frame's geometry. Every field is derived from the keys it is stored under, so
-/// nothing here is invalidated by hand — a transcript, width, view or scroll change is a miss.
-#[derive(Default)]
-struct Geometry {
-    base: Option<Arc<GeometryBase>>,
-    window: Option<GeometryWindow>,
-}
-
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -1884,11 +1626,6 @@ pub struct TuiUi<B: Backend> {
     /// A live-row tick repaints the whole frame at 60 Hz while the transcript holds still; this
     /// lets the tick copy the pane instead of re-wrapping and re-segmenting it.
     pane_cache: Mutex<Option<PaneCache>>,
-    /// #871: the transcript geometry last derived — the height table behind [`TuiUi::line_heights`]
-    /// as an `Arc`, its `total`, and the visible window over it. A keystroke that only moves the
-    /// composer, and an idle tick that moves nothing, then reach the geometry at O(1) instead of
-    /// cloning, summing and scanning the whole history (see [`Geometry`]).
-    geometry: Mutex<Geometry>,
     /// #584: the **inner width** of the transcript pane as last drawn, in cells. An answer row is
     /// folded at `min(ROW_WRAP, this - JACK_GUTTER_WIDTH)`, so the break lands inside the pane
     /// instead of letting the paragraph soft-wrap the remainder at column 80 and cut a word there.
@@ -2007,12 +1744,6 @@ pub struct TuiUi<B: Backend> {
     /// lines that actually changed.
     #[cfg(test)]
     heights_measured: AtomicU64,
-    /// #871: transcript rows a frame WALKED — cloned, summed or scanned — since construction.
-    /// `heights_measured` counts rows *wrapped*, and the wrap is cached; this counts rows
-    /// *touched* to reach the geometry, which is the term that must stop growing with the
-    /// conversation once the geometry is cached (#871). Counted only under `cfg(test)`.
-    #[cfg(test)]
-    rows_visited: AtomicU64,
     /// #555: transcript-pane paints performed since construction. A tick that changes nothing in
     /// the pane must reuse [`PaneCache`] instead of repainting, and this counter is what makes
     /// that claim testable — the profile's hot symbols are all inside this paint.
@@ -2624,7 +2355,6 @@ impl<B: Backend> TuiUi<B> {
             fold_rows: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             pane_cache: Mutex::new(None),
-            geometry: Mutex::new(Geometry::default()),
             answer_width: Mutex::new(0),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
@@ -2647,8 +2377,6 @@ impl<B: Backend> TuiUi<B> {
             renders: AtomicU64::new(0),
             #[cfg(test)]
             heights_measured: AtomicU64::new(0),
-            #[cfg(test)]
-            rows_visited: AtomicU64::new(0),
             #[cfg(test)]
             pane_paints: AtomicU64::new(0),
             #[cfg(test)]
@@ -3456,31 +3184,7 @@ impl<B: Backend> TuiUi<B> {
             // The frame this paints carries the held delta, so it starts the next budget interval.
             *self.stream_frame_at.lock().unwrap() = Some(Instant::now());
         }
-        self.sweep_stalls();
         self.draw();
-    }
-
-    /// #872 (3): mark every child that has gone quiet past the threshold as stalled, so the frame
-    /// this tick paints carries the notice.
-    ///
-    /// Run from the TICK rather than from an event, because the state being detected is the ABSENCE
-    /// of events — a child wedged in a 40-minute remote apply emits nothing at all, so nothing else
-    /// would ever run. Only the flag is set here; the row's own message is rendered from it, and it
-    /// sticks, so a caller that ticks at 30 fps paints one notice rather than one per frame.
-    ///
-    /// A finished or settled child is skipped: neither is expected to move again, and reporting
-    /// them would put a second line under a row that already has a verdict.
-    fn sweep_stalls(&self) {
-        let threshold = Duration::from_secs(subtask_stall_secs());
-        let mut agents = self.agent_rows.lock().unwrap();
-        for agent in agents.iter_mut() {
-            if agent.stalled || agent.finished.is_some() || agent.settled {
-                continue;
-            }
-            if agent.last_activity.elapsed() >= threshold {
-                agent.stalled = true;
-            }
-        }
     }
 
     /// #437: is a tool call executing right now? The runner's turn loop reads this to decide
@@ -3561,19 +3265,6 @@ impl<B: Backend> TuiUi<B> {
     #[cfg(test)]
     fn heights_measured(&self) -> u64 {
         self.heights_measured.load(Ordering::Relaxed)
-    }
-
-    /// #871: transcript rows walked for geometry since construction. Deltas around one keystroke
-    /// must not grow with the conversation once the geometry is cached.
-    #[cfg(test)]
-    fn rows_visited(&self) -> u64 {
-        self.rows_visited.load(Ordering::Relaxed)
-    }
-
-    /// #871: book `n` rows the frame had to walk for geometry.
-    #[cfg(test)]
-    fn note_rows_visited(&self, n: usize) {
-        self.rows_visited.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// #555: transcript-pane paints performed, for the tick-cost guard test.
@@ -7468,12 +7159,7 @@ impl<B: Backend> TuiUi<B> {
         drop(runs);
         drop(thoughts);
         *self.selection.lock().unwrap() = None;
-        // #871: only the rows from `start` down can have changed — the splice replaced `start..end`
-        // and every row ABOVE it is the same line it was. The conservative whole-table bump threw
-        // the measured prefix away, so a one-row edit re-wrapped the whole history; expanding a tool
-        // card ten rows from the tail re-measured the conversation to reach ten rows. `min` against
-        // the live prefix keeps this right even for an edit above a still-valid one.
-        self.bump_transcript_from(start);
+        self.bump_transcript();
     }
 
     /// Toggle one tool run between its collapsed and inline-expanded form (#358).
@@ -7495,9 +7181,7 @@ impl<B: Backend> TuiUi<B> {
             run.len = rows.len();
             run.expanded = !expanded;
         }
-        // #871: `splice_block` already bumped the transcript version and capped the height cache at
-        // the edited row, so no second bump here — a whole-table one would drop that cap and make
-        // the toggle re-wrap the history it just avoided.
+        self.bump_transcript();
         self.draw();
         true
     }
@@ -7518,8 +7202,7 @@ impl<B: Backend> TuiUi<B> {
             block.len = rows.len();
             block.collapsed = !collapsed;
         }
-        // #871: `splice_block` bumped the version and capped the cache at the edit; a second
-        // whole-table bump here would discard that cap.
+        self.bump_transcript();
         self.draw();
         true
     }
@@ -7589,11 +7272,6 @@ impl<B: Backend> TuiUi<B> {
         let mut t = self.transcript.lock().unwrap();
         let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
-        // #871: the earliest row this walk touches. Blocks are spliced in reverse, so it is the
-        // LAST one processed; only the rows from there down can differ and the prefix above it is
-        // still measured, so the cache is capped there rather than thrown away. `usize::MAX` would
-        // re-wrap the history, which is the loss this replaces.
-        let mut first_touched = usize::MAX;
         for i in (0..blocks.len()).rev() {
             let new_lines = thinking_lines(
                 &blocks[i].text,
@@ -7602,7 +7280,6 @@ impl<B: Backend> TuiUi<B> {
                 blocks[i].elapsed,
             );
             let start = blocks[i].start;
-            first_touched = first_touched.min(start);
             let old_len = blocks[i].len;
             let end = (start + old_len).min(t.len());
             if start > end {
@@ -7639,10 +7316,7 @@ impl<B: Backend> TuiUi<B> {
         drop(proses);
         drop(tool_runs);
         drop(blocks);
-        // #871: every block rewrite was above `first_touched`; the rows below it are the only ones
-        // whose heights can have moved, so the measured prefix stands. `blocks.is_empty()` returned
-        // early above, so this is a real row here.
-        self.bump_transcript_from(first_touched);
+        self.bump_transcript();
     }
 
     /// Open the running card for a tool call (#319). The transcript gets nothing yet: tool output
@@ -7920,10 +7594,6 @@ impl<B: Backend> TuiUi<B> {
         let covered = merge.and_then(|(i, end)| {
             thinking_covering(&thoughts, end..tail).map(|indices| (i, indices))
         });
-        // #871: the earliest row either branch rewrites. Both splice up to `tail`, so only the rows
-        // below `first_touched` can have changed and the measured prefix above it stands — the
-        // whole-table bump at the end of this fn threw that away.
-        let mut first_touched = tail;
         if let Some((i, indices)) = covered {
             // Remove last-first so the earlier indices stay valid, then restore arrival order.
             let mut absorbed: Vec<ThinkingBlock> =
@@ -7938,7 +7608,6 @@ impl<B: Backend> TuiUi<B> {
             absorbed_by = Some((indices, i, run.members.len() - 1));
             let next = quiet::run_rows(run, &theme, quiet);
             let start = run.start;
-            first_touched = first_touched.min(start);
             drop(t.splice(start..tail, next.iter().cloned()));
             // A merged run's rows are tool cards, never a reply fold (#295/U8).
             drop(fr.splice(start..tail, vec![FoldKind::Line; next.len()]));
@@ -7995,7 +7664,6 @@ impl<B: Backend> TuiUi<B> {
             absorbed_by = Some((leading, runs.len(), 0));
             let members = vec![member];
             let start = cursor;
-            first_touched = first_touched.min(start);
             let mut run = ToolRun {
                 start,
                 len: 0,
@@ -8036,9 +7704,7 @@ impl<B: Backend> TuiUi<B> {
         if let Some((taken, run, member)) = absorbed_by {
             self.follow_absorbed(&taken, run, member);
         }
-        // #871: both branches only ever rewrote `first_touched..tail`, so the heights above that row
-        // still hold and the cache is capped there instead of cleared.
-        self.bump_transcript_from(first_touched);
+        self.bump_transcript();
     }
 
     /// Commit any tool call still in flight as an interrupted row (#293, T-07).
@@ -9019,39 +8685,11 @@ impl<B: Backend> TuiUi<B> {
                     ),
                 };
                 agent_rows_at.push((out.len(), agent.agent_id.clone()));
-                // #872 (2): the row says what the subtask IS FOR (its title) and what it last DID.
-                // `<Tool> <short target>` on the same line as the title, so the two are read
-                // together — the whole point is that a long remote change is followable from here.
-                // The count and clock stay to the right of it; an action wider than its bound is
-                // already cut at the event, so this cannot wrap the row.
-                let mut spans = vec![
+                out.push(Line::from(vec![
                     Span::styled("\u{21e2} agent:", plain),
                     Span::styled(agent.kind.clone(), plain),
-                    Span::styled(format!(" \"{}\"", agent.label), style),
-                ];
-                if let Some(action) = &agent.last_action {
-                    spans.push(Span::styled(
-                        format!(" \u{b7} {action}"),
-                        Style::default().fg(theme.resolve(Token::DimDetail)),
-                    ));
-                }
-                spans.push(Span::styled(format!("   {mark}"), style));
-                // #872 (3): a child silent past the threshold gets ONE line under its row, naming
-                // what it was last doing — the state that had no signal before, so a wedged child
-                // and a working one looked identical. `agent.stalled` is a latch (cleared only by a
-                // fresh call), so this is one row per stall and not one per frame. Drawn on a live
-                // child only: a finished row already carries its verdict.
-                //
-                // The wording names SILENCE, not a wedged child: one long tool call emits nothing
-                // for its whole run, so `stalled` alone claimed more than the flag knows.
-                out.push(Line::from(spans));
-                if agent.stalled && agent.finished.is_none() && !agent.settled {
-                    let what = agent.last_action.as_deref().unwrap_or("no tool call yet");
-                    out.push(Line::from(Span::styled(
-                        stall_notice(agent.stall_secs(), what),
-                        dim,
-                    )));
-                }
+                    Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
+                ]));
                 // #472: the raw child tool calls are drawn ONLY on an explicit expand. A busy
                 // child emits `AgentToolCall` several times a second, and each of these rows is a
                 // full-width command line, so drawing them unconditionally is what made the pane
@@ -9382,12 +9020,7 @@ impl<B: Backend> TuiUi<B> {
     fn heights_at(&self, width: u16, version: u64) -> Vec<u16> {
         let width = width.max(1);
         if *self.heights_key.lock().unwrap() == (version, width) {
-            // #871: hit or miss, this path hands back the WHOLE table, so the caller walks all of
-            // it — a hit clones every row. That clone is what must stay cheap.
-            let heights = self.line_heights.lock().unwrap();
-            #[cfg(test)]
-            self.note_rows_visited(heights.len());
-            return heights.clone();
+            return self.line_heights.lock().unwrap().clone();
         }
         // Where the still-valid prefix ends, and how many rows there are. Each guard is taken and
         // released on its own, matching the rest of this file's lock discipline — nothing here is
@@ -9427,140 +9060,6 @@ impl<B: Backend> TuiUi<B> {
         *self.heights_key.lock().unwrap() = (version, width);
         *self.heights_valid.lock().unwrap() = (width, len);
         heights
-    }
-
-    /// #871: the transcript geometry — the per-row height table and its `total` — keyed on the view,
-    /// the version its rows were read at and the width they are wrapped at.
-    ///
-    /// A hit is O(1): the table comes back by refcount, and its `total` was summed when it was
-    /// built. Before this, every frame cloned the whole table and summed it for `total`, so a
-    /// keystroke that moved only the composer cost the conversation. A miss (a write, a resize, a
-    /// view switch) rebuilds through [`TuiUi::heights_at`], which still reuses the proven prefix, so
-    /// a streaming frame re-measures only its changed tail.
-    fn geometry_base(&self, view: &View, version: u64, width: u16) -> Arc<GeometryBase> {
-        let width = width.max(1);
-        if let Some(base) = self.geometry.lock().unwrap().base.as_ref() {
-            if base.view == *view && base.version == version && base.width == width {
-                return Arc::clone(base);
-            }
-        }
-        // Miss: the table is measured (through the incremental cache), then summed ONCE here so no
-        // frame after this has to walk it again for `total`.
-        let heights = self.heights_at(width, version);
-        let total = {
-            // The heights_at clone is already counted; the sum is the other walk a hit must avoid.
-            #[cfg(test)]
-            self.note_rows_visited(heights.len());
-            heights.iter().map(|h| *h as usize).sum()
-        };
-        let base = Arc::new(GeometryBase {
-            view: view.clone(),
-            version,
-            width,
-            total,
-            heights,
-        });
-        self.geometry.lock().unwrap().base = Some(Arc::clone(&base));
-        base
-    }
-
-    /// #871: [`TuiUi::geometry_base`] for a view that owns its rows (an agent transcript, a tail),
-    /// and so has no [`TuiUi::line_heights`] cache: the caller hands the rows in and they are
-    /// measured directly. Memoised on the same view/version/width key, so the tick and keystroke
-    /// frames of such a view are O(1) too rather than re-measuring the tail every frame.
-    fn geometry_base_from(
-        &self,
-        view: &View,
-        version: u64,
-        width: u16,
-        rows: &[Line<'static>],
-    ) -> Arc<GeometryBase> {
-        let width = width.max(1);
-        if let Some(base) = self.geometry.lock().unwrap().base.as_ref() {
-            if base.view == *view && base.version == version && base.width == width {
-                return Arc::clone(base);
-            }
-        }
-        let heights: Vec<u16> = rows
-            .iter()
-            .map(|line| {
-                #[cfg(test)]
-                self.heights_measured.fetch_add(1, Ordering::Relaxed);
-                wrapped_height(line, width)
-            })
-            .collect();
-        let total = {
-            #[cfg(test)]
-            self.note_rows_visited(heights.len());
-            heights.iter().map(|h| *h as usize).sum()
-        };
-        let base = Arc::new(GeometryBase {
-            view: view.clone(),
-            version,
-            width,
-            total,
-            heights,
-        });
-        self.geometry.lock().unwrap().base = Some(Arc::clone(&base));
-        base
-    }
-
-    /// #871: the window the frame shows, cut from `base`. Keyed on the geometry it was cut from and
-    /// the scroll (`back`) it was cut at, so a scroll re-derives the window but still hits the
-    /// geometry — scrolling costs a scan of the table, not a re-measure.
-    ///
-    /// Returns the padded `drawn` height too, so the tail-padding sum over the window is not paid
-    /// on every frame either.
-    fn geometry_window(
-        &self,
-        base: &GeometryBase,
-        view: &View,
-        view_rows: u16,
-        back: u16,
-        len: usize,
-    ) -> GeometryWindow {
-        let (start, end, scroll) = match self.geometry.lock().unwrap().window.as_ref() {
-            // A HIT is O(1) only while the window still fits the rows: an agent view can LOSE rows
-            // under an unchanged version, and a windowed `end` past the end of the transcript would
-            // index out of range (or, clamped as-is, draw an empty pane). Past the end is a miss.
-            Some(window)
-                if window.view == *view
-                    && window.version == base.version
-                    && window.width == base.width
-                    && window.view_rows == view_rows
-                    && window.back == back
-                    && window.end <= len =>
-            {
-                return window.clone()
-            }
-            _ => {
-                // Cut from the rows that still exist: a shortened view must clamp at its own length,
-                // not be windowed over the stale table's extra rows.
-                let heights = &base.heights[..base.heights.len().min(len)];
-                viewport_window(heights, view_rows, back)
-            }
-        };
-        #[cfg(test)]
-        self.note_rows_visited(end);
-        let end = end.min(len);
-        let start = start.min(end);
-        // Rows the window actually draws: the wrapped height of the visible slice, minus the rows of
-        // the first line that scrolled above the pane.
-        let used: usize = base.heights[start..end].iter().map(|h| *h as usize).sum();
-        let drawn = used.saturating_sub(scroll as usize);
-        let window = GeometryWindow {
-            view: view.clone(),
-            version: base.version,
-            width: base.width,
-            view_rows,
-            back,
-            start,
-            end,
-            scroll,
-            drawn,
-        };
-        self.geometry.lock().unwrap().window = Some(window.clone());
-        window
     }
 
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
@@ -10482,17 +9981,16 @@ impl<B: Backend> TuiUi<B> {
             // byte-for-byte the same as wrapping everything — for a slice whose size is the pane,
             // not the conversation.
             // #387: an agent transcript has its own height table (main's cache is keyed to main's
-            // content version), measured here from that view's own rows; main goes through the
-            // incremental cache. Either way the result is memoised by view/version/width (#871), so
-            // only the FIRST frame of a given content pays — later frames of the same content,
-            // including a keystroke and an idle tick, reach the table by refcount.
-            let base = if agent_version.is_some() {
-                self.geometry_base_from(&view, frame_version, inner.width, transcript.as_slice())
+            // content version), measured here; main keeps the cached path unchanged.
+            let heights: Vec<u16> = if agent_version.is_some() {
+                transcript
+                    .iter()
+                    .map(|line| wrapped_height(line, inner.width))
+                    .collect()
             } else {
-                self.geometry_base(&view, frame_version, inner.width)
+                self.heights_at(inner.width, frame_version)
             };
-            let heights: &[u16] = &base.heights;
-            let total = base.total;
+            let total: usize = heights.iter().map(|h| *h as usize).sum();
             let view_rows = inner.height as usize;
             let tail = total.saturating_sub(view_rows);
             let pinned_offset = {
@@ -10526,13 +10024,9 @@ impl<B: Backend> TuiUi<B> {
             *self.last_total_rows.lock().unwrap() = total;
             *self.last_view_rows.lock().unwrap() = inner.height;
             let back = tail.saturating_sub(pinned_offset).min(u16::MAX as usize) as u16;
-            // #871: the window (`start`/`end`/`scroll`) and the height it draws are memoised on the
-            // geometry and the scroll. A keystroke holds both still, so it never scans the table; a
-            // scroll rescans but does not re-measure.
-            let geom = self.geometry_window(&base, &view, inner.height, back, transcript.len());
-            let start = geom.start;
-            let end = geom.end;
-            let inner_scroll = geom.scroll;
+            let (start, end, inner_scroll) = viewport_window(&heights, inner.height, back);
+            let end = end.min(transcript.len());
+            let start = start.min(end);
             // #358: the keyboard focus marker sits on a collapsible block's first row. The glyph it
             // swaps in is the same width as the bullet it replaces, so the row's wrapped height —
             // measured above — does not change when focus moves.
@@ -10561,9 +10055,10 @@ impl<B: Backend> TuiUi<B> {
             // The first windowed line may be partly scrolled past (`inner_scroll` rows of it are
             // above the viewport), so those rows are NOT part of what is drawn and must not count
             // as used space — without the subtraction a scrolled window under-reports its gap by
-            // the scrolled rows and leaves a small band. `geom.drawn` is that sum, memoised.
+            // the scrolled rows and leaves a small band.
             let pad_below = if end == transcript.len() {
-                let drawn = geom.drawn;
+                let used: usize = heights[start..end].iter().map(|h| *h as usize).sum();
+                let drawn = used.saturating_sub(inner_scroll as usize);
                 inner
                     .height
                     .saturating_sub(drawn.min(u16::MAX as usize) as u16)
@@ -14956,9 +14451,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         agents.push(AgentRow {
                             agent_id: agent_id.clone(),
                             kind: kind.clone(),
-                            // #872 (2): a subtask row names the PURPOSE (its title), not the
-                            // `todo-…` handle the label was built from — which names nothing.
-                            label: subtask_purpose(&label),
+                            label: truncate_label(&label),
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
@@ -14966,11 +14459,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             settled: false,
                             children: Vec::new(),
                             tools: 0,
-                            // #872 (2)(3): no action yet, and the stall clock starts now — a child
-                            // slow to its first token is exactly the silent state the sweep is for.
-                            last_action: None,
-                            last_activity: Instant::now(),
-                            stalled: false,
                         });
                     }
                 }
@@ -14981,12 +14469,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // enter the round list.
                 if self.pool_wait.is_armed() {
                     if let Some(node) = label.strip_prefix(GRAPH_SUBTASK_LABEL) {
-                        // #872 (2): the label now carries the title after the node id, so the id is
-                        // only the FIRST whitespace-delimited field — passing the rest through would
-                        // key the footer row on `todo-x <title>`, which nothing matches.
                         self.pool_wait.set_row(
                             &agent_id,
-                            node.split_whitespace().next().unwrap_or(""),
+                            node.trim(),
                             crate::SubtaskState::Running,
                         );
                     }
@@ -15032,15 +14517,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                         agent.tools += 1;
                         agent.children.push(summary.clone());
-                        // #872 (2)(3): the call is the row's last action AND its activity clock.
-                        // Sanitized and cut short here, once, so the row never paints a whole
-                        // command body and the row and the stall notice cannot disagree. The target
-                        // is model- and filesystem-authored text, so the terminal sanitizer runs on
-                        // it — a raw OSC in a filename would otherwise execute when the row is drawn.
-                        agent.last_action = Some(last_action_line(&name, &summary));
-                        agent.last_activity = Instant::now();
-                        // A child that CALLS again is working again, so it earns its stall back.
-                        agent.stalled = false;
                         // Keep the tree's child list short; the count figure still tells the whole
                         // story and the tree is a liveness cue, not a log.
                         let excess = agent.children.len().saturating_sub(2);
@@ -15466,113 +14942,6 @@ mod tests {
             !drawn.contains("try git status"),
             "an explicit `None` must remove the suggestion row (#547):\n{drawn}"
         );
-    }
-
-    /// #872 (1): the subtask TITLE is model text and is drawn on the row, so it takes the terminal
-    /// sanitizer like the target does — a raw OSC in a title would otherwise reach the frame.
-    #[test]
-    fn a_subtask_title_is_sanitized_not_just_truncated() {
-        // An OSC-8 payload, the shape a model writes when it copies a link: ESC, `]8;;`, the URL,
-        // then BEL. Drawn raw these are control characters; the visible text must survive.
-        let label = format!(
-            "{GRAPH_SUBTASK_LABEL}todo-abc123 \u{1b}]8;;http://x/y\u{7}stage the deny rules\u{1b}]8;;\u{7}"
-        );
-        let purpose = subtask_purpose(&label);
-        assert!(
-            !purpose.contains('\u{1b}') && !purpose.contains('\u{7}'),
-            "the row title still carries control characters (#872 1): {purpose:?}"
-        );
-        assert!(
-            purpose.contains("deny rules"),
-            "sanitizing the title lost its text (#872 1): {purpose:?}"
-        );
-    }
-
-    /// #872 (2): the 16-cell target window landed inside a leading credential, so the row read
-    /// `PGPASSWORD=hunt…` and named no program. Setup words are stepped over, and a target that
-    /// still carries a credential is reduced to the program alone.
-    #[test]
-    fn a_last_action_never_shows_a_leading_secret() {
-        let env = last_action_line("Bash", "PGPASSWORD=hunter2 psql -c 'select 1'");
-        assert!(
-            !env.contains("hunter2"),
-            "the password reached the row (#872 2): {env:?}"
-        );
-        assert!(
-            !env.contains("PGPASSWORD"),
-            "the row is still spent on the assignment instead of the program (#872 2): {env:?}"
-        );
-        assert!(
-            env.contains("psql"),
-            "the row does not name the program that ran (#872 2): {env:?}"
-        );
-
-        let header = last_action_line(
-            "Bash",
-            "curl -H 'Authorization: Bearer sk-live-9911' https://api",
-        );
-        assert!(
-            !header.contains("sk-live-9911"),
-            "the bearer token reached the row (#872 2): {header:?}"
-        );
-        assert!(
-            header.contains("curl"),
-            "the row does not name the program (#872 2): {header:?}"
-        );
-
-        // A `$` prompt is setup and is stepped over; a `--flag=value` is NOT an assignment and
-        // stays part of the target. (The flag is kept short: the window is 16 cells, so a long one
-        // would be elided for length and prove nothing about the assignment rule.)
-        // A path shows its FILE name (#872 3): directories every row shares would spend the whole
-        // 16-cell window and identify nothing.
-        assert_eq!(last_action_line("Read", "src/tui.rs"), "Read tui.rs");
-        assert_eq!(
-            last_action_line("Bash", "$ grep -c deny"),
-            "Bash grep -c deny"
-        );
-        assert_eq!(
-            last_action_line("Bash", "grep --c=never deny"),
-            "Bash grep --c=never\u{2026}"
-        );
-
-        // The summary IS the card's header, which spells `» read <path>` — its own marker, then the
-        // tool name the row has already prefixed. Left in, the 16-cell window spent itself on
-        // `» read…` and named nothing. Both are dropped, and a path shows its FILE name so the
-        // cells identify it instead of re-spelling directories every row shares. A line span is
-        // kept, since that is what says the read was partial.
-        assert_eq!(
-            last_action_line("Read", "\u{bb} read crates/jack-core/src/parser.rs"),
-            "Read parser.rs"
-        );
-        // A short span fits the window, so this proves the span survives rather than being clipped:
-        assert_eq!(
-            last_action_line("Read", "\u{bb} read crates/jack-core/src/parser.rs:120-4"),
-            "Read parser.rs:120-4"
-        );
-    }
-
-    /// #872 (3): `stalled` claimed more than the flag knows — one long tool call emits nothing for
-    /// its whole run. The notice says what is actually observed, and spells a long silence in
-    /// minutes rather than a bare seconds count that never shrinks.
-    #[test]
-    fn the_stall_notice_says_no_new_action_in_minutes() {
-        let notice = stall_notice(300.0, "Bash sleep 60");
-        assert!(
-            notice.contains("no new action for 5m"),
-            "the notice does not name the silence in minutes (#872 3): {notice:?}"
-        );
-        assert!(
-            !notice.contains("stalled"),
-            "the notice still claims a stalled child (#872 3): {notice:?}"
-        );
-        assert!(
-            notice.contains("last: Bash sleep 60"),
-            "the notice does not name the last action (#872 3): {notice:?}"
-        );
-        // Below a minute the seconds form still reads best, and the count FLOORS so the notice
-        // can never claim more silence than has elapsed.
-        assert_eq!(stall_age(45.0), "45s");
-        assert_eq!(stall_age(119.0), "1m");
     }
 
     /// #547 RED: ACCEPTING the suggestion retires the row as well — `take_suggestion` is the
@@ -17912,15 +17281,10 @@ mod tests {
             row.contains("\u{2596} ") && row.contains("\u{b7} 1 tools"),
             "the compact row carries the spinner, elapsed and the tool count: \n{row}"
         );
-        // #872: the last action IS on this one row, as `<Tool> <bounded target>`, and is not a
-        // second line under it — that is what the expanded panel is for.
+        // The whole point: no raw command text anywhere in the main view.
         assert!(
-            row.contains("\u{b7} Bash grep -n \"fn run\""),
-            "the row's action is what it last did: \n{row}"
-        );
-        assert!(
-            !row.contains("\u{2514}\u{2500} $ grep -n"),
-            "the raw call is not also a line under the row: \n{row}"
+            !row.contains("grep -n") && !row.contains("src/agent.rs"),
+            "the main view must not draw a child's raw commands: \n{row}"
         );
         // A second call changes the count and nothing else in the row.
         ui.emit(UiEvent::AgentToolCall {
@@ -17936,16 +17300,8 @@ mod tests {
             "the tool count is the row's only moving field: \n{after}"
         );
         assert!(
-            after.contains("\u{b7} Read agent.rs"),
-            "the action moves to the newest call: \n{after}"
-        );
-        assert!(
-            !after.contains("grep -n"),
-            "only the last action is shown, not a growing list: \n{after}"
-        );
-        assert!(
-            !after.contains("\u{2514}\u{2500} $ "),
-            "still no separate command lines while collapsed: \n{after}"
+            !after.contains("grep -n") && !after.contains("src/agent.rs"),
+            "a second tool call must not add raw text to the main view: \n{after}"
         );
         // Expanding is an explicit opt-in, and it brings the commands back.
         assert!(!ui.agent_detail_expanded(), "the panel starts collapsed");
@@ -24292,365 +23648,6 @@ mod tests {
         );
     }
 
-    /// #871 RED: one keystroke, and one idle tick, must cost the SAME number of transcript rows at
-    /// 1k and at 50k rows.
-    ///
-    /// The operator sees typing crawl in a long session — 282 ms per key — and the waiting frames
-    /// burn a fifth of a core with no key pressed. Both point at the same shape: a frame re-derives
-    /// the whole transcript's geometry, so the cost is linear in the conversation for work that
-    /// changed nothing but the composer. This counts ROWS WALKED, not milliseconds, so it cannot
-    /// flake on a loaded host: `heights_at` clones the entire table on a cache hit, the frame sums
-    /// it for `total`, and `viewport_window` scans it from row 0 to the tail.
-    ///
-    /// Both halves are measured because they share one cause — an idle tick is the same `draw`. If
-    /// a fix covers only the keystroke, the tick assertion still fails.
-    ///
-    /// MEASURED (this test, `--nocapture`): at 1k rows a tick walks 3_000 rows; at 50k it
-    /// walks 150_000 — exactly 50x for 50x the history — and a keystroke walks the SAME 3_000 and
-    /// 150_000. The two halves are identical, which is the cleanest statement of the defect: typing
-    /// and waiting are one `draw`, so there is one cause, not two.
-    ///
-    /// At the 10k rows the issue is about that is 30_000 rows walked per frame — 10k for the
-    /// cache-hit clone (a 20 KB `Vec` allocated and freed), 10k for the frame's own `total` sum,
-    /// 10k for the `viewport_window` scan (its break at `offset + view` is `total` on a tail view,
-    /// so it runs to the last row) — in a 24-row pane, for a frame that changed nothing. At
-    /// `LIVE_TICK` (33_333 us, so 30 Hz; the older "60 times a second" prose is the pre-#555 rate
-    /// and doubles this) that is **900_000 rows walked per second**, of which **zero** are
-    /// re-wrapped: `heights_measured` stays flat because the pane cache blits. So the idle burn is
-    /// the geometry READ, not the paint, and the read is what a fix must remove.
-    ///
-    /// THE FIX ([`Geometry`]): the table is held in an `Arc` with its `total` pre-summed, so the
-    /// clone becomes a refcount and the sum is not re-walked; the window (and the height it draws)
-    /// is memoised on the scroll, so a keystroke and an idle tick — which hold both — reach the
-    /// geometry at O(1). Only a content, width, view or scroll change misses, and a content miss
-    /// still reuses the proven prefix, so this test's rows-per-frame no longer grow with history.
-    #[test]
-    fn zz871_a_keystroke_and_an_idle_tick_cost_the_same_at_1k_and_50k_rows() {
-        let key_small = rows_per_keystroke(1_000);
-        let key_big = rows_per_keystroke(50_000);
-        let tick_small = rows_per_idle_tick(1_000);
-        let tick_big = rows_per_idle_tick(50_000);
-        // The absolute figure at the size the issue is about, so the reader has the answer rather
-        // than only the ratio. Walks/sec is `rows per tick` at the 30 Hz `LIVE_TICK`, which is the
-        // waiting turn's ticker rate; the ratio below is the gate, this is the magnitude.
-        let tick_10k = rows_per_idle_tick(10_000);
-        eprintln!(
-            "#871 rows walked: key 1k={key_small} 50k={key_big} | idle tick 1k={tick_small} \
-             50k={tick_big} | idle tick at 10k={tick_10k} rows/frame => {} walks/sec at 30 Hz",
-            tick_10k * 30
-        );
-        // 50x the history, and the frame walks it. The message is the measurement, so a reader of
-        // a red run learns the shape without re-running it. BOTH halves are compared in ONE assert
-        // so neither can short-circuit the other: a second `assert!` after the first would never be
-        // evaluated while the key half is red, and the tick half would go unproven in every run.
-        let key_ratio = key_big as f64 / key_small as f64;
-        let tick_ratio = tick_big as f64 / tick_small as f64;
-        assert!(
-            key_big <= key_small * 2 && tick_big <= tick_small * 2,
-            "a keystroke and an idle tick must each cost the same at 1k and 50k rows. \
-             key: walked {key_small} at 1k but {key_big} at 50k ({key_ratio:.0}x for 50x the \
-             history). idle tick: walked {tick_small} at 1k but {tick_big} at 50k ({tick_ratio:.0}x) \
-             — a waiting turn must not walk the history either"
-        );
-    }
-
-    /// Rows one EDIT re-wraps, with the edit landing `back` rows from the tail.
-    ///
-    /// `splice_block` is the single walker every in-place row edit funnels through — expanding a
-    /// tool card, expanding a reasoning block, rewriting a notice, re-rendering a message. Each
-    /// edit must re-wrap the rows from the edit down; only the rows ABOVE it are proven untouched.
-    /// Counts rows re-wrapped, so a loaded host cannot flake it.
-    fn rows_rewrapped_per_edit(history: usize) -> u64 {
-        let ui = TuiUi::new(TestBackend::new(80, 24));
-        for i in 0..history {
-            ui.push_line(format!("prior line {i}"));
-        }
-        ui.draw();
-        let len = ui.transcript.lock().unwrap().len();
-        assert_eq!(len, history);
-        let at = len - 10;
-        let before = ui.heights_measured();
-        let edits = 10;
-        for _ in 0..edits {
-            ui.splice_block(at, 1, &[Line::from("TOGGLED_ROW")]);
-            ui.draw();
-        }
-        let re_wrapped = ui.heights_measured() - before;
-        assert!(re_wrapped > 0, "an edit must re-measure the row it wrote");
-        re_wrapped / edits as u64
-    }
-
-    /// #871: editing ONE row must re-wrap the rows from the edit down, not the whole history.
-    ///
-    /// `splice_block` bumped the conservative whole-table invalidation, which drops the measured
-    /// prefix — so expanding a tool card ten rows from the tail re-measured the entire conversation
-    /// to reach ten rows, and a busy turn (a card toggle, a notice rewrite, a streaming re-render,
-    /// each one a `splice_block`) re-wrapped the whole transcript per key. The walker only replaced
-    /// `start..end`, so everything above `start` is the same line it was: the bump must be
-    /// `bump_transcript_from(start)`, which caps the prefix at the edit instead of discarding it.
-    ///
-    /// RED before the fix: the rows re-wrapped per edit grow with the history (50x for 50x).
-    #[test]
-    fn zz871_an_edit_re_wraps_from_the_edit_down_not_the_whole_history() {
-        let small = rows_rewrapped_per_edit(1_000);
-        let big = rows_rewrapped_per_edit(50_000);
-        let ratio = big as f64 / small as f64;
-        eprintln!("#871 rows re-wrapped per edit: 1k={small} 50k={big}");
-        // The tail below the edit is 10 rows, so a served prefix leaves ~11 rows per edit at BOTH
-        // sizes. 2x of headroom absorbs the row wording; a whole-history bump is 50x and fails.
-        assert!(
-            big <= small * 2,
-            "an edit must re-wrap the rows below it at any history length. Re-wrapped {small} rows \
-             per edit at 1k but {big} at 50k ({ratio:.0}x for 50x the history) — the measured \
-             prefix above the edit was thrown away, so a card toggle costs the conversation"
-        );
-    }
-
-    /// #871: a version number is only unique WITHIN one view, so two different agents can both sit
-    /// at version 1 — a dropped child's transcript and its replacement. The geometry cache must key
-    /// them apart. It does, because `View` compares by value and an `Agent` compares by its spawn
-    /// id (`switch_view` also returns early on an equal view, so a repeat cannot re-key a slot).
-    ///
-    /// This pins that property: it passes on the shared-version shape now, and would fail if the
-    /// cache key were ever reduced to a `(version, width)` pair, which would paint B through A's
-    /// cached heights.
-    #[tokio::test]
-    async fn zz871_two_agent_views_at_one_version_do_not_share_geometry() {
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.emit(UiEvent::AgentStarted {
-            agent_id: "agent-a".into(),
-            kind: "Explore".into(),
-            label: "A_LABEL".into(),
-        })
-        .await;
-        ui.switch_view(View::Agent("agent-a".into()));
-        ui.draw();
-        // The rows are CLONED out of the guard: `geometry_base_from` locks the same mutex, so
-        // handing it `&ui.agent_transcripts.lock()...` hangs on a re-entrant lock.
-        let (version_a, lines_a) = {
-            let transcripts = ui.agent_transcripts.lock().unwrap();
-            let a = &transcripts["agent-a"];
-            (a.version, a.lines.clone())
-        };
-        let a = ui.geometry_base_from(&View::Agent("agent-a".into()), version_a, 40, &lines_a);
-        // The second child's transcript is fresh, so its version lands on the SAME number.
-        ui.emit(UiEvent::AgentStarted {
-            agent_id: "agent-b".into(),
-            kind: "Explore".into(),
-            label: "B_LABEL_MUCH_LONGER_THAN_THE_OTHER_SO_IT_WRAPS".into(),
-        })
-        .await;
-        let (version_b, lines_b) = {
-            let transcripts = ui.agent_transcripts.lock().unwrap();
-            let b = &transcripts["agent-b"];
-            (b.version, b.lines.clone())
-        };
-        let b = ui.geometry_base_from(&View::Agent("agent-b".into()), version_b, 40, &lines_b);
-        assert_eq!(
-            version_a, version_b,
-            "the test needs both children at one version, or it proves nothing"
-        );
-        assert!(
-            !Arc::ptr_eq(&a, &b),
-            "a second agent at the same version must not reuse the first agent's geometry"
-        );
-        assert_ne!(
-            a.heights, b.heights,
-            "B's own wrapped rows must be measured, not A's heights reused"
-        );
-    }
-
-    /// Fill `id`'s transcript with `rows` committed lines, all at version 1, so two agents built
-    /// this way sit at the SAME version — a version number alone cannot tell them apart.
-    fn zz871_agent_rows(ui: &TuiUi<TestBackend>, id: &str, rows: usize) {
-        let mut transcripts = ui.agent_transcripts.lock().unwrap();
-        let transcript = transcripts.entry(id.to_string()).or_default();
-        for i in 0..rows {
-            transcript.lines.push(Line::from(format!("{id} row {i}")));
-        }
-        transcript.version = 1;
-    }
-
-    /// Draw once with the cache warm and once from an EMPTY cache, and require the same frame. A
-    /// panic in the warm draw is the bug this guards: a stale window indexes past a shorter view.
-    /// The cache is restored afterwards so the caller's later draws still exercise it.
-    fn zz871_frame_matches_a_fresh_one(ui: &TuiUi<TestBackend>, what: &str) -> String {
-        let warm = frame(ui);
-        let saved = std::mem::take(&mut *ui.geometry.lock().unwrap());
-        let fresh = frame(ui);
-        *ui.geometry.lock().unwrap() = saved;
-        assert_eq!(
-            warm, fresh,
-            "a cached frame must equal an uncached one after {what}:\
-             \n--- cached ---\n{warm}\n--- fresh ---\n{fresh}"
-        );
-        warm
-    }
-
-    /// #871: a view SWITCH must not paint, or index into, the previous view's geometry.
-    ///
-    /// Both agents sit at version 1 and the long one is opened first, so a key that carried only
-    /// `(version, width)` would hand the short view the long view's `start`/`end` — past the end of
-    /// a 3-row transcript — and `transcript[start..end]` would panic. The frame must equal a fresh
-    /// one at every hop, including back to main and back to the long agent.
-    #[tokio::test]
-    async fn zz871_switching_views_never_draws_another_views_geometry() {
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.push_line("MAIN_ONLY_ROW");
-        zz871_agent_rows(&ui, "agent-long", 40);
-        zz871_agent_rows(&ui, "agent-short", 3);
-        // ONE guard, both reads: two `lock()` in one comparison reaches for the same mutex twice.
-        let (long_version, short_version) = {
-            let transcripts = ui.agent_transcripts.lock().unwrap();
-            (
-                transcripts["agent-long"].version,
-                transcripts["agent-short"].version,
-            )
-        };
-        assert_eq!(
-            long_version, short_version,
-            "the row needs both agents at one version, or it proves nothing"
-        );
-        ui.switch_view(View::Agent("agent-long".into()));
-        zz871_frame_matches_a_fresh_one(&ui, "opening the long agent");
-        ui.switch_view(View::Agent("agent-short".into()));
-        let short = zz871_frame_matches_a_fresh_one(&ui, "switching to the short agent");
-        assert!(
-            short.contains("agent-short row"),
-            "the short agent's own rows must be drawn:\n{short}"
-        );
-        assert!(
-            !short.contains("agent-long row"),
-            "the long agent's rows must not survive the switch:\n{short}"
-        );
-        ui.switch_view(View::Main);
-        let main = zz871_frame_matches_a_fresh_one(&ui, "switching back to main");
-        assert!(main.contains("MAIN_ONLY_ROW"), "main's row is due:\n{main}");
-        ui.switch_view(View::Agent("agent-long".into()));
-        zz871_frame_matches_a_fresh_one(&ui, "switching back to the long agent");
-    }
-
-    /// #871: the same view can lose rows WITHOUT the version moving — the clamp on a hit is the
-    /// second line of defence for that. Nothing in the key changes here, so the cached base and
-    /// window both HIT while the transcript is three rows long; the window's `end` still says 40.
-    #[tokio::test]
-    async fn zz871_a_view_that_shrinks_under_one_version_still_indexes_inside_it() {
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        zz871_agent_rows(&ui, "agent-a", 40);
-        ui.switch_view(View::Agent("agent-a".into()));
-        frame(&ui);
-        {
-            let mut transcripts = ui.agent_transcripts.lock().unwrap();
-            let transcript = transcripts.get_mut("agent-a").unwrap();
-            transcript.lines.truncate(3);
-            transcript.version = 1; // unchanged: the only thing that moved is the length
-        }
-        let shrunk = zz871_frame_matches_a_fresh_one(&ui, "the view shrinking under its version");
-        assert!(
-            shrunk.contains("agent-a row 2"),
-            "the rows still present must be drawn:\n{shrunk}"
-        );
-    }
-
-    /// #871: the key must cover every input that changes a row's HEIGHT, not only the text. The old
-    /// code re-summed the table each frame and so followed these for free; the cache only follows
-    /// them if they are keys or if they bump the version. Each is toggled under a fixed version and
-    /// the cached frame must still equal a fresh one.
-    #[tokio::test]
-    async fn zz871_every_height_input_still_yields_the_uncached_frame() {
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.push_line("a line long enough to wrap once the pane narrows");
-        ui.push_line("AN_EXPANDED_ROW");
-        frame(&ui);
-
-        ui.set_theme(Theme::irc());
-        zz871_frame_matches_a_fresh_one(&ui, "a theme change");
-
-        ui.toggle_thinking();
-        zz871_frame_matches_a_fresh_one(&ui, "a fold toggle");
-
-        ui.set_quiet(true);
-        zz871_frame_matches_a_fresh_one(&ui, "quiet mode");
-
-        ui.note_answer_width(20);
-        zz871_frame_matches_a_fresh_one(&ui, "a narrower answer width");
-    }
-
-    /// #871: the geometry cache must MISS on each of its three keys, or a change would paint a
-    /// frame cut from stale rows: a transcript write, a width change, a view switch and a scroll
-    /// must each force a re-derive and still produce the correct rows.
-    ///
-    /// The O(1) win is only safe if a key miss is real, so this drives each key in turn and reads
-    /// the drawn text back to prove the frame followed the change.
-    #[tokio::test]
-    async fn the_geometry_cache_misses_on_a_write_width_view_or_scroll_change() {
-        // A WRITE that changes a row's height must be picked up: the pane is 8 rows over 20 lines
-        // of which the tail is drawn, so rewriting the last row to a long wrapped one changes the
-        // window.
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        for i in 0..20 {
-            ui.push_line(format!("row {i}"));
-        }
-        ui.draw();
-        ui.splice_block(19, 1, &[Line::from("LAST_LINE_REWRITTEN")]);
-        assert!(
-            frame(&ui).contains("LAST_LINE_REWRITTEN"),
-            "a write must invalidate the cached geometry so the new row is drawn"
-        );
-
-        // A WIDTH change: a line that fits at 40 columns wraps at 20, so the taller geometry must
-        // be re-measured (a stale table would draw it unwrapped off the edge).
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.push_line("a line long enough to wrap at twenty columns");
-        ui.draw();
-        let version = *ui.transcript_version.lock().unwrap();
-        let wide = ui.geometry_base(&View::Main, version, 40);
-        let narrow = ui.geometry_base(&View::Main, version, 20);
-        assert!(
-            !Arc::ptr_eq(&wide, &narrow),
-            "a width change must miss the geometry cache, not hand back the wide table"
-        );
-        assert_ne!(
-            wide.heights, narrow.heights,
-            "the wrapper must produce a taller table at the narrower width"
-        );
-
-        // A VIEW switch: the agent view's own rows must be re-measured, never painted from main's
-        // cached table.
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        ui.push_line("MAIN_ROW");
-        ui.draw();
-        ui.emit(UiEvent::AgentStarted {
-            agent_id: "agent-1".into(),
-            kind: "Explore".into(),
-            label: "AGENT_ROW".into(),
-        })
-        .await;
-        ui.switch_view(View::Agent("agent-1".to_string()));
-        assert!(
-            frame(&ui).contains("AGENT_ROW"),
-            "a view switch must re-derive the geometry for the new view's rows"
-        );
-
-        // A SCROLL: a pinned offset must move the window, not repeat the cached one. Offset 4 is
-        // absolute (the top drawn row), so rows 4..12 are due and the tail rows 32..40 are not.
-        let ui = TuiUi::new(TestBackend::new(40, 8));
-        for i in 0..40 {
-            ui.push_line(format!("ROW{i:02}"));
-        }
-        ui.draw();
-        *ui.scroll_offset.lock().unwrap() = Some(4);
-        let scrolled = frame(&ui);
-        assert!(
-            !scrolled.contains("ROW32"),
-            "a scroll away from the tail must leave the end of the transcript:\n{scrolled}"
-        );
-        assert!(
-            scrolled.contains("ROW04"),
-            "the scrolled window must show the rows that scrolled into view:\n{scrolled}"
-        );
-    }
-
     /// #478: the frame budget must bound the WORK, not only the paint.
     ///
     /// The budget above stopped a burst from painting 64 frames, but the expensive part —
@@ -24689,61 +23686,14 @@ mod tests {
         );
     }
 
-    /// Rows a single keystroke makes the frame walk, at `history` rows before the first key.
-    ///
-    /// `set_composer_caret` is the one call every typed character funnels through, and it ends in
-    /// `draw`; ten keys are measured so one frame's fixed cost does not dominate. Rows are counted,
-    /// not milliseconds, so a loaded host cannot flake the gate.
-    fn rows_per_keystroke(history: usize) -> u64 {
-        let ui = TuiUi::new(TestBackend::new(80, 24));
-        for i in 0..history {
-            ui.push_line(format!("prior line {i}"));
-        }
-        ui.draw();
-        assert_eq!(ui.transcript.lock().unwrap().len(), history);
-        let before = ui.rows_visited();
-        for _ in 0..10 {
-            ui.set_composer_caret("hello", 3);
-        }
-        assert!(ui.draws() > 0, "a keystroke must have painted");
-        (ui.rows_visited() - before) / 10
-    }
-
-    /// Rows one idle tick makes the frame walk, at `history` rows. This is the column-A half of
-    /// #871: a turn that is merely WAITING burns a fifth of a core, and the live-row tick repaints
-    /// the whole frame about 60 times a second with the transcript completely still. If the tick
-    /// walks the history too, the idle burn and the slow key are one defect.
-    fn rows_per_idle_tick(history: usize) -> u64 {
-        let ui = TuiUi::new(TestBackend::new(80, 24));
-        for i in 0..history {
-            ui.push_line(format!("prior line {i}"));
-        }
-        ui.draw();
-        assert_eq!(ui.transcript.lock().unwrap().len(), history);
-        let before = ui.rows_visited();
-        let wrapped_before = ui.heights_measured();
-        for _ in 0..10 {
-            ui.tick();
-        }
-        assert!(ui.draws() > 0, "an idle tick must have painted");
-        // The burn is the geometry READ, not the paint: the pane cache blits, so not one row is
-        // re-wrapped. If a change makes the tick re-measure, the fix has moved the cost, not paid
-        // it — this asserts that rather than trusting the comment.
-        assert_eq!(
-            ui.heights_measured() - wrapped_before,
-            0,
-            "an idle tick must re-wrap ZERO rows (the pane cache blits); the walked rows below \
-             are the geometry read alone"
-        );
-        (ui.rows_visited() - before) / 10
-    }
-
     /// #478: a streaming frame must re-wrap only the lines that changed, not the history.
     ///
     /// The version key alone made every streaming delta a cache miss, because every delta bumps the
     /// version — so the frames that arrive most often were the ones that re-measured the longest
-    /// transcript. Reuse the proven-good prefix and this burst re-wraps a handful of rows instead of
-    /// the whole pane; make every bump a full invalidation again and it re-wraps all of them.
+    /// transcript. That is the scaling term the render counter cannot see: it was flat in the delta
+    /// rate while staying linear in the conversation length. Reuse the proven-good prefix and this
+    /// burst re-wraps a handful of rows instead of the whole pane; make every bump a full
+    /// invalidation again and it re-wraps all of them.
     #[tokio::test]
     async fn a_streamed_delta_burst_re_wraps_only_the_changed_tail() {
         let ui = TuiUi::new(TestBackend::new(80, 24));
@@ -24758,8 +23708,10 @@ mod tests {
             "the first frame must measure the history once, measured {}",
             ui.heights_measured()
         );
+
         // NO frame budget here: every delta paints, so every frame runs `heights()`. That is what
-        // makes this a gate on the CACHE rather than on the paint.
+        // makes this a gate on the CACHE rather than on the paint — the version bumps on every
+        // delta, so on the old code each of these frames re-wrapped the whole 60-line history.
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
         let before = ui.heights_measured();
         let deltas = 20;

@@ -16,7 +16,35 @@
 //! runs as is used. It is never a hardcoded `/root`. If neither source resolves, the path is
 //! returned unchanged so the caller's own "does not exist" message stands.
 
-pub use jack_perm::home::{expand_tilde, expand_tilde_in, home_dir};
+pub use jack_perm::home::expand_tilde_in;
+
+/// [`jack_perm::home::expand_tilde`], except that a test may supply the home (#919).
+///
+/// The expansion answers from `$HOME`, which is process-wide. A test that edits it is only right if
+/// every other test in the binary that reads `$HOME` holds the same lock — several do not — so a
+/// test installs the home on its own thread ([`crate::policy_paths::set_homes`]) and every caller
+/// here picks it up without a call-site change.
+pub fn expand_tilde(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(home) = crate::policy_paths::test_home() {
+        return expand_tilde_in(path, Some(&home));
+    }
+    jack_perm::home::expand_tilde(path)
+}
+
+/// [`jack_perm::home::home_dir`], with the same test override as [`expand_tilde`] (#919).
+///
+/// A plain re-export was enough while every reader was locked against every `$HOME` writer. Two
+/// reads of the ambient variable are two reads: `home::tests::the_reexport...` compares this against
+/// `jack_perm::home::home_dir()` and a write in between made them disagree, so the answer is now
+/// taken from the thread's own home when a test supplied one.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = crate::policy_paths::test_home() {
+        return Some(home);
+    }
+    jack_perm::home::home_dir()
+}
 
 #[cfg(test)]
 mod tests {

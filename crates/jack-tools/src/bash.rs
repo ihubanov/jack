@@ -3677,6 +3677,66 @@ mod tests {
         }
     }
 
+    /// #856: the whole writer set, on the default `$HOME/.jack`, while `JACK_CONFIG_DIR` points
+    /// elsewhere. Cross-product of the six writer shapes and the four targets the brief names — the
+    /// settings file and the `hooks`, `guards` and `plugin` directories. Every one of them passed
+    /// before the fix. The file is recreated per command because `mv` consumes it.
+    #[tokio::test]
+    async fn the_default_home_is_refused_for_every_writer() {
+        use crate::policy_paths::test_support as support;
+        let home = crate::scratch::ScratchDir::scratch("jack-856-default-home");
+        let cfg = crate::scratch::ScratchDir::scratch("jack-856-default-cfg");
+        let _inj = support::Injected::elsewhere(&home, &cfg);
+        for (rel, label) in [
+            ("settings.json", "user settings file"),
+            ("hooks/hooks.json", "hook directory"),
+            ("guards/x.rs", "guards directory"),
+            ("plugin/p/x.js", "plugin directory"),
+        ] {
+            let file = home.join(".jack").join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let shown = file.to_str().unwrap();
+            for command in [
+                format!("sed -i 's/x/y/' {shown}"),
+                format!("echo '{{}}' > {shown}"),
+                format!("echo '{{}}' | tee {shown}"),
+                format!("cp /etc/hostname {shown}"),
+                format!("mv {shown} {shown}.bak"),
+                format!("ln -sf {shown} {shown}.link"),
+            ] {
+                std::fs::write(&file, "{}").unwrap();
+                let out = Bash::new()
+                    .call(json!({ "command": command }), &ctx())
+                    .await;
+                assert!(out.is_guard_refused(), "not refused: {command} → {out:?}");
+                let Outcome::Denied { reason, .. } = &out else {
+                    unreachable!()
+                };
+                assert!(reason.contains(label), "{command}: {reason}");
+            }
+        }
+    }
+
+    /// #856 control: with `JACK_CONFIG_DIR` unset the default home IS the resolved home, and
+    /// `sed -i` on it must be refused already. If this row ever goes red the fix below it has
+    /// started answering only for the second home and stopped covering the live one.
+    #[tokio::test]
+    async fn the_default_home_is_refused_when_it_is_also_the_config_home() {
+        use crate::policy_paths::test_support as support;
+        let home = crate::scratch::ScratchDir::scratch("jack-856-same-home");
+        let _inj = support::Injected::same_home(&home);
+        std::fs::create_dir_all(home.join(".jack")).unwrap();
+        let settings = home.join(".jack/settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let out = Bash::new()
+            .call(
+                json!({ "command": format!("sed -i 's/x/y/' {}", settings.to_str().unwrap()) }),
+                &ctx(),
+            )
+            .await;
+        assert!(out.is_guard_refused(), "not refused: {out:?}");
+    }
+
     /// #381 divergence test: the shell's `allow_write` and the write-scope gate's roots must come
     /// from the SAME helper, so the gate that asks the human and the kernel plane that enforces
     /// the confinement can never disagree about which directories a write may land in.

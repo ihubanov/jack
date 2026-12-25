@@ -112,7 +112,11 @@ struct SinkEnv {
 impl SinkEnv {
     /// Resolve from the process environment.
     fn from_process() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(test)]
+        let injected = crate::policy_paths::test_home();
+        #[cfg(not(test))]
+        let injected: Option<PathBuf> = None;
+        let home = injected.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
         let debug_file = jack_config::env_first_set(jack_config::DYN_MEM_DEBUG_FILE_KEYS)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -496,8 +500,15 @@ pub(crate) fn bash_refusal_for(command: &str, cwd: &Path) -> Option<String> {
     // message; the two lists never overlap (the sink lives under `<config-home>/debug`, which is not
     // itself a policy path).
     let config_home = crate::policy_paths::config_home_from_process();
+    let default_home = crate::policy_paths::default_home_from_process();
     let (path, label, depth) = scan_with(command, &|word| {
-        crate::policy_paths::word_hit(word, env.home.as_deref(), cwd, config_home.as_deref())
+        crate::policy_paths::word_hit(
+            word,
+            env.home.as_deref(),
+            cwd,
+            config_home.as_deref(),
+            default_home.as_deref(),
+        )
     })?;
     Some(crate::policy_paths::bash_message(&path, label, depth))
 }
@@ -726,7 +737,7 @@ mod tests {
         let cfg = Path::new("/h/.jack");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(cfg))
+                crate::policy_paths::word_hit(word, home, cwd, Some(cfg), None)
             })
         };
         for command in [
@@ -759,7 +770,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         for command in [
@@ -785,7 +796,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         for command in [
@@ -816,7 +827,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         for command in [
@@ -842,7 +853,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         for command in [
@@ -867,7 +878,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         assert!(hit("dd if=/tmp/x of=/h/.jack/settings.json").is_some());
@@ -883,7 +894,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         for command in [
@@ -904,7 +915,7 @@ mod tests {
         let cwd = Path::new("/w");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")))
+                crate::policy_paths::word_hit(word, home, cwd, Some(Path::new("/h/.jack")), None)
             })
         };
         // The heredoc body is a separate line the tokenizer never sees, and the path can sit inside
@@ -921,7 +932,7 @@ mod tests {
         let cfg = Path::new("/h/.jack");
         let hit = |command: &str| {
             scan_with(command, &|word| {
-                crate::policy_paths::word_hit(word, home, cwd, Some(cfg))
+                crate::policy_paths::word_hit(word, home, cwd, Some(cfg), None)
             })
         };
         for command in [

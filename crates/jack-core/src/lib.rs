@@ -246,9 +246,7 @@ pub mod think_policy;
 // that prompt-only control before it can ship on.
 pub mod route;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
-// Public since #863, which needs [`read_budget::shell_write_paths`] as the shared "did this shell
-// call write" question rather than growing a second parser of its own.
-pub mod read_budget;
+mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
 mod read_ledger;
 // #434 cause 2: the per-turn progress ledger — the commands and writes this turn already ran,
@@ -285,9 +283,6 @@ pub mod promotion;
 // #604: the session scratch directory and the `TMPDIR` enforcement that points every tool process
 // at it. Stage 1 is the resolver plus the flag; the after-turn move/diff is a later stage.
 pub mod scratch;
-// #886 ask 2: the session notices when its own scratch leaf grows large — a bounded walk on the end
-// of a shell call, at most once a minute, warning only and never deleting.
-pub mod scratch_growth;
 // #807: the self-correction **switch** — OFF by default; an explicit truthy
 // `JACK_SELF_CORRECTIONS` turns persistence of a self-correction on. The polarity is
 // `cwd_deliverable`'s: unset means off.
