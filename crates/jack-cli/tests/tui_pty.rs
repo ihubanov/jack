@@ -1795,27 +1795,6 @@ impl Session {
         self.grid.lock().unwrap().text()
     }
 
-    /// The grid with every child `⇢ agent:` block taken out — the row itself and the
-    /// `└`/`├` lines hung underneath it.
-    ///
-    /// #472 made the compact row carry the child's own last action, so any needle a child's tool
-    /// INPUT also carries — a `SendMessage` body, a Bash command, a file path — is on screen the
-    /// instant that call is emitted, before the lead has rendered anything about it. A wait or an
-    /// assert that means "the lead surfaced this" must look here, or the row satisfies it first.
-    /// The lead's own body lines are kept: they are drawn behind `│`, not `└`.
-    fn grid_without_child_rows(&self) -> String {
-        self.grid_text()
-            .lines()
-            .filter(|line| {
-                let t = line.trim_start();
-                !t.starts_with("\u{21e2} agent:")
-                    && !t.starts_with('\u{2514}')
-                    && !t.starts_with('\u{251c}')
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// Feed bytes from a writer OUTSIDE the renderer into the harness grid and report whether
     /// `token` landed — under ONE lock acquisition.
     ///
@@ -8666,37 +8645,18 @@ fn accept_306_live_status_lines_show_running_children() {
          grid:\n{}",
         sess.grid_text()
     );
-    // #472 said "no raw child command in the main view"; #872 now puts the child's last action ON
-    // its own row. The operator's ruling is that these do not conflict: #472 was about extra
-    // full-width command LINES under each child (two per child, rewritten several times a second —
-    // what made the pane flap), and an action riding the row that already exists adds no row. So
-    // the intent, not the string, is graded here: a collapsed child draws no `└─ …` command line
-    // under itself, `agent.rs` may appear only as a ROW's action, and each child is exactly one row.
-    let grid = sess.grid_text();
-    let agent_rows: Vec<&str> = grid
-        .lines()
-        .filter(|line| line.contains("\u{21e2} agent:"))
-        .collect();
-    for brief in [BRIEF_A, BRIEF_B] {
-        assert_eq!(
-            agent_rows.iter().filter(|row| row.contains(brief)).count(),
-            1,
-            "child {brief:?} must occupy exactly one row while it runs (#306 S2, #472)\n\
-             child-a calls={calls_a}; child-b calls={calls_b}\n\
-             grid:\n{grid}"
-        );
-    }
-    // Any line naming `agent.rs` that is NOT an agent row is the raw-command line #472 removed.
-    let unexpanded: Vec<&str> = grid
-        .lines()
-        .filter(|line| line.contains("agent.rs") && !line.contains("\u{21e2} agent:"))
-        .collect();
+    // #472: the same grid must NOT carry the raw child command. This is the half of #472 that
+    // contradicts what this gate used to require, so it is asserted here rather than left to the
+    // `jack-tui` render test alone: the children are provably RUNNING at this instant (both made
+    // their tool round, neither final reply served), so the activity text exists and is simply
+    // not drawn. Without this, a regression that re-drew the raw command would still pass every
+    // other assertion in this file.
     assert!(
-        unexpanded.is_empty(),
-        "#472: the collapsed main view draws a raw child command LINE (a `├─`/`└─ …` row) \
-         instead of carrying the action on the child's own row. Offending lines: {unexpanded:#?}\n\
-         child-a calls={calls_a}; child-b calls={calls_b}\n\
-         grid:\n{grid}"
+        !sess.grid_text().contains("agent.rs"),
+        "#472: the main view still draws a raw child command line while the child runs; the raw \
+         commands belong behind the expand key\nchild-a calls={calls_a}; child-b calls={calls_b}\n\
+         grid:\n{}",
+        sess.grid_text()
     );
     assert!(
         calls_a >= 2 && calls_b >= 2,
@@ -8711,20 +8671,15 @@ fn accept_306_live_status_lines_show_running_children() {
     );
 }
 
-/// The elapsed seconds drawn in an agent-tree row (`⇢ agent:kind "brief" · Read parser.rs ▖ 12s ·
-/// 3 tools`).
+/// The elapsed seconds drawn in an agent-tree row (`⇢ agent:kind "brief"   ▖ 12s · 3 tools`).
 /// One parser serves both the wait for an advanced repaint and the assertion on its value, so the
 /// gate can never grade a different reading than the one it waited on.
-///
-/// The clock is read from AFTER the live mark (`▖`), not from "the word before the first `·`": #872
-/// put the child's last action between the brief and the mark, so the old reading would now pick up
-/// the tail of that target instead of the figure.
 fn agent_row_secs(line: &str) -> Option<f64> {
-    line.split('\u{2596}')
-        .nth(1)?
-        .trim()
-        .split(' ')
+    line.split('\u{b7}')
         .next()?
+        .trim_end()
+        .rsplit_once(' ')?
+        .1
         .strip_suffix('s')?
         .parse::<f64>()
         .ok()
@@ -9382,13 +9337,7 @@ fn accept_306_milestone_is_posted_without_a_prompt() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser");
 
-    // The compact row now carries the running call's own action, so `SendMessage opened MR !999` is
-    // on screen as soon as that tool row renders — BEFORE the relay request that delivers it. The
-    // wait therefore (a) reads the grid with the child rows stripped and (b) requires the lead's
-    // third request, so both assertions below measure what they name rather than the row's echo.
-    let posted = sess.wait_until(|s| {
-        s.grid_without_child_rows().contains(milestone) && log.lock().unwrap().lead_count() >= 3
-    });
+    let posted = sess.wait_until(|s| s.grid_text().contains(milestone));
     let (leads, carried) = {
         let log = log.lock().unwrap();
         let leads = log.lead_count();
@@ -17404,38 +17353,19 @@ fn gate100_ctrl_t_draws_the_models_task_list() {
         sess.grid_text()
     );
     let grid = sess.grid_text();
-    // What must be absent is the LIST: the panel, and an item no running subtask could be showing.
-    // #872 gives each running subtask row its own title on purpose, so a bare "no title on screen"
-    // assertion now reds on correct code. `U7_TASK_DONE` is the item no subtask row can carry (it
-    // is completed, so nothing is running under it), which makes it the honest witness.
-    assert!(
-        !grid.contains("U7_TASK_DONE"),
-        "a completed task item drew itself without `ctrl+t` (U7):\n{grid}"
-    );
-    assert!(
-        !grid.contains("task list"),
-        "the task-list panel drew itself without `ctrl+t` (U7):\n{grid}"
-    );
-    // A title that IS on screen may only be a subtask row's own purpose line — never an item of the
-    // list. Anywhere else on the frame means the list leaked.
-    for title in ["U7_TASK_NOW", "U7_TASK_NEXT"] {
-        if let Some(line) = grid.lines().find(|line| line.contains(title)) {
-            assert!(
-                line.contains("\u{21e2} agent:"),
-                "{title} drew outside a subtask row before `ctrl+t` (U7):\n{grid}"
-            );
-        }
+    for leak in ["U7_TASK_DONE", "U7_TASK_NOW", "U7_TASK_NEXT"] {
+        assert!(
+            !grid.contains(leak),
+            "the task list drew itself without `ctrl+t` (U7):\n{grid}"
+        );
     }
 
     // Ctrl+T opens it. The panel is its own full frame, so the composer is gone while it is up —
     // asserted, because a panel that merely appended would leave the prompt on screen and the user
     // typing into a view that cannot take input.
     sess.send(&[0x14]); // Ctrl+T
-                        // Wait on `U7_TASK_DONE`, not `U7_TASK_NOW`: #872 puts a running subtask's own title on its
-                        // agent row, so `U7_TASK_NOW` is already on screen BEFORE the key and would return this wait at
-                        // once, grading the pre-panel frame. The completed item can only come from the list itself.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("U7_TASK_DONE")),
+        sess.wait_until(|s| s.grid_text().contains("U7_TASK_NOW")),
         "ctrl+t did not open the task list (U7):\n{}",
         sess.grid_text()
     );
@@ -17777,11 +17707,8 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
          band, not reorder it (#871):\n{open}"
     );
     // And it names the live child's identity, not only a figure — the reason the view exists.
-    // Read scoped off the `⇢ agent:` rows: the child row now carries its own `Bash sleep 300`, so a
-    // whole-grid read would pass on the row even if the panel named nothing (#472).
-    let open_panel = sess.grid_without_child_rows();
     assert!(
-        open_panel.contains("BG_PANEL_CHILD") || open_panel.contains("sleep 300"),
+        open.contains("BG_PANEL_CHILD") || open.contains("sleep 300"),
         "the open background list named neither the child's label nor its activity, so it cannot \
          answer 'which children are running?' (#295 gap 2b):\n{open}"
     );
@@ -24817,27 +24744,7 @@ fn gate264_an_interrupted_plan_resumes_paused_without_restarting() {
             "{\"command\":\"sleep 30\"}",
         ),
     ]);
-    // Leg 2's turn must COMPLETE, so its lead gets a bare ACK.
     let base_resumed = serve_seq(vec![text_turn_body("G264_KILL_ME")]);
-    // The control leg has to keep the ROW and the footer's pool wait on the frame long enough to be
-    // read, and that is two different requirements: the child must be held (a `sleep`), and the
-    // lead's TURN must still be live when it is, or nothing draws a footer to read. A bare ACK
-    // first fails the second — the lead's turn ends before the pool arms, so the frame goes idle
-    // and `waiting on 1 subtask` never appears. So body 1 is a fast tool round for the lead: it
-    // stays in its loop, the loop then offers the pool the re-opened row, the child takes the
-    // `sleep`, and the lead's NEXT call is served the last body — the same `sleep` — which holds
-    // its turn open for the read. `serve_seq` serves in REQUEST order across every request, so
-    // this is its own gateway: shared with leg 2 the lead would take body 1 and block there.
-    let base_control = serve_seq(vec![
-        text_tool_body("G264_KICK", "g264_kick", "Bash", "{\"command\":\"true\"}"),
-        text_tool_body(
-            "G264_HOLD",
-            "g264_hold",
-            "Bash",
-            // #868: a foreground reader-less `sleep` needs the allow marker.
-            "{\"command\":\"sleep 180  # jack:allow-shell\"}",
-        ),
-    ]);
 
     let id: String;
     {
@@ -24923,22 +24830,11 @@ fn gate264_an_interrupted_plan_resumes_paused_without_restarting() {
     // THE ASSERTION THIS GATE EXISTS FOR: no pooled subtask started. Only the pool draws a
     // `graph subtask <id>` row, so its absence on a completed turn is the rendered form of "the
     // interrupted plan did not restart".
-    // #872 means the row no longer carries the label (it names the subtask's own title), so the
-    // label alone would now be absent on EVERY frame and this would guard nothing. The row for THIS
-    // fixture's item, and the footer's pool wait, are the two readings that can only exist if the
-    // pool dispatched. The control leg below proves both readings do appear when it restarts.
-    let idle = sess.grid_text();
     assert!(
-        !idle
-            .lines()
-            .any(|line| line.contains("\u{21e2} agent:") && line.contains(ITEM_LIVE_264)),
-        "a pooled subtask for {ITEM_LIVE_264:?} started behind the resumed turn, so the \
-         interrupted plan restarted itself (#246/#120):\n{idle}"
-    );
-    assert!(
-        !idle.contains("waiting on"),
-        "the resumed turn spent time blocked on a child, so the pool ran the paused plan \
-         (#246/#120):\n{idle}"
+        !sess.grid_text().contains(jack_tui::GRAPH_SUBTASK_LABEL),
+        "a graph subtask started behind the resumed turn, so the interrupted plan restarted \
+         itself (#246/#120):\n{}",
+        sess.grid_text()
     );
     // And the row is still Paused afterwards — the pool's own sweep must not have revived it.
     let listed = graph_resumable(&home).unwrap_or_default();
@@ -24962,18 +24858,11 @@ fn gate264_an_interrupted_plan_resumes_paused_without_restarting() {
     // leg has to run a TURN for the same reason leg 2 does — the pool is only offered subtasks
     // from inside the agent loop, so no dispatch can happen at launch.
     let sess = Session::start_full(
-        &base_control,
+        &base_resumed,
         &home,
         &["--resume", id.as_str()],
         true,
-        &[
-            ("JACK_RESUME_PLAN", "1"),
-            // The pilot's gate (as `gate871` needs it): without a width above one
-            // `pool_workers()` is 1 and no pool is ever dispatched, so the control could never
-            // draw the row it exists to prove.
-            ("JACK_GRAPH", "1"),
-            ("JACK_GRAPH_MAX_WORKERS", "2"),
-        ],
+        &[("JACK_RESUME_PLAN", "1")],
         true,
         None,
     );
@@ -25010,25 +24899,6 @@ fn gate264_an_interrupted_plan_resumes_paused_without_restarting() {
         "with JACK_RESUME_PLAN=1 the re-opened row was never claimed, so the paused leg proved \
          nothing about the pool:\n{grid}",
         grid = sess.grid_text()
-    );
-    // THE PROOF that leg 2's negative assertion can fail at all (#872). It now keys on the row for
-    // this fixture's item and on the footer's pool wait; if either reading were unreachable here —
-    // the child finished too fast, or the row never carried the title — leg 2 would pass on a frame
-    // that simply cannot show them, and would guard nothing again. So the control must OBSERVE both
-    // while its child is held by the `sleep`: same two readings, same fixture title, only the
-    // opposite sign.
-    await_or_block!(
-        sess.wait_until(|s| {
-            let grid = s.grid_text();
-            let row = grid
-                .lines()
-                .any(|line| line.contains("\u{21e2} agent:") && line.contains(ITEM_LIVE_264));
-            row && grid.contains("waiting on 1 subtask")
-        }),
-        "the control leg restarted the plan but never drew BOTH readings leg 2 negates — a \
-         `⇢ agent:` row carrying {ITEM_LIVE_264:?} and the footer's `waiting on 1 subtask` — so \
-         leg 2's negative assertion is still unproven:\n{}",
-        sess.grid_text()
     );
     sess.quit();
 }
@@ -28310,180 +28180,6 @@ fn gate871_typing_while_the_background_panel_is_open_is_visible_and_queues() {
     witness("input typed under the open ^B panel is visible, acknowledged and delivered");
     sess.quit();
 }
-
-/// GATE 941 (#872 asks 2 and 3) — a background graph subtask says WHAT IT IS FOR and WHAT IT JUST
-/// DID, on its one row, and a subtask that has gone quiet is called out once.
-///
-/// The issue is the operator's own screen: a subtask changed a production firewall for 40+ minutes
-/// while the only thing on the frame was `⇢ agent:general-purpose "graph subtask todo-ddab6…"
-/// ▖ 2382s · 27 tools`. The node id names nothing, and a time plus a call count says nothing about
-/// the change being made.
-///
-/// Ask 2 — the row carries the subtask's PURPOSE, which is the graph node's own title, not the
-/// `todo-…` id the label happens to be built from: the id is a handle, the title is what the
-/// planner meant. It also carries its LAST ACTION (the tool, and a short target) so the row answers
-/// "what is it doing" without an expand.
-///
-/// Ask 3 — a subtask that has issued no tool call for a while is reported to the operator ONCE,
-/// naming that same last action, and not repeated on later frames: a child that dies at 04:00 must
-/// not scroll the pane away, and a child that is merely slow must not spam it.
-///
-/// The Run: the model writes a one-item plan whose title is distinct, so the pool claims the row and
-/// spawns on it. The child's one tool call is a long `sleep`, so its last action is a `Bash` with a
-/// recognisable tail AND it goes silent straight afterwards — the two asks are observed on the one
-/// stalled child. `JACK_SUBTASK_STALL_SECS` is dialled down so the gate does not sit for minutes
-/// (the `JACK_BACKGROUND_WAIT_SECS` / `JACK_STALL_SECS` precedent).
-///
-/// The row is judged, never the notice's exact wording: the stall is counted as a line that carries
-/// the ⚠ marker and the last action and is NOT the tree row (`⇢ agent:`), so a reworded notice
-/// still passes. The notice sits UNDER the row and does not repeat the title — the row above it
-/// already carries it — so the title alone cannot be the discriminator.
-#[test]
-fn gate944_a_subtask_row_names_its_purpose_and_last_action_and_stall_is_reported_once() {
-    let _serial = pty_lock();
-    const TITLE_941: &str = "G941 stage the firewall deny rules";
-    const PROMPT_941: &str = "plan g941";
-    // A recognisable tail on the command, so "the row shows a SHORT target, not the whole body" is
-    // decidable: the token must be inside the action, and must NOT reach the row.
-    //
-    // `# jack:allow-shell` is load-bearing. Without it the redirect guard converts `sleep 60` into a
-    // background watcher, which ENDS the child's turn — the mock then re-serves its body and the
-    // child re-calls several times a second, so `last_activity` never goes stale and the stall arm
-    // could never fire. Held inline, the child goes genuinely quiet after its one call.
-    const CMD_941: &str = "sleep 60 # G941TAIL # jack:allow-shell";
-
-    let home = scratch_home("jack-tui-pty-subtask-row");
-    let todos = serde_json::json!({
-        "todos": [
-            {"content": TITLE_941, "status": "pending", "activeForm": "staging the deny rules"},
-        ]
-    })
-    .to_string();
-    // Turn 1 is the lead's plan; turn 2 is the CHILD's only call, a long sleep that both supplies a
-    // last action and then silences the child. Later requests are served the last body again.
-    let base = serve_seq(vec![
-        text_tool_body("G941_PLANNING", "g941_todo", "TodoWrite", &todos),
-        text_tool_body(
-            "G941_WORKING",
-            "g941_sleep",
-            "Bash",
-            &format!("{{\"command\":\"{CMD_941}\"}}"),
-        ),
-    ]);
-
-    let sess = Session::start_full(
-        &base,
-        &home,
-        &[],
-        true,
-        &[("JACK_SUBTASK_STALL_SECS", "2")],
-        true,
-        None,
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.composer_row_index().is_some()),
-        "the composer never appeared:\n{}",
-        sess.grid_text()
-    );
-    sess.submit_prompt(PROMPT_941);
-
-    // The child must actually be up and inside its tool call: asserting on a row the pool has not
-    // spawned would pass on an idle pane. `wait_graph_running` is the same durable witness gate264
-    // uses, so this is the graph's own state rather than a screen race.
-    await_or_block!(
-        wait_graph_running(&home, TITLE_941),
-        "the planned row was never claimed, so no subtask row was ever drawn:\n{}",
-        sess.grid_text()
-    );
-
-    // The row itself. `agent:general-purpose` is the lead every child row carries.
-    let row = |grid: &str| -> Option<String> {
-        grid.lines()
-            .find(|line| line.contains("agent:general-purpose"))
-            .map(|line| line.trim_end().to_string())
-    };
-    await_or_block!(
-        // Wait for the ACTION, not merely the row. The row is drawn when the pool spawns the child,
-        // before the child has called anything, so keying on the row alone reads `0 tools` and fails
-        // the action arm on a timing artefact rather than on the fix.
-        sess.wait_until(|s| row(&s.grid_text()).is_some_and(|line| line.contains("Bash"))),
-        "no subtask row carrying its last action reached the frame:\n{}",
-        sess.grid_text()
-    );
-    let line = row(&sess.grid_text()).expect("the row was just found");
-
-    // ASK 2, purpose: the title, and NOT the handle the label was built from.
-    assert!(
-        line.contains(TITLE_941),
-        "the subtask row does not say what it is for, so the operator cannot tell which of \
-         several running changes is the firewall (#872 ask 2):\n{line}"
-    );
-    assert!(
-        !line.contains("todo-"),
-        "the row still shows the bare node id, which names nothing (#872 ask 2):\n{line}"
-    );
-    // ASK 2, last action: the tool and a target, but not the whole command body.
-    assert!(
-        line.contains("Bash"),
-        "the row does not say what the subtask just did (#872 ask 2):\n{line}"
-    );
-    assert!(
-        line.contains("sleep"),
-        "the last action carries no target, so it says a tool ran but not on what (#872 ask 2):\
-         \n{line}"
-    );
-    assert!(
-        !line.contains("G941TAIL"),
-        "the whole command body reached the row, which pushes the title off a real pane \
-         (#872: a SHORT sanitized target):\n{line}"
-    );
-    // One visible line that FITS: the row is `⇢ agent:…`, so a wrap would split the title from the
-    // action on the default 120-col frame.
-    assert!(
-        line.chars().count() <= COLS as usize,
-        "the row is {} cells on a {COLS}-cell pane, so it wraps and the one-line promise breaks:\n\
-         {line}",
-        line.chars().count()
-    );
-
-    // ASK 3: silent child, so the stall must be called out — once. The count is the ⚠ notice lines
-    // that are not the tree row, so the notice's wording is not pinned.
-    let stall_rows = |grid: &str| -> Vec<String> {
-        grid.lines()
-            .map(str::trim_end)
-            .filter(|line| line.contains('\u{26a0}') && !line.contains("agent:general-purpose"))
-            .map(str::to_string)
-            .collect()
-    };
-    await_or_block!(
-        sess.wait_until(|s| !stall_rows(&s.grid_text()).is_empty()),
-        "a subtask silent past the threshold was never reported, so a wedged child and a working \
-         one look the same (#872 ask 3):\n{}",
-        sess.grid_text()
-    );
-    let first = stall_rows(&sess.grid_text());
-    // It must name the last action, or the notice cannot be acted on.
-    assert!(
-        first.iter().any(|line| line.contains("sleep")),
-        "the stall notice does not say what the subtask was last doing (#872 ask 3):\n{first:#?}"
-    );
-    // ONE-SHOT: three thresholds more of silence must not add a row. This is the half a once-only
-    // bug would fail — anything that re-fires on every frame is a spam loop on a 40-minute child.
-    std::thread::sleep(Duration::from_secs(6));
-    let later = stall_rows(&sess.grid_text());
-    assert_eq!(
-        later.len(),
-        1,
-        "the stall was reported {} times, so a slow subtask spams the pane (#872 ask 3):\n\
-         {later:#?}\n\nfull frame:\n{}",
-        later.len(),
-        sess.grid_text()
-    );
-
-    witness("a subtask row names its purpose and last action, and one stall is reported once");
-    sess.quit();
-}
-
 // ---------------------------------------------------------------------------
 // #871, the issue's first two comments — the ^B panel is NOT open here (that
 // half shipped as #887). The turn is held on a real GRAPH SUBTASK (the pool
@@ -28500,21 +28196,12 @@ fn gate944_a_subtask_row_names_its_purpose_and_last_action_and_stall_is_reported
 // ---------------------------------------------------------------------------
 
 /// A session whose turn is blocked on a dispatched pool subtask, held open by a
-/// `sleep` in that child. Returns once the frame PROVES that, so every key below
-/// is pressed against a provably busy turn.
-///
-/// Two readings, because #872 gave the row the subtask's own title and the
-/// `graph subtask <id>` label no longer reaches the frame: the `⇢ agent:` row
-/// carrying THIS fixture's title (so it is our pooled child and not some other
-/// child), and the footer's `waiting on <n> subtasks` (so the lead is blocked on
-/// a pool round at all — a row alone would also be drawn for a foreground child).
+/// `sleep` in that child. Returns once the `graph subtask ` row is on the frame,
+/// so every key below is pressed against a provably busy turn.
 fn busy_on_a_pool_subtask(tag: &str) -> Session {
-    /// The one todo item this fixture plans; its title is what the pooled child's
-    /// row draws, so it is the handle every wait below keys on.
-    const TITLE: &str = "G871 hold this open";
     let home = private_home(tag);
     let todos = serde_json::json!({
-        "todos": [{"content": TITLE, "status": "pending", "activeForm": "holding"}]
+        "todos": [{"content": "G871 hold this open", "status": "pending", "activeForm": "holding"}]
     })
     .to_string();
     // `serve_seq` serves these strictly in order across every request, children
@@ -28548,16 +28235,9 @@ fn busy_on_a_pool_subtask(tag: &str) -> Session {
     );
     submit(&sess, "plan it and run the first item");
     await_or_block!(
-        sess.wait_until(|s| {
-            let grid = s.grid_text();
-            let row = grid
-                .lines()
-                .any(|line| line.contains("\u{21e2} agent:") && line.contains(TITLE));
-            row && grid.contains("waiting on 1 subtask")
-        }),
-        "the turn is not provably blocked on a pool subtask — expected a `⇢ agent:` row carrying \
-         {TITLE:?} AND the footer's `waiting on 1 subtask`, so the keys below would measure a \
-         different seam:\n{}",
+        sess.wait_until(|s| s.grid_text().contains(jack_tui::GRAPH_SUBTASK_LABEL)),
+        "the pool never dispatched a `graph subtask ` row, so the turn is not provably blocked on \
+         a graph subtask and the keys below would measure a different seam:\n{}",
         sess.grid_text()
     );
     sess

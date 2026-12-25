@@ -57,12 +57,6 @@ libc = { version = "0.2", optional = true }
 # bridge publishes this session's `UiEvent`s as `herdr-agent-stream/1` frames. [#88]
 jack-herdr = { path = "../jack-herdr", optional = true }
 
-# #872: the ONE credential redactor already in the tree, so the subtask row cannot grow a second
-# one that drifts from the debug-log scrubber. `jack-core` does not depend on `jack-tui`, so this
-# direction is acyclic. Optional behind `tui` (added to that feature below) — the headless
-# renderer draws no subtask row, so the default build gains no dependency.
-jack-core = { path = "../jack-core", optional = true }
-
 # tokio is the workspace's chosen runtime (§6.1). The lib itself stays runtime-agnostic
 # — `Ui` is just `async fn` — so it is pulled in only to drive the async tests below.
 [dev-dependencies]
@@ -74,6 +68,6 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # selected nothing and misdescribed the build. `tui` and `herdr` stay opt-in (#431).
 # Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
 # (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
-tui = ["dep:ratatui", "dep:crossterm", "dep:instability", "dep:libc", "dep:jack-core"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:instability", "dep:libc"]
 # The herdr pane bridge (#88): publish this session's `UiEvent`s as herdr frames (plan §7-M6).
 herdr = ["dep:jack-herdr"]

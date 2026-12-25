@@ -283,9 +283,6 @@ pub mod promotion;
 // #604: the session scratch directory and the `TMPDIR` enforcement that points every tool process
 // at it. Stage 1 is the resolver plus the flag; the after-turn move/diff is a later stage.
 pub mod scratch;
-// #886 ask 2: the session notices when its own scratch leaf grows large — a bounded walk on the end
-// of a shell call, at most once a minute, warning only and never deleting.
-pub mod scratch_growth;
 // #807: the self-correction **switch** — OFF by default; an explicit truthy
 // `JACK_SELF_CORRECTIONS` turns persistence of a self-correction on. The polarity is
 // `cwd_deliverable`'s: unset means off.

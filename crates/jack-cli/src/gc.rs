@@ -242,15 +242,8 @@ fn temp_roots_from_process(temp_dir: PathBuf) -> Vec<PathBuf> {
 /// missing or ours, and #905 M3 makes a host where that directory is foreign resolve elsewhere — so
 /// a test that drove `/var/tmp` in would pass or fail on the machine's own litter.
 fn sweep_roots(resolved: PathBuf, old: PathBuf) -> Vec<PathBuf> {
-    // #905 follow-up: the two roots are compared CANONICALLY, not byte for byte. A trailing slash
-    // names the same tree (`JACK_SCRATCH_ROOT=/var/tmp/`, or a `TMPDIR` written that way), and a
-    // literal comparison would keep both and count every file under it twice. Canonicalising also
-    // settles `..` and a symlinked root. A path that cannot be resolved falls back to itself, which
-    // is exactly the old behaviour, so the dedupe can only ever get MORE accurate.
-    let canon = |path: &PathBuf| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-    let same_tree = |a: &PathBuf, b: &PathBuf| canon(a) == canon(b);
     let mut roots = vec![resolved];
-    if !roots.iter().any(|kept| same_tree(kept, &old)) {
+    if !roots.contains(&old) {
         roots.push(old);
     }
     roots
@@ -2051,53 +2044,6 @@ mod tests {
 
     /// Both roots really are swept: a dead leaf under each is reclaimed in one run.
     ///
-    /// The same tree written two different ways is one tree, or every count in the summary doubles.
-    ///
-    /// A trailing slash is the ordinary way this happens — `JACK_SCRATCH_ROOT=/var/tmp/`, or a
-    /// `TMPDIR` written with one — and `..` and a symlink reach the same tree by another spelling.
-    /// RED before the canonical comparison: the literal `contains` kept both entries.
-    #[test]
-    fn one_tree_written_another_way_is_not_swept_twice() {
-        let base = std::env::temp_dir().join(format!("jack-905canon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
-
-        let slashed = PathBuf::from(format!("{}/", base.display()));
-        assert_eq!(
-            sweep_roots(base.clone(), slashed),
-            vec![base.clone()],
-            "a trailing slash names the same tree and must not be listed twice"
-        );
-
-        let detoured = base.join("..").join(base.file_name().expect("named"));
-        assert_eq!(
-            sweep_roots(base.clone(), detoured),
-            vec![base.clone()],
-            "a .. path resolving to the same tree must not be listed twice"
-        );
-
-        let link = std::env::temp_dir().join(format!("jack-905canon-l-{}", std::process::id()));
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&base, &link).expect("symlink");
-        assert_eq!(
-            sweep_roots(base.clone(), link.clone()),
-            vec![base.clone()],
-            "a symlink to the same tree must not be listed twice"
-        );
-
-        // A genuinely different tree is still kept — the dedupe must not overreach.
-        let other = base.join("other");
-        std::fs::create_dir_all(&other).expect("other");
-        assert_eq!(
-            sweep_roots(base.clone(), other.clone()),
-            vec![base.clone(), other],
-            "different trees must both survive"
-        );
-
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     /// This is what M1 buys. Every existing test passes a single root, so without this a `scratch`
     /// that silently ignored all but `temp_roots[0]` would still be green.
     #[test]
