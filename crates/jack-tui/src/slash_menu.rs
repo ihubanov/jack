@@ -140,6 +140,25 @@ pub const COMMANDS: &[Command] = &[
         usage: None,
         alias_of: Some("/status"),
     },
+    // #860: widen THIS session's readable scope without a relaunch. Only an operator's own slash
+    // line reaches the handler — it is intercepted before the turn exists, so the model cannot add
+    // a directory on its own behalf.
+    Command {
+        name: "/add-dir",
+        description:
+            "add an existing directory to this session's readable scope, without a relaunch",
+        usage: Some("/add-dir <path>"),
+        alias_of: None,
+    },
+    // #860: the write half, deliberately a SEPARATE command from `/add-dir` above — `--add-dir` is
+    // readable only and `--add-write-dir` is the write grant, and the flags are separate for the
+    // same reason.
+    Command {
+        name: "/add-write-dir",
+        description: "grant writes into an existing directory for this session, without a relaunch",
+        usage: Some("/add-write-dir <path>"),
+        alias_of: None,
+    },
     // #737: the full identity of the session this terminal is in — the whole id and the
     // transcript path, which the one-row header cannot carry. #546: also the RUNNING build stamp.
     Command {
@@ -508,6 +527,9 @@ mod tests {
             "/schedules",
             "/plugin-builder",
             "/plugins",
+            // #860: both read the one path argument they name.
+            "/add-dir",
+            "/add-write-dir",
         ];
         for command in COMMANDS {
             assert!(
@@ -698,6 +720,11 @@ mod tests {
                 // `/takeover` (9) and before `/review-queue` (13).
                 "/schedules",
                 "/review-queue",
+                // #895 added `/add-write-dir` (a-d-d-w-r-`i`-t-`e`-d-i-r), which the same #512 rule
+                // obliges the matcher to offer. Fourteen characters, so it sorts after
+                // `/review-queue` (13) and before `/plugin-builder` (15). `/add-dir` does NOT
+                // appear: it carries no `e`, so it is not a subsequence match for `/e`.
+                "/add-write-dir",
                 // #301 added `/plugin-builder` (p-l-u-g-`i`-n-b-u-i-l-d-`e`-r`), which the same
                 // #512 rule obliges the matcher to offer. Fifteen characters — longer than every
                 // other row — so it sorts last.
@@ -722,7 +749,19 @@ mod tests {
         // shorter one, which is the length property, not just the identity of a single row.
         assert_eq!(ranked.last().copied(), Some("/plugin-builder"));
         let n = ranked.len();
-        assert_eq!(ranked[n - 2], "/review-queue");
+        // #895: `/add-write-dir` (14) is the next-longest after `/plugin-builder` (15), so it is
+        // the row above it; `/review-queue` (13) is now the one before that.
+        assert_eq!(ranked[n - 2], "/add-write-dir");
+        assert_eq!(ranked[n - 3], "/review-queue");
+        // #895: the two `/add-` rows share a stem, so the read half must stay ahead of the write
+        // grant. `/add-dir` is the common case and the one an operator typing `/ad` + Enter means;
+        // `/add-write-dir` widens further. Both are prefix hits of `/add-`, so the shorter-first
+        // rule already yields that order — these assertions make it INTENT rather than a side
+        // effect of the two lengths, so a future row or rule change that inverts it fails here.
+        assert_eq!(matches("/add-"), vec!["/add-dir", "/add-write-dir"]);
+        // Tab stops at the shared, disambiguating stem instead of committing to either half.
+        assert_eq!(complete("/ad").as_deref(), Some("/add-"));
+        assert_eq!(complete("/add-").as_deref(), None);
         // A lone `/` makes EVERY command a prefix hit, so that term is constant and the tie-break
         // is length: `/mcp` (4, #847) now leads the four-character-and-up list that `/exit` (5)
         // used to head. Both are prefix hits, which is the property this case is about.
