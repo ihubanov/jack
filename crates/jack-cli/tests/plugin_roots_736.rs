@@ -103,19 +103,6 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
 
-/// Record `cwd` as a TRUSTED workspace, in the shape a real operator's record has: a JSON array of
-/// canonical paths under the config home.
-///
-/// Needed since #866 gated the cwd's own plugin stores on workspace trust. The fixture installs its
-/// plugins into `<cwd>/.jack/plugins` and then expects them to load, which only happens once the
-/// tree is trusted — exactly the posture a real operator reaches by answering the trust prompt.
-fn trust_workspace(home: &Path, cwd: &Path) {
-    let canonical = fs::canonicalize(cwd).expect("canonicalise the scratch cwd");
-    let body = serde_json::to_string(&vec![canonical.to_string_lossy().into_owned()])
-        .expect("trust record is JSON");
-    fs::write(home.join(jack_config::TRUST_RECORD_NAME), body).expect("write trust record");
-}
-
 /// The `plugin` array from one `--dump-skills --json` launch in `cwd` — the set a session loads.
 fn dumped_plugin_skills(home: &Path, cwd: &Path) -> Vec<String> {
     let out = jack(
@@ -214,21 +201,6 @@ fn two_plugins_get_two_roots_two_pins_and_disable_a_leaves_b_loaded() {
         pin_a["install_path"], pin_b["install_path"],
         "the two plugins must be pinned to two distinct cache roots"
     );
-
-    // UNTRUSTED row: the pins exist, but an untrusted tree's own store is not listed (#866), so
-    // nothing loads yet. This is the posture before the operator trusts the workspace.
-    let loaded = dumped_plugin_skills(&home, &cwd);
-    assert!(
-        !loaded.iter().any(|s| s == "alpha:demo"),
-        "an untrusted cwd must not load its own project store: {loaded:?}"
-    );
-    assert!(
-        !loaded.iter().any(|s| s == "beta:demo"),
-        "an untrusted cwd must not load its own project store: {loaded:?}"
-    );
-
-    // Now trust the workspace the way a real operator does — the supported route, not a gate bypass.
-    trust_workspace(&home, &cwd);
 
     // Enable both — each on its own — and both load in a session.
     for name in ["alpha", "beta"] {

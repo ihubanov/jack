@@ -246,7 +246,7 @@ fn mcp_rows(
     let Some(ctx) = crate::dump::context_for(config_home, cwd) else {
         return Vec::new();
     };
-    let Ok(servers) = crate::dump::discover_servers(&ctx, None, false, plugin_dirs, &[]) else {
+    let Ok(servers) = crate::dump::discover_servers(&ctx, None, false, plugin_dirs) else {
         return Vec::new();
     };
     let excluded = crate::plugin_exclude::excluded(cwd);
@@ -742,9 +742,6 @@ pub(crate) async fn mcp_reconnect(
         None,
         false,
         plugin_dirs,
-        // Empty: this caller is handed the session's kept roots only, so nothing it can see was
-        // ever held back — the gate already decided before the call.
-        &[],
         crate::cwd_is_trusted(&ctx.cwd),
     )
     .map_err(|_| "could not read the MCP config".to_string())?;
