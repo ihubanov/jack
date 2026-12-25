@@ -1556,6 +1556,38 @@ mod tests {
         assert!(path.exists(), "the stale socket must survive its listener");
     }
 
+    /// As [`leave_stale_socket`], but returns the number it actually got.
+    ///
+    /// `scratch_number` picks by existence check, which is a TOCTOU: the tests share one `/tmp`, and
+    /// four rows running in parallel pick the same free number often enough that the bind fails
+    /// (10 of 12 residual failures under load were this, not the assertion). Here the bind *is* the
+    /// claim, so a number a neighbour took a moment ago is simply stepped over.
+    #[cfg(target_os = "linux")]
+    fn bind_scratch(offset: u32) -> (u32, std::os::unix::net::UnixListener) {
+        for _ in 0..200 {
+            let n = scratch_number(offset);
+            match std::os::unix::net::UnixListener::bind(socket_path(n)) {
+                Ok(listener) => return (n, listener),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("binding {} must work: {e}", socket_path(n).display()),
+            }
+        }
+        panic!("no free display number for offset {offset} after 200 tries");
+    }
+
+    /// [`leave_stale_socket`] that returns the number it actually got, so the number the caller
+    /// then asserts on is one this row really holds rather than one it hoped for.
+    #[cfg(target_os = "linux")]
+    fn stale_socket(offset: u32) -> u32 {
+        let (n, listener) = bind_scratch(offset);
+        drop(listener);
+        assert!(
+            socket_path(n).exists(),
+            "the stale socket must survive its listener"
+        );
+        n
+    }
+
     /// A live pid that is genuinely an X server, for a lock the sweep must keep.
     ///
     /// This test process's own pid is no longer enough (#864 M1): a live pid whose exe is not an X
@@ -1850,9 +1882,9 @@ mod tests {
 
         // A socket that still accepts: something serves this display, whoever holds it. This is the
         // second-Jack shape the rule exists for.
-        let served = Scratch::new(12);
-        let listener = std::os::unix::net::UnixListener::bind(socket_path(served.number))
-            .expect("the serving socket must bind");
+        let mut served = Scratch::new(12);
+        let (served_number, listener) = bind_scratch(12);
+        served.number = served_number;
         assert!(
             !teardown_is_ours(served.number, me),
             "a socket that answers belongs to a live server and must survive the unlink"
@@ -1862,8 +1894,8 @@ mod tests {
         // A lock naming a live pid that is not us: `:n` is someone else's even with no socket. The
         // lock names our own pid while a *different* pid is passed as the dropper, which is exactly
         // the relation two Jack processes have to each other's files; no Xvfb is needed to stage it.
-        let foreign = Scratch::new(13);
-        leave_stale_socket(foreign.number);
+        let mut foreign = Scratch::new(13);
+        foreign.number = stale_socket(13);
         std::fs::write(lock_path(foreign.number), format!("{me}\n"))
             .expect("the lock must be writable");
         assert!(
@@ -1873,13 +1905,46 @@ mod tests {
 
         // And a lock naming a dead pid is ours to reclaim — the ordinary state a moment after the
         // kill, which is why a dead holder must not read as "someone else's".
-        let dead = Scratch::new(14);
-        leave_stale_socket(dead.number);
-        std::fs::write(
-            lock_path(dead.number),
-            format!("{}\n", certainly_dead_pid()),
-        )
-        .expect("the lock must be writable");
+        //
+        // #930: the holder is a child this row starts and then reaps, not `certainly_dead_pid()`.
+        // That helper derived `pid_max + 1`, a number the kernel never handed out, so the fixture
+        // only ever proved "a number with no /proc entry reads dead" — never that a pid a process
+        // had actually owned reads dead once it is gone. The child supplies exactly that, and it
+        // passes through the live arm first, so the two stances are the same number one reap apart.
+        let mut held = Scratch::new(15);
+        held.number = stale_socket(15);
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("/bin/sleep must run for the dead-holder fixture");
+        let gone = child.id();
+        // Adopted so a panic before the reap still kills and waits it.
+        held.adopt(child);
+        std::fs::write(lock_path(held.number), format!("{gone}\n"))
+            .expect("the lock must be writable");
+        assert!(
+            !teardown_is_ours(held.number, me),
+            "while the holder is alive its lock must be left alone (pid {gone})"
+        );
+        let mut child = held.take_child().expect("the fixture child was adopted");
+        child.kill().ok();
+        let _ = child.wait();
+        // `kill` is not a promise that the number is already gone from /proc; wait for the entry to
+        // disappear rather than racing the reap.
+        for _ in 0..100 {
+            if pid_is_dead_or_zombie(gone) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            pid_is_dead_or_zombie(gone),
+            "the reaped child's pid {gone} must really be dead, or this fixture proves nothing"
+        );
+        let mut dead = Scratch::new(14);
+        dead.number = stale_socket(14);
+        std::fs::write(lock_path(dead.number), format!("{gone}\n"))
+            .expect("the lock must be writable");
         assert!(
             teardown_is_ours(dead.number, me),
             "a lock whose holder is gone is this display's own leftover and must go"

@@ -2522,6 +2522,10 @@ mod tests {
             dir.join("claims"),
             |_id, prompt, _declared, _iso| {
                 prompts.lock().expect("lock").push(prompt.to_string());
+                // #930: a slow executor that UNDER-reports — it takes 20 ms and still claims 7.
+                // This is the shape that went red on CI (left 9, right 7): the host was slower
+                // than the number, and a bare `== 7` only holds while the host is faster.
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 SubtaskRun::done("the subtask finished", 7)
             },
         )
@@ -2534,10 +2538,19 @@ mod tests {
             vec!["do the thing".to_string()],
             "the sub-agent's prompt is the subtask's own summary"
         );
-        assert_eq!(
-            report.spent().wall_ms,
-            7,
-            "the row reports the wall time its executor observed"
+        // #930: the rule, not the host's speed. The recorded time is the executor's own figure with
+        // the measured one as a floor (#1229-1232), so an executor that takes longer than it admits
+        // can only ever push the column UP. `== 7` held only while the host beat the reported 7;
+        // on a slower host the same healthy code reads 9 and the row went red.
+        assert!(
+            report.spent().wall_ms >= 7,
+            "the recorded wall time never falls below what the executor reported (got {})",
+            report.spent().wall_ms
+        );
+        assert!(
+            report.spent().wall_ms >= 20,
+            "a 20 ms executor must be measured, not taken at its reported 7 (got {})",
+            report.spent().wall_ms
         );
         // The result is on the graph as an observation the subtask yields, which is what makes a
         // later subtask able to derive from it.
