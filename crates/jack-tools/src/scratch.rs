@@ -30,6 +30,7 @@ fn keep_scratch() -> bool {
 }
 
 /// A unique scratch directory owned by the test that made it, removed on drop (#900).
+#[derive(Debug)]
 pub struct ScratchDir {
     path: PathBuf,
     /// Decided at construction for [`ScratchDir::kept`]; `JACK_KEEP_SCRATCH` is still consulted at
