@@ -217,10 +217,6 @@ impl ToolRuntime {
         // and write-scope gates are only disarmed under `bypassPermissions`, where they never
         // deny at all), so the flag is set at the one point they all funnel through rather than
         // per decorator.
-        // #876 R2: resolved BEFORE dispatch, because `call` takes `input` by value. Recorded only
-        // on `Ok` below — a write that was denied or failed has created nothing and must not exempt
-        // the path on a later try.
-        let created = created_path(name, &input, ctx);
         let outcome = match self.engine.evaluate(&request, &perm_ctx).await {
             Decision::Allow => tool.call(input, ctx).await,
             Decision::Deny { reason } => Outcome::guard_denied(reason),
@@ -230,48 +226,11 @@ impl ToolRuntime {
                 "{reason} (no interactive approver available; denied)"
             )),
         };
-        if let Some(path) = created {
-            if matches!(outcome, Outcome::Ok { .. }) {
-                jack_perm::peer_origin::note_created_path(&path);
-            }
-        }
         if tried_the_gate {
             return crate::gate_scope::with_scope_sentence_outcome(outcome);
         }
         outcome
     }
-}
-
-/// The path a successful `name` call created, if it creates one (#876 R2).
-///
-/// Only the tools that WRITE a named file, and only on the key they write it to. `Bash` counts
-/// through a `>`/`>>` redirect target, resolved against the call's own `cwd`, because that is how
-/// a scratch file is most often created in the first place.
-fn created_path(name: &str, input: &Value, ctx: &ToolContext) -> Option<std::path::PathBuf> {
-    if let Some(key) = match name {
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Some("file_path"),
-        _ => None,
-    } {
-        let path = input.get(key)?.as_str()?;
-        return Some(ctx.cwd.join(path));
-    }
-    if !matches!(name, "Bash" | "bash" | "Shell" | "shell") {
-        return None;
-    }
-    let command = input.get("command").and_then(Value::as_str)?;
-    // The LAST redirect wins for a given sink: `> a > b` leaves only `b` open. A heredoc body is
-    // skipped by only taking a target that occurs before the `<<`, which is the same cut the
-    // guard makes when it scans the line.
-    let head = command.split("<<").next().unwrap_or(command);
-    let mut collected: Option<std::path::PathBuf> = None;
-    for token in head.split_whitespace() {
-        if let Some(target) = token.strip_prefix(">>").or_else(|| token.strip_prefix('>')) {
-            if !target.is_empty() && !target.starts_with('&') {
-                collected = Some(ctx.cwd.join(target));
-            }
-        }
-    }
-    collected
 }
 
 #[cfg(test)]

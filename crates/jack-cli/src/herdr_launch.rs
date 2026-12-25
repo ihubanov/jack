@@ -534,9 +534,6 @@ impl jack_perm::PermissionEngine for Hitl {
                 // T-43: the human approved, so the inner engine records the effect keyed on the
                 // REQUEST identity (the plan-exit call), not on how the ask was produced.
                 self.inner.note_permission_answer(request, true);
-                // #876 M1: and the APPROVER is recorded on the call, by the name the viewer
-                // answered under — an auto-approval never reaches this arm.
-                jack_perm::peer_origin::note_approval(&request.call_id, &answer.by);
                 jack_perm::Decision::Allow
             }
             Ok(answer) => jack_perm::Decision::Deny {
