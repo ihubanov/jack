@@ -1227,131 +1227,393 @@ fn ssh_destination(args: &[String]) -> Destination {
         Destination::Ambiguous
     }
 }
-
-/// The REMOTE command texts and the remaining LOCAL texts of `command` (`#575` shape 2).
+/// The byte RANGES of `command` holding a REMOTE operand of `ssh`/`sftp`/`scp`/`rsync`.
 ///
-/// `ssh` runs the words after its destination on the REMOTE host, so a path they carry
-/// (`ssh example-host 'ls ~/work/x'`) is not a path on this machine: it must not be
-/// judged against the local `$HOME` or the session's workspace, and its `~` is the remote user's
-/// home. Options before the destination are skipped exactly as [`ssh_destination`] skips them, so
-/// a local option value (`-i /home/u/key`) is NOT part of the returned remote text — it is part of
-/// the local text, and stays under the guard.
+/// `ssh` runs everything after its destination on the REMOTE host, so a path those words carry
+/// (`ssh example-host 'ls ~/work/x'`) is not a path on this machine: not against the local `$HOME`,
+/// and its `~` is the remote user's home. `scp`/`rsync` name such a path in every `[user@]host:path`
+/// operand, on either side of the copy.
 ///
-/// Only `ssh` is covered: `scp`/`rsync` operands name LOCAL files too, so their words stay local.
-/// The words after the destination are joined with a single space, which reproduces the command
-/// text as written for both the quoted (`'ls ~/x'`) and the unquoted (`ls -la /tmp`) form.
+/// The answer is BYTE RANGES into `command`, not text (#876). Spelling cannot carry the
+/// distinction: [`tokenize`] strips quote context and stitches `'~/sec'ret` into one word while the
+/// caller splits on the quote, and a `scp` operand (`host:path`) has no local counterpart at all. A
+/// range says where a word CAME FROM, so the caller skips by provenance — the #575 shape 2 rule
+/// without the spelling comparison — and a path spelled once remotely and used again locally is
+/// outside the range and stays under the guard.
 ///
-/// The LOCAL half is what makes the exemption safe (security re-review of #609, finding 1): a
-/// token that appears in the LOCAL text (`cat ~/secret`, or a word the tokenizer stitched from
-/// `'~/sec'ret`) must never be skipped as "remote-only", however the remote text spells it.
+/// Everything that is not a remote operand is local, and so is anything the shell opens before the
+/// command starts: an input redirect (`ssh host 'true' < ~/secret`) and an output redirect
+/// (`ssh host 'cat ~/secret' > ~/secret`) are opened LOCALLY (security re-review of #609). So is
+/// every word of a LOOPBACK destination — `ssh localhost 'cat ~/secret'` runs its "remote" command
+/// on this machine.
 ///
-/// An input redirect's target is opened LOCALLY by the shell before `ssh` starts, so `segments`'
-/// recorded `input_redirects` words are kept in the LOCAL half and never in the remote text:
-/// `ssh host 'true' < ~/secret` must keep `~/secret` under the guard (finding 2).
-pub(crate) fn ssh_remote_and_local_texts(command: &str) -> (Vec<String>, Vec<String>) {
-    // A command substitution (`$(…)`, backticks) or a process substitution (`<(…)`, `>(…)`) is
-    // expanded LOCALLY by the shell before `ssh` sends anything — `ssh host "$(cat ~/secret)"` and
-    // `ssh host cat <(cat ~/secret)` both read the local file. The tokenizer below drops quote
-    // context, so it cannot tell those from the fully-remote `ssh host 'cat ~/secret'`. Conservative
-    // answer: when the line carries ANY substitution, exempt nothing — every token stays under the
-    // guard.
-    if command.contains("$(")
-        || command.contains('`')
-        || command.contains("<(")
-        || command.contains(">(")
-    {
-        return (Vec::new(), Vec::new());
+/// A command substitution expands LOCALLY (`ssh host "$(cat ~/secret)"` reads this machine's file),
+/// so a word carrying one is not ranged — unless it sits inside single-quoted remote text, where
+/// the REMOTE shell does the expansion (`ssh host 'echo $(cat ~/secret)'`). A process substitution
+/// is expanded locally whatever the quoting and its `<(`/`>(` half does not survive the split as
+/// one word, so a line carrying one ranges nothing (as in #609).
+pub(crate) fn ssh_remote_ranges(command: &str) -> Vec<std::ops::Range<usize>> {
+    if command.contains("<(") || command.contains(">(") {
+        return Vec::new();
     }
-    let mut remote_out = Vec::new();
-    let mut local_out: Vec<String> = Vec::new();
-    for segment in segments(&tokenize(command)) {
-        // An input-redirect target is opened locally. Keep it in the LOCAL half so a token the
-        // remote text also names is still judged (`ssh host 'cat ~/secret' < ~/secret`).
-        for (i, word) in segment.words.iter().enumerate() {
-            if segment.input_redirects.contains(&i) {
-                local_out.push(word.clone());
-            }
-        }
-        // #575 shape 2, security delta review of #609 (HIGH): an OUTPUT redirect target is opened
-        // locally by the shell too, so it belongs in the LOCAL half for the same reason — when the
-        // remote text spells the same token (`ssh host 'cat ~/secret' > ~/secret`) the local target
-        // must still be judged rather than skipped as "remote-only".
-        local_out.extend(segment.output_redirects.iter().cloned());
-        let words: Vec<String> = segment
-            .words
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !segment.input_redirects.contains(i))
-            .map(|(_, word)| word.clone())
-            .collect();
+    let mut ranges = Vec::new();
+    for segment in span_segments(command) {
+        let words: Vec<String> = segment.words.iter().map(|word| word.text.clone()).collect();
         let Some(index) = command_index(&words) else {
-            local_out.extend(words);
             continue;
         };
-        if basename(&words[index]) != "ssh" {
-            local_out.extend(words);
-            continue;
-        }
-        let args = &words[index + 1..];
-        let mut local: Vec<String> = words[..=index].to_vec();
-        let mut remote: Vec<String> = Vec::new();
-        let mut loopback = false;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            if !remote.is_empty() {
-                remote.push(arg.clone());
-                i += 1;
-                continue;
-            }
-            if let Some(flags) = arg.strip_prefix('-') {
-                local.push(arg.clone());
-                let mut consumed_next = false;
-                for (j, c) in flags.chars().enumerate() {
-                    if SSH_OPTS_WITH_ARG.contains(&c) {
-                        if j + 1 == flags.chars().count() {
-                            consumed_next = true;
-                        }
-                        break;
-                    }
-                }
-                i += 1;
-                if consumed_next {
-                    if let Some(value) = args.get(i) {
-                        local.push(value.clone());
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            // The destination word itself, then everything after it is the remote command.
-            // A LOOPBACK destination runs the "remote" command on THIS machine, so its paths are
-            // local and stay under the guard (`ssh localhost 'cat ~/secret'`).
-            local.push(arg.clone());
-            i += 1;
-            if extract_host(arg)
-                .map(|host| normalize_host(&host))
-                .is_some_and(|host| {
-                    LOOPBACK_HOSTS
-                        .iter()
-                        .any(|loop_host| normalize_host(loop_host) == host)
-                })
-            {
-                loopback = true;
-                local.extend(args[i..].iter().cloned());
-                break;
-            }
-            if let Some(first) = args.get(i) {
-                remote.push(first.clone());
-                i += 1;
-            }
-        }
-        local_out.extend(local);
-        if !remote.is_empty() && !loopback {
-            remote_out.push(remote.join(" "));
+        match basename(&words[index]) {
+            "ssh" | "sftp" => ssh_remote_after_destination(&segment, index, &mut ranges),
+            "scp" | "rsync" => copy_remote_operands(&words[index], &segment, index, &mut ranges),
+            _ => {}
         }
     }
-    (remote_out, local_out)
+    ranges
+}
+
+/// One word of a command: its text with the quotes stripped (exactly as [`tokenize`] strips them),
+/// the byte range it occupies in the raw command, and how it was written.
+struct WordSpan {
+    text: String,
+    start: usize,
+    end: usize,
+    /// The word carries a `$`/`` ` `` that the LOCAL shell would expand, i.e. one OUTSIDE single
+    /// quotes. Decided per CHARACTER, not per word: a mixed word (`~/"$X"`) expands locally, while
+    /// `'echo $(cat ~/x)'` is expanded by the remote shell and is rangeable.
+    local_expansion: bool,
+    /// The word is a redirect target, which the shell opens LOCALLY.
+    local: bool,
+}
+
+/// One command segment as [`WordSpan`]s.
+#[derive(Default)]
+struct SpanSegment {
+    words: Vec<WordSpan>,
+    /// The word now being read is a redirect target and takes its `local` flag.
+    pending_local: bool,
+}
+
+/// Split `command` into segments of [`WordSpan`]s.
+///
+/// The quoting, separator and redirect rules are [`tokenize`]'s and [`segments`]'s restated with
+/// byte offsets, because the ranges must agree with the caller's tokens word for word and neither
+/// [`Token`] nor [`Segment`] carries a position. [`tokenize`] itself is left alone: every other
+/// caller wants the words only.
+fn span_segments(command: &str) -> Vec<SpanSegment> {
+    let mut segments: Vec<SpanSegment> = Vec::new();
+    let mut current = SpanSegment::default();
+    let mut word = String::new();
+    let mut start: Option<usize> = None;
+    let mut end = 0;
+    let mut local_expansion = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        end = index + c.len_utf8();
+        if let Some(open) = quote {
+            start.get_or_insert(index);
+            if open == '\'' {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+                continue;
+            }
+            match c {
+                '\\' => {
+                    if let Some((next_index, next)) = chars.next() {
+                        word.push(next);
+                        end = next_index + next.len_utf8();
+                    }
+                }
+                '"' => quote = None,
+                _ => {
+                    local_expansion |= matches!(c, '$' | '`');
+                    word.push(c);
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                start.get_or_insert(index);
+                quote = Some(c);
+            }
+            '\\' => {
+                start.get_or_insert(index);
+                if let Some((next_index, next)) = chars.next() {
+                    word.push(next);
+                    end = next_index + next.len_utf8();
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                flush_span(
+                    &mut current,
+                    &mut word,
+                    &mut start,
+                    end,
+                    &mut local_expansion,
+                );
+            }
+            '\n' | ';' | '|' | '&' => {
+                flush_span(
+                    &mut current,
+                    &mut word,
+                    &mut start,
+                    end,
+                    &mut local_expansion,
+                );
+                if !current.words.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            '<' => {
+                strip_span_fd(&mut word, &mut start);
+                flush_span(
+                    &mut current,
+                    &mut word,
+                    &mut start,
+                    end,
+                    &mut local_expansion,
+                );
+                current.pending_local = true;
+            }
+            '>' => {
+                strip_span_fd(&mut word, &mut start);
+                flush_span(
+                    &mut current,
+                    &mut word,
+                    &mut start,
+                    end,
+                    &mut local_expansion,
+                );
+                if chars.peek().map(|(_, c)| *c) == Some('>') {
+                    chars.next();
+                }
+                // #623: the zsh clobber spellings are operators, never words.
+                if matches!(chars.peek().map(|(_, c)| *c), Some('!') | Some('|')) {
+                    chars.next();
+                }
+                current.pending_local = true;
+            }
+            _ => {
+                start.get_or_insert(index);
+                local_expansion |= matches!(c, '$' | '`');
+                word.push(c);
+            }
+        }
+    }
+    flush_span(
+        &mut current,
+        &mut word,
+        &mut start,
+        end,
+        &mut local_expansion,
+    );
+    if !current.words.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn flush_span(
+    segment: &mut SpanSegment,
+    word: &mut String,
+    start: &mut Option<usize>,
+    end: usize,
+    local_expansion: &mut bool,
+) {
+    let flag = std::mem::take(local_expansion);
+    let Some(begin) = start.take() else {
+        return;
+    };
+    if word.is_empty() {
+        return;
+    }
+    segment.words.push(WordSpan {
+        text: std::mem::take(word),
+        start: begin,
+        end,
+        local_expansion: flag,
+        local: std::mem::take(&mut segment.pending_local),
+    });
+}
+
+/// [`strip_fd_number`] with the span bookkeeping ([`tokenize`]'s fd handling).
+fn strip_span_fd(word: &mut String, start: &mut Option<usize>) {
+    if start.is_some() && !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) {
+        word.clear();
+        *start = None;
+    }
+}
+
+/// Whether a copy operand is a LOCAL path, decided by SYNTAX alone.
+///
+/// A word is remote only if its prefix actually looks like a host, so this is the test for the
+/// other side. It must not consult the filesystem: a copy DESTINATION usually does not exist yet,
+/// so `nothere:notes` would otherwise be read as remote precisely because nothing is there, and the
+/// destination is the whole reason both sides of a copy are walked.
+///
+/// A prefix is a host when it carries `@` (`user@host:path`) or a `.` (`build.example:path`), or
+/// when the part after the colon is a path (`build:/srv/x`). A bare dotless word with a bare
+/// slashless tail (`nothere:notes`) is a local file name with a colon in it.
+fn is_local_operand(text: &str) -> bool {
+    if text.starts_with('/') || text.starts_with("./") || text.starts_with('~') {
+        return true;
+    }
+    let Some(colon) = text.find(':') else {
+        return true;
+    };
+    let (prefix, tail) = (&text[..colon], &text[(colon + 1)..]);
+    if prefix.contains('/') || prefix.contains('@') || prefix.contains('.') {
+        return false;
+    }
+    !tail.starts_with(['/', '~', '.'])
+}
+
+/// Whether a host is this machine. A loopback destination runs its command HERE, so its "remote"
+/// paths are local paths and stay under the guard.
+fn is_loopback_host(host: &str) -> bool {
+    let host = normalize_host(host);
+    LOOPBACK_HOSTS
+        .iter()
+        .any(|loop_host| normalize_host(loop_host) == host)
+}
+
+/// Whether an `ssh` option word consumes the FOLLOWING word as its value.
+///
+/// A value ATTACHED to its flag (`-p2222`, `-oK=v`, `--opt=value`) stays in the word and consumes
+/// nothing, so the destination after it is still the destination. A group of bundled flags
+/// (`-ti`) consumes the next word only if its LAST flag takes an argument — `-ti /key host` has
+/// `i` last, so `/key` is its value and `host` is still the destination, while `-it /key host` has
+/// `t` last, so nothing is consumed and the key really is the host. A spaced `-o VALUE` consumes
+/// the next word.
+/// Whether an option word consumes the FOLLOWING word as its value.
+///
+/// **One rule for every walk** (#890 F5). It is [`ssh_destination`]'s shape, taken from there
+/// deliberately: walk a group's characters and, at the FIRST flag that takes a value, consume the
+/// next word only if that flag is the group's LAST character. A value ATTACHED to its flag
+/// (`-i/path.pem`, `-Jbastion`, `-p2222`, `-oK=v`) is therefore never consumed, whatever character
+/// its value happens to end with — keying on the value's last character is what ate the destination
+/// in F4, F5 and F6, and un-guarded the remote command behind it.
+///
+/// Two rules disagreeing was the root bug: the destination and the ranged command were computed by
+/// different functions, so any spelling they read differently produced exactly that hole.
+fn option_takes_next_word(flags: &str, value_flags: &[char]) -> bool {
+    // A long option still waiting for its value (`--opt VALUE`); `--opt=value` carries it inline.
+    if flags.starts_with('-') {
+        return !flags.contains('=');
+    }
+    let mut rest = flags.chars();
+    while let Some(c) = rest.next() {
+        if value_flags.contains(&c) {
+            // Consumes the next word only when it is the group's last flag (`-ti VALUE`); an
+            // attached value (`-ikey.pem`) already carries one.
+            return rest.next().is_none();
+        }
+    }
+    false
+}
+
+/// Whether a bundled `ssh`/`sftp` option group consumes the next word.
+fn ssh_option_takes_next_word(flags: &str) -> bool {
+    option_takes_next_word(flags, SSH_OPTS_WITH_ARG)
+}
+
+/// Range the remote command of an `ssh`/`sftp` segment: every word after the destination.
+fn ssh_remote_after_destination(
+    segment: &SpanSegment,
+    index: usize,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    let mut position = index + 1;
+    while let Some(word) = segment.words.get(position) {
+        if word.local {
+            position += 1;
+            continue;
+        }
+        if word.text == "--" {
+            position += 1;
+            continue;
+        }
+        // An option is local, but the value it consumes must not be read as the destination
+        // (`-i /home/u/key`). Skipped exactly as [`ssh_destination`] skips them.
+        if let Some(flags) = word.text.strip_prefix('-') {
+            position += if ssh_option_takes_next_word(flags) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // The destination word is local. A LOOPBACK destination ends the remote command: it runs on
+        // this machine, so every path after it stays under the guard.
+        position += 1;
+        if extract_host(&word.text).is_some_and(|host| is_loopback_host(&host)) {
+            return;
+        }
+        for word in &segment.words[position..] {
+            if !word.local {
+                push_remote(word, ranges);
+            }
+        }
+        return;
+    }
+}
+
+/// Range the `[user@]host:path` operands of an `scp`/`rsync` segment, on either side of the copy.
+fn copy_remote_operands(
+    program: &str,
+    segment: &SpanSegment,
+    index: usize,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    let mut position = index + 1;
+    while let Some(word) = segment.words.get(position) {
+        if word.text == "--" {
+            position += 1;
+            continue;
+        }
+        if word.text.starts_with('-') && word.text.len() > 1 {
+            // `-i key` / `--rsh=cmd`: the value must not be read as an operand.
+            position += if copy_option_takes_value(program, &word.text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // Each operand is judged ON ITS OWN: a copy has at most one remote side, so the other side
+        // is local whatever it looks like, and judging by position after the first remote word
+        // lets the local destination (`src: /tmp/local`) escape the guard entirely.
+        //
+        // #890 F7: A1's bare-colon relaxation (`nothere:notes` is a local file name) holds for the
+        // DESTINATION only. As a SOURCE, `host:path` with a bare path is the ordinary remote form —
+        // `scp build:notes /tmp/y` means "fetch `~/notes` off `build`" — so applying it to sources
+        // loses the source entirely. The destination is the last operand.
+        let is_destination = !segment.words[(position + 1)..]
+            .iter()
+            .any(|later| !later.text.starts_with('-'));
+        if let Some(host) = remote_host_of_spec(&word.text) {
+            // A LOOPBACK target runs on this machine (`scp localhost:/x /tmp/y`), exactly as a
+            // loopback `ssh` destination does, so its path is a LOCAL path.
+            let local_name = is_destination && is_local_operand(&word.text);
+            if !is_loopback_host(&host) && !local_name {
+                push_remote(word, ranges);
+            }
+        }
+        position += 1;
+    }
+}
+
+/// Range one remote word, unless a substitution in it is expanded LOCALLY.
+fn push_remote(word: &WordSpan, ranges: &mut Vec<std::ops::Range<usize>>) {
+    // Inside single-quoted remote text the REMOTE shell does the expansion for us
+    // (`ssh host 'echo $(cat ~/x)'`); anywhere else the local shell reads this machine's file.
+    if !word.local_expansion {
+        ranges.push(word.start..word.end);
+    }
 }
 
 /// The host of an `ssh -W host:port` direct connection, if one is present.
@@ -1485,44 +1747,57 @@ fn remote_host_of_spec(spec: &str) -> Option<String> {
     extract_host(spec)
 }
 
+/// `rsync` long options that consume the next argument. A long option NOT here (`--archive`,
+/// `--verbose`) is a switch and consumes nothing, exactly as on the original list.
+const RSYNC_LONG_WITH_ARG: &[&str] = &[
+    "--rsh",
+    "--exclude",
+    "--include",
+    "--filter",
+    "--files-from",
+    "--exclude-from",
+    "--include-from",
+    "--rsync-path",
+    "--password-file",
+    "--port",
+    "--timeout",
+    "--bwlimit",
+    "--temp-dir",
+    "--partial-dir",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--backup-dir",
+    "--suffix",
+    "--chmod",
+    "--chown",
+    "--usermap",
+    "--groupmap",
+    "--log-file",
+    "--out-format",
+    "--info",
+    "--debug",
+];
+
 /// Whether a copy program's option consumes the next argument.
 fn copy_option_takes_value(program: &str, option: &str) -> bool {
-    let scp: &[&str] = &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S"];
-    let rsync: &[&str] = &[
-        "-e",
-        "-f",
-        "-T",
-        "--rsh",
-        "--exclude",
-        "--include",
-        "--filter",
-        "--files-from",
-        "--exclude-from",
-        "--include-from",
-        "--rsync-path",
-        "--password-file",
-        "--port",
-        "--timeout",
-        "--bwlimit",
-        "--temp-dir",
-        "--partial-dir",
-        "--compare-dest",
-        "--copy-dest",
-        "--link-dest",
-        "--backup-dir",
-        "--suffix",
-        "--chmod",
-        "--chown",
-        "--usermap",
-        "--groupmap",
-        "--log-file",
-        "--out-format",
-        "--info",
-        "--debug",
-    ];
-    let list = if program == "scp" { scp } else { rsync };
-    // `--opt=value` carries its value inline.
-    !option.contains('=') && list.contains(&option)
+    // `--opt=value` carries its value inline; a bare `--opt value` still takes one.
+    if option.contains('=') {
+        return false;
+    }
+    if option.starts_with("--") {
+        return RSYNC_LONG_WITH_ARG.contains(&option);
+    }
+    let list: &[char] = if program == "scp" {
+        &['c', 'D', 'F', 'i', 'J', 'l', 'o', 'P', 'S']
+    } else {
+        &['e', 'f', 'T']
+    };
+    // The SAME rule as the ssh walk (#890 F6): one leading `-` is stripped so a short flag and a
+    // long one both reach [`option_takes_next_word`], which is also what recognises an ATTACHED
+    // value (`-i/tmp/key.S`) instead of keying on its last character.
+    let flags = option.strip_prefix('-').unwrap_or(option);
+    option_takes_next_word(flags, list)
 }
 
 /// The distinct canonical hosts a comma/whitespace separated value names, for the disagreement
@@ -1719,6 +1994,246 @@ mod tests {
         ] {
             assert_allowed(command);
         }
+    }
+
+    /// The exact words [`ssh_remote_ranges`] ranges, as text — what the #419 latch will skip.
+    /// Trimmed: a range carries the separator that ends the word.
+    fn ranged(command: &str) -> Vec<String> {
+        ssh_remote_ranges(command)
+            .into_iter()
+            .map(|range| command[range].trim().to_string())
+            .collect()
+    }
+
+    /// #890 F1: the LOCAL side of a copy is not remote, however remote-SHAPED it looks, and each
+    /// operand is judged on its own rather than by its position after the first remote one. The
+    /// destination is the most important local path in the command — the whole reason both sides
+    /// are walked — so it must stay under the guard.
+    #[test]
+    fn a_local_copy_destination_is_not_ranged_remote() {
+        assert_eq!(
+            ranged("scp build:/srv/deploy.sh /tmp/local-copy"),
+            ["build:/srv/deploy.sh"]
+        );
+        assert_eq!(
+            ranged("rsync build:/srv/www/ /work/site-mirror"),
+            ["build:/srv/www/"]
+        );
+        // A local path carrying a colon is still local: the prefix has a `/`, so it is no host.
+        assert_eq!(
+            ranged("scp -r build.example:/srv/x ./here:notes"),
+            ["build.example:/srv/x"]
+        );
+        // …and so is a bare remote-shaped word that IS a local path.
+        assert_eq!(
+            ranged("scp build.example:/srv/x ~/notes:keep"),
+            ["build.example:/srv/x"]
+        );
+        // A slashless word with a colon is a HOST only by its shape; if a local file of that name
+        // exists it is a local path. Fixture name is unique so the rows can run in parallel.
+        let fixture = format!("r890fixture{}:notes", std::process::id());
+        std::fs::write(&fixture, b"").expect("fixture");
+        assert_eq!(
+            ranged(&format!("scp build.example:/srv/x {fixture}")),
+            ["build.example:/srv/x"]
+        );
+        let _ = std::fs::remove_file(&fixture);
+    }
+
+    /// #890 F2: a joined `-oKEY=value` carries its value inline, so it consumes no following word.
+    /// The table looks at the flag's LAST character, which for a joined spelling is the last
+    /// character of the VALUE — when that happens to be in `SSH_OPTS_WITH_ARG` (`=no` ends in `o`)
+    /// the walk stepped over the DESTINATION instead, never saw the host, and took the first remote
+    /// word as the destination.
+    #[test]
+    fn a_joined_o_option_does_not_consume_the_destination() {
+        assert_eq!(
+            ranged("ssh -oStrictHostKeyChecking=no build.example /srv/deploy.sh"),
+            ["/srv/deploy.sh"]
+        );
+        // The loopback destination is the discriminator when nothing follows it: the bug ate
+        // `localhost`, so the remote word became the "destination" and was ranged.
+        assert_eq!(
+            ranged("ssh -oBatchMode=yes localhost /srv/deploy.sh"),
+            Vec::<String>::new()
+        );
+        // A spaced `-o VALUE` still consumes its separate value word.
+        assert_eq!(
+            ranged("ssh -o StrictHostKeyChecking=no build.example /srv/deploy.sh"),
+            ["/srv/deploy.sh"]
+        );
+    }
+
+    /// #890 F3: a copy to a loopback target runs on this machine, so its "remote" path is a local
+    /// path and stays under the guard — exactly as `ssh localhost 'cat ~/secret'` does.
+    #[test]
+    fn a_loopback_copy_target_is_not_ranged_remote() {
+        assert_eq!(ranged("scp localhost:/srv/a /tmp/b"), Vec::<String>::new());
+        assert_eq!(
+            ranged("rsync 127.0.0.1:/srv/a /tmp/b"),
+            Vec::<String>::new()
+        );
+        assert_eq!(ranged("rsync [::1]:/srv/a /tmp/b"), Vec::<String>::new());
+        // The all-remote copy is untouched by the loopback rule.
+        assert_eq!(
+            ranged("scp build.example:/srv/a /tmp/b"),
+            ["build.example:/srv/a"]
+        );
+    }
+
+    /// #890 F4, first direction: an option group must NOT eat the destination. Whatever the group
+    /// is, the host after it is still the host, and the remote command stays ranged.
+    #[test]
+    fn an_option_group_never_eats_the_destination() {
+        // The regression: `-ti`'s LAST flag takes an argument, so `/key` is its value.
+        assert_eq!(
+            ranged("ssh -ti /key build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+        assert_eq!(
+            ranged("ssh -vi /key build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+        // Reversed bundle: `t` is now LAST and takes no argument, so nothing is consumed and the
+        // key path IS the destination — everything after it is remote text.
+        assert_eq!(
+            ranged("ssh -it /key build.example /etc/shadow"),
+            ["build.example", "/etc/shadow"]
+        );
+        // The last flag takes no argument, so the group consumes nothing.
+        assert_eq!(ranged("ssh -tv build.example /etc/shadow"), ["/etc/shadow"]);
+        // An attached value (`-p2222`) consumes nothing.
+        assert_eq!(
+            ranged("ssh -p2222 build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+        // `-oKEY=value` carries its value inline, like `--opt=value`.
+        assert_eq!(
+            ranged("ssh -oStrictHostKeyChecking=no build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+        // A spaced `-o VALUE` does consume its separate value word.
+        assert_eq!(
+            ranged("ssh -o StrictHostKeyChecking=no build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+    }
+
+    /// #890 F4, second direction: with a LOOPBACK destination nothing is left to guard, which is
+    /// what makes each of these a discriminating row — the eaten destination hides the loopback.
+    #[test]
+    fn a_loopback_destination_survives_every_option_spelling() {
+        for command in [
+            "ssh -ti /key localhost cat /etc/shadow",
+            "ssh -vi /key localhost cat /etc/shadow",
+            "ssh -tv localhost cat /etc/shadow",
+            "ssh -p2222 localhost cat /etc/shadow",
+            "ssh -oStrictHostKeyChecking=no localhost cat /etc/shadow",
+            "ssh -o StrictHostKeyChecking=no localhost cat /etc/shadow",
+        ] {
+            assert_eq!(ranged(command), Vec::<String>::new(), "for {command}");
+        }
+    }
+
+    /// #890 F4 on the COPY side: the same bundle rule, so a key path that is itself remote-SHAPED
+    /// is not mistaken for a remote operand, and an attached value still consumes nothing.
+    #[test]
+    fn a_copy_option_group_does_not_eat_an_operand() {
+        // `-ri`: the last flag takes the key, so `build:/key` is the key, not an operand.
+        assert_eq!(
+            ranged("scp -ri build:/key build.example:/x /tmp/y"),
+            ["build.example:/x"]
+        );
+        // `-Pr`: the last flag takes nothing, so it consumes nothing.
+        assert_eq!(
+            ranged("scp -Pr build.example:/x /tmp/y"),
+            ["build.example:/x"]
+        );
+        // An attached value consumes nothing on this side either.
+        assert_eq!(
+            ranged("rsync -e2222 build.example:/x /tmp/y"),
+            ["build.example:/x"]
+        );
+        // …and `rsync -e ssh` still consumes its separate value.
+        assert_eq!(
+            ranged("rsync -e ssh build.example:/x /tmp/y"),
+            ["build.example:/x"]
+        );
+    }
+
+    /// #890 A1: a bare `name:notes` destination is LOCAL by syntax, not by the file happening to
+    /// exist. A copy destination usually does not exist yet, so `Path::exists` alone lets it
+    /// through, and a colon alone does not make a host.
+    #[test]
+    fn a_bare_colon_name_destination_is_local_by_syntax() {
+        assert_eq!(
+            ranged("scp build.example:/srv/x nothere:notes"),
+            ["build.example:/srv/x"]
+        );
+        // A DOTTED prefix is still a host, even ahead of a bare, slashless path.
+        assert_eq!(
+            ranged("scp build.example:/srv/x build.example:notes"),
+            ["build.example:/srv/x", "build.example:notes"]
+        );
+        // `user@host:path` is always a host form.
+        assert_eq!(
+            ranged("scp build.example:/srv/x user@nothere:notes"),
+            ["build.example:/srv/x", "user@nothere:notes"]
+        );
+    }
+
+    /// #890 F5: an ATTACHED value is recognised by the flag that OPENS it, not by the character
+    /// its value happens to end with. Keying on the value's last character eats the destination, so
+    /// the first remote word is read as the destination and the remote command drops out of the
+    /// latch — the dangerous direction. Measured on the base tree as `["/etc/shadow"]`, on head `[]`.
+    #[test]
+    fn an_attached_value_never_eats_the_destination() {
+        for command in [
+            // ends in `e`, itself a value-taking flag.
+            "ssh -Jbastion.example build.example /etc/shadow",
+            // ends in `m`…
+            "ssh -i/home/u/.ssh/key.pem build.example /etc/shadow",
+            // an attached value with no directory part at all.
+            "ssh -ikey.pem build.example /etc/shadow",
+            // `F` is in the table, and this value ends in a letter that is too.
+            "ssh -F/home/u/.ssh/config build.example /etc/shadow",
+            // …and one whose last character is NOT in the table, which the old row covered.
+            "ssh -i/home/u/key build.example /etc/shadow",
+        ] {
+            assert_eq!(ranged(command), ["/etc/shadow"], "for {command}");
+        }
+    }
+
+    /// #890 F6: the identical fault on the copy side, where a swallowed word takes an operand with
+    /// it — and a dropped remote SOURCE is a copy whose remote side goes unguarded.
+    #[test]
+    fn an_attached_copy_value_never_eats_an_operand() {
+        for command in [
+            "scp -i/tmp/key.S build:/x /tmp/y",
+            "scp -i./k build:/x /tmp/y",
+        ] {
+            assert_eq!(ranged(command), ["build:/x"], "for {command}");
+        }
+        // …and the dotted-host spelling keeps working.
+        assert_eq!(
+            ranged("scp -i/tmp/key.S host.example:/x /tmp/y"),
+            ["host.example:/x"]
+        );
+    }
+
+    /// #890 F7: A1's bare-colon relaxation belongs to the DESTINATION only. As a SOURCE,
+    /// `host:path` with a bare path is the ordinary remote form (`scp build:notes /tmp/y` means
+    /// "fetch `~/notes` off `build`"), so calling it local loses the source entirely.
+    #[test]
+    fn a_bare_colon_source_is_remote_even_though_it_is_local_as_a_destination() {
+        assert_eq!(ranged("scp build:notes /tmp/y"), ["build:notes"]);
+        assert_eq!(ranged("rsync build:notes /tmp/y"), ["build:notes"]);
+        assert_eq!(ranged("scp build:notes nothere:notes"), ["build:notes"]);
+        // The destination side keeps the relaxation, which is what A1 was for.
+        assert_eq!(
+            ranged("scp build.example:/srv/x nothere:notes"),
+            ["build.example:/srv/x"]
+        );
     }
 
     #[test]

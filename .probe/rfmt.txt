@@ -1,0 +1,70 @@
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:169:
+         // The probe is the word's OWN, expanded from that word alone — not `probes.first()`. The
+         // first probe of the whole command belongs to the first root reference anywhere, which is
+         // the ARGUMENT when the command word carries some other `$` (`$HOME/guard.sh "${ROOT}/x"`).
+-        let word_probe = command_word_of(&command)
+-            .and_then(|word| command_word_probe(root, word, &root_text));
++        let word_probe =
++            command_word_of(&command).and_then(|word| command_word_probe(root, word, &root_text));
+         if let Some(probe) = word_probe.as_ref().filter(|probe| !probes.contains(probe)) {
+             // Deduped: for a root-reference word the whole-command expansion already collected it,
+             // and a probe pushed twice would report one absence twice.
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:529:
+                 }
+                 // An entry with no `command` cannot run at all; the empty string keeps it visible
+                 // here so it falls through to the existing "carries an empty command" arm.
+-                out.push((event.clone(), hook.command.unwrap_or_default(), hook.timeout));
++                out.push((
++                    event.clone(),
++                    hook.command.unwrap_or_default(),
++                    hook.timeout,
++                ));
+             }
+         }
+     }
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:1139:
+     /// refused; only an absolute invocation worked. The negative control below keeps the test honest.
+     #[test]
+     fn a_relative_root_validates_a_correct_plugin() {
+-        let dir = hook_root("relative-root", "cat \"${JACK_PLUGIN_ROOT}/hooks/notes.md\"");
++        let dir = hook_root(
++            "relative-root",
++            "cat \"${JACK_PLUGIN_ROOT}/hooks/notes.md\"",
++        );
+         std::fs::write(dir.join("hooks").join("notes.md"), "read me\n").unwrap();
+         let rel = relative_to_cwd(&dir);
+         let report = validate(&rel);
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:1152:
+     /// must not blind the check or dump an absolute path into the report.
+     #[test]
+     fn a_relative_root_still_flags_a_missing_reference() {
+-        let dir = hook_root("relative-missing", "cat \"${JACK_PLUGIN_ROOT}/hooks/missing.md\"");
++        let dir = hook_root(
++            "relative-missing",
++            "cat \"${JACK_PLUGIN_ROOT}/hooks/missing.md\"",
++        );
+         let rel = relative_to_cwd(&dir);
+         let report = validate(&rel);
+         assert!(
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:1203:
+         let dir = hook_root(
+             "assignment-exec",
+             "FOO=1 \"${JACK_PLUGIN_ROOT}/hooks/run.sh\" || true",
+-        );        let script = dir.join("hooks").join("run.sh");
++        );
++        let script = dir.join("hooks").join("run.sh");
+         std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+         let mut perm = std::fs::metadata(&script).unwrap().permissions();
+         perm.set_mode(0o755);
+Diff in /build/868h/crates/jack-cli/src/plugin_validate.rs:1216:
+     #[test]
+     fn the_command_word_skips_assignments() {
+         assert_eq!(command_word_of("FOO=1 $R/x.sh"), Some("$R/x.sh"));
+-        assert_eq!(command_word_of("A=1 B='x y' \"$R/z.sh\""), Some("\"$R/z.sh\""));
++        assert_eq!(
++            command_word_of("A=1 B='x y' \"$R/z.sh\""),
++            Some("\"$R/z.sh\"")
++        );
+         assert_eq!(command_word_of("$R/a.sh || true"), Some("$R/a.sh"));
+         assert_eq!(command_word_of("cat \"$R/x\""), Some("cat"));
+         assert_eq!(command_word_of("FOO=1"), None);
