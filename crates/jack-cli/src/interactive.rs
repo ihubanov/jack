@@ -2548,6 +2548,10 @@ pub async fn run_interactive(
     resume_name: Option<&str>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // #876 R2 / M1: both session sets were emptied at the START of `main::run`, before the
+    // surface dispatch, so they are already empty by the time the TUI is built here — the reset
+    // is not repeated in this function, which would miss the `-p` and held surfaces it never
+    // reaches. See the `clear_created_paths` call site in `main.rs`.
     // #428: the composer is ready when `set_input_live(true)` runs below, NOT when the first turn
     // starts (`jack-turn: start`), which additionally includes the operator's own typing delay.
     // Bracket this function's entry to composer-ready so a debug log can tell the two apart and
@@ -5254,7 +5258,7 @@ pub async fn run_interactive(
         &plan.id,
         &cwd,
         name.map(str::to_string),
-        move |frame, item_id| {
+        move |frame, item_id, sender| {
             let jack_peer::Frame::Message {
                 from,
                 text,
@@ -5291,8 +5295,8 @@ pub async fn run_interactive(
             }
             peer_queue
                 .lock_ok()
-                .push(crate::peer_wake::PeerMsg::new(
-                    &from, &text, &reply_to, item_id,
+                .push(crate::peer_wake::PeerMsg::new_tiered(
+                    &from, &text, &reply_to, item_id, sender,
                 ));
             // #799: queued before the wake, so the turn the wake opens already has the body. A wake
             // while a turn runs is harmless — the branch re-checks the composer and the guards.
@@ -6703,6 +6707,15 @@ pub async fn run_interactive(
                                             )
                                             .await;
                                             if let Some((new_session, new_history)) = switched {
+                                                // #876 H2: a `/resume` ENTERS another session, so it
+                                                // is a session start and takes the same reset `main`
+                                                // does. The ledgers are process-wide, so without
+                                                // this the left session's scratch files and its
+                                                // human approvals would follow the operator into the
+                                                // new one — an exemption and a signature nobody gave
+                                                // there. After the switch, so a failed `switched` has
+                                                // not already emptied them.
+                                                crate::begin_session();
                                                 session = Some(new_session);
                                                 history = new_history;
                                                 // #409: a switch rebinds `history`, so re-anchor the
@@ -10372,6 +10385,13 @@ impl PermissionEngine for UiEngine {
                         // REQUEST identity (the registered plan-exit call), not on how the ask was
                         // produced, so this is safe for every tool and answers one question only.
                         self.inner.note_permission_answer(request, true);
+                        // #876 M1: record that a PERSON said yes, keyed on the call. The plan-body
+                        // admission may not infer it from the result: an auto-approval produces
+                        // the same clean result with nobody asked.
+                        jack_perm::peer_origin::note_approval(
+                            &request.call_id,
+                            "the terminal dialog",
+                        );
                         Decision::Allow
                     }
                     Ok(decision) => Decision::Deny {

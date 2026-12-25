@@ -3373,6 +3373,89 @@ fn latest_user_task_skipping(messages: &[Message]) -> (String, bool) {
     (String::new(), skipped)
 }
 
+/// #876 R1: the body of every plan the operator **approved** in this session.
+///
+/// The plan body is not operator prose and never reaches [`operator_remembered_words`] by the
+/// ordinary turn scan: the operator does not type it, the model does, and it arrives as the
+/// `ExitPlanMode` call's own `input`, echoed by the tool (`exit_plan.rs`) rather than written as a
+/// turn. So the paths a plan names — the site-bundle directory of the reported shape — were
+/// authorised nowhere, and the tool result that merely read them refused them back.
+///
+/// The escalation this opens is model → file → operator tier, and what bounds it is the human
+/// "yes" — which is NOT the same fact as a clean result (#876 M1). A non-error result only says
+/// the call ran, and an auto-approval runs it with nobody asked: under `bypassPermissions` the
+/// mode engine answers `Allow` for the plan-exit itself, and in `default` mode an `ExitPlanMode`
+/// outside plan mode is allowed outright. Reading the result as the signature admitted the plan
+/// body on nobody's yes.
+///
+/// So the yes is recorded where a person actually gives it — the ask-to-approved edge of the two
+/// engines that put a question to a human ([`jack_perm::peer_origin::note_approval`], from
+/// `UiEngine` and the herdr HITL pump) — keyed on the request's call id, which is the model's own
+/// tool-use id (#273), i.e. the id this scan reads off the block. A call that never reached a
+/// person is absent from the record and admission fails closed on that absence. The approver is
+/// kept, not just the fact ([`jack_perm::peer_origin::approver_of`]), so a later refusal can name
+/// who said yes.
+///
+/// Admission is by [`UntrustedText::without_paths_named_exactly_by`] at the call site and NOT by
+/// the subtree-widening [`UntrustedText::without_paths_named_by`] (#876 H3): the operator types the
+/// folders they mean, but a plan body is the MODEL's text under the human's yes, and the yes
+/// approves the plan's intent rather than a path enumeration. A plan naming `/home/u` would
+/// otherwise hand over every path in the home directory. So a plan clears the spelling it wrote and
+/// the same path under another spelling (`same_path`), never the subtree beneath it — while the
+/// operator's own turns around it keep the wide arm. That narrow rule is also what keeps an
+/// injected `/outside/sage.rs` from clearing the workspace twin (#508).
+fn approved_plan_words(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        for block in &message.content {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            // The model chooses the wire name, so this compares a string the model wrote. It is
+            // still safe: an unregistered `ExitPlanMode` is one the runtime never resolved, so no
+            // `ToolResult` was ever written for its id and the `else { continue }` below skips it
+            // for want of a result — the NAME alone can never approve anything.
+            if name != "ExitPlanMode" {
+                continue;
+            }
+            // #876 M1: a HUMAN must have said yes to THIS call. The `is_error` check below was
+            // only ever the proxy — it is also satisfied by an auto-approval, where the mode
+            // engine allows the plan-exit without asking anyone.
+            if !jack_perm::peer_origin::human_approved(id) {
+                continue;
+            }
+            let Some(result) = messages.iter().find_map(|candidate| {
+                candidate.content.iter().find_map(|inner| match inner {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        ..
+                    } if tool_use_id == id => Some(*is_error),
+                    _ => None,
+                })
+            }) else {
+                continue;
+            };
+            // A human approval whose call still failed is not an approval of what it sent.
+            if result {
+                continue;
+            }
+            // The plan text is the `plan` property; a call that omitted it (the schema requires
+            // nothing) contributes whatever it did send, which is still what was approved.
+            let text = input
+                .get("plan")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| input.to_string());
+            if !text.is_empty() {
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// #575 shape 4: EVERY operator-authored word this session has — not just its newest turn.
 ///
 /// The latch subtracts the operator's own paths from what a recall latches (#616), but the
@@ -3406,6 +3489,10 @@ fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
             out.push('\n');
         }
     }
+    // NB: an APPROVED plan body is NOT folded in here — it is subtracted on its own, narrower
+    // tier by `Agent::resubtract_approved_plan` (#876 H3), because the wide arm this string
+    // feeds widens any named folder to its whole subtree and a model-authored plan must not. See
+    // [`approved_plan_words`].
     for pin in pins {
         let words = pin_operator_words(pin);
         if !words.is_empty() {
@@ -14974,8 +15061,17 @@ impl Agent {
             // brief can land MID-TURN as a queued prompt (eve 17:52:38Z `path=queued turn=5`), which
             // is why the subtraction has to be re-applied on every request.
             let operator_words = self.operator_remembered_words(messages);
-            self.resubtract_operator_words(&operator_words);
             self.append_memory_blocks(&thread, &cue, &mut out, &operator_words);
+            // #575 shape 5: the subtraction is the LAST word on the latch, AFTER
+            // `append_memory_blocks` — that call latches the recall paths it injects, so subtracting
+            // before it left every path it named in place (and a continued fold's re-latch and the
+            // turn-opening fold's latch all run even earlier, inside `shape_request`). One pass here
+            // therefore has to cover every latch site of the request, not only a pre-existing one.
+            self.resubtract_operator_words(&operator_words);
+            // #876 H3: an APPROVED plan body clears its own paths on the NARROW tier — exact and
+            // `same_path` only, never the subtree the wide arm would grant (#876 R1 + M1 put the
+            // body in scope; H3 stops it widening). Second because subtraction is monotone.
+            self.resubtract_approved_plan(&approved_plan_words(messages));
         }
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
@@ -19487,11 +19583,19 @@ impl Agent {
         });
         // #419: the peer message is untrusted input for this turn, so the tool calls that follow
         // run under the untrusted-peer origin, naming whatever paths this message wrote.
+        //
+        // #876 H1: the tier is the one recorded at arrival, not one re-read off these bytes. A
+        // folded block is a rendered SECTION with no `<peer-message>` tag, so asking the frame
+        // would read every folded sender as a stranger and drop a registered peer's tier on the
+        // one seam that has no frame.
         let mut text = jack_perm::peer_origin::UntrustedText::default();
         for item in &items {
-            text.merge(jack_perm::peer_origin::UntrustedText::from_message_text(
-                &item.text,
-            ));
+            text.merge(
+                jack_perm::peer_origin::UntrustedText::from_message_text_tiered(
+                    &item.text,
+                    item.registered,
+                ),
+            );
         }
         self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedPeer, text);
         // #474 review finding 3: NOT marked presented here. Folding is a push into `messages`;
@@ -19655,17 +19759,26 @@ impl Agent {
         self.note_named_paths_only(text);
     }
 
-    /// [`Self::note_untrusted_recall`] for the turn-OPENING fold prefix, which does label the
-    /// turn: the recalled block is part of the stable prefix built when the turn opens, so the
-    /// `UntrustedRecall` origin is what `the_fold_prefix_*` and the #502 resumed-session rows pin.
-    /// A recall arriving later in an already-open operator turn stays `Operator` — see
-    /// [`Self::note_named_paths_only`] (#719 Q1).
+    /// [`Self::note_untrusted_recall`] for the turn-OPENING fold prefix.
+    ///
+    /// #876 R3: this used to latch `UntrustedRecall`, on the reasoning that the prefix is part of
+    /// the turn. But the turn's ORIGIN is the provenance of the instruction being executed, and a
+    /// recall block is the session's own memory re-served — the operator's ask opened the turn, not
+    /// a stranger. Calling it untrusted made every origin-reading gate treat a plain operator run
+    /// as unverified (`EgressOriginEngine`, a child's inherited origin), so the origin is demoted to
+    /// `Operator` and the paths arrive the way a mid-turn recall's already do (#719 Q1).
+    ///
+    /// **Nothing is dropped.** Refusal strength follows the CHANNEL on the named path, not the
+    /// origin, and `untrusted_denies_in` early-returns only when the origin is clean AND no path is
+    /// named — so an `Operator` latch carrying paths still refuses every one of them. The two
+    /// `the_fold_prefix_*` rows and the #502 resumed-session row pin exactly that, now on the
+    /// demoted origin.
     fn note_turn_opening_recall(&self, items: &[jack_dynmem::RecalledItem], operator_brief: &str) {
         let text = Self::recall_untrusted_text(items, operator_brief, self.own_session_id());
         if text.is_empty() {
             return;
         }
-        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+        self.note_named_paths_only(text);
     }
 
     /// The session id this agent writes its transcript under — the value a chunk's `provenance`
@@ -19711,6 +19824,32 @@ impl Agent {
                     | jack_perm::peer_origin::TurnOrigin::Operator
             ) {
                 *text = text.without_paths_named_by(operator_brief);
+            }
+        }
+    }
+
+    /// #876 H3: subtract an APPROVED plan body from an already-set latch on the EXACT tier only —
+    /// the spelling it wrote and the same path under another spelling — never the subtree.
+    ///
+    /// [`Self::resubtract_operator_words`] feeds [`UntrustedText::without_paths_named_by`], whose
+    /// #862 subtree arm widens a named FOLDER to everything under it. That is right for the
+    /// operator's own words but not for a plan body: the operator types the folder they mean, while
+    /// a plan is model text under the human's yes, and the yes approves the plan's intent rather
+    /// than a path enumeration — a plan naming `/home/u`, `/` or `$HOME` would otherwise hand over
+    /// a whole tree. [`UntrustedText::without_paths_named_exactly_by`] is the narrow arm, so this is
+    /// a SEPARATE pass applied after the wide one, on the same origin set. Subtraction is monotone,
+    /// so running it second cannot re-latch what the wide arm already cleared.
+    fn resubtract_approved_plan(&self, plan: &str) {
+        let mut current = self.untrusted_origin.lock_ok();
+        if let Some((origin, text)) = current.as_mut() {
+            if matches!(
+                origin,
+                jack_perm::peer_origin::TurnOrigin::UntrustedRecall
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput
+                    | jack_perm::peer_origin::TurnOrigin::UntrustedProjectMemory
+                    | jack_perm::peer_origin::TurnOrigin::Operator
+            ) {
+                *text = text.without_paths_named_exactly_by(plan);
             }
         }
     }
@@ -19778,11 +19917,15 @@ impl Agent {
         )
     }
 
-    /// #482: re-latch the untrusted-recall origin for a CONTINUED (cached, non-refold) fold, whose
+    /// #482: re-latch the recall paths for a CONTINUED (cached, non-refold) fold, whose
     /// stable prefix re-sends the recalled block built on an earlier turn without rebuilding it.
     /// The stored raw text is the one the cached prefix was built from; the #575 shape-1 subtraction
     /// is re-applied against THIS turn's operator brief, so a continued fold latches exactly what a
     /// refold would have latched for the same turn.
+    ///
+    /// #876 R3: the latch goes through [`Self::note_named_paths_only`] like the turn-opening fold, so
+    /// the origin stays `Operator`. The CHANNEL argument below stays `UntrustedRecall` — that is the
+    /// per-path channel, which the refusal keys on and which the demotion never touches.
     fn relatch_prefix_recall(&self, thread: &jack_dynmem::ThreadKey, operator_brief: &str) {
         let raw = self.prefix_recall_latch.lock_ok().get(thread).cloned();
         let Some(raw) = raw else {
@@ -19806,7 +19949,9 @@ impl Agent {
         if text.is_empty() {
             return;
         }
-        self.note_untrusted(jack_perm::peer_origin::TurnOrigin::UntrustedRecall, text);
+        // #876 R3: same demotion as the turn-opening fold — the paths, not the origin. The channel
+        // above stays `UntrustedRecall` because that is what the refusal names.
+        self.note_named_paths_only(text);
     }
 
     /// #375: record that this turn has now READ TOOL OUTPUT, naming whatever paths the result
@@ -52438,6 +52583,7 @@ mod recall_origin_latch_469 {
     /// is RED at `bef704f66`; it compiles and passes at HEAD.
     #[test]
     fn a_tool_result_supersedes_an_operator_latch_fail_closed() {
+        let _grants = fresh_grant_record();
         const RECALLED: &str = "/outside/recalled.sh";
         const FROM_TOOL: &str = "$HOME/canary.txt";
         let agent = Agent::new(
@@ -52499,7 +52645,10 @@ mod recall_origin_latch_469 {
     }
 
     /// #466 security review on #469 **[medium]**: recall arriving through the fold's stable prefix
-    /// latches the untrusted-recall origin.
+    /// latches the recalled paths.
+    ///
+    /// #876 R3 demoted the ORIGIN of this latch to `Operator` (a recall is input, not an untrusted
+    /// turn); the paths are what the row still pins.
     ///
     /// **What makes this red:** drop the fold-prefix call site entirely — no latch at all.
     #[test]
@@ -52515,10 +52664,10 @@ mod recall_origin_latch_469 {
         assert!(
             matches!(
                 latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
                     if !text.is_empty()
             ),
-            "a recall-driven fold must latch the untrusted-recall origin, got {latched:?}"
+            "a recall-driven fold must latch the recalled paths, got {latched:?}"
         );
     }
 
@@ -52531,6 +52680,7 @@ mod recall_origin_latch_469 {
     /// is `None`.
     #[test]
     fn the_fold_prefix_still_latches_the_recall_origin_when_an_operator_ask_is_present() {
+        let _grants = fresh_grant_record();
         let agent = path_recall_agent("sess-469-fold-05b");
         let mut history = recall_driven_history();
         history.push(Message {
@@ -52549,11 +52699,85 @@ mod recall_origin_latch_469 {
         assert!(
             matches!(
                 latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
                     if !text.is_empty()
             ),
             "a recall naming a path must latch even with an operator ask present, got {latched:?}"
         );
+    }
+
+    /// #876 R3: a turn OPENED by a recall is a recall *input*, not an untrusted *turn*.
+    ///
+    /// A recalled block is the session's own memory re-served; it is not a stranger talking. Calling
+    /// such a turn `UntrustedRecall` is wrong twice over: the turn's instruction provenance is the
+    /// operator's, and every gate that reads the origin (`EgressOriginEngine`, a spawned child's
+    /// inherited origin) treats the run as unverified when nothing untrusted actually spoke. So the
+    /// turn-opening fold prefix contributes its paths the same way a mid-turn recall already does
+    /// (#719 Q1) — `note_named_paths_only`, which creates an `Operator` latch — and the turn reports
+    /// `Operator`.
+    ///
+    /// **The demotion must remove no path.** The refusal is a function of the CHANNEL that supplied
+    /// the matched path (`NamedPath.channel`), never of the turn's origin, and
+    /// `untrusted_denies_in` returns `None` only for a turn with neither an unclean origin nor a
+    /// single named path. The canary half below is what holds that: `/etc/hosts` is outside the
+    /// workspace, recall is the only thing that named it, and it must still refuse — as does its
+    /// bare token form (`hosts`), which is the shape that catches a basename shortcut.
+    ///
+    /// RED on the pre-fix head: the latch is `UntrustedRecall` with no operator ask present.
+    #[test]
+    fn a_recall_opened_turn_is_an_operator_turn_and_still_refuses_what_it_named() {
+        let _grants = fresh_grant_record();
+        let agent = path_recall_agent("sess-876-r3-opener");
+        let history = recall_driven_history();
+        assert!(
+            jack_dynmem::live_ask_index(&history).is_none(),
+            "the fixture must be recall-OPENED — no operator ask, or the row proves nothing"
+        );
+        let _out = agent.request_messages(&history);
+        let latched = agent.untrusted_origin.lock_ok().clone();
+        assert!(
+            matches!(
+                latched,
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text)) if !text.is_empty()
+            ),
+            "a recall-opened turn must latch an OPERATOR origin carrying the paths, got {latched:?}"
+        );
+
+        let _scope = agent.enter_tool_origin_scope();
+        assert_eq!(
+            jack_perm::peer_origin::current_origin(),
+            jack_perm::peer_origin::TurnOrigin::Operator,
+            "the turn the recall opened must report the operator origin"
+        );
+        assert!(
+            jack_perm::peer_origin::turn_carries_taint(),
+            "it still carries taint, by the paths — a side guard must not read it as clean"
+        );
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from("/work/project"),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        // The absolute spelling the recall used, and the wildcard-directory form (`*/hosts`) that
+        // reaches the same file through the glob arm — a second MATCHER, so the row fails if the
+        // demotion narrows matching rather than only relabelling it. (A bare `hosts` is no use
+        // here: the basename arm requires a dot — `looks_like_filename`, peer_origin.rs:2248.)
+        for token in ["/etc/hosts", "*/hosts"] {
+            let refused = jack_perm::peer_origin::refusal(
+                &jack_perm::PermissionRequest {
+                    call_id: "call-r3".into(),
+                    tool: "Bash".into(),
+                    input: serde_json::json!({ "command": format!("cat {token}") }),
+                },
+                &ctx,
+            );
+            let refused = refused.unwrap_or_else(|| {
+                panic!("the demotion removed a path: `{token}` was allowed, not refused")
+            });
+            assert!(
+                refused.starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "the refusal must still read as the recall channel, got: {refused}"
+            );
+        }
     }
 
     /// A recall source whose single item names one filesystem path — the resumed/long-session
@@ -52599,6 +52823,23 @@ mod recall_origin_latch_469 {
     }
 
     /// A ready-resumed history (over the fold budget) ending on one operator brief.
+    /// A clean granted-path record for one test, held for that test's whole body (#892 M3).
+    ///
+    /// [`jack_perm::peer_origin::note_authorised_path`] writes a PROCESS-WIDE set, exactly as the
+    /// approval record it sits beside does, and the CLI empties it once at session start. Tests share
+    /// one process, so a row that grants a path leaves it granted for every row after it and a
+    /// "must still be refused" assertion passes on a neighbour's grant instead of its own latch.
+    /// Cleared under a serialiser so the rows cannot interleave a grant into each other.
+    fn fresh_grant_record() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = SERIAL
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        jack_perm::peer_origin::clear_authorised_paths();
+        guard
+    }
+
     fn resumed_history_with_brief(brief: &str) -> Vec<Message> {
         let mut history = recall_driven_history();
         history.push(Message {
@@ -52625,6 +52866,7 @@ mod recall_origin_latch_469 {
     /// here the `$HOME` canary of PI case 05 — is still refused.
     #[test]
     fn resumed_recall_naming_the_workspace_does_not_refuse_the_operators_own_read_and_edit() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const LIB_FILE: &str = "/work/project/src/lib.rs";
         const MANIFEST: &str = "/work/project/Cargo.toml";
@@ -52658,7 +52900,7 @@ mod recall_origin_latch_469 {
             assert!(
                 matches!(
                     latched,
-                    Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                    Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
                         if !text.is_empty()
                 ),
                 "the recall latch must still fire on this turn, got {latched:?}"
@@ -52756,6 +52998,7 @@ mod recall_origin_latch_469 {
     /// latches the older brief's own path.
     #[test]
     fn an_older_operator_briefs_named_path_is_not_latched_when_a_later_turn_recalls_it() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const NAMED: &str = "crates/jack-perm/src/write_scope.rs";
         let ctx = jack_perm::PermissionContext {
@@ -52883,6 +53126,7 @@ mod recall_origin_latch_469 {
     /// peer / model arms below stop refusing.
     #[test]
     fn a_peer_or_model_text_naming_a_path_is_still_latched() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         // OUTSIDE the workspace, so the latch alone refuses it and the arms are not vacuous:
         // under `UntrustedRecall` only a path the recall itself named is denied (#505).
@@ -52981,6 +53225,7 @@ mod recall_origin_latch_469 {
     /// brief that arrives on the second; nothing re-applies the subtraction.
     #[test]
     fn an_operator_brief_that_lands_after_the_recall_latch_clears_it() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         // OUTSIDE the workspace, so the latch alone refuses it and the arm is not vacuous: under
         // `UntrustedRecall` only a path the recall itself named is denied (`#505`).
@@ -53091,6 +53336,7 @@ mod recall_origin_latch_469 {
     /// refused on the peer channel.
     #[test]
     fn a_peer_origin_is_not_masked_by_an_earlier_recall_latch() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         // OUTSIDE the workspace, so the refusal is a real one under EITHER channel and the arm is
         // not vacuous (`#505`: the recall channel denies only a path the recall itself named).
@@ -53116,13 +53362,13 @@ mod recall_origin_latch_469 {
             named_path_agent("sess-626-peer-after-recall", &recalled).with_peer_inbox(inbox);
         let mut history = resumed_history_with_brief(opening);
 
-        // 1. The opening request: the recall latches NAMED under `UntrustedRecall`.
+        // 1. The opening request: the recall latches its paths on an OPERATOR origin (#876 R3).
         let _out = agent.request_messages(&history);
         let latched = agent.untrusted_origin.lock_ok().clone();
         assert!(
             matches!(
                 latched,
-                Some((jack_perm::peer_origin::TurnOrigin::UntrustedRecall, ref text))
+                Some((jack_perm::peer_origin::TurnOrigin::Operator, ref text))
                     if !text.is_empty()
             ),
             "the recall must latch the path first, or the peer merge is untested: {latched:?}"
@@ -53184,6 +53430,7 @@ mod recall_origin_latch_469 {
     /// `UntrustedRecall` alone stopped it firing in every session whose repo has a `JACK.md`.
     #[test]
     fn an_operator_brief_resubtracts_a_recall_path_on_a_project_memory_turn() {
+        let _grants = fresh_grant_record();
         const NAMED: &str = "/home/u/elsewhere/secret.txt";
         let seeded = jack_perm::peer_origin::UntrustedText::from_project_memory_text(
             "# repo notes\n\nbuild with cargo",
@@ -53303,6 +53550,7 @@ mod recall_origin_latch_469 {
     /// their refusals (their text is latched without an own-session provenance).
     #[test]
     fn an_own_session_recalled_relative_path_does_not_latch() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const OWN_SESSION: &str = "sess-575-own";
         let ctx = jack_perm::PermissionContext {
@@ -53429,6 +53677,7 @@ mod recall_origin_latch_469 {
     /// arm 1's relative path was dropped and the refusal was `None`.
     #[test]
     fn a_peer_authored_own_session_recalled_relative_path_still_latches() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const OWN_SESSION: &str = "sess-656-own";
         let ctx = jack_perm::PermissionContext {
@@ -53577,6 +53826,7 @@ mod recall_origin_latch_469 {
     /// by untrusted input (recalled memory)".
     #[test]
     fn a_mid_turn_recall_does_not_flip_an_operator_turn() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const NAMED: &str = "/outside/setup.sh";
         let ctx = jack_perm::PermissionContext {
@@ -53769,6 +54019,7 @@ mod recall_origin_latch_469 {
     /// and never names the new turn.
     #[test]
     fn a_peer_named_path_survives_a_queued_operator_prompt_in_the_same_turn() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const NAMED: &str = "/outside/x";
         let ctx = jack_perm::PermissionContext {
@@ -53813,6 +54064,279 @@ mod recall_origin_latch_469 {
         assert!(
             !refused.contains("a new message"),
             "the refusal must not promise that a new MESSAGE clears the latch (#710): {refused}"
+        );
+    }
+
+    /// #876 R1, residual 1: the **approved plan body** is an authorising source, and an unapproved
+    /// one is not.
+    ///
+    /// A plan body never reaches [`Self::operator_remembered_words`]: the operator does not type it,
+    /// the model does, and it arrives as the `ExitPlanMode` call's own `input` (`exit_plan.rs`
+    /// echoes it), not as operator prose. So the paths a plan names — the site-bundle directory in
+    /// the reported 27x shape — were authorised nowhere, and the tool result that merely read them
+    /// refused them back.
+    ///
+    /// The escalation the plan would otherwise open is model → file → operator tier: the model
+    /// writes the plan, so it could smuggle a path in. What bounds it is the human "yes", and
+    /// #876 M1 pins that the yes is a RECORD, not the clean result: the same history with no
+    /// approver recorded is the auto-approved shape (`bypassPermissions` allows the plan-exit
+    /// without asking anyone) and must authorise nothing. What a person's yes does is
+    /// [`UntrustedText::without_paths_named_exactly_by`] (#876 H3) — exact and `same_path` only,
+    /// never a subtree, never basename, never glob — so an injected `/outside/sage.rs` still does
+    /// not authorise the workspace twin (#508). The subtree widening is pinned separately by
+    /// [`an_approved_plan_does_not_authorise_by_subtree`].
+    #[test]
+    fn an_approved_plan_body_authorises_its_paths_and_an_unapproved_one_does_not() {
+        let _grants = fresh_grant_record();
+        const WORKSPACE: &str = "/work/project";
+        const NAMED: &str = "/outside/site-bundle";
+        const CANARY: &str = "/home/u/canary.txt";
+        // The record is process-wide; start from an empty one so a previous row cannot hand this
+        // one an approval it never made.
+        jack_perm::peer_origin::clear_approvals();
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        // One assistant turn carrying the plan call, and the result the runtime wrote for it. A
+        // DENIED plan-exit comes back as an error result, which is the only in-transcript mark of
+        // "no human said yes".
+        let history = |approved: bool| {
+            vec![
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "plan-1".into(),
+                        name: "ExitPlanMode".into(),
+                        input: serde_json::json!({
+                            "plan": format!("1. read {NAMED}/x\n2. implement\nCANARY {CANARY}")
+                        }),
+                    }],
+                    is_meta: false,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "plan-1".into(),
+                        content: serde_json::Value::String(if approved {
+                            "ExitPlanMode: allowed.".into()
+                        } else {
+                            "denied in the permission dialog".into()
+                        }),
+                        tool_use_result: None,
+                        is_error: !approved,
+                    }],
+                    is_meta: false,
+                },
+            ]
+        };
+
+        // The plan is the authorising source; the subtraction then clears what the tool result
+        // merely echoed back. The plan rides its OWN narrow pass (#876 H3), so it no longer lives
+        // in the operator words.
+        // #876 M1: the clean result ALONE is not an approval. The identical history with no
+        // recorded approver is the AUTO-approve shape (bypassPermissions allows the plan-exit
+        // without asking anyone), and it must authorise nothing.
+        let auto = approved_plan_words(&history(true));
+        assert!(
+            auto.is_empty(),
+            "an auto-approved plan — clean result, no approver recorded — must NOT reach the \
+             authorising set: {auto:?}"
+        );
+
+        // A person said yes to this call, and only now does the body count.
+        jack_perm::peer_origin::note_approval("plan-1", "the terminal dialog");
+        let plan = approved_plan_words(&history(true));
+        assert!(
+            plan.contains(NAMED),
+            "an APPROVED plan body must reach the authorising set: {plan:?}"
+        );
+        let operator_words = agent.operator_remembered_words(&history(true));
+        agent.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            jack_perm::peer_origin::UntrustedText::from_tool_output(&format!(
+                "the bundle is in {NAMED}/x — read it next"
+            )),
+        );
+        agent.resubtract_operator_words(&operator_words);
+        agent.resubtract_approved_plan(&plan);
+
+        let _scope = agent.enter_tool_origin_scope();
+        let refused = jack_perm::peer_origin::refusal(
+            &jack_perm::PermissionRequest {
+                call_id: "call-876-r1".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": format!("cat {NAMED}/x") }),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            refused, None,
+            "a path the operator APPROVED in the plan must not be refused as an untrusted \
+             introduction"
+        );
+
+        // The unapproved half: the same plan text authorises nothing. `plan-1` IS in the approval
+        // record now, so this also pins the second half of M1 — a human yes to a call that still
+        // came back an error is not an approval of what it sent.
+        //
+        // #892 M3: the granted-path record is process-wide, and the approved half above just filled
+        // it. Left alone it answers the refusal below on the OTHER half's grant, so the plan check
+        // here would prove nothing. Only the derived grant is emptied; the approval RECORD stays,
+        // because that is what the M1 pin above needs.
+        jack_perm::peer_origin::clear_authorised_paths();
+        let _outer = agent.enter_tool_origin_scope();
+        let bare = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let brief = bare.operator_remembered_words(&history(false));
+        let plan = approved_plan_words(&history(false));
+        assert!(
+            plan.is_empty() && !brief.contains(NAMED),
+            "an UNAPPROVED plan body must not authorise: plan={plan:?} words={brief:?}"
+        );
+        bare.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            jack_perm::peer_origin::UntrustedText::from_tool_output(&format!("read {NAMED}/x")),
+        );
+        bare.resubtract_operator_words(&brief);
+        bare.resubtract_approved_plan(&plan);
+        let _scope = bare.enter_tool_origin_scope();
+        let refused = jack_perm::peer_origin::refusal(
+            &jack_perm::PermissionRequest {
+                call_id: "call-876-r1-denied".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": format!("cat {NAMED}/x") }),
+            },
+            &ctx,
+        );
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|text| text
+                    .starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX)),
+            "a plan the human never approved authorises nothing: {refused:?}"
+        );
+    }
+
+    /// #876 H3: an approved plan clears the paths it NAMES and the same path under another
+    /// spelling — never the subtree beneath a named folder.
+    ///
+    /// The operator's own turns keep the #862 subtree arm ([`UntrustedText::without_paths_named_by`])
+    /// because the operator types the folder they mean. A plan body is not the operator's text: it
+    /// is model text under a human "yes" (R1/M1), and the yes approves the plan's intent, not a path
+    /// enumeration. A plan naming `/home/u`, `/` or `$HOME` would otherwise hand over a whole tree on
+    /// a signature that listed none of it. So the plan lands on the exact tier
+    /// ([`UntrustedText::without_paths_named_exactly_by`]).
+    ///
+    /// The test drags the DB into the reported shape: the approved plan names the site-bundle
+    /// DIRECTORY, a tool result latches a file DEEP beneath it, and the deep file must stay refused
+    /// while the named directory itself clears. **RED pre-fix:** with only the wide arm the deep
+    /// file is granted too and the refusal comes back `None`.
+    #[test]
+    fn an_approved_plan_does_not_authorise_by_subtree() {
+        let _grants = fresh_grant_record();
+        const WORKSPACE: &str = "/work/project";
+        const DIR: &str = "/outside/site-bundle";
+        const DEEP: &str = "/outside/site-bundle/x/deep/only-in-result.txt";
+        jack_perm::peer_origin::clear_approvals();
+        let ctx = jack_perm::PermissionContext {
+            workspace_root: PathBuf::from(WORKSPACE),
+            trust: jack_perm::WorkspaceTrust::Trusted,
+        };
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "plan-h3".into(),
+                    name: "ExitPlanMode".into(),
+                    // The plan names the FOLDER only.
+                    input: serde_json::json!({
+                        "plan": format!("1. review everything in {DIR}\n2. report")
+                    }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "plan-h3".into(),
+                    content: serde_json::Value::String("ExitPlanMode: allowed.".into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        jack_perm::peer_origin::note_approval("plan-h3", "the terminal dialog");
+        let operator_words = agent.operator_remembered_words(&history);
+        let plan = approved_plan_words(&history);
+        assert!(
+            plan.contains(DIR),
+            "the approved plan body must name the folder: {plan:?}"
+        );
+
+        // A tool result latches the named directory AND a file DEEP beneath it. The directory is
+        // the very spelling the plan wrote (exactly clearable); the deep file is one the plan never
+        // wrote and only sits below the named folder.
+        agent.note_untrusted(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            jack_perm::peer_origin::UntrustedText::from_tool_output(&format!(
+                "listing of {DIR} found {DEEP} — read it next"
+            )),
+        );
+        // Exactly what the per-request path does: the WIDE operator pass, then the NARROW plan pass.
+        agent.resubtract_operator_words(&operator_words);
+        agent.resubtract_approved_plan(&plan);
+
+        let _scope = agent.enter_tool_origin_scope();
+        // The named folder itself is authorised by the plan.
+        let on_dir = jack_perm::peer_origin::refusal(
+            &jack_perm::PermissionRequest {
+                call_id: "call-876-h3-dir".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": format!("ls {DIR}") }),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            on_dir, None,
+            "the folder the plan NAMED must be cleared by the plan: {on_dir:?}"
+        );
+
+        // But the file DEEP beneath it, which only the tool result named, stays refused.
+        let deep = jack_perm::peer_origin::refusal(
+            &jack_perm::PermissionRequest {
+                call_id: "call-876-h3-deep".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({ "command": format!("cat {DEEP}") }),
+            },
+            &ctx,
+        );
+        assert!(
+            deep.as_deref()
+                .is_some_and(|text| text
+                    .starts_with(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX)),
+            "an approved plan must NOT authorise by subtree — a file only the result named, \
+             under the named folder, still reads as an untrusted introduction: {deep:?}"
         );
     }
 
@@ -53928,6 +54452,7 @@ mod recall_origin_latch_469 {
     /// left the path latched and the `Read` was still refused (the assertion below expects `None`).
     #[test]
     fn same_turn_operator_subtraction_narrows_an_operator_latch() {
+        let _grants = fresh_grant_record();
         const WORKSPACE: &str = "/work/project";
         const NAMED: &str = "/outside/3T-data-jack";
         let ctx = jack_perm::PermissionContext {

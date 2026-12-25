@@ -75,6 +75,13 @@ pub struct InboxItem {
     pub state: ItemState,
     /// `HH:MM` the model was first shown this item, or `None` while it has not been.
     pub presented_at: Option<String>,
+    /// #876 H1: the sender's `replyTo` was the socket of a live registry entry naming it.
+    ///
+    /// Recorded at arrival because the drain re-renders a body from stored state on the losing
+    /// side of the #803 race, and the tier has to survive that re-render: the frame the model gets
+    /// is built from this item, so a flag kept only on the queue would flip a registered peer back
+    /// to a stranger whenever the state won.
+    pub registered: bool,
 }
 
 impl InboxItem {
@@ -170,12 +177,30 @@ impl PeerInboxState {
     }
 
     /// Record an arriving message and return the item as stored, so the caller can write the
-    /// receipt for it. `from_socket` is the `uds:` reply address with the scheme stripped.
+    /// receipt for it. The sender is taken as a stranger; [`Self::record_tiered`] carries the
+    /// listener's registry verdict.
     ///
     /// The duplicate test is against that sender's **previous** message only: a repeat is a
     /// re-send of the message just before it, which is the shape the observed loop took. An
     /// identical message after a different one is new — the sender has come back to it.
+    #[allow(dead_code)] // #876 H1: production goes through `record_tiered`; tests keep the short form.
     pub fn record(&self, from: &str, from_socket: &str, text: &str) -> InboxItem {
+        self.record_tiered(from, from_socket, text, false)
+    }
+
+    /// [`Self::record`] with the listener's `replyTo` verdict (#876 H1).
+    ///
+    /// `registered` is recorded, never re-derived here: the registry lives above this crate. It
+    /// has to be stored on the item rather than only on the queue because [`crate::peer_inbox`]'s
+    /// state is re-rendered into a frame on the losing side of the #803 race, and a tier that
+    /// lived only on the queue would flip a registered peer back to a stranger when the state won.
+    pub fn record_tiered(
+        &self,
+        from: &str,
+        from_socket: &str,
+        text: &str,
+        registered: bool,
+    ) -> InboxItem {
         let hash = hash_of(text);
         let mut inner = self.inner.lock_ok();
         let previous = inner
@@ -202,6 +227,7 @@ impl PeerInboxState {
             items: items_of(text),
             state: ItemState::New,
             presented_at: None,
+            registered,
         };
         inner.items.push(item.clone());
         item
