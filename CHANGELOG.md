@@ -25,14 +25,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   skipped for a bare `/` so the menu stays short until you type: the rows appear once the prefix can
   match them. (thanks @grudev, #506)
 
-- **Quiet mode: everything except your messages and Jack's answers takes one row
-  (`--quiet`, `/quiet`).** Each tool call, thought, notice and piece of narration between tool calls
-  is a single row that never wraps; warnings are orange and errors red. `ctrl+o` expands or collapses
-  one row in place, and the new `ctrl+f` (`full-transcript`) opens the full-screen transcript that
-  `ctrl+o` still opens when the mode is off. It is **off by default**: turn it on with `jack --quiet`,
-  `/quiet [on|off]` in a session, or `"ui": {"quiet": true}` in settings. Nothing is discarded, so
-  switching it off restores the ordinary layout, history included. `-p` output does not change. (thanks @grudev, #508)
-
 - **A plugin can now declare MCP servers in its own manifest, under `plugin.json`'s `mcpServers`
   field (#504).** No manifest could declare a server before, so this is a new place one can be
   registered; nothing new can be started that `.mcp.json` could not already start, and a cloned
@@ -68,25 +60,6 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   A/B gate still has a line to grade. `TaskDeliverables` and axis (E) are unchanged.
 
 ### Changed
-
-- **A folder you have not trusted no longer contributes plugins to `agents`, `skills`, `commands` or
-  `hooks` (#866).** Settings and hooks already followed workspace trust, but the plugin tier and the
-  project's own plugin store did not, so opening a fresh clone listed whatever plugins it carried
-  before you had agreed to anything — and a `+name` record in it could pull a user-disabled plugin
-  back on. Both are now hidden until the folder is trusted, on the same rule the settings and hook
-  layers follow. Your own user store is never affected. To trust a folder, run
-  `jack --trust-workspace` in it (or answer yes at the prompt); the plugins come back on the next
-  listing. A bare-name line in the project's `exclude-plugins` still applies while untrusted, since
-  excluding only ever narrows what you already had. (thanks @grudev, #866)
-
-- **A plugin a trust gate withholds is still named as skipped, not silently dropped (#883).** The
-  gate above hid an untrusted folder's plugins from the listings, but it also stopped `--dump-tools`
-  and `--dump-system-prompt` from saying the plugin's MCP server had been held back, so a report read
-  as though the plugin simply carried no server. The report now names the withheld server and marks it
-  skipped in an untrusted workspace, while the gate itself is unchanged: the server is named and never
-  spawned until you trust the folder. A withheld plugin passed by `--plugin-dir` out of a store lives
-  outside the folder, so it is marked withheld on the root it came from rather than on its path, and is
-  reported the same way. (thanks @grudev, #883)
 
 - **`plugin validate` no longer flags a hook's program name as a plugin file, and checks the exec
   bit only where it matters (#502).** A real hook reads `cat "${JACK_PLUGIN_ROOT}/x.md"`; the first

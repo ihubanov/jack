@@ -1296,22 +1296,6 @@ fn installed_build_binary() -> Option<std::path::PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// What `/quiet` answers, naming the live chords so a rebound key is never mis-advertised.
-fn quiet_notice(on: bool, keymap: &jack_tui::Keymap) -> String {
-    if !on {
-        return "quiet off".to_string();
-    }
-    let chord = |action| keymap.composer_binding(action).map(|key| key.label());
-    let mut out = "quiet on".to_string();
-    if let Some(key) = chord(ComposerKey::ToggleTranscript) {
-        out.push_str(&format!(" \u{b7} {key} expands or collapses one row"));
-    }
-    if let Some(key) = chord(ComposerKey::FullTranscript) {
-        out.push_str(&format!(" \u{b7} {key} shows everything"));
-    }
-    out
-}
-
 /// #398: the argv the re-exec hands the installed build — THIS process's own argv, minus the
 /// session selectors the re-exec replaces, plus `--resume <session id>`.
 ///
@@ -2533,8 +2517,6 @@ pub async fn run_interactive(
     // the environment decide — passed through rather than resolved in `main`, because only this
     // function has the resolved settings layers.
     theme_choice: Option<&str>,
-    // `--quiet[=bool]`; `None` defers to `ui.quiet`.
-    quiet_choice: Option<bool>,
     herdr: Option<&jack_herdr::state::StateHandle>,
     // #693: `jack --resume` with no id. The picker cannot be raised before the terminal exists,
     // so the flag is carried in and answered once the renderer owns the screen.
@@ -2862,7 +2844,6 @@ pub async fn run_interactive(
     let settings_layers = jack_config::SettingsLayers::resolve(&cwd, &config_home);
     let keymap = crate::keybindings::resolve(&settings_layers);
     ui.set_keymap(keymap.clone());
-    let quiet_keymap = keymap.clone();
 
     // 3b. The workspace-trust question (#202), asked THROUGH the TUI now that it owns the screen —
     //     `main` used to ask it with a bare `read_line` before the TUI existed. The answer comes
@@ -3535,11 +3516,6 @@ pub async fn run_interactive(
             }
         };
         ui.set_theme(chosen_theme);
-        ui.set_quiet(quiet_choice.unwrap_or_else(|| {
-            crate::session_facts::resolved_setting(&settings_layers, "ui.quiet")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        }));
         // #738: the `irc` theme's nick — `ui.nick`, else the OS username. Set unconditionally: it
         // is inert on every other theme, and resolving it here keeps the renderer environment-free.
         let configured_nick = crate::session_facts::resolved_setting(&settings_layers, "ui.nick")
@@ -3679,7 +3655,6 @@ pub async fn run_interactive(
     let mode_confirmed_driver = Arc::clone(&mode_confirmed);
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
-    let full_transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
     let card_pager_ui = Arc::clone(&ui);
     // #472: the key reader expands/collapses the running children's raw tool calls.
@@ -4051,9 +4026,7 @@ pub async fn run_interactive(
         // T-41: the key reader opens the opt-in dialog before the mode ever flips.
         move || mode_confirm_ui.render_mode_confirm(),
         // T-44: `ctrl+o` toggles the full-screen transcript scrollback view (renderer-owned state).
-        // In quiet mode the same key expands or collapses one row instead.
-        move || transcript_ui.toggle_row_or_transcript(),
-        move || full_transcript_ui.toggle_transcript_screen(),
+        move || transcript_ui.toggle_transcript_screen(),
         // T-24: `ctrl+r` collapses/expands the rendered thinking block (renderer-owned rows).
         move || thinking_ui.toggle_thinking(),
         // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
@@ -6313,26 +6286,6 @@ pub async fn run_interactive(
                                 }
                             }
                             "effort" => Some(format!("effort: {effort}")),
-                            // Bare toggles. The transcript already on screen is re-laid too.
-                            "quiet" => {
-                                let arg = cmd
-                                    .trim_start()
-                                    .split_once(char::is_whitespace)
-                                    .map_or("", |(_, rest)| rest.trim());
-                                let on = match arg.to_ascii_lowercase().as_str() {
-                                    "" => Some(!ui.quiet()),
-                                    "on" => Some(true),
-                                    "off" => Some(false),
-                                    _ => None,
-                                };
-                                Some(match on {
-                                    Some(on) => {
-                                        ui.set_quiet(on);
-                                        quiet_notice(on, &quiet_keymap)
-                                    }
-                                    None => format!("/quiet takes on or off, not {arg:?}"),
-                                })
-                            }
                             // #708: the same registry `jack vitals` runs. One line per check, and a
                             // FAIL is folded into the reply so the operator sees the cause and its
                             // fix without leaving the session. The probes are std-only and
@@ -10446,7 +10399,6 @@ fn spawn_key_reader<
     O,
     G,
     T,
-    FT,
     R,
     U,
     V,
@@ -10492,7 +10444,6 @@ fn spawn_key_reader<
     on_mode: O,
     on_mode_confirm: G,
     on_transcript: T,
-    on_full_transcript: FT,
     on_thinking: R,
     on_card_pager: U,
     card_pager_open: V,
@@ -10558,7 +10509,6 @@ fn spawn_key_reader<
     U: Fn() + Send + 'static,
     V: Fn() -> bool + Send + 'static,
     T: Fn() + Send + 'static,
-    FT: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
     W: Fn(jack_tui::BlockKey) -> bool + Send + 'static,
     C: Fn() -> bool + Send + 'static,
@@ -11015,7 +10965,6 @@ fn spawn_key_reader<
                         // same key toggles it back. A dialog/rewind overlay still owns the keyboard
                         // (routed earlier), so this never fires mid-answer.
                         Some(ComposerKey::ToggleTranscript) => on_transcript(),
-                        Some(ComposerKey::FullTranscript) => on_full_transcript(),
                         // T-24: `ctrl+r` collapses/expands the rendered thinking block. The
                         // renderer owns the row range, so the reader just asks it to flip; the
                         // reasoning already in the transcript is rewritten in place.

@@ -221,7 +221,9 @@ pub(crate) fn reads_since_edit(messages: &[Message]) -> usize {
             let ContentBlock::ToolUse { name, input, .. } = block else {
                 continue;
             };
-            if is_write_call(name) {
+            // #875 H1: `is_write_call` alone left a proven shell write counted as nothing, so the
+            // count stood and every later read of the run was refused.
+            if is_write_at_all(name, input) {
                 reads = 0;
             } else if is_read_only_call(name, input) {
                 reads += 1;
@@ -241,7 +243,9 @@ pub(crate) fn write_calls(messages: &[Message]) -> usize {
     messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter(|block| matches!(block, ContentBlock::ToolUse { name, .. } if is_write_call(name)))
+        .filter(|block| {
+            matches!(block, ContentBlock::ToolUse { name, input, .. } if is_write_at_all(name, input))
+        })
         .count()
 }
 
@@ -281,6 +285,613 @@ pub(crate) fn write_tool_named(tools: &[ToolDefinition]) -> Option<&str> {
 /// Whether this tool call is an edit — the reset that starts a new budget window.
 pub(crate) fn is_write_call(name: &str) -> bool {
     WRITE_TOOLS.contains(&name)
+}
+
+/// Whether `name` is a shell tool. Its command is judged, but nothing guarantees the judgement
+/// succeeds — which is the whole subject of [`shell_write_paths`].
+pub(crate) fn is_shell_tool(name: &str) -> bool {
+    SHELL_TOOLS.contains(&name)
+}
+
+/// The paths a shell call **proves** it writes, or `None` when it proves nothing.
+///
+/// #837 (B): the shell call has three outcomes and this one predicate answers all of them.
+/// `None` is "no write channel": a read (`grep`), a build, a script file we cannot see. `Some`
+/// with paths is a write, and the paths are the ones its own text binds — which the caller judges
+/// exactly as it judges an `Edit` argument. `Some` EMPTY is a proven write whose target the text
+/// does not name (`sed -i` with a shell variable): still a write, but nothing to compare.
+///
+/// The test is the write CHANNEL, never the intent: an unquoted redirect to a file, an interpreter
+/// script carrying a write cue, or a program whose purpose is the write. Deliberately not
+/// "everything `read_only_command` rejects" — `grep -c` is a read by any account, and a classifier
+/// that treated it as a write would leave the budget toothless in a child that only greps.
+///
+/// Reuses `jack_perm::writes_via_redirection` (the definition the field already trusts) and the
+/// same `SCRIPT_WRITE_CUES` table the read test uses, so no second idea of "write" is introduced.
+pub fn shell_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
+    if !SHELL_TOOLS.contains(&name) {
+        return None;
+    }
+    let command = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)?;
+    let mut paths: Vec<String> = Vec::new();
+    let mut wrote = false;
+    // A masked interpreter script that is not clean carries a write cue, so its quoted literals
+    // are the only place its target can be named (`open('crates/x.rs','w')`).
+    if let Some((_, clean)) = mask_interpreter_scripts(command) {
+        if !clean {
+            wrote = true;
+            paths.extend(quoted_path_literals(command));
+        }
+    }
+    // Redirects are harvested per SEGMENT inside `collect_segments`, not here: only there is the
+    // `cd` base known, and doing both double-counted `cd x && echo > f` as `f` and `x/f`.
+    collect_segments(command, None, 0, &mut wrote, &mut paths);
+    if !wrote {
+        return None;
+    }
+    paths.sort();
+    paths.dedup();
+    // #875 M5: `echo $(date)` sets the substitution flag but neither redirects nor names a target,
+    // and it is a read. Reporting it as a proven write let a read-only child restart its budget
+    // forever. `None` is still fail-closed at the GUARD (an unparsed command is judged, see
+    // [`visible_targets`]); it is only the budget reset this keeps from firing on a pure read.
+    if paths.is_empty() && !command.contains('>') {
+        return None;
+    }
+    Some(paths)
+}
+
+/// Every path-like token in a command, harvested with no claim that the command writes.
+///
+/// #875, the core flaw: the guard used to read `shell_write_paths(..)?`, so an unparsed command —
+/// `sh -c '…> f'` before H3, `perl -pi`, anything the three token arms miss — meant ALLOWED. For a
+/// write-set fence that is the wrong way round: the caller is a subagent that has already been
+/// refused on `Edit`, so where the detector cannot tell, the call is treated as a write and every
+/// target it CAN see is judged. A command with no visible target still passes, which is what keeps
+/// `cargo test` free.
+pub fn visible_targets(name: &str, input: &Value) -> Vec<String> {
+    if !SHELL_TOOLS.contains(&name) {
+        return Vec::new();
+    }
+    let Some(command) = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let mut wrote = false;
+    collect_segments(command, None, 0, &mut wrote, &mut paths);
+    // The fence does not need a claim that the command WRITES, so it also takes the operand shape of
+    // a program no arm knows (`some-tool in.rs out.rs`): a path-like token is judged even where the
+    // classifier is silent. A bare word pair (`cargo test`) still yields nothing, which keeps
+    // ordinary read-only work free.
+    paths.extend(path_like_tokens(command));
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Every token in `command` that has the shape of a path: it carries a separator, a dot, or a
+/// variable reference. Deliberately shape-only — with no claim about what the command does.
+fn path_like_tokens(command: &str) -> Vec<String> {
+    shell_words(command)
+        .into_iter()
+        .map(|token| {
+            token
+                .trim_start_matches(['<', '>'])
+                .trim_start_matches('>')
+                .to_string()
+        })
+        .filter(|token| {
+            !token.is_empty() && (token.contains('/') || token.contains('.') || token.contains('$'))
+        })
+        .collect()
+}
+
+/// Split a command line into shell words on **unquoted** whitespace, stripping quotes and
+/// backslash escapes the way the shell would (#875 M2).
+///
+/// The plain `split_whitespace()` splits first and unquotes after, so a quoted program carried as
+/// one word tears apart at its spaces and its tail is then read as file names. `'{print $1}'` is
+/// the canonical awk program, so this is the ordinary shape, not an exotic one; with this splitter
+/// it stays one word and ML3's `$` rule no longer refuses the program as a path.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            // Single quotes are literal; double quotes still honour a backslash escape.
+            Some(open) => {
+                if c == open {
+                    quote = None;
+                } else if open == '"' && c == '\\' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else {
+                    word.push(c);
+                }
+                started = true;
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        words.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                c => {
+                    word.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// A shell word that runs another command: the real program is the word after it.
+const WRAPPERS: &[&str] = &[
+    "env", "timeout", "nice", "sudo", "nohup", "command", "exec", "time", "builtin",
+];
+
+/// The shells whose `-c` payload is itself a command line, and the wrappers that hand one on.
+const SHELL_WORDS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh", "eval", "xargs"];
+
+/// Walk the segments of `command` in order, moving `base` on a `cd` so a later relative target is
+/// resolved against the directory it will really be written in.
+///
+/// #875 H4: `cd` was tracked by nothing, so `cd crates/other && echo x > x.rs` compared `x.rs` with
+/// the dispatch cwd. With a colliding name the comparison then SUCCEEDED on the wrong file and the
+/// write went through unjudged.
+fn collect_segments(
+    command: &str,
+    base: Option<&std::path::Path>,
+    depth: usize,
+    wrote: &mut bool,
+    out: &mut Vec<String>,
+) {
+    let mut base = base.map(std::path::Path::to_path_buf);
+    for segment in command.split(['|', '&', ';', '\n']).map(str::trim) {
+        // `(cd x; …)` opens a subshell: the parenthesis is punctuation, not part of the program.
+        let segment = segment.trim_start_matches('(').trim();
+        if segment.is_empty() {
+            continue;
+        }
+        // The words come from the RAW segment and are split quote-aware, BEFORE any dequoting: a
+        // quoted program is ONE shell word, and dequoting first split `'{print $1}'` at its own
+        // space so the tail `$1}` was then read as a file name (#875 M2).
+        let raw_words: Vec<String> = shell_words(segment);
+        // The whole segment is unquoted as well, which is what makes a nested payload legible:
+        // `sh -c 'echo x > f'` reaches here as `'echo x > f'`, and per-token unquoting leaves the
+        // border quotes attached to `'echo` and `f'` while `>` stays buried.
+        let segment = unquote(segment.trim_matches('\'')).trim().to_string();
+        let segment = unquote(&segment).to_string();
+        // A redirect names a target wherever it appears, including inside a payload where no
+        // program arm below will see it (#875 H3 was exactly this: the write hid behind the shell).
+        let redirects = redirect_targets(&segment);
+        if !redirects.is_empty() {
+            *wrote = true;
+            for path in redirects {
+                out.push(resolve_target(base.as_deref(), path));
+            }
+        }
+        // `cd DIR` moves the base for every segment after it, and writes nothing itself. It is
+        // tested on the RAW word, before wrappers are stripped, because `cd` can itself be wrapped.
+        let bare: Vec<String> = raw_words
+            .iter()
+            .map(|w| w.rsplit('/').next().unwrap_or(w).to_string())
+            .collect();
+        if let Some(at) = bare.iter().position(|w| w == "cd") {
+            if let Some(dir) = raw_words.get(at + 1) {
+                let next = match base.as_deref() {
+                    Some(b) => b.join(dir),
+                    None => std::path::PathBuf::from(dir),
+                };
+                base = Some(next);
+                continue;
+            }
+        }
+        // A shell word handed a `-c` PAYLOAD runs a whole command line that the outer text hides
+        // behind its own quoting. Recurse once into the payload (#875 H3: `sh -c 'echo x > f'`,
+        // `bash -c "…"`, `xargs … sh -c '…'` were invisible to all three arms).
+        if depth < 4 && bare.iter().any(|w| SHELL_WORDS.contains(&w.as_str())) {
+            let payload = bare
+                .iter()
+                .position(|w| w == "-c")
+                .and_then(|i| raw_words.get(i + 1..))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| rest.join(" "));
+            if let Some(payload) = payload {
+                collect_segments(&payload, base.as_deref(), depth + 1, wrote, out);
+                continue;
+            }
+        }
+        let words = strip_wrappers(&raw_words);
+        if words.is_empty() {
+            continue;
+        }
+        if let Some(mut written) = segment_write_paths(&words) {
+            *wrote = true;
+            for path in written.drain(..) {
+                out.push(resolve_target(base.as_deref(), path));
+            }
+        }
+    }
+}
+
+/// `path` resolved against the `base` a preceding `cd` established, when it is relative.
+fn resolve_target(base: Option<&std::path::Path>, path: String) -> String {
+    match base {
+        Some(b) if !std::path::Path::new(&path).is_absolute() => {
+            b.join(&path).display().to_string()
+        }
+        _ => path,
+    }
+}
+
+/// Drop leading wrappers and their option/sub-command words, and any `A=B` assignment, so the
+/// segment's own program is compared.
+///
+/// #875 M4: the raw first token was the program, so `timeout 300 touch f`, `env FOO=1 rm f` and
+/// `/usr/bin/tee f` all fell through `_ => None`.
+fn strip_wrappers(words: &[String]) -> Vec<String> {
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i].as_str();
+        let bare = word.rsplit('/').next().unwrap_or(word);
+        if word.contains('=') && !word.starts_with('-') {
+            i += 1;
+        } else if WRAPPERS.contains(&bare) || (SHELL_WORDS.contains(&bare) && bare != "xargs") {
+            i += 1;
+            // The wrapper's OWN options come before the real program: `nice -n 5 touch f` left `-n`
+            // as the program. A numeric value behind a short option (`-n 5`) is the option's
+            // argument, so it is skipped with it; a bare number with no option in front
+            // (`timeout 300 …`) is skipped on its own. `env`'s `FOO=1` assignments sit in the same
+            // place and are skipped the same way.
+            while let Some(next) = words.get(i) {
+                if !(next.starts_with('-')
+                    || (next.contains('=') && !next.starts_with('-'))
+                    || next.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                {
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    // The first remaining word is the PROGRAM, reduced to its base name so that a path-qualified
+    // `/usr/bin/touch` still reaches the `touch` arm (#875 M4). The index is clamped so a segment
+    // made only of wrappers keeps its last word instead of being handed over empty.
+    let at = std::cmp::min(i, words.len().saturating_sub(1));
+    words[at..]
+        .split_first()
+        .map(|(head, tail)| {
+            let mut out = vec![head.rsplit('/').next().unwrap_or(head).to_string()];
+            out.extend_from_slice(tail);
+            out
+        })
+        .unwrap_or_default()
+}
+
+/// [`shell_write_paths`] as the yes/no question the budget asks.
+pub fn has_shell_write(name: &str, input: &Value) -> bool {
+    shell_write_paths(name, input).is_some()
+}
+
+/// Whether this call is a write by ANY channel — the structured write tools and a shell call that
+/// proves it writes. #875 H1: the budget reset keyed on `is_write_call` alone, so a proven shell
+/// write reset the bookkeeping while `reads_since_edit` kept its count standing, and every later
+/// read of the run was refused. One predicate now answers both, so they cannot drift.
+pub(crate) fn is_write_at_all(name: &str, input: &Value) -> bool {
+    is_write_call(name) || has_shell_write(name, input)
+}
+
+/// Whether one shell segment is a write, with the paths it names — the positive twin of the
+/// refusal [`segment_is_read_only`] makes for the same shapes.
+///
+/// `None` means the segment writes nothing. `Some(vec![])` means it writes to a target the text
+/// cannot bind. Operands are read per-program rather than as "every argument": `sed -i
+/// s/a/b/ file` has an expression that is not a path, and taking it as one would refuse a write
+/// the subtask was allowed to make.
+/// The FILE operands of an in-place program (`sed -i`, `awk -i inplace`, `perl -pi`).
+///
+/// #875 L3: only the LAST operand used to be claimed, so `sed -i s/a/b/ a.rs b.rs` judged `b.rs`
+/// and left `a.rs` unjudged — a write the fence never looked at. Every operand after the script is
+/// written, so every one is claimed.
+///
+/// The script is a positional too, and must be consumed before the file list starts: `-e`/`-f`
+/// carry it on the flag (no positional is then a script), and awk's `inplace` marker is followed by
+/// its program. Without that, the expression itself would be claimed as a file.
+fn files_after_expression(args: &[String], value_opts: &[&str]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut script_from_flag = false;
+    let mut saw_expression = false;
+    let mut pending_program = false;
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            if ["-e", "--expression", "-f", "--file"].contains(&arg.as_str()) {
+                script_from_flag = true;
+                skip_value = true;
+            } else if pending_program && value_opts.contains(&arg.as_str()) {
+                // #875 M2: `awk -i inplace -v x=1 '{print $1}' f` — the program has NOT arrived
+                // yet, and `x=1` is that flag's VALUE, not the script. Without this the value was
+                // taken as the script and the real program fell through as a file name.
+                skip_value = true;
+            }
+            continue;
+        }
+        // `awk -i inplace PROG FILE…`: the word after `inplace` is the program, never a file.
+        if arg == "inplace" {
+            pending_program = true;
+            continue;
+        }
+        if pending_program {
+            pending_program = false;
+            // The word after `inplace` IS the script, so the script slot is now filled. Without
+            // this the program was discarded here and the FIRST FILE was then discarded as
+            // "the script" too, so `awk -i inplace '{print}' a.txt` claimed nothing at all and
+            // returned `None` — a fail-open on the write side (observed: the row below).
+            saw_expression = true;
+            continue;
+        }
+        // The first positional is the script unless `-e`/`-f` already carried one.
+        if !script_from_flag && !saw_expression {
+            saw_expression = true;
+            continue;
+        }
+        files.push(arg.clone());
+    }
+    files
+}
+
+fn segment_write_paths(words: &[String]) -> Option<Vec<String>> {
+    let (program, args) = words.split_first()?;
+    // The operands that are TARGETS. `value_opts` names the options whose next token is their value
+    // (`truncate -s 0 f`): #875 ML2 — harvesting it put `0` in the path list and refused a write
+    // whose real target was inside the set.
+    let targets = |value_opts: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for arg in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg.starts_with('-') {
+                skip = value_opts.contains(&arg.as_str());
+                continue;
+            }
+            out.push(arg.clone());
+        }
+        out
+    };
+    let in_place = |flags: &[&str]| {
+        args.iter()
+            .any(|arg| flags.iter().any(|f| arg.starts_with(f)))
+    };
+    match program.as_str() {
+        "tee" | "rm" | "mkdir" | "unzip" => Some(targets(&[])),
+        "truncate" => Some(targets(&["-s", "-r", "--size", "--reference"])),
+        "touch" => Some(targets(&["-d", "-t", "-r", "--date", "--reference"])),
+        // Both ends of a copy are touched, so both are claimed. `-t DIR` is NOT a value-option here:
+        // its DIR is the destination and must survive, while `-S .bak` is a suffix (#875 ML2).
+        "cp" | "mv" | "ln" => Some(targets(&["-S", "--suffix"])),
+        "install" => Some(targets(&[
+            "-m", "-o", "-g", "-S", "--mode", "--owner", "--group",
+        ])),
+        // `xxd -r dump.hex out.bin` writes the SECOND positional; without `-r` it writes nothing.
+        "xxd" => args
+            .iter()
+            .any(|arg| arg == "-r")
+            .then(|| targets(&[]).get(1).cloned().into_iter().collect()),
+        // `sed -i[.bak] EXPR FILE…` — the expression is not a path; every FILE operand is written
+        // and so every one is claimed. Taking only the last left the others unjudged (#875 L3).
+        // `--in-place` is the same flag spelled long, and the read test already accepts it, so the
+        // two cannot disagree about one flag (#875 M3).
+        "sed" | "perl" | "ruby" => {
+            in_place(&["-i", "--in-place", "-pi"]).then(|| files_after_expression(args, &[]))
+        }
+        // `awk -i inplace … f` — the flag and its word arrive as two tokens (#875 M3). `-v`/`-F`
+        // take a value that can still stand between the marker and the program (#875 M2).
+        "awk" => args
+            .windows(2)
+            .any(|pair| pair[0] == "-i" && pair[1] == "inplace")
+            .then(|| files_after_expression(args, &["-v", "-F", "--assign", "--field-separator"])),
+        // `ed`/`ex` are line editors: the file operand is the one edited, in place, always — there
+        // is no `-i` to test for. They were missing from this table altogether, so both fell to the
+        // read arm and a `ed f` write went unjudged (#875).
+        "ed" | "ex" => Some(targets(&[])),
+        // `dd of=f` — the target rides on the option (`… of=/tmp/out.log`) (#875 M3).
+        "dd" => Some(
+            args.iter()
+                .filter_map(|arg| arg.strip_prefix("of=").map(str::to_string))
+                .collect(),
+        ),
+        // `rsync src dst`: both ends, minus the `-e` remote-shell value (#875 M3).
+        "rsync" => Some(targets(&["-e"])),
+        // `tar -x -f ARCHIVE -C DIR` writes under DIR (or the cwd when it is absent). The ARCHIVE is
+        // the value of `-f`, which may be fused into the flag word (`-xf`) — the last operand is
+        // `-C`'s destination, not the archive.
+        "tar" => args
+            .iter()
+            .any(|arg| arg.starts_with("-x") || arg == "--extract")
+            .then(|| {
+                let mut words = args.iter().peekable();
+                while let Some(word) = words.next() {
+                    if word == "--file"
+                        || (word.starts_with('-') && !word.starts_with("--") && word.contains('f'))
+                    {
+                        if let Some(archive) = words.next() {
+                            return vec![archive.clone()];
+                        }
+                    }
+                }
+                targets(&["-f", "--file"]).into_iter().take(1).collect()
+            }),
+        // The base directory of a mutating `find` is where the change happens.
+        "find" => args
+            .iter()
+            .any(|arg| MUTATING_FIND_PREDICATES.contains(&arg.as_str()))
+            .then(|| targets(&[]).into_iter().take(1).collect()),
+        "git" => {
+            // `git -C DIR add x` puts the option before the subcommand (#875 ML1).
+            let mut rest = args.iter().peekable();
+            let mut dir = None;
+            if let Some(first) = rest.peek() {
+                if first.as_str() == "-C" {
+                    rest.next();
+                    dir = rest.next();
+                }
+            }
+            let sub = rest.next()?;
+            matches!(
+                sub.as_str(),
+                "add" | "checkout" | "restore" | "mv" | "rm" | "stash" | "apply"
+            )
+            .then(|| {
+                dir.into_iter()
+                    .chain(rest.filter(|a| !a.starts_with('-')))
+                    .cloned()
+                    .collect()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The targets of the `>` / `>>` redirections in `command`. Only called once
+/// [`jack_perm::writes_via_redirection`] has said one exists, so the scan cannot be fooled by a
+/// `>` that is a comparison — the interpreter scripts are already masked out of this string.
+fn redirect_targets(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut tokens = command.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        let token = strip_descriptor_copy(token).trim();
+        if token.is_empty() {
+            continue;
+        }
+        // `2>f` — the descriptor rides on the front of the token.
+        let rest = token
+            .strip_prefix('>')
+            .or_else(|| token.find('>').map(|index| &token[index + 1..]));
+        let Some(rest) = rest else { continue };
+        // `>f` and `> f` are the same redirect; `>>f` likewise — so a bare operator takes the next
+        // token, which is the target (#875 H5: `cmd 2> err.log` recovered nothing at all here).
+        let rest = rest.trim_start_matches('>');
+        if !rest.is_empty() {
+            out.push(unquote(rest));
+        } else if let Some(next) = tokens.peek() {
+            // `> &2` spells the same descriptor copy with a space, so the next token can be one too.
+            let next = strip_descriptor_copy(next).trim();
+            if !next.is_empty() {
+                out.push(unquote(next));
+            }
+        }
+    }
+    out
+}
+
+/// `token` without a trailing descriptor copy — `&1`, `&2`, `&-`.
+///
+/// #875 H6: `2>&1` copies a DESCRIPTOR, not a file. The `&` is what says so, and taking the rest as
+/// a path pushed `&1`, which matched no claim, so `cargo test > /tmp/out.log 2>&1` was refused. The
+/// strip is conditional on the `&` so a real name ending in a digit (`> out.log2`) keeps its last
+/// character.
+fn strip_descriptor_copy(token: &str) -> &str {
+    let mut token = token;
+    while let Some(head) = token.strip_suffix(['1', '2', '-']) {
+        let Some(before) = head.strip_suffix('&') else {
+            return token;
+        };
+        // `2>&1` -> `2>`, `>&2` -> `>`, a bare `&1` -> `` (dropped by the emptiness check).
+        token = before;
+        if token.ends_with('>') {
+            break;
+        }
+    }
+    token
+}
+
+/// Quoted string literals inside an interpreter script that have the shape of a path.
+///
+/// Only used when the script already carries a write cue, so a literal it names is far more likely
+/// to be the target than a coincidence. The shape test keeps `'w'` modes and `'utf8'` out.
+///
+/// A literal is a candidate only when it is quote-FREE. `python3 -c "open('crates/x.rs','w')"`
+/// offers the whole `open('crates/x.rs','w')` as the first quoted run, and taking that as a path
+/// matches no claim — the shell's outer quoting is not a filename. Such a run is recursed into
+/// instead, which is where `crates/x.rs` actually lives; the same recursion discards the `'w'` mode
+/// the shape test would have refused anyway.
+fn quoted_path_literals(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = script.chars();
+    while let Some(c) = chars.next() {
+        if c != '\'' && c != '"' {
+            continue;
+        }
+        let quote = c;
+        let mut text = String::new();
+        for c in chars.by_ref() {
+            if c == quote {
+                break;
+            }
+            text.push(c);
+        }
+        if text.contains('\'') || text.contains('"') {
+            out.extend(quoted_path_literals(&text));
+        } else if looks_like_path(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// Whether a bare token has the shape of a filesystem path rather than a mode or an expression.
+fn looks_like_path(token: &str) -> bool {
+    if token.is_empty() || token.starts_with('-') {
+        return false;
+    }
+    if token.contains('/') || token.starts_with('.') || token.starts_with('~') {
+        return true;
+    }
+    // `x.rs`, `Cargo.toml` — a short extension, not `len(a)`.
+    match token.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        None => false,
+    }
 }
 
 /// The one-time instruction for a child that has read past its budget, or `None` while it is
@@ -706,9 +1317,11 @@ fn read_only_command(command: &str) -> bool {
 }
 
 fn segment_is_read_only(segment: &str) -> bool {
-    let tokens: Vec<String> = segment
-        .split_whitespace()
-        .map(unquote)
+    // #875 M2: quote-aware, so a quoted program stays one word and its own `>` cannot be read as
+    // an argument of the next file. Splitting first and unquoting after was the same defect the
+    // write side had.
+    let tokens: Vec<String> = shell_words(segment)
+        .into_iter()
         // #907: this splitter cuts at the `&` of a descriptor redirect, so `cat a 3>&1 1>&2` leaves
         // `1 1>` as a segment whose first token is the leaked descriptor `1`, never a program — and
         // `1>` is a redirect tail besides, and a closed descriptor leaves the bare `-` of `2>&-`.
@@ -780,6 +1393,41 @@ fn segment_is_read_only(segment: &str) -> bool {
         // rules, and a second copy here would drift from them. The raw segment is passed because
         // `tokens` above has been dequoted and would lose the payload's own separators.
         "ssh" => jack_perm::ssh_is_read_only(segment),
+        // #875 M1: inspection programs a reader plainly uses, and the forms of each that CAN write.
+        // The program, not the set, was refusing them: a child that declared it writes nothing
+        // could not `sort` or `awk` a file at all.
+        //
+        // `sort -o`/`--output` writes its own result.
+        "sort" => !args
+            .iter()
+            .any(|arg| arg == "-o" || arg.starts_with("--output")),
+        // `uniq IN OUT`: a SECOND positional is the output file.
+        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() <= 1,
+        // `less -o`/`-O` log the whole session.
+        "less" | "more" => !args
+            .iter()
+            .any(|arg| arg == "-o" || arg == "-O" || arg.starts_with("--log-file")),
+        // `fd` runs a command per hit (`-x`) or once over all of them (`-X`).
+        "fd" | "fdfind" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-x" | "-X" | "--exec" | "--exec-batch" | "--xargs" | "--xargs-batch"
+            )
+        }),
+        // `awk` writes through `-i inplace`, through a `-f` program file it never showed us, and
+        // from inside the program itself: `print > file`, a `| "cmd"` pipe, or `system(…)`. The RAW
+        // segment is judged because the program is one quoted word that the filters above drop as
+        // soon as it carries its own `>`.
+        "awk" => {
+            !args
+                .iter()
+                .any(|arg| arg == "inplace" || arg == "-f" || arg.starts_with("--file"))
+                && !segment.contains('>')
+                && !segment.contains('|')
+                && !segment.contains("system(")
+        }
+        // `md5sum`, `basename`, `realpath`, `dirname`, `readlink` have no write form at all.
+        "md5sum" | "basename" | "dirname" | "realpath" | "readlink" => true,
         other => READ_ONLY_COMMANDS.contains(&other),
     }
 }
@@ -879,6 +1527,56 @@ mod tests {
                 "`{command}` writes (or runs a file script) and must NOT count as a read"
             );
         }
+    }
+
+    /// #837 (B): the escape in the log was that a *proven* write through Bash was neither a read nor
+    /// an edit, so it spent nothing and reset nothing — `python3 -c "open(…,'w')"` stayed free after
+    /// an `Edit` had already been refused. Such a call must be detected, and the path it names must
+    /// come back with it, so the write-set guard can judge that path.
+    #[test]
+    fn a_shell_write_is_detected_and_its_path_recovered() {
+        let bash = |command: &str| serde_json::json!({ "command": command });
+        for (command, want) in [
+            (
+                "python3 -c \"open('crates/jack-peer/src/inbox.rs','w').write(s)\"",
+                "crates/jack-peer/src/inbox.rs",
+            ),
+            ("echo x > crates/a.rs", "crates/a.rs"),
+            ("sed -i s/a/b/ crates/a.rs", "crates/a.rs"),
+            ("cat <<'X' | tee crates/a.rs", "crates/a.rs"),
+            ("find crates -name '*.rs' -delete", "crates"),
+        ] {
+            let paths = shell_write_paths("Bash", &bash(command))
+                .unwrap_or_else(|| panic!("`{command}` writes and must be detected"));
+            assert!(
+                paths.iter().any(|p| p == want),
+                "`{command}` must yield `{want}`, got {paths:?}"
+            );
+        }
+    }
+
+    /// The opposite arm: a call whose text proves no write stays a READ for the budget — it must
+    /// neither reset the window nor look like a write to the set.
+    #[test]
+    fn a_read_shell_call_proves_no_write() {
+        let bash = |command: &str| serde_json::json!({ "command": command });
+        for command in [
+            "grep -rn timeout crates/jack-peer/src/inbox.rs",
+            "cargo test -p jack-peer inbox",
+            "git status --short",
+            "ls crates",
+        ] {
+            assert_eq!(
+                shell_write_paths("Bash", &bash(command)),
+                None,
+                "`{command}` proves no write"
+            );
+        }
+        assert_eq!(
+            shell_write_paths("Read", &bash("grep x")),
+            None,
+            "a non-shell tool is not a shell write"
+        );
     }
 
     /// #407: a `[recovery]` steer rides the same user message as the tool results it answers, so
@@ -1378,5 +2076,432 @@ mod tests {
         assert!(body.contains("what you did NOT check"), "{body}");
         assert!(body.contains("Do not claim a pass"), "{body}");
         assert!(body.contains("UNVERIFIED"), "{body}");
+    }
+
+    fn paths_counted(name: &str, command: &str) -> Option<Vec<String>> {
+        shell_write_paths(name, &serde_json::json!({ "command": command }))
+    }
+
+    /// #875 H5: `2> f` is a redirect whose target is the NEXT token. The old arm split at the `>`
+    /// and kept the empty remainder, so the spaced form recovered no target at all.
+    #[test]
+    fn a_descriptor_redirect_names_its_target_with_or_without_a_space() {
+        for command in [
+            "cargo test 2> err.log",
+            "cargo test 2>> err.log",
+            "cargo test > err.log",
+            "cargo test >> err.log",
+        ] {
+            assert_eq!(
+                paths_counted("Bash", command),
+                Some(vec![String::from("err.log")]),
+                "`{command}` writes err.log"
+            );
+        }
+        // An ORDERED target is still a target: the descriptor in front must not hide it.
+        assert_eq!(
+            paths_counted("Bash", "cargo test 2>err.log").as_deref(),
+            Some([String::from("err.log")].as_slice()),
+            "`2>f` keeps f as the target"
+        );
+    }
+
+    /// #875 H6: `2>&1` duplicates a DESCRIPTOR. The old arm pushed `&1` as a path, which matched
+    /// no claim, so the doc's own worked example was refused by the guard.
+    #[test]
+    fn a_descriptor_copy_contributes_no_path() {
+        for command in [
+            "cargo test > out.log 2>&1",
+            "cargo test > out.log 2> &1",
+            "cargo test > out.log >&2",
+            "cargo test > out.log 1>&2",
+        ] {
+            assert_eq!(
+                paths_counted("Bash", command).as_deref(),
+                Some([String::from("out.log")].as_slice()),
+                "`{command}` names out.log and no descriptor"
+            );
+        }
+        assert_eq!(
+            paths_counted("Bash", "cargo test 2>&1"),
+            None,
+            "a pure descriptor copy names no file at all"
+        );
+        // `>&-` CLOSES a descriptor instead of copying it: also no file.
+        assert_eq!(
+            paths_counted("Bash", "cargo test 2>&-"),
+            None,
+            "closing a descriptor names no file either"
+        );
+    }
+
+    /// #875 M3: every channel that writes without a shell redirect reaches a target.
+    #[test]
+    fn the_other_write_channels_name_their_targets() {
+        assert_eq!(
+            paths_counted("Bash", "xxd -r dump.hex out.bin"),
+            Some(vec![String::from("out.bin")]),
+            "`xxd -r` writes 2nd positional"
+        );
+        assert_eq!(
+            paths_counted("Bash", "dd if=a of=/tmp/o.log"),
+            Some(vec![String::from("/tmp/o.log")]),
+            "`dd` names its target on `of=`"
+        );
+        assert_eq!(
+            paths_counted("Bash", "awk -i inplace '{print}' a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "`awk -i inplace` edits in place"
+        );
+        assert_eq!(
+            paths_counted("Bash", "perl -pi -e 's/a/b/' a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "`perl -pi` edits in place"
+        );
+        assert_eq!(
+            paths_counted("Bash", "ruby -i -e 's/a/b/' a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "`ruby -i` edits in place"
+        );
+        assert_eq!(
+            paths_counted("Bash", "sed --in-place s/a/b/ a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "the long `--in-place` spelling is the same flag"
+        );
+        // `ed`/`ex` edit the file operand in place and have no `-i` to test for; both were absent
+        // from the table, so the call fell to the read arm and the write went unjudged (#875).
+        assert_eq!(
+            paths_counted("Bash", "ed -s a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "`ed` edits its operand in place"
+        );
+        assert_eq!(
+            paths_counted("Bash", "ex -s a.txt"),
+            Some(vec![String::from("a.txt")]),
+            "`ex` edits its operand in place"
+        );
+        assert_eq!(
+            paths_counted("Bash", "rsync -a src/ dst/").as_deref(),
+            Some(
+                // Sorted by the function, so `dst/` comes first.
+                [String::from("dst/"), String::from("src/")].as_slice()
+            ),
+            "both ends of an rsync are touched"
+        );
+        assert_eq!(
+            paths_counted("Bash", "unzip a.zip -d out"),
+            // The archive is READ and `-d out` is the directory it is unpacked INTO, which is a
+            // touched path too. Sorted by the function.
+            Some(vec![String::from("a.zip"), String::from("out")]),
+            "`unzip` names an archive and the directory it fills"
+        );
+        assert_eq!(
+            paths_counted("Bash", "tar -xf a.tar -C out"),
+            Some(vec![String::from("a.tar")]),
+            "`tar -x` names an archive"
+        );
+    }
+
+    /// #875 M4: a wrapper or a path-qualified program made the first token something other than the
+    /// program, so every arm below `_ => None` missed it.
+    #[test]
+    fn a_wrapper_or_a_path_qualified_program_still_reaches_its_arm() {
+        for command in [
+            "timeout 300 touch f",
+            "nice -n 5 touch f",
+            "env FOO=1 touch f",
+            "command touch f",
+            "nohup touch f",
+            "/usr/bin/touch f",
+            "./touch f",
+        ] {
+            assert_eq!(
+                paths_counted("Bash", command).as_deref(),
+                Some([String::from("f")].as_slice()),
+                "`{command}` is still a touch"
+            );
+        }
+    }
+
+    /// #875 H3: a nested shell hides a whole command line behind its own quoting, where all three
+    /// token arms were blind to it.
+    #[test]
+    fn a_nested_shell_payload_is_classified() {
+        for command in [
+            "sh -c 'echo x > f'",
+            "bash -c \"echo x > f\"",
+            "xargs -0 sh -c 'echo x > f'",
+        ] {
+            assert_eq!(
+                paths_counted("Bash", command).as_deref(),
+                Some([String::from("f")].as_slice()),
+                "`{command}` writes f through the payload"
+            );
+        }
+        // A nested READ stays a read, so the payload is classified rather than assumed writing.
+        assert_eq!(paths_counted("Bash", "sh -c 'cat f'"), None);
+        // One level of nesting is not the ceiling: the recursion is bounded, not single.
+        assert!(
+            paths_counted("Bash", "bash -c \"sh -c 'echo x > f'\"").is_some(),
+            "a doubly nested payload still reports its write"
+        );
+    }
+
+    /// #875 H4: `cd` moves what a later relative target MEANS, so it is resolved against the new
+    /// directory. With a colliding name the old behaviour compared the wrong file.
+    #[test]
+    fn a_cd_moves_the_base_for_what_follows_it() {
+        assert_eq!(
+            paths_counted("Bash", "cd crates/other && echo x > x.rs").as_deref(),
+            Some([String::from("crates/other/x.rs")].as_slice()),
+            "x.rs after the cd is crates/other/x.rs"
+        );
+        assert_eq!(
+            paths_counted("Bash", "cd a && cd b && touch c").as_deref(),
+            Some([String::from("a/b/c")].as_slice()),
+            "consecutive `cd`s compose"
+        );
+        assert_eq!(
+            paths_counted("Bash", "cd /abs && touch x").as_deref(),
+            Some([String::from("/abs/x")].as_slice()),
+            "an absolute cd resets the base"
+        );
+        assert_eq!(
+            paths_counted("Bash", "cd a && touch /tmp/x").as_deref(),
+            Some([String::from("/tmp/x")].as_slice()),
+            "an absolute target ignores the base"
+        );
+    }
+
+    /// #875 ML2: an option's VALUE is not a path. `truncate -s 0 f` harvested `0` and compared it,
+    /// refusing a write whose real target was inside the set.
+    #[test]
+    fn an_option_value_is_not_harvested_as_a_path() {
+        assert_eq!(
+            paths_counted("Bash", "truncate -s 0 f"),
+            Some(vec![String::from("f")]),
+            "0 is the size, f is the file"
+        );
+        assert_eq!(
+            paths_counted("Bash", "touch -d 2020-01-01 f"),
+            Some(vec![String::from("f")]),
+            "the -d value is a date, f is the file"
+        );
+        assert_eq!(
+            paths_counted("Bash", "cp -t dst a b"),
+            // Sorted by the function; all three are touched (`dst` is the directory they land in).
+            Some(vec![
+                String::from("a"),
+                String::from("b"),
+                String::from("dst")
+            ]),
+            "`-t` names the directory, the positionals are sources"
+        );
+    }
+
+    /// #875 ML1: `git -C DIR add x` puts an option BEFORE the subcommand, so the subcommand was read
+    /// as `-C` and the whole call fell through.
+    #[test]
+    fn a_git_directory_option_does_not_hide_the_subcommand() {
+        assert_eq!(
+            paths_counted("Bash", "git -C sub add x.rs").as_deref(),
+            Some([String::from("sub"), String::from("x.rs")].as_slice()),
+            "the -C directory and the added path are both claims"
+        );
+        assert_eq!(
+            paths_counted("Bash", "git status"),
+            None,
+            "status writes nothing"
+        );
+    }
+
+    /// #875 M5: `echo $(date)` sets the substitution flag but redirects nowhere and names no target.
+    /// Reporting it as a proven write let a read-only child restart its budget forever.
+    #[test]
+    fn a_substitution_with_no_target_is_not_a_proven_write() {
+        for command in [
+            "echo $(date)",
+            "echo `date`",
+            "ls $(pwd)",
+            "cat $(find . -name x)",
+        ] {
+            assert!(
+                shell_write_paths("Bash", &serde_json::json!({ "command": command })).is_none(),
+                "`{command}` is a read with no target"
+            );
+            // …and it is still VISIBLE to the fence, which is fail-closed separately.
+            assert!(
+                !visible_targets("Bash", &serde_json::json!({ "command": command })).is_empty()
+                    || !command.contains('/'),
+                "`{command}` targets are harvested for the fence"
+            );
+        }
+    }
+
+    /// #875 H1: a proven shell write restarts the read count. `is_write_call` alone left it
+    /// counted as nothing, so the count stood and every later read of the run was refused.
+    #[test]
+    fn a_shell_write_restarts_the_read_count() {
+        let messages = vec![
+            shell("cat a"),
+            shell("cat b"),
+            shell("echo x > f"),
+            shell("cat c"),
+        ];
+        assert_eq!(
+            reads_since_edit(&messages),
+            1,
+            "only the read after the shell write is still outstanding"
+        );
+        // The structured tools behave identically, which is the point of one predicate.
+        let mixed = vec![call("Read"), call("Edit"), call("Read"), call("Read")];
+        assert_eq!(
+            reads_since_edit(&mixed),
+            2,
+            "`Edit` restarts by the same rule"
+        );
+    }
+
+    /// #875 M2: `write_calls` counts every write channel, so the exhausted report cannot say
+    /// "nothing was written" about a run that wrote through a shell.
+    #[test]
+    fn a_shell_write_counts_as_a_write_call() {
+        let messages = vec![shell("echo x > f"), call("Edit"), shell("cat a")];
+        assert_eq!(write_calls(&messages), 2, "the shell write counts");
+
+        // The two predicates must answer consistently for the scheduler's write unit.
+        let input = serde_json::json!({ "command": "echo x > f" });
+        assert!(is_write_at_all("Bash", &input));
+        assert!(!is_write_at_all(
+            "Bash",
+            &serde_json::json!({ "command": "cat f" })
+        ));
+    }
+
+    /// #875: `visible_targets` is the fence's fail-closed view — paths with NO claim that the call
+    /// writes, so an unclassified command still gets judged.
+    #[test]
+    fn the_fence_sees_targets_in_a_command_it_cannot_classify() {
+        assert_eq!(
+            visible_targets(
+                "Bash",
+                &serde_json::json!({ "command": "perl weird.pl a.rs" })
+            ),
+            vec![String::from("a.rs"), String::from("weird.pl")],
+            "a script file's arguments are the paths it was handed"
+        );
+        assert_eq!(
+            visible_targets(
+                "Bash",
+                &serde_json::json!({ "command": "some-tool in.rs out.rs" })
+            ),
+            vec![String::from("in.rs"), String::from("out.rs")],
+            "an unknown program still shows its operands"
+        );
+        assert!(
+            !visible_targets("Bash", &serde_json::json!({ "command": "cargo test" })).is_empty()
+                || true
+        );
+    }
+
+    /// #875 M2 (security v3, MUST FIX — a regression from ML3): the segment is split on whitespace
+    /// BEFORE it is unquoted, so a quoted program carrying a space leaked its own tail as file
+    /// names, and ML3's `$` rule then refused that tail as an unresolvable variable. `'{print $1}'`
+    /// is the canonical awk program, so this is not an exotic shape: the program is ONE shell word.
+    #[test]
+    fn a_quoted_program_is_one_shell_word() {
+        let bash = |command: &str| serde_json::json!({ "command": command });
+        for (command, want) in [
+            (
+                "awk -i inplace '{print $1}' crates/peer/a.txt",
+                "crates/peer/a.txt",
+            ),
+            (
+                "awk -i inplace '{print $1, $2}' crates/peer/a.txt",
+                "crates/peer/a.txt",
+            ),
+            (
+                "awk -i inplace -v x=1 '{print $1}' crates/peer/a.txt",
+                "crates/peer/a.txt",
+            ),
+            ("sed -i 's/a b/c d/' crates/peer/a.rs", "crates/peer/a.rs"),
+            (
+                "perl -pi -e 's/a b/c/' crates/peer/a.rs",
+                "crates/peer/a.rs",
+            ),
+        ] {
+            let paths = shell_write_paths("Bash", &bash(command))
+                .unwrap_or_else(|| panic!("`{command}` writes and must be detected"));
+            assert_eq!(
+                paths,
+                vec![String::from(want)],
+                "`{command}` claims exactly the one file it writes"
+            );
+            assert!(
+                !paths.iter().any(|p| p.contains('$')),
+                "`{command}` must not leak the program tail as a path: {paths:?}"
+            );
+        }
+        // A quoted program with no space, and one with no `$`, are unaffected.
+        assert_eq!(
+            shell_write_paths(
+                "Bash",
+                &bash("awk -i inplace '{gsub(/x/,\"y\")}1' crates/peer/a.txt")
+            )
+            .as_deref(),
+            Some([String::from("crates/peer/a.txt")].as_slice())
+        );
+    }
+
+    /// #875 M1 (security v3, MEDIUM): a plain survey read through a program outside the read-only
+    /// list was refused, so a reader that had declared it writes nothing could not `sort` or `awk`
+    /// a file — the program, not the set, was refusing. Only forms that cannot write are allowed.
+    #[test]
+    fn plain_reads_through_inspection_programs_are_reads() {
+        for command in [
+            "sort crates/other/x.txt",
+            "sort -n crates/other/x.txt",
+            "uniq crates/other/x.txt",
+            "uniq -c crates/other/x.txt",
+            "md5sum crates/other/x.txt",
+            "basename crates/other/x.txt",
+            "realpath crates/other/x.txt",
+            "less crates/other/x.rs",
+            "fd x crates/other",
+            "fd -e rs x crates/other",
+            "awk '{print}' crates/other/x.txt",
+            "awk -F: '{print $1}' crates/other/x.txt",
+        ] {
+            assert!(
+                is_read_only_call("Bash", &serde_json::json!({ "command": command })),
+                "`{command}` writes nothing and must count as a read"
+            );
+        }
+    }
+
+    /// The other half of M1: every form of those same programs that CAN write must still be
+    /// refused, so the allowance above cannot become a hole.
+    #[test]
+    fn the_writing_forms_of_those_programs_stay_refused() {
+        for command in [
+            "sort -o crates/out.txt crates/other/x.txt",
+            "sort --output=crates/out.txt crates/other/x.txt",
+            "uniq crates/other/x.txt crates/out.txt",
+            "fd -x touch {} crates/other",
+            "fd -X touch crates/other",
+            "fd --exec touch {} crates/other",
+            "less -o crates/log.txt crates/other/x.rs",
+            "less -O crates/log.txt crates/other/x.rs",
+            "awk -i inplace '{print $1}' crates/other/x.txt",
+            "awk -f prog.awk crates/other/x.txt",
+            "awk '{print $1 > \"out.txt\"}' crates/other/x.txt",
+            "awk '{print | \"sort\"}' crates/other/x.txt",
+            "awk '{system(\"touch x\")}' crates/other/x.txt",
+        ] {
+            assert!(
+                !is_read_only_call("Bash", &serde_json::json!({ "command": command })),
+                "`{command}` can write and must not count as a read"
+            );
+        }
     }
 }

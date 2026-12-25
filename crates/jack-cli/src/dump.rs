@@ -199,15 +199,6 @@ pub(crate) struct DiscoveredServer {
     /// build would see it as a never-read field.
     #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
     pub(crate) cwd_scoped: bool,
-    /// #883 M2: the root this entry came from is one the workspace trust gate WITHHELD — it was
-    /// handed in for report but a session does not load it. Carried rather than re-derived from
-    /// [`is_cwd_scoped`], which is false for exactly the roots the gate holds back hardest (a
-    /// store pin passed by `--plugin-dir` resolves under the config home, not under the cwd). So a
-    /// listing that only re-derived scoping called a held-back server startable.
-    ///
-    /// Read by the same two gates `cwd_scoped` is; a default build has no caller.
-    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
-    pub(crate) withheld: bool,
 }
 
 /// Discover `mcpServers` from the spec-established locations (shared by `--dump-mcp` and the `mcp`
@@ -239,17 +230,12 @@ pub(crate) fn discover_servers(
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
 ) -> Result<Vec<DiscoveredServer>, ExitCode> {
-    Ok(
-        discover_entries(ctx, mcp_config, strict, plugin_dirs, withheld)
-            .map_err(DiscoveryFailure::report)?
-            .into_iter()
-            .map(|(name, source, config, cwd_scoped, withheld)| {
-                project_server(name, source, &config, cwd_scoped, withheld)
-            })
-            .collect(),
-    )
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
+        .into_iter()
+        .map(|(name, source, config, cwd_scoped)| project_server(name, source, &config, cwd_scoped))
+        .collect())
 }
 
 /// Discover the **raw** `mcpServers` entries from the same sources, resolved exactly as
@@ -269,15 +255,12 @@ pub(crate) fn discover_server_configs(
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
 ) -> Result<Vec<(String, Value)>, ExitCode> {
-    Ok(
-        discover_entries(ctx, mcp_config, strict, plugin_dirs, withheld)
-            .map_err(DiscoveryFailure::report)?
-            .into_iter()
-            .map(|(name, _source, config, _cwd_scoped, _withheld)| (name, config))
-            .collect(),
-    )
+    Ok(discover_entries(ctx, mcp_config, strict, plugin_dirs)
+        .map_err(DiscoveryFailure::report)?
+        .into_iter()
+        .map(|(name, _source, config, _cwd_scoped)| (name, config))
+        .collect())
 }
 
 /// The paired result of [`discover_connectable_configs`]: the entries a surface may connect, and
@@ -302,15 +285,14 @@ pub(crate) fn discover_connectable_configs(
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
     trusted: bool,
 ) -> Result<ConnectableConfigs, DiscoveryFailure> {
     let mut connectable = Vec::new();
     let mut skipped = Vec::new();
-    for (name, _source, config, cwd_scoped, root_withheld) in
-        discover_entries(ctx, mcp_config, strict, plugin_dirs, withheld)?
+    for (name, _source, config, cwd_scoped) in
+        discover_entries(ctx, mcp_config, strict, plugin_dirs)?
     {
-        if root_withheld || (cwd_scoped && !trusted) {
+        if cwd_scoped && !trusted {
             skipped.push(name);
         } else {
             connectable.push((name, config));
@@ -332,35 +314,25 @@ pub(crate) fn discover_connectable_servers(
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
     trusted: bool,
 ) -> Result<(Vec<DiscoveredServer>, Vec<String>), DiscoveryFailure> {
     let mut connectable = Vec::new();
     let mut skipped = Vec::new();
-    for (name, source, config, cwd_scoped, root_withheld) in
-        discover_entries(ctx, mcp_config, strict, plugin_dirs, withheld)?
+    for (name, source, config, cwd_scoped) in
+        discover_entries(ctx, mcp_config, strict, plugin_dirs)?
     {
-        if root_withheld || (cwd_scoped && !trusted) {
+        if cwd_scoped && !trusted {
             skipped.push(name);
         } else {
-            connectable.push(project_server(
-                name,
-                source,
-                &config,
-                cwd_scoped,
-                root_withheld,
-            ));
+            connectable.push(project_server(name, source, &config, cwd_scoped));
         }
     }
     Ok((connectable, skipped))
 }
 
 /// The line an inspection prints for each cwd-scoped server the trust gate kept from spawning
-/// (#382). Shared so `--dump-tools`, `--dump-system-prompt`, `--dump-mcp` and `mcp list` say the
-/// same thing.
-///
-/// Not `live-transport`-gated: `--dump-mcp` is an ungated surface and names its withheld servers
-/// with this line too (#883 M1), so a default build has a caller.
+/// (#382). Shared so `--dump-tools`, `--dump-system-prompt` and `mcp list` say the same thing.
+#[cfg(feature = "live-transport")]
 pub(crate) fn untrusted_skip_line(name: &str) -> String {
     format!(
         "note: MCP server `{name}` was not started: the workspace is not trusted \
@@ -401,11 +373,8 @@ pub(crate) fn discover_session_servers(
 ) -> Result<Vec<(String, Value)>, ExitCode> {
     // The literal, not `builtin_mcp::SQUIRE`: this module also builds WITHOUT the transport, and
     // that constant lives behind it.
-    //
-    // The withheld set is empty here: a session is handed `.kept` alone, so nothing it can see was
-    // ever held back — the gate already decided before the call.
     Ok(
-        discover_server_configs(ctx, mcp_config, strict, plugin_dirs, &[])?
+        discover_server_configs(ctx, mcp_config, strict, plugin_dirs)?
             .into_iter()
             .filter(|(name, _)| name != "squire")
             .collect(),
@@ -441,29 +410,17 @@ fn is_cwd_scoped(cwd: &Path, path: &Path) -> bool {
 }
 
 /// The one discovery pass both public shapes project from: `(name, source label, raw entry,
-/// cwd_scoped, withheld)`, first-wins and name-sorted. See [`discover_servers`] for the precedence
-/// rules.
+/// cwd_scoped)`, first-wins and name-sorted. See [`discover_servers`] for the precedence rules.
 ///
 /// #382: `cwd_scoped` is true when the entry's source path lives INSIDE the session cwd — the
 /// repository the operator opened controls it, so the workspace trust gate covers spawning it.
 /// `--mcp-config` is explicit CLI input and `user-settings` sits in the config home: never scoped.
-///
-/// #883 M2: `withheld` is true when the ROOT the entry came from is in `withheld` — a root the
-/// caller's gate held back but still handed over for report. It is carried, not re-derived, because
-/// [`is_cwd_scoped`] is false for the roots the gate holds back hardest: a store pin passed by
-/// `--plugin-dir` resolves under the config home, so re-deriving reported it startable (#883 M2).
-/// One discovered entry before it is flattened: `(name, source label, raw entry, cwd_scoped,
-/// withheld)`. Named because the pair of trailing `bool`s made the tuple too complex for
-/// `clippy::type_complexity` at the width [`discover_entries`] returns.
-type Entry = (String, &'static str, Value, bool, bool);
-
 fn discover_entries(
     ctx: &Context,
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
-) -> Result<Vec<Entry>, DiscoveryFailure> {
+) -> Result<Vec<(String, &'static str, Value, bool)>, DiscoveryFailure> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
     } else {
@@ -475,7 +432,7 @@ fn discover_entries(
         ]
     };
 
-    let mut found: Vec<(String, &'static str, Value, bool, bool)> = Vec::new();
+    let mut found: Vec<(String, &'static str, Value, bool)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
     // `--mcp-config` first (highest precedence): a JSON string or a file with an `mcpServers` map.
@@ -495,14 +452,7 @@ fn discover_entries(
                 });
             }
         };
-        append_server_configs(
-            &mut found,
-            &mut seen,
-            "cli",
-            servers_map(&root),
-            false,
-            false,
-        );
+        append_server_configs(&mut found, &mut seen, "cli", servers_map(&root), false);
     }
 
     for (source, path) in sources {
@@ -516,7 +466,7 @@ fn discover_entries(
                 });
             }
         };
-        append_server_configs(&mut found, &mut seen, source, map, cwd_scoped, false);
+        append_server_configs(&mut found, &mut seen, source, map, cwd_scoped);
     }
 
     // #572: plugin roots LAST — lowest precedence, and dropped by `--strict-mcp-config` with the
@@ -528,14 +478,9 @@ fn discover_entries(
     // #382: one root at a time so each carries its OWN cwd scoping — the project plugin root
     // `cwd/.jack/plugin` is the repository's, while a root under the config home is not. Root
     // order is unchanged, so the precedence is unchanged.
-    //
-    // #883 M2: withhold-ness is decided per ROOT, by membership in the set the caller held back.
-    // It cannot be re-derived from the path: a store pin passed by `--plugin-dir` lives under the
-    // config home, so `is_cwd_scoped` says false for exactly the roots the gate withholds.
     if !strict {
         for root in plugin_dirs {
             let cwd_scoped = is_cwd_scoped(&ctx.cwd, root);
-            let root_withheld = withheld.iter().any(|held| held == root);
             for (plugin, servers) in
                 crate::plugin_cmd::plugin_mcp_servers(std::slice::from_ref(root))
             {
@@ -549,7 +494,6 @@ fn discover_entries(
                     "plugin-mcp-file",
                     Some(qualified),
                     cwd_scoped,
-                    root_withheld,
                 );
             }
         }
@@ -568,40 +512,19 @@ fn discover_entries(
 /// #572: `plugin_dirs` are the session's plugin roots, the same set every other `--dump-*` payload
 /// surface reads — so this dump now answers "what would a session see" for a plugin's servers too,
 /// rather than reporting the root's `.mcp.json` as an unconsumed entry.
-///
-/// #883 M1: the trust gate is the same one `mcp list` consults. Without it this dump listed a
-/// cwd-scoped server from an untrusted clone as though a session would start it, while `mcp list`
-/// said otherwise — one question, two answers. Now a withheld server is still LISTED (this surface
-/// never refuses, #382) but named as skipped: `"skipped": true` in JSON, and the shared
-/// [`untrusted_skip_line`] on stderr so the two surfaces say the same words.
-///
-/// L2 (#883 review): the flag is DERIVED here from `ctx.cwd`, not passed in. The caller used to
-/// resolve its own `current_dir()` for it while this function resolved another for the discovery
-/// pass — `current_dir()` is process-global and both reads can fall back to `"."` independently, so
-/// the trust verdict and the servers it gated could come from different directories. Taking it off
-/// the signature makes a caller pass a cwd-scoped answer for a different cwd unrepresentable;
-/// `mcp list` already reads its own `ctx.cwd` the same way.
-///
-/// #883 M2: `withheld` are the roots the caller's gate held back. A server from one of them is
-/// skipped whatever its own scoping says — a held-back store pin lives outside the cwd, so
-/// `cwd_scoped` alone reported it startable.
 pub fn dump_mcp(
     json_out: bool,
     mcp_config: Option<&str>,
     strict: bool,
     plugin_dirs: &[PathBuf],
-    withheld: &[PathBuf],
 ) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
-    let trusted = crate::cwd_is_trusted(&ctx.cwd);
-    let found = match discover_servers(&ctx, mcp_config, strict, plugin_dirs, withheld) {
+    let found = match discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
         Ok(found) => found,
         Err(code) => return code,
     };
-    // The servers the trust gate holds back from a session. Reported either way: never a refusal.
-    let skipped = |server: &DiscoveredServer| server.withheld || (server.cwd_scoped && !trusted);
 
     if json_out {
         let array: Vec<Value> = found
@@ -612,7 +535,6 @@ pub fn dump_mcp(
                     "source": server.source,
                     "command": server.command,
                     "args": server.args,
-                    "skipped": skipped(server),
                 })
             })
             .collect();
@@ -629,9 +551,6 @@ pub fn dump_mcp(
             );
         }
     }
-    for server in found.iter().filter(|server| skipped(server)) {
-        eprintln!("{}", untrusted_skip_line(&server.name));
-    }
     ExitCode::SUCCESS
 }
 
@@ -641,12 +560,11 @@ pub fn dump_mcp(
 /// shape ([`project_server`]), never a separate parse, so a field one of them can see is a field
 /// both can.
 fn append_server_configs(
-    found: &mut Vec<Entry>,
+    found: &mut Vec<(String, &'static str, Value, bool)>,
     seen: &mut Vec<String>,
     source: &'static str,
     map: Option<std::collections::BTreeMap<String, Value>>,
     cwd_scoped: bool,
-    withheld: bool,
 ) {
     let Some(map) = map else {
         return;
@@ -656,7 +574,7 @@ fn append_server_configs(
             continue;
         }
         seen.push(name.clone());
-        found.push((name, source, config, cwd_scoped, withheld));
+        found.push((name, source, config, cwd_scoped));
     }
 }
 
@@ -667,7 +585,6 @@ fn project_server(
     source: &'static str,
     config: &Value,
     cwd_scoped: bool,
-    withheld: bool,
 ) -> DiscoveredServer {
     let command = config
         .get("command")
@@ -690,7 +607,6 @@ fn project_server(
         command,
         args,
         cwd_scoped,
-        withheld,
     }
 }
 
@@ -1072,8 +988,6 @@ pub async fn dump_system_prompt(
     system_override: Option<&str>,
     system_append: Option<&str>,
     plugin_dirs: &[PathBuf],
-    report_roots: &[PathBuf],
-    withheld: &[PathBuf],
 ) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
@@ -1097,17 +1011,11 @@ pub async fn dump_system_prompt(
         // Best-effort only: a discovery error here must NOT turn this surface into exit 2 (it
         // never read the project files before), so the skip-notice is advisory and the connect
         // below is unchanged.
-        // #883 (CI): `report_roots` is the UNION, so a server held back by the gate is still
-        // named here (#382). Entry-level gating is unchanged — `discover_connectable_configs`
-        // re-decides `cwd_scoped` per entry, so a held root is reported and never connected.
-        // #883 M2: `withheld` is passed too, so a held-back STORE PIN is reported even though its
-        // own scoping is outside the cwd.
         if let Ok((_servers, skipped)) = discover_connectable_configs(
             &ctx,
             mcp_config,
             strict,
-            report_roots,
-            withheld,
+            plugin_dirs,
             crate::cwd_is_trusted(&ctx.cwd),
         ) {
             for name in &skipped {
@@ -1127,7 +1035,7 @@ pub async fn dump_system_prompt(
     };
     #[cfg(not(feature = "live-transport"))]
     let connected_mcp = {
-        let _ = (mcp_config, strict, plugin_dirs, report_roots, withheld);
+        let _ = (mcp_config, strict, plugin_dirs);
         Vec::new()
     };
 
@@ -1216,13 +1124,7 @@ pub async fn dump_tools(
     disallowed: &[String],
     mcp_config: Option<&str>,
     strict: bool,
-    // #883 (CI): the KEPT and the gate-WITHHELD roots together, so the skip report can name what
-    // #382 says an inspection must name. Gating is per entry (`is_cwd_scoped`), so a held root is
-    // reported and never spawned.
     plugin_dirs: &[PathBuf],
-    // #883 M2: the held roots on their own, so a server from one is skipped whatever its own
-    // scoping says — a withheld store pin lives outside the cwd and `is_cwd_scoped` is false for it.
-    withheld: &[PathBuf],
 ) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
@@ -1273,7 +1175,6 @@ pub async fn dump_tools(
             mcp_config,
             strict,
             plugin_dirs,
-            withheld,
             crate::cwd_is_trusted(&ctx.cwd),
         ) {
             Ok((servers, skipped)) => {
@@ -1309,7 +1210,7 @@ pub async fn dump_tools(
     }
     #[cfg(not(feature = "live-transport"))]
     {
-        let _ = (mcp_config, strict, plugin_dirs, withheld, &mut mcp_defs);
+        let _ = (mcp_config, strict, plugin_dirs, &mut mcp_defs);
     }
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)

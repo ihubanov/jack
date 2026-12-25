@@ -697,13 +697,6 @@ struct Cli {
     #[arg(long = "theme", value_name = "theme")]
     theme: Option<String>,
 
-    // Outranks `ui.quiet` in settings; `/quiet` still switches it mid-session. Interactive only: `-p`
-    // output never changes, because a script that lost its lines would break. `--quiet=false` turns
-    // off a setting that is on; the `=` is required so `--quiet "prompt"` keeps its prompt.
-    /// Show tool calls, thoughts and narration as one line each (interactive only).
-    #[arg(long = "quiet", value_name = "bool", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
-    quiet: Option<bool>,
-
     // Additional directories to allow **tool read access** to (#142), beyond the workspace root.
     // Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
     // permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
@@ -1799,8 +1792,8 @@ async fn run(mut cli: Cli) -> ExitCode {
         // #160 parity: read the SAME roots a session loads — not only `--plugin-dir`, which would
         // hide every installed plugin's agents.
         let roots = session_plugin_roots(&cli.plugin_dir);
-        plugin_cmd::report_unconsumed(&roots.kept);
-        return dump::agent_roster(&roots.kept);
+        plugin_cmd::report_unconsumed(&roots);
+        return dump::agent_roster(&roots);
     }
     // #739: the same posture as `agents` above — these listings ACT, they CONSUME `--plugin-dir`
     // (a plugin root is one of the layers they report, so refusing the flag would hide the answer),
@@ -1817,9 +1810,9 @@ async fn run(mut cli: Cli) -> ExitCode {
         // #160 parity: these read the SAME roots a session loads, so an installed plugin's
         // skills/commands/hooks appear here exactly as the session would load them.
         let roots = session_plugin_roots(&cli.plugin_dir);
-        plugin_cmd::report_unconsumed(&roots.kept);
+        plugin_cmd::report_unconsumed(&roots);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let rows = assets::rows_for(kind, &config_home(), &cwd, &roots.kept);
+        let rows = assets::rows_for(kind, &config_home(), &cwd, &roots);
         if json {
             println!("{}", assets::json_document(kind, &rows));
         } else {
@@ -1860,7 +1853,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     // explicit `--plugin-dir` first, then the project `.jack/plugin`, then the installed cache.
     // The closer scope therefore wins under `dedupe_by_name`'s first-sighting rule, and the flag's
     // own order is otherwise untouched.
-    let roots = session_plugin_roots(&cli.plugin_dir);
+    let roots: Vec<std::path::PathBuf> = session_plugin_roots(&cli.plugin_dir);
     // #628: a root's unsupported payload kinds are REFUSED by name instead of vanishing. The
     // sentences go to stderr (stdout stays the dump/JSON contract) and the exit status is untouched
     // — the root's supported payloads still loaded.
@@ -1873,11 +1866,8 @@ async fn run(mut cli: Cli) -> ExitCode {
     // Installed roots are counted too: `--plugin-dir` is not the only source, and an installed
     // plugin's unsupported kind is just as unread as a flagged one's.
     if cli.command.is_none() {
-        plugin_cmd::report_unconsumed(&roots.kept);
+        plugin_cmd::report_unconsumed(&roots);
     }
-    // #883 (CI): the REPORTING surfaces below are handed the held-back roots too, so #382's "name
-    // what did not run" survives the gate. The session itself reads `roots.kept`.
-    let report_roots = roots.for_report();
 
     // #708 (layer 1): Jack's OWN `vitals` command ACTS. It sits BELOW the plugin-dir guard with
     // the other acting arms — it reads config and probes endpoints, and a supplied `--plugin-dir`
@@ -2020,16 +2010,13 @@ async fn run(mut cli: Cli) -> ExitCode {
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
     // #572: it reads the SAME `roots` the `--dump-mcp` surface and a session read, so `mcp list`
     // and `--dump-mcp` cannot disagree about a plugin's servers.
-    // #883 M1: they must agree about TRUST too — both consult `cwd_is_trusted` and both name a
-    // withheld server with the same sentence, so neither can report what the other would not start.
     #[cfg(feature = "live-transport")]
     if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
         return mcp_cmd::run(
             cmd,
             cli.mcp_config.as_deref(),
             cli.strict_mcp_config,
-            &report_roots,
-            &roots.withheld,
+            &roots,
         )
         .await;
     }
@@ -2347,24 +2334,12 @@ async fn run(mut cli: Cli) -> ExitCode {
             cli.setting_sources.as_deref(),
         );
     }
-    // L2 (#883 review): the cwd is resolved ONCE here and handed to the surfaces below instead of
-    // being re-read inside an argument list. `current_dir()` is process-global and can fail, so a
-    // second inline read could disagree with the first, and the `"."` fallback would then be
-    // spelled twice. `--dump-mcp` is the exception below: it derives the trust flag off the cwd of
-    // the context it discovers under, which is a THIRD read, so the flag and the servers it gates
-    // can never come from different directories.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if cli.dump_mcp {
-        // #883 M1: the UNION (`for_report`), not `.kept`. The withheld roots are exactly the
-        // servers to name as skipped, so this surface must see them; it never spawns, so listing
-        // one costs nothing, and the trust flag `dump_mcp` derives is what marks it withheld.
-        let report = roots.for_report();
         return dump::dump_mcp(
             cli.json,
             cli.mcp_config.as_deref(),
             cli.strict_mcp_config,
-            &report,
-            &roots.withheld,
+            &roots,
         );
     }
     // These five read the SAME `roots` a session loads: a `--dump-*` surface answers "what would a
@@ -2372,20 +2347,21 @@ async fn run(mut cli: Cli) -> ExitCode {
     // installed plugin (#160). Measured: with squire@squire installed, `--dump-skills` reported no
     // plugin skills while the session had them.
     if cli.dump_skills {
-        return dump::dump_skills(cli.json, &roots.kept);
+        return dump::dump_skills(cli.json, &roots);
     }
     if cli.dump_hooks {
-        return dump::dump_hooks(cli.json, &roots.kept);
+        return dump::dump_hooks(cli.json, &roots);
     }
     if cli.dump_commands {
-        return dump::dump_commands(cli.json, &roots.kept);
+        return dump::dump_commands(cli.json, &roots);
     }
     if let Some(args) = &cli.dump_orchestrate {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         println!("{}", orchestrate::expand(args, &cwd));
         return ExitCode::SUCCESS;
     }
     if cli.dump_output_styles {
-        return dump::dump_output_styles(cli.json, &roots.kept);
+        return dump::dump_output_styles(cli.json, &roots);
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
@@ -2399,8 +2375,7 @@ async fn run(mut cli: Cli) -> ExitCode {
             &cli.disallowed_tools,
             cli.mcp_config.as_deref(),
             cli.strict_mcp_config,
-            &report_roots,
-            &roots.withheld,
+            &roots,
         )
         .await;
     }
@@ -2418,16 +2393,14 @@ async fn run(mut cli: Cli) -> ExitCode {
             &cli.add_dir,
             system_override(&cli).as_deref(),
             system_append(&cli).as_deref(),
-            &roots.kept,
-            &report_roots,
-            &roots.withheld,
+            &roots,
         )
         .await;
     }
     if cli.dump_agents {
         // #160 parity: read the SAME `roots` the other `--dump-*` surfaces do, so an installed
         // plugin's agents appear here as they do in the session.
-        return dump::dump_agents(cli.json, &roots.kept);
+        return dump::dump_agents(cli.json, &roots);
     }
     // #206 MR2: the provider adapter surfaces. Placed before the session plan so they need no
     // model, no transport, and no socket — they exercise the adapter's encode/decode directly.
@@ -2447,6 +2420,7 @@ async fn run(mut cli: Cli) -> ExitCode {
     // #188: the trust record surfaces. `--trust-workspace` is the one-line command the refusal
     // names; `--dump-trust` is what the gate asks the BINARY (never the library).
     if cli.trust_workspace {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         // #342: a corrupt record is NAMED, never overwritten silently — overwriting it would
         // discard every other workspace's trust with no explanation, and parsing it as empty
         // would report success over a losing race.
@@ -2474,6 +2448,7 @@ async fn run(mut cli: Cli) -> ExitCode {
         }
     }
     if cli.dump_trust {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let store = match trust::TrustStore::open(&config_home()) {
             Ok(store) => store,
             Err(err) => {
@@ -2760,7 +2735,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                     resident_stats: cli.resident_stats,
                     max_turns: cli.max_turns,
                     timeout: cli.timeout,
-                    plugin_dirs: &roots.kept,
+                    plugin_dirs: &roots,
                     herdr: _herdr_state,
                     herdr_stream: _herdr_stream.as_ref(),
                 },
@@ -2817,10 +2792,9 @@ async fn run(mut cli: Cli) -> ExitCode {
                 &provider_name,
                 cli.disable_slash_commands,
                 cli.resident_stats,
-                &roots.kept,
+                &roots,
                 cli.worktree.as_deref(),
                 cli.theme.as_deref(),
-                cli.quiet,
                 _herdr_state,
                 // #693: a BARE `--resume` (`Some("")`) asks for the picker rather than for a
                 // malformed id; `session_plan` above has already treated it as a fresh session.
@@ -2860,10 +2834,11 @@ async fn run(mut cli: Cli) -> ExitCode {
     // the model. A bare `/` prints the usage line, and a doubled leading slash is the literal
     // escape. `--disable-slash-commands` empties the registry, so every name resolves as unknown.
     let prompt = if prompt.trim_start().starts_with('/') {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let skills: Vec<String> = if cli.disable_slash_commands {
             Vec::new()
         } else {
-            skills::discovered(&config_home(), &cwd, &roots.kept)
+            skills::discovered(&config_home(), &cwd, &roots)
                 .skills()
                 .iter()
                 .map(|s| s.name.clone())
@@ -2876,7 +2851,7 @@ async fn run(mut cli: Cli) -> ExitCode {
         let plugin_commands = if cli.disable_slash_commands {
             Vec::new()
         } else {
-            plugin_cmd::plugin_commands(&roots.kept)
+            plugin_cmd::plugin_commands(&roots)
         };
         if let Some(block) =
             slash::resolve_plugin_command(&prompt, &plugin_commands, !cli.disable_slash_commands)
@@ -2942,7 +2917,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 resident_stats: cli.resident_stats,
                 max_turns: cli.max_turns,
                 timeout: cli.timeout,
-                plugin_dirs: &roots.kept,
+                plugin_dirs: &roots,
                 herdr: _herdr_state,
                 herdr_stream: _herdr_stream.as_ref(),
             },
@@ -3048,34 +3023,6 @@ pub(crate) fn config_home() -> PathBuf {
     )
 }
 
-/// The roots [`session_plugin_roots`] resolved, split by what the workspace trust gate KEEPS
-/// (#883 CI).
-///
-/// `kept` is what a session LOADS. `withheld` is what the gate kept back but an inspection still
-/// has to NAME: #382's ruling is that an inspection never refuses and always reports what it
-/// found, so the printing surfaces are handed [`for_report`](Self::for_report) while the session
-/// reads `kept` alone.
-pub(crate) struct PluginRoots {
-    /// The roots a session loads.
-    pub(crate) kept: Vec<std::path::PathBuf>,
-    /// The roots the trust gate held back: reported, never loaded.
-    pub(crate) withheld: Vec<std::path::PathBuf>,
-}
-
-impl PluginRoots {
-    /// `kept` then `withheld` — the list the REPORTING surfaces take (#382).
-    ///
-    /// Kept FIRST, and deduped after them, so a root reachable both ways is named once and a kept
-    /// root can never be displaced by a withheld one (`dedupe_by_name` keeps the first sighting).
-    pub(crate) fn for_report(&self) -> Vec<std::path::PathBuf> {
-        let mut all = self.kept.clone();
-        all.extend(self.withheld.iter().cloned());
-        plugin_cmd::dedupe_roots(&mut all);
-        plugin_cmd::dedupe_by_name(&mut all);
-        all
-    }
-}
-
 /// The plugin roots a SESSION loads: an explicit `--plugin-dir` first, then the project
 /// `.jack/plugin` tier, then this project's store pins, then the user store's enabled pins (#160).
 ///
@@ -3087,78 +3034,22 @@ impl PluginRoots {
 /// Precedence: `--plugin-dir` stays first, so under [`plugin_cmd::dedupe_roots`] (by canonical
 /// path) and [`plugin_cmd::dedupe_by_name`] (by manifest name) an explicit root wins over the
 /// installed copy of the same plugin and a root reached two ways is listed once.
-fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> PluginRoots {
+fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // #866 F1: the cwd's own tiers are a TRUST BOUNDARY. A clone brings `.jack/plugin` and
-    // `.jack/plugins` with it, so until the workspace is trusted these listings must not report
-    // them — the same rule the project settings layer and the project hooks already follow. The
-    // user store is the operator's own and is never gated.
-    let trusted = cwd_is_trusted(&cwd);
     let project_root = cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugin");
     // The project root normally arrives through the flag (a launch wrapper passes it), so split it
     // back out to place it at its own tier rather than the flag's.
-    //
-    // #883 F1: compare RESOLVED paths, not raw strings. Exact equality treated `--plugin-dir
-    // .jack/plugin` (relative), a trailing slash, or a symlink to the store as an explicit root, so
-    // it skipped the gate the absolute spelling gets — one store, two postures, decided by how the
-    // wrapper happened to spell it. Resolve both sides (symlinks included); a root that resolves to
-    // the cwd's store IS that store, whichever way it was written.
-    let resolve = |root: &std::path::Path| -> std::path::PathBuf {
-        let joined = if root.is_absolute() {
-            root.to_path_buf()
-        } else {
-            cwd.join(root)
-        };
-        std::fs::canonicalize(&joined).unwrap_or(joined)
-    };
-    let project_resolved = resolve(&project_root);
-    // #883 M1: the project STORE is the same boundary one directory over, and equality alone left it
-    // open. A `--plugin-dir` naming an installed pin under `<cwd>/.jack/plugins/<install_path>`
-    // resolves UNEQUAL to the tier, so it fell into the explicit arm and was never gated — and that
-    // is the shape a launch wrapper passes, since `installed_roots` hands it exactly these paths.
-    // A root anywhere INSIDE the store is the store's. Split three ways so a passed pin neither
-    // joins the ungated arm nor suppresses the tier's own arm.
-    let store_resolved = resolve(&cwd.join(jack_config::PROJECT_SETTINGS_DIR).join("plugins"));
-    let mut passed_tier: Vec<std::path::PathBuf> = Vec::new();
-    let mut passed_store: Vec<std::path::PathBuf> = Vec::new();
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    // #883 (CI): the roots the gate KEEPS OUT, in a list of their own rather than dropped on the
-    // floor. #382's ruling is that an inspection never refuses — `--dump-tools`,
-    // `--dump-system-prompt` and `mcp list` must NAME the server they held back, and they can only
-    // name what they are handed. This is a REPORT list, not a LOAD list: the session still loads
-    // `roots` alone, and every reporting surface re-gates each entry on `is_cwd_scoped` before it
-    // spawns, so handing the held roots back can never make an untrusted tree execute.
-    let mut withheld: Vec<std::path::PathBuf> = Vec::new();
-    for root in plugin_dir.iter().cloned() {
-        let resolved = resolve(&root);
-        if resolved == project_resolved {
-            passed_tier.push(root);
-        } else if resolved.starts_with(&store_resolved) {
-            passed_store.push(root);
-        } else {
-            roots.push(root);
-        }
-    }
-    // Both spellings of the project tier are the TREE's, not the caller's: a wrapper that passes
-    // `.jack/plugin` is still naming a directory the clone supplied, so trust gates both arms.
-    if trusted {
-        if project_root.is_dir() && passed_tier.is_empty() {
-            // Not passed by the wrapper, but present in the tree: still the project tier, and
-            // still closer than the cache.
-            roots.push(project_root);
-        } else {
-            roots.extend(passed_tier);
-        }
-        // Same for a pin passed out of the store: gated, and placed where it belongs — behind the
-        // flag's own roots, ahead of the user cache.
-        roots.extend(passed_store);
+    let (project, explicit): (Vec<_>, Vec<_>) = plugin_dir
+        .iter()
+        .cloned()
+        .partition(|root| *root == project_root);
+    let mut roots = explicit;
+    if project_root.is_dir() && project.is_empty() {
+        // Not passed by the wrapper, but present in the tree: still the project tier, and still
+        // closer than the cache.
+        roots.push(project_root);
     } else {
-        // Untrusted: the tier and every store pin the wrapper named are held back, and reported.
-        if project_root.is_dir() && passed_tier.is_empty() {
-            withheld.push(project_root.clone());
-        }
-        withheld.extend(passed_tier);
-        withheld.extend(passed_store);
+        roots.extend(project);
     }
     // #329: another project cannot enlist this session, and this project's installs are not inert.
     // `<cwd>/.jack/plugins` is a second store beside the user one; an ENABLED pin in it is a root
@@ -3166,45 +3057,28 @@ fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> PluginRoots {
     //
     // Behind the flag-derived roots on purpose: `--plugin-dir` is the session's own explicit input
     // and stays first under `dedupe_by_name`'s first-sighting rule (#122).
-    //
-    // #866 F1: gated on trust like the `.jack/plugin` tier above — this store is the clone's too.
+    let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
+    roots.extend(plugin_install::installed_roots(&project_store));
     let config_home_dir = config_home();
     let user_store = plugin_install::Store::at(&config_home_dir);
-    if trusted {
-        let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
-        roots.extend(plugin_install::installed_roots(&project_store));
-    }
     roots.extend(plugin_install::installed_roots(&user_store));
     // #356: a pin the operator DISABLED user-wide is not in `installed_roots`, but a `+<name>`
     // record in this project's `exclude-plugins` loads it here. The record never installs anything:
     // only a pin the user store already holds is eligible, and only when its cache directory
     // exists — the same rule `installed_roots` applies.
-    //
-    // #866 F1: the record is the PROJECT's, so it is gated: an untrusted clone cannot pull a
-    // disabled plugin back on by writing it. The bare-name exclusion below stays ungated, because
-    // exclusion only ever NARROWS the user store's set — the safe direction.
-    if trusted {
-        let positively_enabled = plugin_exclude::project_enabled(&cwd);
-        if !positively_enabled.is_empty() {
-            if let Ok(installed) = user_store.installed() {
-                for entry in installed.values() {
-                    if entry.enabled || !positively_enabled.contains(&entry.name) {
-                        continue;
-                    }
-                    let root = config_home_dir.join("plugins").join(&entry.install_path);
-                    if root.is_dir() {
-                        roots.push(root);
-                    }
+    let positively_enabled = plugin_exclude::project_enabled(&cwd);
+    if !positively_enabled.is_empty() {
+        if let Ok(installed) = user_store.installed() {
+            for entry in installed.values() {
+                if entry.enabled || !positively_enabled.contains(&entry.name) {
+                    continue;
+                }
+                let root = config_home_dir.join("plugins").join(&entry.install_path);
+                if root.is_dir() {
+                    roots.push(root);
                 }
             }
         }
-    }
-    if !trusted {
-        // The store-inherited roots the gate holds back belong on the report list too, so a clone
-        // that merely INSTALLED a plugin is still named to an inspection (#883 CI).
-        let project_store = plugin_install::Store::at(&cwd.join(jack_config::PROJECT_SETTINGS_DIR));
-        withheld.extend(plugin_install::installed_roots(&project_store));
-        plugin_cmd::dedupe_roots(&mut withheld);
     }
     plugin_cmd::dedupe_roots(&mut roots);
     plugin_cmd::dedupe_by_name(&mut roots);
@@ -3213,34 +3087,22 @@ fn session_plugin_roots(plugin_dir: &[std::path::PathBuf]) -> PluginRoots {
     // survives.
     let excluded_here = plugin_exclude::excluded(&cwd);
     if !excluded_here.is_empty() {
-        let keep = |root: &std::path::PathBuf| {
+        roots.retain(|root| {
             plugin_cmd::plugin_name(root)
                 .map(|name| !excluded_here.contains(&name))
                 .unwrap_or(true)
-        };
-        roots.retain(&keep);
-        withheld.retain(&keep);
+        });
     }
-    PluginRoots {
-        kept: roots,
-        withheld,
-    }
+    roots
 }
 
-/// Does this cwd count as trusted? True only when it is recorded trusted; a corrupt/missing record
-/// or an untrusted cwd is `false`.
+/// Non-refusing trust query for the inspection surfaces (#382): true only when the cwd is
+/// recorded trusted; a corrupt/missing record or an untrusted cwd is `false`.
 ///
-/// It guards every cwd-scoped surface a clone can bring with it: the project MCP servers (spawn,
-/// `--dump-tools`, `--dump-system-prompt`, `takeover merge`) AND — since #866 — the project plugin
-/// tier and store on every LISTING surface through [`session_plugin_roots`]. Because the listings
-/// consult it in every build it is no longer `live-transport`-gated (#866 F1).
-///
-/// Non-refusing by design (#382): [`workspace_trust`] cannot be reused here, since it returns
-/// `Err(ExitCode)` for a non-interactive untrusted workspace, and the ruling on #382 is that an
-/// inspection must NOT refuse — it reports what it found and names the trust step instead.
-///
-/// Not to be confused with the session-start decision: this answers "may this tree enlist me",
-/// not "may a session run".
+/// [`workspace_trust`] cannot be reused here: it returns `Err(ExitCode)` for a non-interactive
+/// untrusted workspace, and the ruling on #382 is that an inspection must NOT refuse — it reports
+/// what it found and names the trust step instead of spawning a project-controlled server.
+#[cfg(feature = "live-transport")]
 pub(crate) fn cwd_is_trusted(cwd: &std::path::Path) -> bool {
     trust::TrustStore::open(&config_home())
         .map(|store| store.trust_for(cwd) == WorkspaceTrust::Trusted)
