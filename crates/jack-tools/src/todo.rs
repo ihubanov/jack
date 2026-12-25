@@ -163,7 +163,36 @@ impl TodoWrite {
                 fields["kind"] = json!(kind.as_str());
                 // #120 F1: the typed flag the end-of-subtask verdict reads, stamped where the node
                 // is created so the decision path never scans the brief's prose (#702).
-                fields["asks_for_change"] = json!(kind.asks_for_change());
+                //
+                // #837: the kind alone cannot answer it. Rule 2 claims `check` on "test" before
+                // rule 3 ever sees "fix", so "prove it and fix it" — a row that plainly owes a diff —
+                // stamped `false` and a child that wrote nothing was read as normal. The wording is
+                // asked too, through the same rule-3 predicate `assign` used, so the two answers
+                // cannot disagree. The kind itself is left alone: proving is what such a row is for.
+                let owes_change =
+                    kind.asks_for_change() || SubtaskKind::puts_right_in(&item.content);
+                fields["asks_for_change"] = json!(owes_change);
+                // A set that cannot contain the owed work is worse than none: dispatched final, the
+                // guards refuse every real `Edit` and the child spends its budget grepping. So a
+                // docs-only declaration on a row that owes a change is held back, and the lead's own
+                // scope applies (no key ⇒ no `WriteSetRunner`). Nothing is invented; a set the change
+                // can fit, a read-only claim, or a row owing nothing is untouched.
+                // **Only when rule 2 claimed the row (`check`).** There the declared doc is the
+                // *evidence* and the diff lands somewhere the declaration never named — the #837
+                // shape. An `edit` row that declares docs is a different thing: "fix the typo in
+                // README.md, files [README.md]" fits its set exactly, so dropping it would widen a
+                // correct declaration to the lead's whole scope. Under `check`, `owes_change` can
+                // only come from rule 3 (rule 2 alone does not set it), so this is the prove-and-fix
+                // brief and never a pure check or an edit row.
+                if kind == SubtaskKind::Check
+                    && owes_change
+                    && !declared.is_empty()
+                    && declares_no_code(declared)
+                {
+                    if let Some(map) = fields.as_object_mut() {
+                        map.remove("write_set");
+                    }
+                }
                 journal.append(&GraphEvent::Node {
                     id: id.clone(),
                     kind: NodeKind::Subtask,
@@ -432,6 +461,23 @@ fn todo_id(content: &str, occurrence: usize) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("todo-{hash:016x}-{occurrence}")
+}
+
+/// #837: whether a declared set names **no code at all** — only documentation.
+///
+/// Deliberately a narrow, unguessable rule: a path is documentation when a component is `docs` or
+/// the file ends `.md`. Anything else counts as code, so prose in the brief and an odd filename both
+/// err towards keeping the set, and the fix only fires on the shape that actually hurt — a prove-and-
+/// fix row declaring one provenance fragment while every `Edit` it needs lives under `crates/`.
+///
+/// Used only to decide whether the claim is worth dispatching final; it never rewrites the paths.
+fn declares_no_code(files: &[String]) -> bool {
+    files.iter().all(|path| {
+        path.ends_with(".md")
+            || std::path::Path::new(path)
+                .components()
+                .any(|component| component.as_os_str() == "docs")
+    })
 }
 
 /// #609: normalise the `files` a model declared for one todo item.
@@ -779,6 +825,9 @@ mod tests {
                   "activeForm": "Tidying the module", "files": ["src/lib.rs"] },
                 { "content": "Tidy it again", "status": "pending",
                   "activeForm": "Tidying it again" },
+                // #837 control: an `edit` row whose docs-only declaration is CORRECT.
+                { "content": "Fix the typo in README.md", "status": "pending",
+                  "activeForm": "Fixing the typo in README.md", "files": ["README.md"] },
             ]}),
             &ctx(),
         )
@@ -798,8 +847,128 @@ mod tests {
         kinds.sort();
         assert_eq!(
             kinds,
-            vec!["check".to_string(), "edit".into(), "investigate".into()],
+            vec![
+                "check".to_string(),
+                "edit".into(),
+                "edit".into(),
+                "investigate".into()
+            ],
             "criterion, declared surface and residual each assign their own kind"
+        );
+
+        // #837 control: an `edit` row whose docs-only declaration is CORRECT keeps it. Only the
+        // prove-and-fix case loses the set — there the doc is the evidence, not the target. Widening
+        // here would hand "fix the typo in README.md" the lead's whole scope instead of one file.
+        let typo = graph
+            .nodes()
+            .find(|n| {
+                n.kind == jack_graph::NodeKind::Subtask
+                    && n.fields["content"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("Fix the typo"))
+            })
+            .expect("the typo row");
+        assert_eq!(typo.fields["kind"], "edit");
+        assert_eq!(
+            typo.fields["asks_for_change"],
+            json!(true),
+            "an edit row owes a change by its kind alone"
+        );
+        assert_eq!(
+            typo.fields["write_set"],
+            json!(["README.md"]),
+            "the declaration fits the work exactly, so dropping it would widen authority — got {:?}",
+            typo.fields.get("write_set")
+        );
+    }
+
+    /// #837: a brief that says **prove and fix** owes a diff, and a docs-only set cannot hold it.
+    ///
+    /// Both halves are the same planner defect seen in one node: `todo-33e0548a418ab940-0` was
+    /// dispatched as `kind: "check"`, `asks_for_change: false`, `write_set:
+    /// ["docs/provenance/peer/775-fragment.md"]` while its text said "prove the peer-send timeout at
+    /// the sender and fix it with a RED test". Rule 2 claims `check` on "test" before rule 3 ever
+    /// sees "fix", so the accept-time flag said the child owed nothing — and the set named one doc
+    /// for a fix that has to land in `crates/jack-peer/src/inbox.rs`. Every `Edit` was then refused
+    /// on a set that could not contain the work (11 in the log) and the subtask burned its read
+    /// budget grepping Jack's source for the rule.
+    ///
+    /// The kind stays `check` — proving is what the row is *for*, and that verdict is the spec's own
+    /// worked example. What must change is the flag beside it and whether the set is dispatched as
+    /// final. Judged off the typed fields and the wording `assign` already classifies; never off a
+    /// fresh keyword list here.
+    #[tokio::test]
+    async fn a_prove_and_fix_brief_that_declares_only_docs_owes_a_change_and_is_not_dispatched_final(
+    ) {
+        let journal = Journal::new(scratch("prove-fix").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "#775: prove the peer-send timeout at the sender and fix it with a \
+                              RED test, one PR, one push",
+                  "status": "pending",
+                  "activeForm": "Proving and fixing the peer-send timeout",
+                  "files": ["docs/provenance/peer/775-fragment.md"] },
+                // The control that must NOT change: proving against an existing script owes no
+                // diff, so it is still a flag-false reader. Without it a fix that simply stamped
+                // `asks_for_change: true` everywhere would pass.
+                { "content": "Prove the timeout with the existing acceptance script",
+                  "status": "pending",
+                  "activeForm": "Proving the timeout" },
+                // And the set that is already wide enough must be KEPT as declared: without this,
+                // a fix that simply dropped every set on a change-owing row would also pass.
+                { "content": "Fix the sender timeout",
+                  "status": "pending",
+                  "activeForm": "Fixing the sender timeout",
+                  "files": ["crates/jack-peer/src/inbox.rs"] },
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let find = |prefix: &str| {
+            graph
+                .nodes()
+                .find(|n| {
+                    n.kind == jack_graph::NodeKind::Subtask
+                        && n.fields["content"]
+                            .as_str()
+                            .is_some_and(|c| c.starts_with(prefix))
+                })
+                .unwrap_or_else(|| panic!("no subtask starting {prefix:?}"))
+        };
+
+        let fixing = find("#775");
+        assert_eq!(
+            fixing.fields["kind"], "check",
+            "proving is what the row is for, so the kind stays: the flag is the defect"
+        );
+        assert_eq!(
+            fixing.fields["asks_for_change"],
+            json!(true),
+            "the brief says fix, so a change is owed even though rule 2 claimed `check` first — \
+             stamped false, the end-of-subtask verdict reads a written-nothing child as normal"
+        );
+        assert!(
+            fixing.fields.get("write_set").is_none(),
+            "a docs-only set cannot contain a code fix, so it must not be dispatched final; an \
+             absent key is the lead's own scope (`subagents.rs`: no set, no WriteSetRunner) and \
+             invents no path of its own — got {:?}",
+            fixing.fields.get("write_set")
+        );
+
+        let proving = find("Prove the timeout");
+        assert_eq!(
+            proving.fields["asks_for_change"],
+            json!(false),
+            "a prove-only brief against existing work owes nothing"
+        );
+        assert!(
+            proving.fields.get("write_set").is_none(),
+            "with no declaration of its own it keeps today's serialising shape, and the fix must \
+             not invent one for a brief that declares nothing: {:?}",
+            proving.fields.get("write_set")
         );
     }
 
