@@ -25,6 +25,19 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
   skipped for a bare `/` so the menu stays short until you type: the rows appear once the prefix can
   match them. (thanks @grudev, #506)
 
+- **`jack gc` judged another account's scratch tree as its own, and a symlinked one through the link
+  (#905).** The scratch class iterated every `<temp root>/jack-<uid>` it found and decided its leaves
+  by OUR session registry, so on a shared host every live session of theirs read as dead and every
+  leaf of theirs was a candidate. `jack-<uid>` is only a name: `/tmp` and `/var/tmp` are sticky and
+  world-readable, so either account can create that directory first. A root that is a symlink, or
+  that is owned by another uid, is now skipped whole — jumped past before a single leaf is judged,
+  and counted once with the reason under `--verbose`. The symlink arm is asked first, because a
+  link's own bits and owner say nothing about the tree it points at. An owner that cannot be read
+  is not a refusal; only a proven foreign owner is. The resolver that CHOOSES the root applies the
+  same rule to the same shapes, so a root can never be selected that the sweep then refuses to
+  judge. Related: a `jack-<uid>` there is now only taken while it is provably ours, and the sweep
+  reads the resolved root as well as the old `TMPDIR` one, so litter left by earlier installs is
+  still reclaimed.
 - **`/add-dir` and `/add-write-dir` widen the session without a relaunch (#860).** Relaunching was
   the only way to reach a folder noticed mid-task, and `--add-dir`/`--add-write-dir` are read once
   at start. The same two grants now exist as slash commands: `/add-dir` makes an existing directory

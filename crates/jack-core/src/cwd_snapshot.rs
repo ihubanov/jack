@@ -236,7 +236,10 @@ impl SnapshotConfig {
     /// repoint `TMPDIR`.
     #[must_use]
     pub fn from_process() -> Self {
-        Self::new(std::env::temp_dir())
+        // #886: the structural `jack-<uid>` exclusion is anchored on the temp root, so it has to be
+        // the root the resolver actually chose. Reading `temp_dir()` verbatim would anchor the rule
+        // on `$TMPDIR` even after #886 moved the tree to disk, and the exclusion would stop matching.
+        Self::new(crate::scratch::scratch_root_from_process())
     }
 
     /// A config over an explicit temp root — the same values [`Self::from_process`] produces, with

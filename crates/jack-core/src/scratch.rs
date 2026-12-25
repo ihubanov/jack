@@ -666,15 +666,255 @@ fn safe_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// The temp root **as the process environment says it right now**: the session-start read.
+/// The environment variable that overrides the scratch root outright (#886).
+pub const ROOT_ENV: &str = "JACK_SCRATCH_ROOT";
+
+/// The segment appended to the cache home for the disk fallback (#886).
+const CACHE_SCRATCH: &str = "jack/scratch";
+
+/// Whether `path` sits on a tmpfs mount, from its filesystem magic (#886).
+///
+/// A path that cannot be probed answers `false`: an unreadable candidate is treated as ordinary
+/// disk, so a permissions blip cannot flap the root to a worse one.
+/// Public so a test can run the REAL probe against a genuine tmpfs — otherwise nothing
+/// would prove the probe detects tmpfs at all.
+#[cfg(target_os = "linux")]
+pub fn on_tmpfs_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `statfs` fills a plain struct, and `c` is a valid NUL-terminated path.
+    let mut out = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(c.as_ptr(), out.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: the zero return means `statfs` initialised the struct.
+    let fs = unsafe { out.assume_init() };
+    // `TMPFS_MAGIC` from `linux/magic.h`; spelled out because not every `libc` version exports it.
+    const TMPFS_MAGIC: i128 = 0x0102_1994;
+    // Compare in one fixed type: `f_type` is `i64` on gnu but `u64` on musl (and `i32` on a 32-bit
+    // target), so a bare `==` against the constant does not even typecheck on musl — that was the
+    // red arm64-musl release build. An `as` cast would fix musl and then trip clippy's
+    // `unnecessary_cast` on gnu, where the cast is a no-op. `i128` is the one width wider than all
+    // three, and `From` into it exists for every narrower integer of BOTH signs (`u128` would not
+    // do: it has no `From<i64>`, so the gnu side would not compile either), so this widens on every
+    // target with no cast to deny and no sign to reconcile.
+    i128::from(fs.f_type) == TMPFS_MAGIC
+}
+
+/// Off Linux the temp dir is already on disk, so nothing is probed (#886).
+#[cfg(not(target_os = "linux"))]
+pub fn on_tmpfs_mount(_path: &Path) -> bool {
+    false
+}
+
+/// The root the scratch tree is created under, ordered most-to-least suitable (#886, #905 M3).
+///
+/// #886: `/tmp` is tmpfs on a stock host, so a session's tree competes for RAM with the tools it
+/// holds; the rule is about the MOUNT, never about the name, so a non-tmpfs temp dir still wins.
+///
+/// #905 M3: `/var/tmp` is shared and `1777`, so a `jack-<uid>` there may belong to another account.
+/// The candidates are only ordered here; [`choose_scratch_root`] applies the ownership gate, which
+/// is why a skipped candidate leaves a later one to answer instead of failing the session.
+///
+/// Decision order, each candidate dropped when unusable:
+///
+/// 1. `JACK_SCRATCH_ROOT`, used verbatim when it is absolute;
+/// 2. the temp dir, when it is not tmpfs — a host that already points `TMPDIR` at disk keeps the
+///    pre-#886 behaviour byte for byte, and macOS (whose `TMPDIR` is disk) is unaffected;
+/// 3. `/var/tmp`, the conventional disk-backed temporary directory. FHS has it surviving reboots,
+///    which is what the `jack gc` backstop wants; skipped when it is tmpfs (a container may mount it
+///    so) or absent;
+/// 4. `$XDG_CACHE_HOME/jack/scratch`, or `~/.cache/jack/scratch`, on the operator's own disk;
+/// 5. the temp dir regardless — a RAM scratch still beats no scratch.
+#[must_use]
+pub fn scratch_root_candidates_with(
+    temp_dir: Option<PathBuf>,
+    override_root: Option<PathBuf>,
+    is_tmpfs: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+    cache_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    if let Some(root) = override_root {
+        if root.is_absolute() {
+            return vec![root];
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(temp) = temp_dir.as_deref() {
+        if !is_tmpfs(temp) {
+            candidates.push(temp.to_path_buf());
+        }
+    }
+    let var_tmp = Path::new("/var/tmp");
+    if !is_tmpfs(var_tmp) && exists(var_tmp) && !candidates.iter().any(|c| c == var_tmp) {
+        candidates.push(var_tmp.to_path_buf());
+    }
+    if let Some(cache) = cache_home {
+        if cache.is_absolute() {
+            candidates.push(cache.join(CACHE_SCRATCH));
+        }
+    }
+    // Last, so the old root still answers when nothing better does, and never duplicated — on a
+    // machine with neither `/var/tmp` nor a cache home this IS the only candidate (#905 M1).
+    if let Some(temp) = temp_dir {
+        if !candidates.contains(&temp) {
+            candidates.push(temp);
+        }
+    }
+    candidates
+}
+
+/// The candidates for this process's own environment.
+#[must_use]
+pub fn scratch_root_candidates() -> Vec<PathBuf> {
+    scratch_root_candidates_with(
+        Some(std::env::temp_dir()),
+        std::env::var_os(ROOT_ENV).map(PathBuf::from),
+        on_tmpfs_mount,
+        Path::exists,
+        cache_home(),
+    )
+}
+
+/// The per-user cache directory's `jack` leaf, for the candidate list above.
+///
+/// `XDG_CACHE_HOME` wins when set, `$HOME/.cache` otherwise. `None` when neither is set, which the
+/// caller drops from the list rather than resolving to a relative path.
+fn cache_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache"))
+}
+
+/// The scratch root this process should use.
+#[must_use]
+pub fn scratch_root_from_process() -> PathBuf {
+    let candidates = scratch_root_candidates();
+    choose_scratch_root_from(&candidates)
+}
+
+/// The resolved root, with `temp_dir` supplied rather than read (#905 M1).
+///
+/// `gc` needs this: inside a session `std::env::temp_dir()` is the session's own leaf, which it has
+/// already stepped out of, so it cannot call [`scratch_root_from_process`] without re-reading a
+/// repointed environment.
+#[must_use]
+pub fn scratch_root_with(temp_dir: PathBuf) -> PathBuf {
+    let candidates = scratch_root_candidates_with(
+        Some(temp_dir),
+        std::env::var_os(ROOT_ENV).map(PathBuf::from),
+        on_tmpfs_mount,
+        Path::exists,
+        cache_home(),
+    );
+    choose_scratch_root_from(&candidates)
+}
+
+/// [`choose_scratch_root`] with the ownership probe bound to this process's own uid.
+fn choose_scratch_root_from(candidates: &[PathBuf]) -> PathBuf {
+    // The uid is probed against the first candidate that exists, because the non-Linux ownership
+    // probe writes its file under the root it is given and a root that is not there cannot take one.
+    let probe_root = candidates
+        .iter()
+        .find(|candidate| candidate.is_dir())
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir);
+    let uid = current_uid(&probe_root);
+    // The same uid, read the same way, is the answer to "is it ours" — so the resolver and `gc`'s
+    // refusal compare one number against itself rather than two derivations of it.
+    choose_scratch_root(candidates, &uid, &uid, path_uid)
+}
+
+/// Pick the first usable candidate, or the last one when none is (#905 M3).
+///
+/// `/var/tmp` is shared and persistent, so a `jack-<uid>` there is only ours while nobody else got
+/// to it first. Another local user who owns that directory owns the parent of every session leaf
+/// below it, and a symlink there points the whole tree wherever they chose. Either way the two
+/// controls below are theirs, so the candidate is skipped.
+///
+/// `uid_of` is the ownership probe, injected so a foreign owner is testable without a second user.
+/// A `jack-<uid>` that does not exist is usable: it is created by [`create`] and belongs to us.
+///
+/// The final candidate is taken even when it is unusable. A machine where every candidate is hostile
+/// still needs a root, and refusing outright would cost the session its scratch tree.
+#[must_use]
+pub fn choose_scratch_root<U>(candidates: &[PathBuf], uid: &str, own: &str, uid_of: U) -> PathBuf
+where
+    U: Fn(&Path) -> Option<String>,
+{
+    for candidate in candidates {
+        if root_is_usable(candidate, uid, own, &uid_of) {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .last()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Whether `<candidate>/jack-<uid>` is one we can own — see [`choose_scratch_root`].
+///
+/// An unreadable owner is USABLE, matching `gc`'s `uid_root_refusal`, which refuses only a proven
+/// foreign owner. Two different readings of the same unreadable directory would let the resolver put
+/// the tree somewhere its own sweep then refuses to judge.
+fn root_is_usable<U>(candidate: &Path, uid: &str, own: &str, uid_of: &U) -> bool
+where
+    U: Fn(&Path) -> Option<String>,
+{
+    let root = candidate.join(format!("jack-{uid}"));
+    match std::fs::symlink_metadata(&root) {
+        // A symlink's own bits say nothing about the tree it points at; skip rather than follow.
+        Ok(meta) if meta.file_type().is_symlink() => false,
+        Ok(_) => uid_of(&root).is_none_or(|owner| owner == own),
+        // Nothing there yet: ours to create.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        // Unreadable is not proof of ownership; the next candidate can answer.
+        Err(_) => false,
+    }
+}
+
+/// The uid owning `path`, or `None` when it cannot be read.
+///
+/// `metadata` follows links, but the caller has already excluded a symlinked root, so this answers
+/// about the directory that will actually hold content.
+fn path_uid(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| meta.uid().to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The root a session is CREATED under, resolved once at session start.
 ///
 /// Call this exactly once, before anything can set `TMPDIR` to the scratch directory. It is the only
 /// function in this module that reads the environment for the root, and
 /// [`start_session_from_process`] is its only caller — which is what keeps the recursion
 /// unreachable.
+///
+/// #905 M1: this is the RESOLVED root, not `TMPDIR` — [`scratch_root_from_process`] chooses it from
+/// [`scratch_root_candidates`] (`/var/tmp`, then the cache dir). `TMPDIR` remains the LAST candidate,
+/// so a machine with neither resolves exactly where it did before — which is why the name is kept
+/// even though the answer is no longer the raw environment value.
+///
+/// Because a session can now be created somewhere `TMPDIR` does not name, `gc` sweeps the old
+/// `TMPDIR` root as well as the resolved one (M1); a tree left at the old root is still reclaimed.
 #[must_use]
 pub fn temp_root_from_process() -> PathBuf {
-    std::env::temp_dir()
+    scratch_root_from_process()
 }
 
 /// Point **this process's** `TMPDIR`/`TMP` at `dir`.
@@ -1705,5 +1945,167 @@ mod tests {
         assert!(victim.is_dir(), "the symlink target must NOT be removed");
         assert!(treasure.is_file(), "the target's contents must survive");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- #905 M3: which root is ours to use ----
+
+    /// A `jack-<uid>` that does not exist yet is ours: we create it and it belongs to us.
+    #[test]
+    fn a_missing_uid_root_is_usable() {
+        let root = scratch_root("m3-missing");
+        let candidates = vec![root.clone()];
+        let got = choose_scratch_root(&candidates, "1000", "1000", |_| None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, root, "an uncreated root must be taken, not skipped");
+    }
+
+    /// M3, the headline: `/var/tmp` is shared, so a `jack-<uid>` another account owns is theirs —
+    /// they own the parent of every leaf below it. The resolver must step to the next candidate.
+    #[test]
+    fn a_root_owned_by_another_uid_is_skipped() {
+        let shared = scratch_root("m3-foreign");
+        let fallback = scratch_root("m3-foreign-fallback");
+        std::fs::create_dir_all(shared.join("jack-1000")).expect("foreign uid root");
+        let candidates = vec![shared.clone(), fallback.clone()];
+        // The probe answers "somebody else" for the shared root, "us" for the fallback.
+        let got = choose_scratch_root(&candidates, "1000", "1000", |path| {
+            if path.starts_with(&shared) {
+                Some("4242".to_string())
+            } else {
+                Some("1000".to_string())
+            }
+        });
+        let _ = std::fs::remove_dir_all(&shared);
+        let _ = std::fs::remove_dir_all(&fallback);
+        assert_eq!(
+            got,
+            fallback,
+            "a foreign-owned root must be skipped to the next candidate, got {}",
+            got.display()
+        );
+    }
+
+    /// A root we own is used — the skip must not become "always skip".
+    #[test]
+    fn a_root_owned_by_us_is_used() {
+        let root = scratch_root("m3-ours");
+        std::fs::create_dir_all(root.join("jack-1000")).expect("our uid root");
+        let candidates = vec![root.clone()];
+        let got = choose_scratch_root(&candidates, "1000", "1000", |_| Some("1000".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, root, "our own root must be used");
+    }
+
+    /// M3, the other half: a symlink says nothing about the tree it points at, so it is skipped
+    /// even when the link itself is owned by us — proven with the REAL probe, not an injection.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_uid_root_is_skipped() {
+        let shared = scratch_root("m3-link");
+        let elsewhere = scratch_root("m3-link-target");
+        std::os::unix::fs::symlink(&elsewhere, shared.join("jack-1000")).expect("plant the link");
+        let fallback = scratch_root("m3-link-fallback");
+        let candidates = vec![shared.clone(), fallback.clone()];
+        let got = choose_scratch_root(&candidates, "1000", "1000", path_uid);
+        let _ = std::fs::remove_dir_all(&shared);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_dir_all(&fallback);
+        assert_eq!(
+            got,
+            fallback,
+            "a symlinked uid root must be skipped, got {}",
+            got.display()
+        );
+    }
+
+    /// An owner that cannot be read is USABLE. It has to match `gc`'s `uid_root_refusal`, which
+    /// refuses only a PROVEN foreign owner: otherwise the resolver picks a root its own sweep then
+    /// refuses to judge, and the litter is never reclaimed.
+    #[test]
+    fn an_unreadable_owner_is_usable_so_the_resolver_agrees_with_gc() {
+        let root = scratch_root("m3-unreadable");
+        std::fs::create_dir_all(root.join("jack-1000")).expect("uid root");
+        let candidates = vec![root.clone()];
+        let got = choose_scratch_root(&candidates, "1000", "1000", |_| None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, root, "an unreadable owner must not skip the candidate");
+    }
+
+    /// Every candidate hostile still yields a root: the last one is taken rather than refusing,
+    /// because a session with no scratch root has no enforced `TMPDIR` at all.
+    #[test]
+    fn the_last_candidate_is_taken_when_all_are_hostile() {
+        let first = scratch_root("m3-all-first");
+        let last = scratch_root("m3-all-last");
+        std::fs::create_dir_all(first.join("jack-1000")).expect("first uid root");
+        std::fs::create_dir_all(last.join("jack-1000")).expect("last uid root");
+        let candidates = vec![first.clone(), last.clone()];
+        let got = choose_scratch_root(&candidates, "1000", "1000", |_| Some("4242".to_string()));
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&last);
+        assert_eq!(
+            got, last,
+            "the final candidate must be taken even when hostile"
+        );
+    }
+
+    /// The candidate order the union of #886 and M3 rules: an absolute override is the whole list, a
+    /// non-tmpfs temp dir comes first (#886 — a host already pointing `TMPDIR` at disk must not be
+    /// moved), and a temp root equal to `/var/tmp` is not appended again (M3's dedupe).
+    #[test]
+    fn the_candidates_are_ordered_and_deduplicated() {
+        let none = |_: &Path| false;
+        let yes = |_: &Path| true;
+
+        // An absolute override short-circuits every other candidate.
+        assert_eq!(
+            scratch_root_candidates_with(
+                Some(PathBuf::from("/tmp")),
+                Some(PathBuf::from("/opt/scratch")),
+                yes,
+                yes,
+                None,
+            ),
+            vec![PathBuf::from("/opt/scratch")],
+            "an absolute override must be the only candidate"
+        );
+
+        // A non-tmpfs temp dir is first, and `/var/tmp` behind it.
+        let got =
+            scratch_root_candidates_with(Some(PathBuf::from("/var/tmp")), None, none, yes, None);
+        assert_eq!(
+            got.first().map(PathBuf::as_path),
+            Some(Path::new("/var/tmp")),
+            "the non-tmpfs temp root must come first, got {got:?}"
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|path| path.as_path() == Path::new("/var/tmp"))
+                .count(),
+            1,
+            "a temp root equal to /var/tmp must not be appended again, got {got:?}"
+        );
+
+        // A tmpfs temp dir is skipped, so `/var/tmp` leads and the cache follows it. The probe is
+        // keyed on the path, never a blanket `yes`: `/var/tmp` itself is disk, and a blanket answer
+        // would skip it too. A cache home is supplied because with `None` the temp dir is
+        // legitimately re-appended LAST as the fallback root (#905 M1), making "before the cache"
+        // meaningless.
+        let got = scratch_root_candidates_with(
+            Some(PathBuf::from("/tmp")),
+            None,
+            |path: &Path| path == Path::new("/tmp"),
+            yes,
+            Some(PathBuf::from("/home/u/.cache")),
+        );
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/var/tmp"),
+                PathBuf::from("/home/u/.cache/jack/scratch"),
+                PathBuf::from("/tmp"),
+            ],
+            "the tmpfs temp root must sit last, behind the disk root and the cache"
+        );
     }
 }

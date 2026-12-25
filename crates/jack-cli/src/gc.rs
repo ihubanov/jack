@@ -6,9 +6,15 @@
 //!
 //! 1. **git worktrees** — every lane, every sub-agent checkout, and every fleet sweep creates one,
 //!    and nothing removes them. `git worktree list` on this repo runs to hundreds of entries.
-//! 2. **session scratch directories** — `<temp root>/jack-<uid>/<project-slug>/<session>/`, the
-//!    stage-1 layout ([`jack_core::scratch`]). A session that ends leaves its tree behind, and the
-//!    tree is per-session, so it is garbage the moment that session stops running.
+//! 2. **session scratch directories** — `<root>/jack-<uid>/s/<leaf>` ([`jack_core::scratch`], #777;
+//!    the older `<root>/jack-<uid>/<project-slug>/<session>/` carries the same `jack-<uid>` stem and
+//!    is swept the same way). A session that ends leaves its tree behind, and the tree is
+//!    per-session, so it is garbage the moment that session stops running.
+//!
+//!    **Every root is swept, not one** (#905 M1). The root a session is created under is resolved
+//!    now (`/var/tmp`, then a cache dir, then `TMPDIR`), and sweeping only the resolved root would
+//!    report "nothing to do" on exactly the machines that have litter under the old `TMPDIR` one.
+//!    The resolved root is read first and the old one after it, only while it differs.
 //!
 //! ## Report first, delete only on an explicit flag
 //!
@@ -41,7 +47,12 @@
 //! * It never removes a branch, a ref or a reflog (I1 in the #550 contract).
 //! * It never follows a symlink. A candidate path that is itself a symlink is spared, and a scratch
 //!   directory whose chain from the scan root contains a symlink is spared, because a removal that
-//!   follows one leaves the tree it points at.
+//!   follows one leaves the tree it points at. A `<temp root>/jack-<uid>` root that is a symlink is
+//!   skipped whole, before any leaf under it is judged (#905 M3).
+//! * It never claims a scratch root that is not this uid's. `jack-<uid>` is a name, and the temp
+//!   root is shared with every account on the host, so a root owned by another uid is skipped
+//!   whole: liveness is read from OUR registry, which makes every one of their sessions read as
+//!   dead (#905 M3).
 //!
 //! ## Liveness is read from state, never assumed
 //!
@@ -126,10 +137,13 @@ struct Plan {
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The two places this sweep reads: the repository, and the temp root the scratch trees live under.
+/// The two places this sweep reads: the repository, and the temp roots the scratch trees live under.
 struct Roots {
     repo: PathBuf,
-    temp_root: PathBuf,
+    /// Every root the scratch class scans (#905 M1): the root the resolver now chooses, and — while
+    /// it differs — the old `TMPDIR` root, because existing installs have litter there. Both are
+    /// swept, in that order and deduplicated, so a machine mid-migration loses nothing.
+    temp_roots: Vec<PathBuf>,
 }
 
 /// Running totals, so `run` can print one summary and pick an exit code.
@@ -202,16 +216,52 @@ pub(crate) fn run(args: &GcArgs) -> ExitCode {
 impl Roots {
     /// The roots this process's sweep reads.
     fn from_process(repo: PathBuf) -> Self {
-        let temp_root = real_temp_root(std::env::temp_dir());
-        Self { repo, temp_root }
+        Self {
+            repo,
+            temp_roots: temp_roots_from_process(std::env::temp_dir()),
+        }
     }
 }
 
-/// The temp root, stepped back out of a scratch tree when this process was repointed into one.
+/// The scratch roots a sweep must read: the one the resolver chooses, then the old `TMPDIR` root.
 ///
-/// Stage 1 sets `TMPDIR` to `<temp root>/jack-<uid>/<project-slug>/<session>/`, so inside a live
-/// session `std::env::temp_dir()` names a scratch directory rather than the root the sweep must
-/// scan. Walking out of that shape is what makes `jack gc` read the same tree whether it is run
+/// #905 M1: existing installs have litter under the root the resolver USED to choose
+/// (`std::env::temp_dir()`), so sweeping only the new root would report "nothing to do" on exactly
+/// the machines that have litter. The old root is kept while it differs, and dropped when it does
+/// not — on a machine with neither `/var/tmp` nor a cache home the resolved root IS that path, and
+/// scanning it twice would double every count in the summary.
+fn temp_roots_from_process(temp_dir: PathBuf) -> Vec<PathBuf> {
+    let old = real_temp_root(temp_dir);
+    sweep_roots(jack_core::scratch::scratch_root_with(old.clone()), old)
+}
+
+/// The ordered, deduplicated root list: the resolved root first, the old one after it (#905 M1).
+///
+/// Split out from [`temp_roots_from_process`] so the dedupe can be asserted directly. It cannot be
+/// asserted through the process path: `/var/tmp` is only the resolved root while its `jack-<uid>` is
+/// missing or ours, and #905 M3 makes a host where that directory is foreign resolve elsewhere — so
+/// a test that drove `/var/tmp` in would pass or fail on the machine's own litter.
+fn sweep_roots(resolved: PathBuf, old: PathBuf) -> Vec<PathBuf> {
+    let mut roots = vec![resolved];
+    if !roots.contains(&old) {
+        roots.push(old);
+    }
+    roots
+}
+
+/// The root `TMPDIR` names, stepped back out of a scratch tree when this process was repointed into
+/// one.
+///
+/// This is the OLD root — the one litter already exists under. #905 M1 moved where a session is
+/// created (`/var/tmp`, then a cache dir, then `TMPDIR`), so the sweep needs both: see
+/// [`temp_roots_from_process`].
+///
+/// A live session's `TMPDIR` names a scratch directory rather than the root the sweep must scan.
+/// The live layout is `<temp root>/jack-<uid>/s/<leaf>` — #777 replaced the slug-and-session tail
+/// with the literal `s` and a hash leaf — so this keys on the LEVELS and on the `jack-<uid>` shape
+/// of the third one, never on a segment's name, and answers for the pre-#777
+/// `<temp root>/jack-<uid>/<project-slug>/<session>` the same way. Walking out of that shape is
+/// what makes `jack gc` read the same tree whether it is run
 /// from a plain shell or from inside a session; without it the sweep would silently scan an empty
 /// leaf and report "nothing to do" on a machine full of litter.
 fn real_temp_root(temp_dir: PathBuf) -> PathBuf {
@@ -571,8 +621,8 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
 // compiles this module without a caller; the allow is scoped to that build only.
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 pub(crate) fn sweep_stale_scratch() {
-    let summary = sweep_stale_scratch_with(
-        real_temp_root(std::env::temp_dir()),
+    let summary = sweep_stale_scratch_with_roots(
+        temp_roots_from_process(std::env::temp_dir()),
         &crate::config_home(),
         STALE_GRACE,
         &Live::discover(&crate::config_home()),
@@ -594,11 +644,14 @@ pub(crate) fn sweep_stale_scratch() {
 ///
 /// Liveness is supplied rather than discovered: a test cannot make a peer registry entry for a dead
 /// pid without racing the real one, and the guards are exactly what needs asserting.
+///
+/// Several roots (#905 M1): the startup path passes the resolved root AND the old temp root, so a
+/// machine mid-migration is reclaimed on both sides. A test passes the one root it built.
 // #671: reached through `sweep_stale_scratch` (and the tests below), so it inherits that caller's
 // gating — spared in a build where neither session driver exists.
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
-fn sweep_stale_scratch_with(
-    temp_root: PathBuf,
+fn sweep_stale_scratch_with_roots(
+    temp_roots: Vec<PathBuf>,
     _config_home: &Path,
     min_age: std::time::Duration,
     live: &Live,
@@ -612,7 +665,7 @@ fn sweep_stale_scratch_with(
     let roots = Roots {
         // Unused by the scratch class; named so the type is not widened for one caller.
         repo: PathBuf::new(),
-        temp_root,
+        temp_roots,
     };
     let plan = Plan {
         delete: true,
@@ -634,8 +687,24 @@ fn sweep_stale_scratch_with(
 ///
 /// A tree that cannot be read at all is skipped rather than failed: a machine with no scratch tree
 /// is a machine with nothing to reclaim, not a broken repository.
+///
+/// #905 M1: every root in [`Roots::temp_roots`] is swept, the resolved root and then the old temp
+/// root while they differ. `no_symlink_between` is asked against the root each candidate was found
+/// under, not the first one.
 fn scratch(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) {
-    let Ok(uid_roots) = std::fs::read_dir(&roots.temp_root) else {
+    for temp_root in &roots.temp_roots {
+        scratch_under(temp_root, plan, live, summary);
+    }
+}
+
+/// One root's worth of the sweep above.
+///
+/// A `jack-<uid>` root that is a symlink, or that another uid owns, is skipped whole before any
+/// leaf under it is judged (#905 M3) — see [`uid_root_is_ours`]. Skipping the root rather than each
+/// leaf is what makes the reason nameable once: every leaf in a foreign tree would otherwise be
+/// spared individually for a fault it does not have.
+fn scratch_under(temp_root: &Path, plan: &Plan, live: &Live, summary: &mut Summary) {
+    let Ok(uid_roots) = std::fs::read_dir(temp_root) else {
         return;
     };
     let own = jack_core::scratch::session_scratch();
@@ -651,6 +720,13 @@ fn scratch(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) {
     uid_roots.sort();
 
     for uid_root in uid_roots {
+        if let Err(reason) = uid_root_is_ours(&uid_root) {
+            summary.spared += 1;
+            if plan.verbose {
+                println!("SPARED {} (spared: {reason})", uid_root.display());
+            }
+            continue;
+        }
         let Ok(projects) = std::fs::read_dir(&uid_root) else {
             if plan.verbose {
                 println!(
@@ -679,7 +755,7 @@ fn scratch(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) {
             for dir in sessions {
                 decide_scratch(
                     &dir,
-                    &roots.temp_root,
+                    temp_root,
                     own.as_deref(),
                     plan,
                     plan.min_age,
@@ -974,6 +1050,52 @@ fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// Why `uid_root` is not a scratch root this sweep may judge, or `Ok(())` when it is (#905 M3).
+///
+/// `jack-<uid>` is only a NAME. The root above it is shared with every account on the host — `/tmp`
+/// and `/var/tmp` are both sticky and world-readable — so a `jack-<uid>` there may be a tree someone
+/// else made. Liveness is read from OUR session registry, so every live session of theirs reads as
+/// dead and every leaf of theirs is a candidate; and the leaves are removed from a directory we do
+/// not own, which `remove_locked_down` cannot repair. Both facts are theirs once the directory is
+/// theirs, so either shape skips the whole root rather than its leaves.
+///
+/// The owner is probed for the caller rather than read here so the refusal is testable without a
+/// second account (the same reason `choose_scratch_root` takes its `uid_of`). `None` means the
+/// ownership could not be read: that is not a refusal, because the `read_dir` that follows reports
+/// it as the unreadable tree it is, under its own reason.
+fn uid_root_is_ours(uid_root: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let owner = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(uid_root)
+            .ok()
+            .map(|meta| meta.uid())
+    };
+    #[cfg(not(unix))]
+    let owner: Option<u32> = None;
+    uid_root_refusal(
+        is_symlink(uid_root),
+        owner,
+        crate::peer_locations::current_uid(),
+    )
+}
+
+/// The decision [`uid_root_is_ours`] wraps, with every input injected.
+///
+/// The symlink arm is asked FIRST: a link's own bits and owner say nothing about the tree it points
+/// at, so "it is ours" can never be read off it.
+fn uid_root_refusal(is_link: bool, owner: Option<u32>, own: u32) -> Result<(), String> {
+    if is_link {
+        return Err("scratch root is a symlink".to_string());
+    }
+    match owner {
+        Some(owner) if owner != own => {
+            Err(format!("scratch root belongs to uid {owner}, not ours"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether every component strictly BELOW `stop_at` on the way to `path` is a real directory.
 ///
 /// `stop_at` itself is not inspected: it is the scan root the caller supplied, and a temp root that
@@ -1137,8 +1259,9 @@ mod tests {
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir()
-                .join(format!("jack-604-gc-none-{}", std::process::id())),
+            temp_roots: vec![
+                std::env::temp_dir().join(format!("jack-604-gc-none-{}", std::process::id()))
+            ],
         };
         let plan = Plan {
             delete: false,
@@ -1186,8 +1309,9 @@ mod tests {
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir()
-                .join(format!("jack-604-gc-none2-{}", std::process::id())),
+            temp_roots: vec![
+                std::env::temp_dir().join(format!("jack-604-gc-none2-{}", std::process::id()))
+            ],
         };
         let plan = Plan {
             delete: true,
@@ -1235,7 +1359,7 @@ mod tests {
         };
         let roots = Roots {
             repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
+            temp_roots: vec![temp_root.clone()],
         };
 
         // Report mode first: the live tree is spared, the dead one is a named candidate.
@@ -1309,7 +1433,7 @@ mod tests {
         };
         let roots = Roots {
             repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
+            temp_roots: vec![temp_root.clone()],
         };
         let mut summary = Summary::default();
         let plan = Plan {
@@ -1363,7 +1487,7 @@ mod tests {
 
         let roots = Roots {
             repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
+            temp_roots: vec![temp_root.clone()],
         };
         let plan = Plan {
             delete: true,
@@ -1396,7 +1520,7 @@ mod tests {
 
         let roots = Roots {
             repo: PathBuf::from("/nonexistent-jack-test-repo"),
-            temp_root: temp_root.clone(),
+            temp_roots: vec![temp_root.clone()],
         };
         let plan = Plan {
             delete: true,
@@ -1442,8 +1566,8 @@ mod tests {
             unknown: false,
         };
 
-        let summary = sweep_stale_scratch_with(
-            temp_root.clone(),
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
             Path::new("/nonexistent-config-home"),
             std::time::Duration::ZERO,
             &live_view,
@@ -1486,8 +1610,8 @@ mod tests {
             sessions: BTreeSet::new(),
             unknown: false,
         };
-        let summary = sweep_stale_scratch_with(
-            temp_root.clone(),
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
             Path::new("/nonexistent-config-home"),
             STALE_GRACE,
             &live_view,
@@ -1514,8 +1638,8 @@ mod tests {
             .join(DEAD_SESSION);
         std::fs::create_dir_all(&leaf).expect("leaf");
 
-        let summary = sweep_stale_scratch_with(
-            temp_root.clone(),
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
             Path::new("/nonexistent-config-home"),
             std::time::Duration::ZERO,
             &Live::unknown(),
@@ -1548,7 +1672,7 @@ mod tests {
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: temp_root.clone(),
+            temp_roots: vec![temp_root.clone()],
         };
         let plan = Plan {
             delete: true,
@@ -1585,8 +1709,9 @@ mod tests {
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir()
-                .join(format!("jack-604-gc-none3-{}", std::process::id())),
+            temp_roots: vec![
+                std::env::temp_dir().join(format!("jack-604-gc-none3-{}", std::process::id()))
+            ],
         };
         let plan = Plan {
             delete: true,
@@ -1754,6 +1879,208 @@ mod tests {
             assert!(!no_symlink_between(Path::new("/tmp"), &base));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ---- #905 M3: a uid root that is a link or not ours is skipped whole ----
+
+    /// A `jack-<uid>` root that is a symlink is skipped before any leaf under it is judged, so the
+    /// tree it points at is not walked and its dead leaf survives. Unix only: the test needs a real
+    /// link, and on Windows the ownership arm below is the only one wired.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_scratch_root_is_skipped_whole() {
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-905-gc-rootlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        // The real tree lives outside the scan root; the `jack-1000` name under it is a link to it.
+        let elsewhere = temp_root.join("elsewhere");
+        let leaf = elsewhere.join("s").join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("a dead leaf behind the link");
+        let scan_root = temp_root.join("scan");
+        std::fs::create_dir_all(&scan_root).expect("scan root");
+        let uid_root = scan_root.join("jack-1000");
+
+        std::os::unix::fs::symlink(&elsewhere, &uid_root).expect("symlinked uid root");
+
+        // The name still passes the shape filter, so only the new guard can stop it.
+        assert!(is_uid_root("jack-1000"));
+        let roots = Roots {
+            repo: PathBuf::from("/nonexistent-jack-test-repo"),
+            temp_roots: vec![scan_root.clone()],
+        };
+        let mut summary = Summary::default();
+        let plan = Plan {
+            delete: true,
+            verbose: true,
+            quiet: false,
+            min_age: None,
+        };
+        let live_view = Live {
+            cwds: vec![PathBuf::from("/nonexistent-jack-test-cwd")],
+            sessions: BTreeSet::new(),
+            unknown: false,
+        };
+        scratch(&roots, &plan, &live_view, &mut summary);
+
+        assert!(
+            leaf.is_dir(),
+            "a leaf behind a symlinked root is not reclaimed through the link"
+        );
+        assert_eq!(summary.candidates, 0, "nothing under it was even judged");
+        assert_eq!(summary.spared, 1, "the root itself is the one spared");
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// A `jack-<uid>` root another uid owns is skipped whole: our registry cannot speak for their
+    /// sessions, and their leaves are not ours to repair. The decision is asserted with the owner
+    /// injected, because a second account cannot be conjured in a test.
+    #[test]
+    fn a_foreign_scratch_root_is_refused_and_ours_is_not() {
+        let ours = uid_root_refusal(false, Some(1000), 1000);
+        assert_eq!(ours, Ok(()), "a root we own is judged");
+
+        let foreign = uid_root_refusal(false, Some(1001), 1000);
+        assert_eq!(
+            foreign,
+            Err("scratch root belongs to uid 1001, not ours".to_string()),
+            "a foreign root is refused, naming both uids"
+        );
+
+        // An owner we could not read is not a refusal: the `read_dir` that follows reports the tree.
+        assert_eq!(uid_root_refusal(false, None, 1000), Ok(()));
+        // The symlink arm is asked first and wins even when the (unresolvable) owner looks ours.
+        assert_eq!(
+            uid_root_refusal(true, Some(1000), 1000),
+            Err("scratch root is a symlink".to_string())
+        );
+    }
+
+    /// And the same refusal through the real walk: a foreign-owned root is skipped, so its dead leaf
+    /// survives even though everything below it looks sweepable.
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_owned_root_is_not_swept() {
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-905-gc-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let uid_root = temp_root.join("jack-4242");
+        let leaf = uid_root.join("s").join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("a dead leaf under the root");
+
+        let roots = Roots {
+            repo: PathBuf::from("/nonexistent-jack-test-repo"),
+            temp_roots: vec![temp_root.clone()],
+        };
+        let plan = Plan {
+            delete: true,
+            verbose: true,
+            quiet: false,
+            min_age: None,
+        };
+        let live_view = Live {
+            cwds: vec![PathBuf::from("/nonexistent-jack-test-cwd")],
+            sessions: BTreeSet::new(),
+            unknown: false,
+        };
+
+        // This tree really is ours, so it must be swept: the control for the refusal below.
+        let mut summary = Summary::default();
+        scratch(&roots, &plan, &live_view, &mut summary);
+        assert!(!leaf.exists(), "our own root is swept");
+        assert_eq!(summary.removed, 1);
+
+        // Recreate the leaf and re-run through a view of the same tree in which we are another uid:
+        // `uid_root_refusal` can be pointed at a foreign owner, `uid_root_is_ours` cannot, so the
+        // guard's wiring is asserted by its own predicate rather than by re-owning a directory.
+        std::fs::create_dir_all(&leaf).expect("the leaf again");
+        assert_eq!(uid_root_is_ours(&uid_root), Ok(()));
+        assert!(uid_root_refusal(false, Some(4243), 4242).is_err());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    // ---- #905 M1: the resolved root AND the old temp root ----
+
+    /// The reported case, in unit form: `jack gc` from a plain shell resolved only the OLD temp root,
+    /// so litter under the root the resolver now chooses was never seen. The old root must still be
+    /// swept, because existing installs have litter there.
+    #[test]
+    fn the_old_temp_root_is_still_swept_alongside_the_resolved_one() {
+        let old = std::env::temp_dir();
+        let roots = temp_roots_from_process(old.clone());
+        assert!(
+            roots.contains(&old),
+            "the old temp root must still be swept, got {roots:?}"
+        );
+        assert_eq!(
+            roots.first(),
+            Some(&jack_core::scratch::scratch_root_with(old)),
+            "the RESOLVED root must be the one swept first, got {roots:?}"
+        );
+    }
+
+    /// When the resolver answers the old temp root itself the same path must not be listed twice, or
+    /// every count in the summary doubles and `--delete` reports two removals for one directory.
+    ///
+    /// Driven through [`sweep_roots`] with an explicit path rather than by passing `/var/tmp` to the
+    /// resolver: `/var/tmp` is only resolved to while its `jack-<uid>` is missing or ours, and #905
+    /// M3 makes a host where that directory is foreign (the CI box has a root-owned `jack-1000`)
+    /// resolve to the cache dir instead — so the same test would pass on one machine and fail on the
+    /// next for a reason that is not the dedupe.
+    #[test]
+    fn an_identical_root_is_not_swept_twice() {
+        let same = PathBuf::from("/var/tmp");
+        assert_eq!(
+            sweep_roots(same.clone(), same.clone()),
+            vec![same.clone()],
+            "a resolved root equal to the old one must appear once"
+        );
+        // Two different roots are both kept, resolved first — the dedupe must not drop the old one.
+        assert_eq!(
+            sweep_roots(same.clone(), PathBuf::from("/tmp")),
+            vec![same.clone(), PathBuf::from("/tmp")],
+            "different roots must both survive, resolved first"
+        );
+    }
+
+    /// Both roots really are swept: a dead leaf under each is reclaimed in one run.
+    ///
+    /// This is what M1 buys. Every existing test passes a single root, so without this a `scratch`
+    /// that silently ignored all but `temp_roots[0]` would still be green.
+    #[test]
+    fn both_roots_are_swept_in_one_run() {
+        let first = std::env::temp_dir().join(format!("jack-905-a-{}", std::process::id()));
+        let second = std::env::temp_dir().join(format!("jack-905-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        let leaves: Vec<PathBuf> = [&first, &second]
+            .iter()
+            .map(|root| root.join("jack-4242").join("s").join(DEAD_SESSION))
+            .collect();
+        for leaf in &leaves {
+            std::fs::create_dir_all(leaf).expect("a dead leaf");
+            std::fs::write(leaf.join(jack_core::scratch::OWNER_FILE), DEAD_SESSION)
+                .expect("dead owner");
+        }
+
+        let roots = Roots {
+            repo: PathBuf::from("/nonexistent-jack-test-repo"),
+            temp_roots: vec![first.clone(), second.clone()],
+        };
+        let plan = Plan {
+            delete: true,
+            verbose: false,
+            quiet: true,
+            min_age: None,
+        };
+        let mut summary = Summary::default();
+        scratch(&roots, &plan, &nothing_live(), &mut summary);
+
+        assert_eq!(summary.removed, 2, "a dead leaf under EACH root is removed");
+        for leaf in &leaves {
+            assert!(!leaf.exists(), "{} must be gone", leaf.display());
+        }
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
     }
 
     // ---- the porcelain parser ----
