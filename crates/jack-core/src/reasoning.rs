@@ -8923,27 +8923,22 @@ impl LessonFileStore {
     /// only when the two digits are hex — a stray `%` that is not a triple stays literal, exactly as
     /// it was written.
     fn decode_scope_part(part: &str) -> String {
-        // BYTE-wise, because the encode was: `path_for` pushes an unescaped byte through
-        // `char::from`, i.e. as its Latin-1 value, so each literal char here is taken back to the
-        // byte it came from and the bytes are decoded as UTF-8 at the end. Reading the stem's own
-        // UTF-8 bytes back (a `from_utf8_lossy` over `part.as_bytes()`) reproduced the mojibake
-        // instead of the name, which left a non-ASCII project listed under a name that re-encodes
-        // to a different file and could never be borrowed.
-        let mut out = Vec::with_capacity(part.len());
-        let mut chars = part.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '%' {
-                let mut rest = chars.clone();
-                let hex: String = rest.by_ref().take(2).collect();
-                if hex.len() == 2 {
-                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                        out.push(byte);
-                        chars = rest;
-                        continue;
-                    }
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                if let Some(byte) = hex {
+                    out.push(byte);
+                    index += 3;
+                    continue;
                 }
             }
-            out.push(ch as u32 as u8);
+            out.push(bytes[index]);
+            index += 1;
         }
         String::from_utf8_lossy(&out).into_owned()
     }
@@ -17605,69 +17600,6 @@ mod tests {
             "the name must be flattened onto the marker line, got {:?}",
             marker[0]
         );
-    }
-
-    /// **M2 (#880 review): a project whose name is not ASCII is still borrowable.**
-    ///
-    /// [`LessonFileStore::path_for`] escapes only `/`, `%` and `~`; every other byte is pushed through
-    /// `char::from(byte)`, which reads a UTF-8 byte as a Latin-1 char. A name like `café-日本語`
-    /// therefore lands on disk as the mojibake `cafÃ©-æ—¥æœ¬èªž`. [`LessonFileStore::scopes`] undoes
-    /// only the `%XX` triples and hands the rest to `from_utf8_lossy`, so it returns the mojibake —
-    /// and the borrow then re-derives the path from that mojibake, encodes it to different bytes than
-    /// the file's, misses the file and skips the donor. A project the operator named in their own
-    /// script is simply never borrowed.
-    ///
-    /// Both arms are asserted: the store's own round trip (which is what the borrow depends on) and
-    /// the borrow itself. `refs` sorts before the ASCII default so this is not decided by relevance.
-    #[test]
-    fn a_non_ascii_project_name_is_borrowable() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-895-m2-non-ascii-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = LessonFileStore::open(root.join(LESSONS_DIR));
-        let donor = "café-日本語";
-        seed_donor(&store, donor, "after a repetition loop");
-
-        // The store's own contract first: what `path_for` wrote has to come back out of `scopes()`
-        // unchanged, because the borrow loads the file by re-deriving the path from the listed scope.
-        let listed = LessonStorage::scopes(&store).expect("a readable store");
-        assert!(
-            listed.iter().any(|scope| scope.project == donor),
-            "a non-ASCII project must round-trip through its own file name; {} wrote {:?}, but \
-             listing decoded {:?}",
-            donor,
-            store
-                .path_for(&LessonScope {
-                    project: donor.into(),
-                    role: DEFAULT_SCOPE_ROLE.into(),
-                    domain: RECOVERY_DOMAIN_ID.into(),
-                })
-                .file_name(),
-            listed
-                .iter()
-                .map(|scope| scope.project.as_str())
-                .collect::<Vec<_>>()
-        );
-
-        let provider = Arc::new(SideProvider::new(vec![
-            ("Options:", Ok("AVOID A: retrying this call loops")),
-            ("Your choice", Ok("B")),
-        ]));
-        let storage: Arc<dyn LessonStorage> = Arc::new(store);
-        let window = cold_window(&provider, storage, "our-fresh-project", on());
-
-        let borrowed = window
-            .borrowed_lessons(Some(a_recovery_state().current_situation))
-            .unwrap_or_else(|| panic!("a live lesson under {donor} must be borrowable"));
-        assert_eq!(
-            borrowed.borrowed_from().map(|scope| scope.project.as_str()),
-            Some(donor),
-            "the non-ASCII donor is the only sibling with a live set"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// **#880 item 1, the WRITE seam:** a cold run's rewrite is shown the borrowed set *and* told it

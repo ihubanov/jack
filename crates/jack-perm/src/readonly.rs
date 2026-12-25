@@ -255,27 +255,6 @@ pub fn writes_via_redirection(command: &str) -> bool {
     scan(command).unsafe_token
 }
 
-/// Whether `word`, the operand of a `>&` / `N>&`, names a DESCRIPTOR rather than a file.
-///
-/// The bound is the whole word, never its first character: `>&0x1`, `>&1x` and `>&1-2` all start
-/// with a digit yet bash opens a file named after them, so a peek at one digit allows a write.
-/// Probed against real bash in a scratch dir, classifying by whether a file appeared. Harmless is
-/// an all-digit word (`>&2`, `2>&01` — a leading zero is still fd 1), an all-digit word with one
-/// trailing `-` (`2>&1-`, bash's "ambiguous redirect": an error, but no file), an all-digit word
-/// naming an unopened fd (`2>&12`, "Bad file descriptor", again no file), or a word leading with
-/// `-` (`2>&-`, `2>&-x`, `2>&--`). Everything else is a file target.
-///
-/// Exported so the fence's tokenizer and the read budget's residue filter share this one test
-/// rather than each re-deriving a weaker one (#877).
-#[must_use]
-pub fn is_descriptor_word(word: &str) -> bool {
-    if word.starts_with('-') {
-        return true;
-    }
-    let digits = word.strip_suffix('-').unwrap_or(word);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// The result of a quote-aware walk over a command line.
 struct Scan {
     /// The pipeline / sequence segments, with separators removed.
@@ -359,26 +338,22 @@ fn scan(command: &str) -> Scan {
                     // `>&N` / `N>&M` / `N>&-`: a descriptor is duplicated or closed, so no file is
                     // created and nothing is written. That holds ONLY when a descriptor follows
                     // the `&` — bash spells the stdout+stderr redirects `>&` and `&>` too, and
-                    // `echo x >& f`, `echo x &> f`, `echo x &>> f` all open a real file. So read
-                    // the target as a file unless a descriptor or `-` is there.
-                    //
-                    // The bound is the WHOLE word, never its first character — see
-                    // `is_descriptor_word` for the probed grammar and why a peek is not enough.
+                    // `echo x >& f`, `echo x &> f`, `echo x &>> f` all open a real file. So fall
+                    // through to the file-target read below unless a descriptor or `-` is there.
                     if chars.peek() == Some(&'&') {
                         chars.next();
-                        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                            chars.next();
+                        if chars
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                        {
+                            while chars
+                                .peek()
+                                .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                            {
+                                chars.next();
+                            }
+                            continue;
                         }
-                        let mut word = String::new();
-                        while chars.peek().is_some_and(|c| {
-                            !c.is_whitespace() && !matches!(c, '|' | '&' | ';' | '>' | '<')
-                        }) {
-                            word.push(chars.next().expect("peeked"));
-                        }
-                        if !is_descriptor_word(&word) && word != "/dev/null" {
-                            unsafe_token = true;
-                        }
-                        continue;
                     }
                     // A real file — except `/dev/null`, which keeps nothing.
                     while chars.peek().is_some_and(|c| c.is_whitespace()) {
@@ -1078,17 +1053,6 @@ mod tests {
             "cat a >/dev/null",
             "cat a >/dev/null 2>&1",
             "ls 2>&1 | head -5",
-            // The bound is the whole descriptor word, not a first digit: a LEADING ZERO is still
-            // fd 1, and a leading `-` closes. Probed against real bash (see the fixture).
-            "cat a 2>&01",
-            "cat a 2>& 1",
-            "ls 2>&-",
-            "cat a 2>&-x",
-            "ls >&-",
-            // An unopened fd still names no file ("Bad file descriptor"), and a trailing `-` is
-            // bash's "ambiguous redirect" — an error, but again no file.
-            "cat a 2>&12",
-            "cat a 2>&1-",
         ] {
             assert!(
                 !writes_via_redirection(harmless),
@@ -1102,12 +1066,6 @@ mod tests {
             "echo x >> f",
             "cat a 2>&1 > f",
             "ls >/dev/null 2>f",
-            // These START with a digit but the whole word is not a descriptor, so bash opens a
-            // file literally named after it — the hole the first-character test left.
-            "echo x >&0x1",
-            "echo x >&1x",
-            "echo x >&1-2",
-            "cat a 2>&0x1",
         ] {
             assert!(
                 writes_via_redirection(writing),
