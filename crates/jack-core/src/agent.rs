@@ -15784,26 +15784,7 @@ impl Agent {
                 .store(false, Ordering::Relaxed);
             return None;
         }
-        // #837 (B): a shell call that PROVES it writes is the edit, and restarts the read window
-        // like one. Without this the escape ran the other way: a subtask whose `Edit` was refused
-        // wrote through `python3 -c "open(…,'w')"` and stayed over a budget it had already spent.
-        //
-        // #875 M1: it restarts the WINDOW but not the refusal STREAK. Resetting the streak here
-        // meant `refusal → touch → refusal → …` never reached `REFUSAL_LIMIT`, so the harness that
-        // takes over could never fire and a refused child looped with no exit. A structured edit is
-        // a real hand-off of work; a one-word `touch` is not.
-        if crate::read_budget::has_shell_write(name, input) {
-            self.read_budget_report_asked
-                .store(false, Ordering::Relaxed);
-            return None;
-        }
-        // #837 (B): everything below is a READ, including a shell call the classifier cannot bind
-        // (`cargo test`, a script file we cannot see). It used to fall out of the budget entirely
-        // and be free, which is how the log spent 31 unclassified `python3` calls past a 40-read
-        // limit. A tool that is neither a read tool nor a shell tool is still not counted.
-        if !crate::read_budget::is_read_only_call(name, input)
-            && !crate::read_budget::is_shell_tool(name)
-        {
+        if !crate::read_budget::is_read_only_call(name, input) {
             return None;
         }
         // The transcript already carries THIS round's assistant message, so counting it would

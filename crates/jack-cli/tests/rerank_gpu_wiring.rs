@@ -1163,30 +1163,17 @@ fn wait_for_call(path: &Path, needle: &str, jack: &mut std::process::Child) -> S
     }
 }
 
-/// A port this test OWNS, drawn below the ephemeral range rather than from it (#922).
-///
-/// `bind(0)` draws from `ip_local_port_range` (32768-60999), the pool every other client on the
-/// box draws from, and drops that draw at once, so a stranger can take the port before the stub
-/// binds it and the stub dies on `EADDRINUSE`. Below the range the two sources are disjoint by
-/// construction and the bind still proves the port free (the #720 rule). The cursor is seeded
-/// per process so two test binaries do not both start on the same port.
+/// Wait for a line to appear in the child's captured stderr, then return the whole log.
+/// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
+/// port selection uses).
 fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let _ = NEXT.compare_exchange(
-        0,
-        20000 + (std::process::id() % 2000) as u16,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
-    loop {
-        let port = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(port < 32768, "ran out of ports below the ephemeral range");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind a loopback port")
+        .local_addr()
+        .expect("loopback address")
+        .port()
 }
+
 /// A stand-in REMOTE reranker (#676): the llama.cpp `/v1/rerank` dialect with the ordering the
 /// probe requires (document 0 clearly above document 1). It binds port 0 and publishes the chosen
 /// port so the test can hand Jack a real base URL. Every request line is appended to
