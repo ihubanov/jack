@@ -870,6 +870,22 @@ struct AgentRow {
     children: Vec<String>,
     /// How many tools the child has called — the tree's count figure.
     tools: usize,
+    /// #872 (2): the child's LAST action, as `<Tool> <short target>` — already sanitized and cut
+    /// short at the event, never the whole command body.
+    ///
+    /// The row used to say only a duration and a tool COUNT, so a 40-minute firewall change and a
+    /// quick grep looked identical. Cleared never: the latest action is what the operator needs
+    /// until the next one replaces it, and a finished row keeps the action it ended on.
+    last_action: Option<String>,
+    /// #872 (3): when the child last called a tool — the clock the stall sweep reads.
+    ///
+    /// Taken at the start too, so a child that has been slow to its FIRST token can stall, which is
+    /// exactly the silent state the issue is about.
+    last_activity: Instant,
+    /// #872 (3): the stall has already been reported for this row, so it is reported ONCE. Never
+    /// cleared: a child that wakes, works, and stalls again would otherwise re-fire the notice on
+    /// every fresh silence, and on a long change that is a spam loop, not a signal.
+    stalled: bool,
 }
 
 impl AgentRow {
@@ -877,6 +893,11 @@ impl AgentRow {
     fn elapsed_secs(&self) -> f64 {
         let end = self.finished_at.unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started).as_secs_f64()
+    }
+
+    /// #872 (3): how long the child has been silent, drawn on its stall notice.
+    fn stall_secs(&self) -> f64 {
+        self.last_activity.elapsed().as_secs_f64()
     }
 }
 
@@ -1352,6 +1373,193 @@ fn truncate_label(label: &str) -> String {
     let mut out: String = first.chars().take(39).collect();
     out.push('\u{2026}');
     out
+}
+
+/// #872 (2): what the tree NAMES a child by.
+///
+/// A subtask's start label is `<prefix><node id> <title>`. The node id is a handle — `todo-ddda2…`
+/// names nothing — so the row drops it and shows the TITLE. The id stays in the raw label, which is
+/// what the footer's round row reads, so dropping it here costs the footer nothing.
+fn subtask_purpose(label: &str) -> String {
+    // The label is MODEL text, and the title is drawn straight onto the row — so it takes the
+    // terminal sanitizer first, exactly as the last action's target does below. Sanitizing
+    // before truncating also means the clip cannot land inside a sequence the renderer would
+    // then draw as its payload.
+    let label = sanitize_output_line(label);
+    let Some(rest) = label.strip_prefix(GRAPH_SUBTASK_LABEL) else {
+        return truncate_label(&label);
+    };
+    let mut parts = rest.splitn(2, ' ');
+    let _node = parts.next();
+    let title = parts.next().unwrap_or("").trim();
+    if title.is_empty() {
+        return truncate_label(rest);
+    }
+    truncate_label(title)
+}
+
+/// #872 (2): how long a last action's target may run, in cells.
+///
+/// Bounded because the target is a command line or a path: the row must stay one line so the title
+/// and the action are read together, and a whole command body would push the title off the pane.
+const LAST_ACTION_MAX: usize = 16;
+
+/// #872 (2): true when a word is shell setup rather than the program — the card's `$` prompt, or a
+/// leading `VAR=value` assignment.
+///
+/// `--flag=value` is NOT one: it starts with `-`, so it stays part of what the row shows.
+fn is_shell_prefix(word: &str) -> bool {
+    if word == "$" {
+        return true;
+    }
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.starts_with('-')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// #872 (3): a path word reduced to its FILE NAME, keeping any `:from-to` line span.
+///
+/// The row's window is 16 cells and `crates/jack-core/src/parser.rs` would spend all of them on
+/// directories that every other row already shares — leaving nothing that identifies the file.
+fn path_leaf(word: &str) -> String {
+    let (path, span) = match word.split_once(':') {
+        Some((path, span))
+            if !span.is_empty() && span.chars().all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            (path, Some(span))
+        }
+        _ => (word, None),
+    };
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    match span {
+        Some(span) if !leaf.is_empty() => format!("{leaf}:{span}"),
+        _ if !leaf.is_empty() => leaf.to_string(),
+        _ => word.to_string(),
+    }
+}
+
+/// #872 (2)(3): a child's last action for its row — `<Tool> <short sanitized target>`.
+///
+/// The target is model- and filesystem-authored text, so the terminal sanitizer runs on it: a raw
+/// OSC in a filename would otherwise write the operator's clipboard the moment the row was drawn.
+/// Whitespace is flattened so a multi-line input stays one row, and the target is cut at a word
+/// boundary — half a token reads as damage, one extra word reads as noise.
+///
+/// #872 (3): the summary is the CARD's header, which already spells `» read <path>` / `$ <cmd>`.
+/// The row supplies the tool name itself, so the card's glyph and that repeated tool word are
+/// dropped, and a path is shown by its file name: the row reads `Read parser.rs` rather than the
+/// `Read » read…` that named nothing.
+///
+/// A command's first words are its LEAST telling and, worse, they are where a secret rides:
+/// `PGPASSWORD=hunter2 psql`, `curl -H Authorization: Bearer …`. The 16-cell window lands inside
+/// the credential, so the row showed `PGPASSWORD=hunt…` and named nothing. Leading setup words are
+/// therefore stepped over, and when what remains still carries a credential the row names only the
+/// PROGRAM. Detection is [`jack_core::redact::redact_secrets`] — the scrubber the `--debug` log
+/// already uses — so this crate cannot grow a second secret list that drifts from it.
+fn last_action_line(name: &str, summary: &str) -> String {
+    let name = sanitize_output_line(name);
+    let flat = sanitize_output_line(summary)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut words: Vec<String> = flat
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect();
+    // The card's own one-glyph marker, then the tool spelling the row has already prefixed.
+    if words.first().is_some_and(|word| {
+        word.chars().count() == 1 && !word.chars().next().unwrap().is_alphanumeric()
+    }) {
+        words.remove(0);
+    }
+    if words
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case(&name))
+    {
+        words.remove(0);
+    }
+    // A path is the one target worth abbreviating rather than eliding.
+    if let Some(first) = words.first().filter(|word| word.contains('/')) {
+        let leaf = path_leaf(first);
+        words[0] = leaf;
+    }
+    if words.is_empty() {
+        return name;
+    }
+    // Where the program starts. A credential is only ever shown when it rides the program word
+    // itself, which the shortest useful target then is.
+    let program = words
+        .iter()
+        .position(|word| !is_shell_prefix(word))
+        .unwrap_or(words.len() - 1);
+    let body = &words[program..];
+    let shown: &[String] = if jack_core::redact::redact_secrets(&body.join(" ")) == body.join(" ") {
+        body
+    } else {
+        &body[..1]
+    };
+    let mut target = String::new();
+    for word in shown {
+        let projected = target.chars().count() + 1 + word.chars().count();
+        if !target.is_empty() && projected > LAST_ACTION_MAX {
+            break;
+        }
+        if !target.is_empty() {
+            target.push(' ');
+        }
+        target.extend(word.chars().take(LAST_ACTION_MAX));
+    }
+    // The ellipsis says the row is a window on something longer. Only text dropped from the END
+    // counts: a stepped-over setup prefix was omitted from the FRONT, so an ellipsis after the
+    // last word would claim there is more to come.
+    let whole = shown.join(" ");
+    if target.chars().count() < whole.chars().count() {
+        target.push('\u{2026}');
+    }
+    format!("{name} {target}")
+}
+
+/// #872 (3): a silence duration as the notice spells it — minutes once it is a minute long.
+///
+/// The threshold is 5 minutes by default, so a bare seconds figure always read `300s` and never
+/// got shorter as the child stayed quiet. Below a minute the seconds form still reads best, and the
+/// count is floored (not rounded) so the notice can never claim more silence than elapsed.
+fn stall_age(secs: f64) -> String {
+    if secs < 60.0 {
+        return format!("{secs:.0}s");
+    }
+    format!("{}m", (secs / 60.0).floor() as u64)
+}
+
+/// #872 (3): the ONE stall notice row, as drawn.
+///
+/// Split from the draw site so the wording is pinned by a unit test: it says what is KNOWN — that
+/// nothing has happened for a while — and then names the last action, which is what lets the
+/// operator decide whether the silence is a long call or a wedged child.
+fn stall_notice(secs: f64, what: &str) -> String {
+    format!(
+        "  \u{26a0} no new action for {} \u{b7} last: {what}",
+        stall_age(secs)
+    )
+}
+
+/// #872 (3): how long a child may go with no tool call before it is reported as stalled.
+const DEFAULT_SUBTASK_STALL_SECS: u64 = 300;
+
+/// The stall threshold, from `JACK_SUBTASK_STALL_SECS`; a malformed or zero value falls back.
+///
+/// A knob rather than a constant because the right figure is a property of the work — a two-minute
+/// grep is idle, a twenty-minute firewall apply is not — and a test needs it short.
+fn subtask_stall_secs() -> u64 {
+    std::env::var("JACK_SUBTASK_STALL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_SUBTASK_STALL_SECS)
 }
 
 /// A committed thinking block's footprint in the transcript (**T-24**).
@@ -3184,7 +3392,31 @@ impl<B: Backend> TuiUi<B> {
             // The frame this paints carries the held delta, so it starts the next budget interval.
             *self.stream_frame_at.lock().unwrap() = Some(Instant::now());
         }
+        self.sweep_stalls();
         self.draw();
+    }
+
+    /// #872 (3): mark every child that has gone quiet past the threshold as stalled, so the frame
+    /// this tick paints carries the notice.
+    ///
+    /// Run from the TICK rather than from an event, because the state being detected is the ABSENCE
+    /// of events — a child wedged in a 40-minute remote apply emits nothing at all, so nothing else
+    /// would ever run. Only the flag is set here; the row's own message is rendered from it, and it
+    /// sticks, so a caller that ticks at 30 fps paints one notice rather than one per frame.
+    ///
+    /// A finished or settled child is skipped: neither is expected to move again, and reporting
+    /// them would put a second line under a row that already has a verdict.
+    fn sweep_stalls(&self) {
+        let threshold = Duration::from_secs(subtask_stall_secs());
+        let mut agents = self.agent_rows.lock().unwrap();
+        for agent in agents.iter_mut() {
+            if agent.stalled || agent.finished.is_some() || agent.settled {
+                continue;
+            }
+            if agent.last_activity.elapsed() >= threshold {
+                agent.stalled = true;
+            }
+        }
     }
 
     /// #437: is a tool call executing right now? The runner's turn loop reads this to decide
@@ -8685,11 +8917,39 @@ impl<B: Backend> TuiUi<B> {
                     ),
                 };
                 agent_rows_at.push((out.len(), agent.agent_id.clone()));
-                out.push(Line::from(vec![
+                // #872 (2): the row says what the subtask IS FOR (its title) and what it last DID.
+                // `<Tool> <short target>` on the same line as the title, so the two are read
+                // together — the whole point is that a long remote change is followable from here.
+                // The count and clock stay to the right of it; an action wider than its bound is
+                // already cut at the event, so this cannot wrap the row.
+                let mut spans = vec![
                     Span::styled("\u{21e2} agent:", plain),
                     Span::styled(agent.kind.clone(), plain),
-                    Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
-                ]));
+                    Span::styled(format!(" \"{}\"", agent.label), style),
+                ];
+                if let Some(action) = &agent.last_action {
+                    spans.push(Span::styled(
+                        format!(" \u{b7} {action}"),
+                        Style::default().fg(theme.resolve(Token::DimDetail)),
+                    ));
+                }
+                spans.push(Span::styled(format!("   {mark}"), style));
+                // #872 (3): a child silent past the threshold gets ONE line under its row, naming
+                // what it was last doing — the state that had no signal before, so a wedged child
+                // and a working one looked identical. `agent.stalled` is a latch (cleared only by a
+                // fresh call), so this is one row per stall and not one per frame. Drawn on a live
+                // child only: a finished row already carries its verdict.
+                //
+                // The wording names SILENCE, not a wedged child: one long tool call emits nothing
+                // for its whole run, so `stalled` alone claimed more than the flag knows.
+                out.push(Line::from(spans));
+                if agent.stalled && agent.finished.is_none() && !agent.settled {
+                    let what = agent.last_action.as_deref().unwrap_or("no tool call yet");
+                    out.push(Line::from(Span::styled(
+                        stall_notice(agent.stall_secs(), what),
+                        dim,
+                    )));
+                }
                 // #472: the raw child tool calls are drawn ONLY on an explicit expand. A busy
                 // child emits `AgentToolCall` several times a second, and each of these rows is a
                 // full-width command line, so drawing them unconditionally is what made the pane
@@ -14451,7 +14711,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         agents.push(AgentRow {
                             agent_id: agent_id.clone(),
                             kind: kind.clone(),
-                            label: truncate_label(&label),
+                            // #872 (2): a subtask row names the PURPOSE (its title), not the
+                            // `todo-…` handle the label was built from — which names nothing.
+                            label: subtask_purpose(&label),
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
@@ -14459,6 +14721,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             settled: false,
                             children: Vec::new(),
                             tools: 0,
+                            // #872 (2)(3): no action yet, and the stall clock starts now — a child
+                            // slow to its first token is exactly the silent state the sweep is for.
+                            last_action: None,
+                            last_activity: Instant::now(),
+                            stalled: false,
                         });
                     }
                 }
@@ -14469,9 +14736,12 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // enter the round list.
                 if self.pool_wait.is_armed() {
                     if let Some(node) = label.strip_prefix(GRAPH_SUBTASK_LABEL) {
+                        // #872 (2): the label now carries the title after the node id, so the id is
+                        // only the FIRST whitespace-delimited field — passing the rest through would
+                        // key the footer row on `todo-x <title>`, which nothing matches.
                         self.pool_wait.set_row(
                             &agent_id,
-                            node.trim(),
+                            node.split_whitespace().next().unwrap_or(""),
                             crate::SubtaskState::Running,
                         );
                     }
@@ -14517,6 +14787,15 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                         agent.tools += 1;
                         agent.children.push(summary.clone());
+                        // #872 (2)(3): the call is the row's last action AND its activity clock.
+                        // Sanitized and cut short here, once, so the row never paints a whole
+                        // command body and the row and the stall notice cannot disagree. The target
+                        // is model- and filesystem-authored text, so the terminal sanitizer runs on
+                        // it — a raw OSC in a filename would otherwise execute when the row is drawn.
+                        agent.last_action = Some(last_action_line(&name, &summary));
+                        agent.last_activity = Instant::now();
+                        // A child that CALLS again is working again, so it earns its stall back.
+                        agent.stalled = false;
                         // Keep the tree's child list short; the count figure still tells the whole
                         // story and the tree is a liveness cue, not a log.
                         let excess = agent.children.len().saturating_sub(2);
@@ -14942,6 +15221,113 @@ mod tests {
             !drawn.contains("try git status"),
             "an explicit `None` must remove the suggestion row (#547):\n{drawn}"
         );
+    }
+
+    /// #872 (1): the subtask TITLE is model text and is drawn on the row, so it takes the terminal
+    /// sanitizer like the target does — a raw OSC in a title would otherwise reach the frame.
+    #[test]
+    fn a_subtask_title_is_sanitized_not_just_truncated() {
+        // An OSC-8 payload, the shape a model writes when it copies a link: ESC, `]8;;`, the URL,
+        // then BEL. Drawn raw these are control characters; the visible text must survive.
+        let label = format!(
+            "{GRAPH_SUBTASK_LABEL}todo-abc123 \u{1b}]8;;http://x/y\u{7}stage the deny rules\u{1b}]8;;\u{7}"
+        );
+        let purpose = subtask_purpose(&label);
+        assert!(
+            !purpose.contains('\u{1b}') && !purpose.contains('\u{7}'),
+            "the row title still carries control characters (#872 1): {purpose:?}"
+        );
+        assert!(
+            purpose.contains("deny rules"),
+            "sanitizing the title lost its text (#872 1): {purpose:?}"
+        );
+    }
+
+    /// #872 (2): the 16-cell target window landed inside a leading credential, so the row read
+    /// `PGPASSWORD=hunt…` and named no program. Setup words are stepped over, and a target that
+    /// still carries a credential is reduced to the program alone.
+    #[test]
+    fn a_last_action_never_shows_a_leading_secret() {
+        let env = last_action_line("Bash", "PGPASSWORD=hunter2 psql -c 'select 1'");
+        assert!(
+            !env.contains("hunter2"),
+            "the password reached the row (#872 2): {env:?}"
+        );
+        assert!(
+            !env.contains("PGPASSWORD"),
+            "the row is still spent on the assignment instead of the program (#872 2): {env:?}"
+        );
+        assert!(
+            env.contains("psql"),
+            "the row does not name the program that ran (#872 2): {env:?}"
+        );
+
+        let header = last_action_line(
+            "Bash",
+            "curl -H 'Authorization: Bearer sk-live-9911' https://api",
+        );
+        assert!(
+            !header.contains("sk-live-9911"),
+            "the bearer token reached the row (#872 2): {header:?}"
+        );
+        assert!(
+            header.contains("curl"),
+            "the row does not name the program (#872 2): {header:?}"
+        );
+
+        // A `$` prompt is setup and is stepped over; a `--flag=value` is NOT an assignment and
+        // stays part of the target. (The flag is kept short: the window is 16 cells, so a long one
+        // would be elided for length and prove nothing about the assignment rule.)
+        // A path shows its FILE name (#872 3): directories every row shares would spend the whole
+        // 16-cell window and identify nothing.
+        assert_eq!(last_action_line("Read", "src/tui.rs"), "Read tui.rs");
+        assert_eq!(
+            last_action_line("Bash", "$ grep -c deny"),
+            "Bash grep -c deny"
+        );
+        assert_eq!(
+            last_action_line("Bash", "grep --c=never deny"),
+            "Bash grep --c=never\u{2026}"
+        );
+
+        // The summary IS the card's header, which spells `» read <path>` — its own marker, then the
+        // tool name the row has already prefixed. Left in, the 16-cell window spent itself on
+        // `» read…` and named nothing. Both are dropped, and a path shows its FILE name so the
+        // cells identify it instead of re-spelling directories every row shares. A line span is
+        // kept, since that is what says the read was partial.
+        assert_eq!(
+            last_action_line("Read", "\u{bb} read crates/jack-core/src/parser.rs"),
+            "Read parser.rs"
+        );
+        // A short span fits the window, so this proves the span survives rather than being clipped:
+        assert_eq!(
+            last_action_line("Read", "\u{bb} read crates/jack-core/src/parser.rs:120-4"),
+            "Read parser.rs:120-4"
+        );
+    }
+
+    /// #872 (3): `stalled` claimed more than the flag knows — one long tool call emits nothing for
+    /// its whole run. The notice says what is actually observed, and spells a long silence in
+    /// minutes rather than a bare seconds count that never shrinks.
+    #[test]
+    fn the_stall_notice_says_no_new_action_in_minutes() {
+        let notice = stall_notice(300.0, "Bash sleep 60");
+        assert!(
+            notice.contains("no new action for 5m"),
+            "the notice does not name the silence in minutes (#872 3): {notice:?}"
+        );
+        assert!(
+            !notice.contains("stalled"),
+            "the notice still claims a stalled child (#872 3): {notice:?}"
+        );
+        assert!(
+            notice.contains("last: Bash sleep 60"),
+            "the notice does not name the last action (#872 3): {notice:?}"
+        );
+        // Below a minute the seconds form still reads best, and the count FLOORS so the notice
+        // can never claim more silence than has elapsed.
+        assert_eq!(stall_age(45.0), "45s");
+        assert_eq!(stall_age(119.0), "1m");
     }
 
     /// #547 RED: ACCEPTING the suggestion retires the row as well — `take_suggestion` is the
@@ -17281,10 +17667,15 @@ mod tests {
             row.contains("\u{2596} ") && row.contains("\u{b7} 1 tools"),
             "the compact row carries the spinner, elapsed and the tool count: \n{row}"
         );
-        // The whole point: no raw command text anywhere in the main view.
+        // #872: the last action IS on this one row, as `<Tool> <bounded target>`, and is not a
+        // second line under it — that is what the expanded panel is for.
         assert!(
-            !row.contains("grep -n") && !row.contains("src/agent.rs"),
-            "the main view must not draw a child's raw commands: \n{row}"
+            row.contains("\u{b7} Bash grep -n \"fn run\""),
+            "the row's action is what it last did: \n{row}"
+        );
+        assert!(
+            !row.contains("\u{2514}\u{2500} $ grep -n"),
+            "the raw call is not also a line under the row: \n{row}"
         );
         // A second call changes the count and nothing else in the row.
         ui.emit(UiEvent::AgentToolCall {
@@ -17300,8 +17691,16 @@ mod tests {
             "the tool count is the row's only moving field: \n{after}"
         );
         assert!(
-            !after.contains("grep -n") && !after.contains("src/agent.rs"),
-            "a second tool call must not add raw text to the main view: \n{after}"
+            after.contains("\u{b7} Read agent.rs"),
+            "the action moves to the newest call: \n{after}"
+        );
+        assert!(
+            !after.contains("grep -n"),
+            "only the last action is shown, not a growing list: \n{after}"
+        );
+        assert!(
+            !after.contains("\u{2514}\u{2500} $ "),
+            "still no separate command lines while collapsed: \n{after}"
         );
         // Expanding is an explicit opt-in, and it brings the commands back.
         assert!(!ui.agent_detail_expanded(), "the panel starts collapsed");

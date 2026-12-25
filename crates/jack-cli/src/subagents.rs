@@ -518,6 +518,14 @@ impl StopSlot {
 /// `Bash` call kill its own process group — before the task is aborted outright.
 const ADOPT_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// #872 (2): how much of a subtask's title rides on its start label.
+///
+/// The label is one line in a tree row that already spends columns on the glyph, the kind and the
+/// live mark, so the title is bounded here rather than left to the renderer: a title cut at DRAW
+/// time would differ between the row and the stall notice, and the two are read together. 60 chars
+/// names a task on a 120-column pane while still leaving the row's own figures their room.
+const SUBTASK_TITLE_MAX: usize = 60;
+
 /// The join half of a background spawn: everything a completed run needs in order to be reported,
 /// closed and settled.
 ///
@@ -2104,7 +2112,30 @@ pub fn agent_tool_runner(
                   declared: Option<Vec<String>>,
                   isolation: Option<jack_core::Isolation>| {
                 let spec = jack_core::SubagentSpec {
-                    description: format!("{}{id}", jack_tui::GRAPH_SUBTASK_LABEL),
+                    // #872 (2): the label carries the subtask's PURPOSE after the id. This string is
+                    // the only thing the child's tree row has to name it by, and it used to be the
+                    // bare id — `graph subtask todo-ddda2…` — which names nothing, so a 40-minute
+                    // firewall change read exactly like every other child. `subtask_prompt` opens
+                    // with the node's task text (#723 c), so the title is read off the brief's first
+                    // line rather than needing the graph here.
+                    //
+                    // The id stays FIRST so the footer can still split prefix-then-id and key its
+                    // round row; a brief with no title ends after the id and reads as before.
+                    description: {
+                        let title = prompt
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(SUBTASK_TITLE_MAX)
+                            .collect::<String>();
+                        if title.is_empty() {
+                            format!("{}{id}", jack_tui::GRAPH_SUBTASK_LABEL)
+                        } else {
+                            format!("{}{id} {title}", jack_tui::GRAPH_SUBTASK_LABEL)
+                        }
+                    },
                     prompt: prompt.to_string(),
                     subagent_type: None,
                     model: None,
