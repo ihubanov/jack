@@ -4290,7 +4290,20 @@ fn gate18_a_continued_session_renders_its_history() {
             "the completed turn was never persisted to disk before the session was killed (#244):\n{}",
             sess.grid_text()
         );
+        // The child is SIGKILLed by `Drop`, but the store's lock is released by the exiting
+        // process itself, which can lag the kill. Turn 2 resumes the SAME session and takes that
+        // lock, so without this wait it can open a session whose lock its predecessor still
+        // holds (#833).
         sess.quit(); // Ctrl-C ×2 → Quit (the session is already persisted); Drop kills the child
+        assert!(
+            sess.wait_exit(15),
+            "turn 1 did not exit on the Ctrl-C double-press before turn 2"
+        );
+        let id = sole_session_id(&home);
+        assert!(
+            wait_lock_free(&home, &id),
+            "turn 1 exited but never released its lock, so turn 2 could not continue it"
+        );
     }
     // Turn 2: --continue in the SAME home — the prior turn must render.
     let sess = Session::start_with(&base, &home, &["--continue"]);

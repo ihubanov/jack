@@ -288,8 +288,10 @@ impl PrivateDisplay {
         // instead of the counter walking upward forever. Then pick from what is left — sockets AND
         // surviving locks, because a lock naming a live server is a display that must be skipped.
         sweep_stale_displays();
-        let taken = taken_display_numbers();
-        let number = choose_display_number(&taken);
+        // The number is also **reserved** against this process's own launches (#833), not merely
+        // read from the sockets: the socket only appears once Xvfb has started, so two searches
+        // starting together would otherwise both see the number as free and both choose it.
+        let number = reserve_display_number();
         // #811: the cookie and its file are minted before the server starts, because the server
         // must be given `-auth` on the command line. A failure here is fatal to the launch: a
         // display without `-auth` is the very defect this closes, so there is no authless fallback.
@@ -297,11 +299,13 @@ impl PrivateDisplay {
         // observer who can read `/proc` (the pid) and knows the lowest free display number still
         // cannot predict the path and pre-create it.
         let cookie = random_cookie().map_err(|e| {
+            release_display_number(number);
             format!("WebSearch could not read /dev/urandom for the private display's cookie: {e}")
         })?;
         let auth_dir = auth_dir_for(number, &cookie);
         let auth_file = auth_dir.join(XAUTHORITY_FILE);
         let auth = mint_xauthority(&auth_dir, &auth_file, &cookie).map_err(|e| {
+            release_display_number(number);
             format!(
                 "WebSearch could not write the private display's Xauthority file ({}): {e}. It \
                  will not start the display unauthorised, because an unauthorised display is \
@@ -320,6 +324,7 @@ impl PrivateDisplay {
         let stderr_path = auth_dir.join(XVFB_STDERR_FILE);
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| {
             remove_auth_dir(&auth_dir);
+            release_display_number(number);
             format!(
                 "WebSearch could not open {} for the private display's error output: {e}. It will \
                  not start a display it cannot diagnose.",
@@ -334,6 +339,7 @@ impl PrivateDisplay {
             .map_err(|e| {
                 // The dir outlives a failed spawn only until this returns, so take it down now.
                 remove_auth_dir(&auth_dir);
+                release_display_number(number);
                 format!(
                     "WebSearch could not start its private display ({XVFB_BIN} at {}): {e}. It \
                      will not fall back to a visible window on your screen and will not run \
@@ -414,6 +420,32 @@ impl PrivateDisplay {
     }
 }
 
+/// Whether the socket and lock at `number` are still **this** server's to unlink (review F2).
+///
+/// [`reserve_display_number`] only knows this process's own reservations, and the on-disk guards
+/// (`socket_is_served`, `lock_is_stale`, the uid gate) are only consulted when *choosing* a number.
+/// Nothing re-checks at **drop** time, so two Jack processes can each come to hold `:n` — the reserve
+/// is per-process — and the second to drop then unlinks the first's socket and lock while that first
+/// server still runs. Its browser keeps working (a connected client survives the unlink) but the path
+/// is gone for anything connecting later, and the lock no longer names it.
+///
+/// So: a socket that still accepts says someone serves this display, and a lock naming a pid that is
+/// not `me` says the same. Either means the files stay; only the number is released.
+#[cfg(target_os = "linux")]
+#[must_use]
+fn teardown_is_ours(number: u32, me: u32) -> bool {
+    if socket_is_served(number) {
+        return false;
+    }
+    match lock_holder(number) {
+        // A lock naming the server we are tearing down is ours even once that pid is gone — this
+        // runs after the kill, so the holder is normally a zombie by now.
+        Some(pid) => pid == me || pid_is_dead_or_zombie(pid),
+        // No lock, or a lock already reaped: nothing names anybody, so neither file is a claim.
+        None => true,
+    }
+}
+
 impl Drop for PrivateDisplay {
     fn drop(&mut self) {
         self.child.kill().ok();
@@ -427,7 +459,21 @@ impl Drop for PrivateDisplay {
         // #811: after the kill, so nothing is left holding a cookie path into a directory that has
         // gone. The cookie is per-launch and worth nothing once the server is dead.
         #[cfg(target_os = "linux")]
-        remove_auth_dir(&self.auth_dir);
+        {
+            remove_auth_dir(&self.auth_dir);
+            // #833: the socket and the lock file name THIS server, so they go with it. Without this
+            // the number stays "taken" for good — the sweep counts sockets and locks, so a leak
+            // walks the counter up the whole run of a process (measured: 34 stale sockets, 0 live
+            // servers, one leaked per launch).
+            //
+            // Only while they are still ours (review F2): by number alone, a second Jack that chose
+            // the same display would unlink this server's socket and lock out from under it.
+            if teardown_is_ours(self.number, self.child.id()) {
+                let _ = std::fs::remove_file(socket_path(self.number));
+                let _ = std::fs::remove_file(lock_path(self.number));
+            }
+            release_display_number(self.number);
+        }
     }
 }
 
@@ -478,6 +524,34 @@ fn push_field(out: &mut Vec<u8>, bytes: &[u8]) {
     // here is far inside it (a hostname, a protocol name, a 16-byte cookie).
     out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(bytes);
+}
+
+/// Display numbers this process is currently using, so a racer never picks one already taken.
+#[cfg(target_os = "linux")]
+static RESERVED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserve a display number against both the live sockets and this process's own launches.
+///
+/// `taken_display_numbers` alone is racy *inside one process*: the socket and the lock only appear
+/// once `Xvfb` has started, so two threads starting at the same moment both see the number as free,
+/// both choose it, and the second then fails on the shared socket and on the auth directory.
+/// Holding the reservation from the choice until [`PrivateDisplay`]'s `Drop` is what makes the
+/// choice exclusive (#833).
+#[cfg(target_os = "linux")]
+fn reserve_display_number() -> u32 {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = taken_display_numbers();
+    taken.extend(reserved.iter().copied());
+    let number = choose_display_number(&taken);
+    reserved.push(number);
+    number
+}
+
+/// Give a reserved number back, whether the launch succeeded or not.
+#[cfg(target_os = "linux")]
+fn release_display_number(number: u32) {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    reserved.retain(|held| *held != number);
 }
 
 /// The `MIT-MAGIC-COOKIE-1` entry in the Xauthority file's binary format.
@@ -1325,12 +1399,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for Scratch {
         fn drop(&mut self) {
+            // Read before the child is given up: it is what `teardown_is_ours` compares the lock
+            // against, and `take` below leaves nothing to ask (#910 F2).
+            let me = self
+                .child
+                .as_ref()
+                .map_or_else(std::process::id, std::process::Child::id);
             if let Some(mut child) = self.child.take() {
                 child.kill().ok();
                 child.wait().ok();
             }
-            let _ = std::fs::remove_file(lock_path(self.number));
-            let _ = std::fs::remove_file(socket_path(self.number));
+            // Same rule as `PrivateDisplay`'s teardown (review F2): the tests share one `/tmp`, so
+            // a fixture must not unlink a socket and lock a real server may have taken over.
+            if teardown_is_ours(self.number, me) {
+                let _ = std::fs::remove_file(lock_path(self.number));
+                let _ = std::fs::remove_file(socket_path(self.number));
+            }
         }
     }
 
@@ -1614,6 +1698,66 @@ mod tests {
         assert!(
             !lock_path(ours.number).exists() && !socket_path(ours.number).exists(),
             "our own stale display must still be swept in the same pass"
+        );
+    }
+
+    /// The teardown rule (#910 F2): a drop unlinks the socket and lock only while they are still
+    /// this server's own.
+    ///
+    /// The number reserve is per process and the on-disk guards are consulted only when *choosing* a
+    /// number, so nothing re-checks them at drop time: two Jack processes can each come to hold `:n`,
+    /// and the second to drop unlinks the first's socket and lock while that server still runs.
+    ///
+    /// Three arms, because the rule has three. Ambiguity resolves to "leave it": an extra file costs
+    /// a higher display number next time, an unlinked one strands a running server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_teardown_only_unlinks_what_is_still_its_own() {
+        let _serial = sweep_serial();
+        let me = std::process::id();
+
+        // Nothing at all: neither file names anybody, so neither one is a claim.
+        let bare = Scratch::new(11);
+        assert!(
+            teardown_is_ours(bare.number, me),
+            "with no socket and no lock there is nothing to steal, so both may go"
+        );
+
+        // A socket that still accepts: something serves this display, whoever holds it. This is the
+        // second-Jack shape the rule exists for.
+        let served = Scratch::new(12);
+        let listener = std::os::unix::net::UnixListener::bind(socket_path(served.number))
+            .expect("the serving socket must bind");
+        assert!(
+            !teardown_is_ours(served.number, me),
+            "a socket that answers belongs to a live server and must survive the unlink"
+        );
+        drop(listener);
+
+        // A lock naming a live pid that is not us: `:n` is someone else's even with no socket. The
+        // lock names our own pid while a *different* pid is passed as the dropper, which is exactly
+        // the relation two Jack processes have to each other's files; no Xvfb is needed to stage it.
+        let foreign = Scratch::new(13);
+        leave_stale_socket(foreign.number);
+        std::fs::write(lock_path(foreign.number), format!("{me}\n"))
+            .expect("the lock must be writable");
+        assert!(
+            !teardown_is_ours(foreign.number, me.wrapping_add(1)),
+            "a lock naming a live pid that is not the dropper must be left alone"
+        );
+
+        // And a lock naming a dead pid is ours to reclaim — the ordinary state a moment after the
+        // kill, which is why a dead holder must not read as "someone else's".
+        let dead = Scratch::new(14);
+        leave_stale_socket(dead.number);
+        std::fs::write(
+            lock_path(dead.number),
+            format!("{}\n", certainly_dead_pid()),
+        )
+        .expect("the lock must be writable");
+        assert!(
+            teardown_is_ours(dead.number, me),
+            "a lock whose holder is gone is this display's own leftover and must go"
         );
     }
 
