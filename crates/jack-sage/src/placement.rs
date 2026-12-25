@@ -2265,6 +2265,24 @@ sleep 600
         engine
     }
 
+    /// #874: wait (bounded) for the stand-in to record its pid, then clear the file so the caller
+    /// measures its own run rather than this one's.
+    #[cfg(target_os = "linux")]
+    fn wait_for_the_recorded_pid(dir: &Path) {
+        let path = dir.join("engine.pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if text.trim().parse::<u32>().is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the stand-in never recorded its pid even with a warm-up run");
+    }
+
     #[cfg(target_os = "linux")]
     fn recorded_group(dir: &Path) -> u32 {
         let path = dir.join("engine.pid");
@@ -2294,12 +2312,19 @@ sleep 600
             &dir,
             "llama-server",
             &format!(
-                "#!/bin/sh\ntrap '' TERM\necho \"Available devices:\"\n\
+                "#!/bin/sh\ntrap '' TERM\necho $$ > {}\necho \"Available devices:\"\n\
                  echo \"  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)\"\n\
-                 echo $$ > {}\nsleep 600\n",
+                 \nsleep 600\n",
                 dir.join("engine.pid").display()
             ),
         );
+        // #874: prove the stand-in actually runs before the clock starts. `devices_from` begins its
+        // deadline the instant it is called, so on a loaded box the probe could give up before the
+        // script had been scheduled even once - no pid file, and `recorded_group` panicked "never
+        // recorded its pid" on a probe that had done nothing wrong (1 in 6 measured). The warm-up's
+        // pid is cleared so `recorded_group` reads the one the measured run writes.
+        let _ = devices_from(&engine, Duration::from_secs(5));
+        wait_for_the_recorded_pid(&dir);
         let _ = devices_from(&engine, Duration::from_millis(300));
 
         let group = recorded_group(&dir);
@@ -2324,12 +2349,19 @@ sleep 600
             &dir,
             "llama-server",
             &format!(
-                "#!/bin/sh\necho \"Available devices:\"\n\
+                "#!/bin/sh\necho $$ > {}\necho \"Available devices:\"\n\
                  echo \"  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)\"\n\
-                 echo $$ > {}\n(sleep 600 &)\n",
+                 \n(sleep 600 &)\n",
                 dir.join("engine.pid").display()
             ),
         );
+        // #874: prove the stand-in actually runs before the clock starts. `devices_from` begins its
+        // deadline the instant it is called, so on a loaded box the probe could give up before the
+        // script had been scheduled even once - no pid file, and `recorded_group` panicked "never
+        // recorded its pid" on a probe that had done nothing wrong (1 in 6 measured). The warm-up's
+        // pid is cleared so `recorded_group` reads the one the measured run writes.
+        let _ = devices_from(&engine, Duration::from_secs(5));
+        wait_for_the_recorded_pid(&dir);
         let devices = devices_from(&engine, Duration::from_secs(5));
         // `as_ref` so the message below can still borrow it: `map` would consume `devices`.
         assert_eq!(
