@@ -424,21 +424,22 @@ fn tokenize(command: &str) -> Result<Vec<Token>, Refusal> {
                 if chars.peek() == Some(&'&') {
                     chars.next();
                     // `>&1` / `2>&-`: an fd duplication, not a file target. `>&word` is `&>word`.
-                    let mut dup = false;
-                    if let Some(&next) = chars.peek() {
-                        dup = next.is_ascii_digit() || next == '-';
-                    }
-                    if dup {
-                        while let Some(&next) = chars.peek() {
-                            if next.is_ascii_digit() || next == '-' {
-                                chars.next();
-                            } else {
-                                break;
-                            }
+                    // The bound is the WHOLE word — a first-character peek allows `>&0x1`, which
+                    // bash opens as a file (see `is_descriptor_word`).
+                    let mut dup = String::new();
+                    while let Some(&next) = chars.peek() {
+                        if next.is_whitespace() || matches!(next, '|' | '&' | ';' | '>' | '<') {
+                            break;
                         }
+                        dup.push(next);
+                        chars.next();
+                    }
+                    if crate::readonly::is_descriptor_word(&dup) {
                         tokens.push(Token::DupRedirect);
                     } else {
                         tokens.push(Token::OutRedirect);
+                        // The word was consumed above; hand it back as the target.
+                        tokens.push(Token::Word(dup));
                     }
                 } else {
                     if chars.peek() == Some(&'>') {
@@ -1065,6 +1066,10 @@ mod tests {
             "echo x > src/main.rs",
             "echo x >> /w/src/main.rs",
             "echo x >& src/main.rs",
+            // #907: a digit-leading word is not automatically a descriptor — bash opens a file
+            // named after it, so the whole-word bound has to reach the fence too.
+            "echo x >&0x1",
+            "echo x >&1x",
             // #907: `-c` keys that run a program, and `--exec-path` in both its forms — the
             // subcommand is a read, but the global option can execute before it ever runs.
             "git -c core.pager='sh -c \"rm -rf x\"' log -1 --oneline",
