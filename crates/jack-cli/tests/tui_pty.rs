@@ -28095,10 +28095,7 @@ fn gate871_typing_while_the_background_panel_is_open_is_visible_and_queues() {
     //     untouched and the message "just disappeared".
     sess.send(b"\r");
     await_or_block!(
-        sess.wait_until(|s| {
-            let t = s.grid_text();
-            t.contains(TYPED) && t.contains("queued")
-        }),
+        sess.wait_until(|s| acked(s, TYPED).is_some()),
         "the submitted text was not acknowledged anywhere on the frame (#871): the issue requires \
          input to queue VISIBLY or be refused with a visible reason, never to vanish:\n{}",
         sess.grid_text()
@@ -28117,5 +28114,169 @@ fn gate871_typing_while_the_background_panel_is_open_is_visible_and_queues() {
          presentation over a drop:\n{third}"
     );
     witness("input typed under the open ^B panel is visible, acknowledged and delivered");
+    sess.quit();
+}
+// ---------------------------------------------------------------------------
+// #871, the issue's first two comments — the ^B panel is NOT open here (that
+// half shipped as #887). The turn is held on a real GRAPH SUBTASK (the pool
+// dispatches it, so its row says `graph subtask <id>`), and the operator
+// typed, pressed `ctrl+k`, and pressed `esc` once; the report is that the
+// typing produced no queued line and neither key did anything.
+//
+// The pool matters to fidelity: a pooled wait is the one shaped by #744's
+// `await_graph_pool`, which YIELDS to a queued prompt rather than blocking it,
+// so a plain foreground child would exercise a different seam.
+//
+// Each key gets its own test, because each leaves the session in a different
+// state — one session cannot press all three and still measure the first.
+// ---------------------------------------------------------------------------
+
+/// A session whose turn is blocked on a dispatched pool subtask, held open by a
+/// `sleep` in that child. Returns once the `graph subtask ` row is on the frame,
+/// so every key below is pressed against a provably busy turn.
+fn busy_on_a_pool_subtask(tag: &str) -> Session {
+    let home = private_home(tag);
+    let todos = serde_json::json!({
+        "todos": [{"content": "G871 hold this open", "status": "pending", "activeForm": "holding"}]
+    })
+    .to_string();
+    // `serve_seq` serves these strictly in order across every request, children
+    // included: the plan, then the held child's shell, then its ack, then the
+    // lead's. The `sleep` is what keeps the row Running for the whole window — and it must outlast
+    // the probe: at 30 s it expired under the typing, the turn ended mid-measurement and Enter met a
+    // turn that was no longer busy (the row read `✔ 30s` and the footer `waiting for you`).
+    // #868: a foreground reader-less `sleep` needs the allow marker.
+    let base = serve_seq(vec![
+        text_tool_body("G871_PLAN", "g871_todo", "TodoWrite", &todos),
+        text_tool_body(
+            "G871_HOLD",
+            "g871_sleep",
+            "Bash",
+            "{\"command\":\"sleep 180  # jack:allow-shell\"}",
+        ),
+        text_turn_body("G871_SUBTASK_DONE"),
+        text_turn_body("G871_LEAD_DONE"),
+    ]);
+    // `JACK_GRAPH` on and a width above one: the pilot's gate, without which
+    // `pool_workers()` is 1 and no pool is ever dispatched.
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_GRAPH", "1"),
+            ("JACK_GRAPH_MAX_WORKERS", "2"),
+        ],
+        &[],
+    );
+    submit(&sess, "plan it and run the first item");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(jack_tui::GRAPH_SUBTASK_LABEL)),
+        "the pool never dispatched a `graph subtask ` row, so the turn is not provably blocked on \
+         a graph subtask and the keys below would measure a different seam:\n{}",
+        sess.grid_text()
+    );
+    sess
+}
+
+/// The frame line carrying `needle`, trimmed — the receipt a probe prints so the evidence in the
+/// log is the operator-visible outcome itself and not just the word "ok".
+fn drew(sess: &Session, needle: &str) -> String {
+    sess.grid_text()
+        .lines()
+        .find(|l| l.contains(needle))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_else(|| "<line not found>".to_string())
+}
+
+/// The frame line that carries `needle` and ACKNOWLEDGES it — the same line must say `queued` or
+/// `delivered` (#904). Both are an acknowledgement: a prompt the turn reached before the frame was
+/// read is rewritten to `delivered at <clock>`. The word has to be on the typed line, not anywhere
+/// on the frame, or an unrelated row's `queued` would satisfy the probe.
+fn acked(sess: &Session, needle: &str) -> Option<String> {
+    sess.grid_text()
+        .lines()
+        .find(|l| l.contains(needle) && (l.contains("queued") || l.contains("delivered")))
+        .map(|l| l.trim().to_string())
+}
+
+/// (a) A prompt typed into a busy turn must be visible while typing and visibly
+/// QUEUED on Enter — never silently swallowed.
+#[test]
+fn gate218_input_typed_into_a_busy_turn_is_visible_and_queues() {
+    let _serial = pty_lock();
+    let sess = busy_on_a_pool_subtask("871b-busy-typing");
+
+    const TYPED: &str = "TYPED_871_BUSY";
+    for ch in TYPED.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(TYPED)),
+        "what was typed into a turn blocked on a graph subtask never appeared on the frame (#871) \
+         — the operator is typing blind:\n{}",
+        sess.grid_text()
+    );
+
+    // The no-acknowledgement arm: the draft is on the frame and is NOT acknowledged yet, so the
+    // predicate below can genuinely fail — it does not pass on the text alone.
+    assert!(
+        acked(&sess, TYPED).is_none(),
+        "the draft read as already acknowledged before Enter was pressed: {:?}",
+        drew(&sess, TYPED)
+    );
+
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| acked(s, TYPED).is_some()),
+        "a prompt submitted into a turn blocked on a graph subtask was not acknowledged anywhere on \
+         the frame (#871): the issue requires input to queue VISIBLY, never to vanish:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "input typed into a busy turn is visible and visibly acknowledged — the frame drew {}",
+        format_args!("{:?}", acked(&sess, TYPED).unwrap_or_default()),
+    ));
+    sess.quit();
+}
+
+/// (b) ONE `esc` must abort a turn blocked on a graph subtask, and say so.
+#[test]
+fn gate219_esc_aborts_a_turn_blocked_on_a_graph_subtask() {
+    let _serial = pty_lock();
+    let sess = busy_on_a_pool_subtask("871c-busy-esc");
+
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("cancelled by the user")),
+        "a single `esc` did nothing to a turn blocked on a graph subtask (#871) — the turn was \
+         never aborted:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "one esc aborts a turn blocked on a graph subtask — the frame drew {}",
+        format_args!("{:?}", drew(&sess, "cancelled by the user")),
+    ));
+    sess.quit();
+}
+
+/// (c) `ctrl+k` must stop the running subtask, and say how many it stopped.
+#[test]
+fn gate220_ctrl_k_stops_a_graph_subtask_on_a_busy_turn() {
+    let _serial = pty_lock();
+    let sess = busy_on_a_pool_subtask("871d-busy-ctrl-k");
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` did nothing to a turn blocked on a graph subtask (#871) — the subtask was not \
+         stopped and the key was never acknowledged:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "ctrl+k stops a graph subtask on a busy turn — the frame drew {}",
+        format_args!("{:?}", drew(&sess, "stopped 1 agent")),
+    ));
     sess.quit();
 }
