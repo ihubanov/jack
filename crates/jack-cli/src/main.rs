@@ -234,6 +234,9 @@ mod herdr_cmd;
 // instead of waiting for a wrapper to run `herdr register`. UNCONDITIONAL for the same reason as
 // `herdr_cmd`: jack-herdr is dep-light, so the default rustc-1.87 build stays green.
 mod herdr_launch;
+// `--bridge-fd`: the same stream, served on a descriptor a local supervisor passed at launch.
+// UNCONDITIONAL so that a build which cannot serve it still refuses it by name.
+mod bridge_fd;
 // #470: the poll witness for an adopted background helper — gated with `subagents`, its only
 // caller, so a default build compiles it nowhere.
 #[cfg(feature = "live-transport")]
@@ -507,6 +510,14 @@ struct Cli {
     /// `--input-format=stream-json` + `--output-format=stream-json`).
     #[arg(long = "replay-user-messages", action = ArgAction::SetTrue)]
     replay_user_messages: bool,
+
+    // The process that launched Jack drives this session: `bridge_fd` holds the contract. A list so
+    // that a repeated flag is refused by the same check, in the same words, as every other misuse,
+    // and hyphen values so that a negative number is.
+    /// Serve the session stream on this inherited socket, for a local supervisor (Unix only; needs
+    /// `--input-format=stream-json` + `--output-format=stream-json`).
+    #[arg(long = "bridge-fd", value_name = "n", allow_hyphen_values = true)]
+    bridge_fd: Vec<String>,
 
     /// Override verbose mode from config. Accepted, and required by the stream-json output
     /// contract; Jack does not gate its own output on it.
@@ -1639,6 +1650,17 @@ fn debug_file_env_is_unset(current: Option<&str>) -> bool {
 }
 
 fn main() -> ExitCode {
+    // `--bridge-fd` is checked before anything else runs: the runtime below owns connected sockets
+    // of its own, and one of them could pass for the descriptor of a launch that forgot to pass it.
+    let parsed = Cli::try_parse();
+    let bridge = match parsed.as_ref().map(bridge_fd::Bridge::claim) {
+        Ok(Ok(bridge)) => bridge,
+        Ok(Err(refusal)) => {
+            eprintln!("{refusal}");
+            return ExitCode::from(1);
+        }
+        Err(_) => None,
+    };
     // #396: the runtime is built by hand (not `#[tokio::main]`) so its teardown is BOUNDED. On ^D
     // the process used to block forever joining a worker stuck reading a pipe a background agent's
     // still-live shell command held open — the terminal never came back.
@@ -1658,8 +1680,8 @@ fn main() -> ExitCode {
     // it do. Installed FIRST so it is active for every path, including the early refusals.
     sage_node::install_shutdown_teardown();
     let code = runtime.block_on(async {
-        match Cli::try_parse() {
-            Ok(cli) => run(cli).await,
+        match parsed {
+            Ok(cli) => run(cli, bridge).await,
             Err(err) => report(err),
         }
     });
@@ -1769,7 +1791,7 @@ fn begin_session() {
 }
 
 /// Carry out a parsed invocation.
-async fn run(mut cli: Cli) -> ExitCode {
+async fn run(mut cli: Cli, bridge: Option<bridge_fd::Bridge>) -> ExitCode {
     // #912: collapse a `--plugin-dir` that repeats the same directory. This is the FIRST thing
     // `run` does, before any arm reads the flag, because every surface below — the `agents`
     // roster, the `--dump-*` arms, the session prep and the assembled `roots` alike — must agree
@@ -2744,8 +2766,12 @@ async fn run(mut cli: Cli) -> ExitCode {
     // network call at all. Placed after the local staged flip so a build already on disk from an
     // earlier background pass is preferred over a fresh download, and before the pane install and
     // any session start.
+    //
+    // Not with `--bridge-fd`: the descriptor is close-on-exec, so it would not survive the re-exec.
+    // Leaving it open across one would hand it to a build that may not know the flag, and to
+    // whatever that build starts.
     #[cfg(any(feature = "live-transport", feature = "tui"))]
-    {
+    if bridge.is_none() {
         let _ = crate::update::update_on_launch(&crate::update::Layout::default_prefix());
     }
 
@@ -2760,9 +2786,18 @@ async fn run(mut cli: Cli) -> ExitCode {
     // `None` outside a herdr pane. Dropping `_herdr` reports the final `unknown`.
     let _herdr_state = _herdr.as_ref().map(herdr_launch::Advertisement::state);
     // #350: the stream publisher, when one was advertised. Held for the session's lifetime.
-    let _herdr_stream = _herdr
-        .as_ref()
-        .and_then(herdr_launch::Advertisement::publisher);
+    // With `--bridge-fd` it is the inherited descriptor's instead: `attach` above returned `None`,
+    // because the flag is refused inside a pane.
+    let _herdr_stream = match bridge.map(|bridge| bridge.serve(&plan.id)).transpose() {
+        Ok(Some(stream)) => Some(stream),
+        Ok(None) => _herdr
+            .as_ref()
+            .and_then(herdr_launch::Advertisement::publisher),
+        Err(err) => {
+            eprintln!("error: --bridge-fd: the stream could not be served: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     // (Both update hooks ran ABOVE, before `herdr_launch::attach`.)
 
@@ -3953,6 +3988,7 @@ fn render_option(flag: &str) -> String {
         "--output-format" => "--output-format <format>".into(),
         "--input-format" => "--input-format <format>".into(),
         "--effort" => "--effort <level>".into(),
+        "--bridge-fd" => "--bridge-fd <n>".into(),
         other => other.to_string(),
     }
 }

@@ -2441,6 +2441,7 @@
         "--allow-no-guardrails": "Offer bypassing permission checks as an available option",
         "--allowed-tools": "Pre-approve tools for this session (a pre-approval list, not a whitelist)",
         "--append-system-prompt": "Append text to the default system prompt for this session",
+        "--bridge-fd": "Serve the session stream on this inherited socket, for a local supervisor (Unix only; needs `--input-format=stream-json` + `--output-format=stream-json`)",
         "--continue": "Continue the most recent conversation in the current directory",
         "--debug": "Enable debug mode, optionally filtered by category",
         "--debug-file": "Write debug logs to this file (implies --debug)",
