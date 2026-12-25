@@ -1084,9 +1084,15 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
     let mut stdout = Vec::new();
     loop {
         match output.recv_timeout(Duration::from_millis(250)) {
-            Ok(read) => {
-                stdout = read;
-                break;
+            // #874: chunks arrive as they are read, so KEEP them. An EMPTY chunk is the reader's EOF
+            // marker; the reader used to send once, at EOF, so everything it held was dropped whenever
+            // EOF failed to arrive (a grandchild holding the pipe) - on a child that had exited 0 with
+            // its list already written.
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                stdout.extend_from_slice(&chunk);
             }
             // the drain thread is gone: whatever it had is already in `stdout`
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1100,17 +1106,33 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<(ExitStatus, V
     status.map(|status| (status, stdout))
 }
 
-/// Read one child pipe to EOF on its own thread, sending what was read when the pipe closes.
+/// Drain one child pipe on its own thread, sending each chunk as it is read (#874).
+///
+/// Chunked rather than one `read_to_end`, because a pipe can outlive the child that wrote to it: a
+/// grandchild keeps the write end open, EOF never comes, and a reader that only sends at EOF hands
+/// back nothing at all - the probe's already-printed device list included. An EMPTY chunk marks EOF.
 fn drain_pipe_to(
     pipe: Option<impl Read + Send + 'static>,
     sink: mpsc::Sender<Vec<u8>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut read = Vec::new();
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut read);
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // A dropped receiver (the stderr sink nobody reads) must NOT end the drain:
+                        // the pipe has to stay open for the child's lifetime, or its own writes
+                        // start failing with EPIPE.
+                        let _ = sink.send(buf[..n].to_vec());
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
         }
-        let _ = sink.send(read);
+        let _ = sink.send(Vec::new());
     })
 }
 
@@ -2170,9 +2192,11 @@ sleep 600
         assert_eq!(inventory, Inventory::Unavailable);
 
         // Kill the sleeper so the test does not leak it.
-        let _ = Command::new("pkill")
-            .args(["-f", &engine.display().to_string()])
-            .status();
+        // The sleeper escaped the probe's group, so the probe's kill cannot reach it: take it down by
+        // the pid the stand-in recorded. `pkill -f "sleep 600"` would also hit another test's sleeper.
+        if let Ok(pid) = std::fs::read_to_string(dir.join("sleeper.pid")) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2321,6 +2345,56 @@ sleep 600
             "a successful probe left its process group running: {left:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #874: a probe whose output is already printed must not be reported as "no devices".
+    ///
+    /// The stand-in below does exactly what the test at `placement.rs:2311` stands in for — prints the
+    /// list, then leaves a `sleep 600` behind and exits 0. The `setsid` is what makes the failure
+    /// deterministic: the sleeper leaves the probe's process group, so `kill(-pgid)` cannot close the
+    /// stdout pipe, the bounded read runs to its full deadline against an EMPTY buffer and the
+    /// received bytes are discarded with the status. `devices_from` then says `Some([])`, and the
+    /// devices assertion fails on a machine that answered correctly.
+    ///
+    /// The budget is the shipped one (5 s) so this measures the real code path, not a tightened one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_keeps_the_output_it_already_printed_when_its_pipe_holder_survives_the_kill() {
+        const RUNS: usize = 3;
+        let dir = unique_scratch("probe-escaped-holder");
+        let engine = install_probe(
+            &dir,
+            "llama-server",
+            &format!(
+                "#!/bin/sh\necho \"Available devices:\"\n\
+                 echo \"  CUDA0: NVIDIA GeForce MX130 (1995 MiB, 1578 MiB free)\"\n\
+                 echo $$ > {}\nsetsid sh -c 'echo $$ >> {}; exec sleep 600' &\nexit 0\n",
+                dir.join("engine.pid").display(),
+                dir.join("sleeper.pid").display(),
+            ),
+        );
+        let mut kept = 0;
+        for i in 0..RUNS {
+            let devices = devices_from(&engine, Duration::from_secs(5));
+            match devices.as_ref().map(|d| d.len()) {
+                Some(1) => kept += 1,
+                other => eprintln!("iteration {i}: a printed list was thrown away -> {other:?}"),
+            }
+        }
+        // The sleeper escaped the probe's group, so the probe's own kill cannot reach it: take it
+        // down by the pid the stand-in recorded ("pkill -f" would also hit another test's sleeper).
+        for pid in std::fs::read_to_string(dir.join("sleeper.pid"))
+            .unwrap_or_default()
+            .lines()
+        {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            kept, RUNS,
+            "the probe reported no devices although the stand-in had printed them and exited 0: \
+             {kept}/{RUNS} kept the list (#874)"
+        );
     }
 
     /// A non-CUDA GPU yields no Ollama CUDA library; autodetect must own that choice.
