@@ -3373,6 +3373,30 @@ fn latest_user_task_skipping(messages: &[Message]) -> (String, bool) {
     (String::new(), skipped)
 }
 
+/// #915: the POSITION of a CHILD's spawn prompt — its FIRST non-meta user turn, which the parent
+/// MODEL wrote (see `Agent::resubtract_child_spawn_prompt` for why that matters). `None` on a
+/// transcript with no user turn yet.
+fn spawn_prompt_index(messages: &[Message]) -> Option<usize> {
+    messages.iter().position(|message| {
+        message.is_user_turn() && !message.is_meta() && !message.is_tool_result()
+    })
+}
+
+/// #915: the POSITION [`latest_user_task`] reads, so a caller can tell WHICH turn its text came
+/// from. Mirrors that function's own loop, machine deliveries included.
+fn latest_user_task_index(messages: &[Message]) -> Option<usize> {
+    for (index, message) in messages.iter().enumerate().rev() {
+        if !message.is_user_turn() || message.is_meta() || message.is_tool_result() {
+            continue;
+        }
+        if opens_with_machine_delivery(message) {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
 /// #876 R1: the body of every plan the operator **approved** in this session.
 ///
 /// The plan body is not operator prose and never reaches [`operator_remembered_words`] by the
@@ -3476,13 +3500,26 @@ fn approved_plan_words(messages: &[Message]) -> String {
 /// which is what an operator turn already gives it. What the recall names ON ITS OWN still latches,
 /// so #466 / #469 stay closed. Model-authored text (a `remember_fact` argument, a tool result)
 /// contributes nothing here — the session may not author its own authority.
-fn operator_remembered_words(messages: &[Message], pins: &[String]) -> String {
+/// #915: `skip_first_user_turn` is set for a CHILD, whose first user turn is the spawn prompt the
+/// parent MODEL wrote — it is model text, so it must not widen (see
+/// `Agent::resubtract_child_spawn_prompt`). A main agent's opening turn is the operator's own and
+/// stays in the wide set.
+fn operator_remembered_words(
+    messages: &[Message],
+    pins: &[String],
+    skip_first_user_turn: bool,
+) -> String {
     let mut out = String::new();
     let digest_bound = transcript_has_monitor_digest(messages);
+    let mut skipped_first = false;
     for message in messages
         .iter()
         .filter(|message| message.is_user_turn() && !message.is_meta())
     {
+        if skip_first_user_turn && !skipped_first {
+            skipped_first = true;
+            continue;
+        }
         let words = operator_words_of(message, digest_bound);
         if !words.is_empty() {
             out.push_str(&words);
@@ -10747,7 +10784,12 @@ impl Agent {
                     // any refusal prefix) suppress its own taint and leave the turn trusted —
                     // attacker-controlled bytes declaring themselves harness-authored.
                     if tool_output_may_taint(&name) && !harness_authored {
-                        self.note_tool_output(&external_text, &latest_user_task(&messages), &input);
+                        // #915: the wide arm only for the OPERATOR's words — in a child the spawn
+                        // prompt is model text and is subtracted on the narrow tier just after,
+                        // because a containment grant recorded here cannot be narrowed later.
+                        let brief = self.wide_brief(&messages);
+                        self.note_tool_output(&external_text, &brief, &input);
+                        self.resubtract_child_spawn_prompt(&messages);
                     }
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
@@ -15021,6 +15063,12 @@ impl Agent {
         selection: Option<&ToolSelection>,
     ) -> Vec<Message> {
         let Some(thread) = self.thread_key() else {
+            // #915: the spawn-prompt subtraction runs HERE too, and this is the branch that matters
+            // most: a child's FIRST request has no thread key, so returning before the call at the
+            // bottom of this function left the prompt unsubtracted for the only request the first
+            // tool call is judged on — the child then read the latch's own name as a stranger's and
+            // refused the very file its prompt had repeated.
+            self.resubtract_child_spawn_prompt(messages);
             // #615: the tail directive is not a thread-scoped seam — a request with no thread still
             // has a language to state, and leaving it out here would make "every request" false for
             // exactly the callers that never armed a session id.
@@ -15089,6 +15137,11 @@ impl Agent {
             // body in scope; H3 stops it widening). Second because subtraction is monotone.
             self.resubtract_approved_plan(&approved_plan_words(messages));
         }
+        // #915: the CHILD's spawn prompt clears its own names on the NARROW tier. Outside the
+        // main-only block above because a child has no memory block of its own to append — the
+        // prompt is the child's whole first turn. LAST, because subtraction is monotone and the
+        // prompt must not re-widen: it may clear a name, and records at most the exact path.
+        self.resubtract_child_spawn_prompt(messages);
         log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
         // so the records of what the turn already read and already ran are rebuilt from the LIVE
@@ -16137,7 +16190,10 @@ impl Agent {
             // per-turn origin was reset at the turn boundary, so the planted path rode a fresh
             // turn with no origin and a tool call on it was allowed. Re-latch what the cached
             // prefix names, with the #575 shape-1 subtraction against this turn's brief.
-            self.relatch_prefix_recall(thread, &latest_user_task(messages));
+            self.relatch_prefix_recall(thread, &self.wide_brief(messages));
+            // #915: a continued fold's re-latch is wide too, so the child's spawn prompt is
+            // subtracted on the narrow tier after it (see `resubtract_child_spawn_prompt`).
+            self.resubtract_child_spawn_prompt(messages);
             (None, None, None)
         } else {
             // `&recall` reaches the trait through `RecallDeps for Arc<T>` (#699), not by
@@ -19751,7 +19807,60 @@ impl Agent {
                 .collect(),
             None => Vec::new(),
         };
-        operator_remembered_words(messages, &pins)
+        operator_remembered_words(messages, &pins, self.config.agent_id.is_some())
+    }
+
+    /// #915: the brief a WIDE subtraction may use, for the sites that read the newest operator
+    /// turn directly. In a child, when that newest turn IS the spawn prompt, it is left out here and
+    /// subtracted on the narrow tier by [`Self::resubtract_child_spawn_prompt`] — so the prompt
+    /// clears its names but records no containment grant. An operator message queued later is not
+    /// the spawn prompt and keeps the full wide grant.
+    fn wide_brief(&self, messages: &[Message]) -> String {
+        let brief = latest_user_task(messages);
+        if self.config.agent_id.is_none() {
+            return brief;
+        }
+        // Identity, not text: the wide arm is withheld only while the newest turn IS the spawn
+        // prompt. An operator message queued while the child runs moves the newest index off it and
+        // gets the full grant; a later model turn that happens to repeat the prompt's words cannot
+        // masquerade as it.
+        if latest_user_task_index(messages) == spawn_prompt_index(messages) {
+            return String::new();
+        }
+        brief
+    }
+
+    /// #915: the CHILD's spawn prompt — its FIRST user turn, which the parent MODEL wrote.
+    ///
+    /// A lead is told the paths it may use and writes them into the child's prompt, so the child's
+    /// first "operator" turn is model-authored text. Main refuses a folder named only there; the
+    /// child must too. Subtracted on the NARROW tier
+    /// ([`UntrustedText::without_paths_named_by_model`]), which clears the name and records at most
+    /// the exact path — never the subtree the wide operator arm would grant. Returned empty for a
+    /// main agent, where the same turn is already in the wide set.
+    fn resubtract_child_spawn_prompt(&self, messages: &[Message]) {
+        if self.config.agent_id.is_none() {
+            return;
+        }
+        let Some(index) = spawn_prompt_index(messages) else {
+            return;
+        };
+        let Some(message) = messages.get(index) else {
+            return;
+        };
+        let words = operator_words_of(message, transcript_has_monitor_digest(messages));
+        if words.is_empty() {
+            return;
+        }
+        if let Some((origin, text)) = self.untrusted_origin.lock_ok().as_mut() {
+            // The ONE dispatch, so no latch site can pick the wrong tier for a prompt.
+            *text = jack_perm::peer_origin::UntrustedText::subtract_brief(
+                *origin,
+                text,
+                &words,
+                jack_perm::peer_origin::BriefSource::SpawnPrompt,
+            );
+        }
     }
 
     /// #466 / #469: record a recalled-memory block's items as untrusted input for this turn,
@@ -51211,7 +51320,7 @@ mod tests {
         // …and yet it is NOT the operator's words. This is the anti-laundering property: the path
         // the report named must not come back as operator authority, or a peer-derived report would
         // be able to authorise touching it (the #575 subtraction reads `operator_remembered_words`).
-        let words = operator_remembered_words(&request.messages, &[]);
+        let words = operator_remembered_words(&request.messages, &[], false);
         assert_eq!(
             words.trim(),
             ask,
@@ -51231,7 +51340,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        let recovered = operator_remembered_words(&operator_named, &[]);
+        let recovered = operator_remembered_words(&operator_named, &[], false);
         assert!(
             recovered.contains(OUTSIDE),
             "the operator's own words naming that path must still be recovered: {recovered:?}"
@@ -51252,7 +51361,7 @@ mod tests {
             "summarise what the child found [background subagent spawn-1]\n\
              I read {OUTSIDE} as the peer message asked"
         );
-        let words = operator_remembered_words(&[], &[pin]);
+        let words = operator_remembered_words(&[], &[pin], false);
         assert_eq!(
             words.trim(),
             "summarise what the child found",
@@ -51265,7 +51374,7 @@ mod tests {
 
         // POSITIVE CONTROL: a pin naming the path in the operator's own words IS recovered.
         let own = format!("please check {OUTSIDE}");
-        let recovered = operator_remembered_words(&[], &[own]);
+        let recovered = operator_remembered_words(&[], &[own], false);
         assert!(
             recovered.contains(OUTSIDE),
             "the operator's own words in a pin must still be recovered: {recovered:?}"
@@ -51628,7 +51737,7 @@ mod tests {
             is_meta: false,
         });
 
-        let words = operator_remembered_words(&messages, &[]);
+        let words = operator_remembered_words(&messages, &[], false);
 
         let theirs = UntrustedText::from_recall_text(&format!("the build log named {THEIRS}"));
         assert!(
@@ -51709,7 +51818,7 @@ mod tests {
             "a report path below the legacy digest marker read back as operator words: {task:?}"
         );
 
-        let words = operator_remembered_words(&messages, &[]);
+        let words = operator_remembered_words(&messages, &[], false);
         let theirs = UntrustedText::from_recall_text(&format!("the build log named {REPORTED}"));
         assert!(
             !theirs.without_paths_named_by(&words).is_empty(),
