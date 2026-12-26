@@ -668,9 +668,12 @@ pub struct DrainLock {
     _armed: bool,
 }
 
-/// Off Linux there is no `flock` (and `libc` is Linux-only in this crate, #357), so the lock is
-/// process-local — the same reduction `jack-core`'s team lock makes off Unix. One static, so a
-/// `Drop` releases exactly what `try_acquire` took.
+/// Off Linux there is no `flock`, so the lock is process-local — the same reduction `jack-core`'s
+/// team lock makes off Unix. One static, so a `Drop` releases exactly what `try_acquire` took.
+///
+/// `libc` itself is gated on `cfg(unix)` in `Cargo.toml`, not on Linux (#871 L3, correcting #357):
+/// macOS has `libc` but is not Linux, so it lands HERE and inherits the process-local guard — and
+/// with it the cross-process double submit #561 finding 5 exists to stop.
 #[cfg(not(target_os = "linux"))]
 static LOCAL_DRAIN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -835,12 +838,21 @@ pub fn note_replacing(record: &Path, new_id: &str) {
 }
 
 /// How many drains have already failed to classify one record (#561).
+///
+/// #871 L2: a sidecar that exists but cannot be read counts as **already deferred**, never as zero.
+/// Zero means "not tried yet", and an unparsable file is not that: read as zero, the record looked
+/// fresh on every drain, so it was never deferred and could never reach the ceiling either — one
+/// target writing this counter in another form disarmed both limits for its whole queue. The answer
+/// stays below `OUTBOX_UNCLASSIFIED_MAX`, so the record keeps its grace instead of being
+/// dead-lettered on sight.
 #[must_use]
 pub fn attempts(record: &Path) -> u32 {
-    std::fs::read_to_string(attempts_path(record))
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+    let Ok(text) = std::fs::read_to_string(attempts_path(record)) else {
+        return 0;
+    };
+    text.trim()
+        .parse::<u32>()
+        .unwrap_or(crate::wire::OUTBOX_DEFER_AFTER)
 }
 
 /// Record one more unclassifiable drain of a record, returning the new count (#561).
@@ -1439,6 +1451,34 @@ mod tests {
         );
     }
 
+    /// #871 L2: a sidecar this build cannot read must not read as ZERO. `attempts()` parsed the
+    /// file and fell back to 0 on failure, so an unreadable sidecar made the record look fresh on
+    /// every drain: it was never deferred, it held the queue behind it, and it could not reach the
+    /// deferral threshold or the ceiling at all. A target that writes the sidecar in another form
+    /// (the off-unix writers did not always agree) hit this for every record.
+    ///
+    /// An unreadable sidecar counts as ALREADY DEFERRED: at `OUTBOX_DEFER_AFTER`, so it stops
+    /// holding the queue, but short of `OUTBOX_UNCLASSIFIED_MAX`, so it keeps its grace instead of
+    /// being dead-lettered on sight.
+    #[test]
+    fn an_unreadable_attempts_sidecar_reads_as_deferred_not_zero() {
+        let dir = scratch("unreadable-attempts");
+        let record = spool(&dir, "sage_remember", br#"{"content":"x"}"#).unwrap();
+        std::fs::write(attempts_path(&record), b"true\n").unwrap();
+        assert_eq!(
+            attempts(&record),
+            crate::wire::OUTBOX_DEFER_AFTER,
+            "an unreadable sidecar must not read as a fresh record"
+        );
+        assert!(
+            attempts(&record) < crate::wire::OUTBOX_UNCLASSIFIED_MAX,
+            "and it must stay short of the ceiling, or it is dead-lettered on sight"
+        );
+        // Zero stays zero: a record with no sidecar has genuinely not been tried.
+        std::fs::remove_file(attempts_path(&record)).unwrap();
+        assert_eq!(attempts(&record), 0);
+    }
+
     /// #582: the unlink that removes a delivered record is synced to the queue directory, the
     /// same durability step [`publish_record`] takes on the other side of the queue.
     ///
@@ -1493,7 +1533,8 @@ mod tests {
     /// The sidecars are truncated and refilled in place, so without `O_NOFOLLOW` an attacker who
     /// can write the queue directory points `<record>.attempts` at any file the operator can
     /// write and the next failed drain truncates it. With it the open is refused, so the target
-    /// keeps its bytes and the record merely loses that one counter.
+    /// keeps its bytes and the record merely loses that one counter — which, being unreadable now
+    /// rather than absent, reads as already deferred (#871 L2) instead of as never tried.
     #[cfg(unix)]
     #[test]
     fn a_symlink_planted_at_a_sidecar_is_not_followed() {
@@ -1513,10 +1554,13 @@ mod tests {
             b"secret bytes that must survive",
             "the symlink's target must not be truncated and refilled"
         );
+        // #871 L2: the target holds prose, not a number, so it is an UNREADABLE sidecar and reads
+        // as already deferred — not as 0. That is exactly the "merely loses that one counter"
+        // outcome: the count is not restored, but the record is not treated as never tried either.
         assert_eq!(
             attempts(&record),
-            0,
-            "the read-back follows the link and finds no counter there"
+            crate::wire::OUTBOX_DEFER_AFTER,
+            "the refused open leaves the counter unreadable, which reads as deferred"
         );
 
         let _ = std::fs::remove_file(&outside);

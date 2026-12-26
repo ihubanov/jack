@@ -55,6 +55,8 @@ rustls = { version = "0.23", default-features = false, features = [
 # (#561) and `flock`/`O_CLOEXEC` on the outbox lock are plain Unix. `PR_SET_PDEATHSIG`/`prctl`
 # (#489 rule 2) is the Linux-only part, and it gates itself at the call site.
 # TARGET-SCOPED to `unix`, as `jack-core`, `jack-config` and `jack-dynmem` do: Windows has no
-# `libc`, and the callers all carry a `cfg(not(unix))` fallback.
+# `libc`. The private-file helpers (`ensure_private_dir`, `create_private_file`, `write_private`) do
+# carry a `cfg(not(unix))` fallback; the outbox `DrainLock` does NOT — it is `target_os = "linux"`,
+# so a non-Linux target gets the process-local guard instead of `flock` (#871 L3).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
