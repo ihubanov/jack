@@ -112,6 +112,39 @@ pub(crate) fn dotdot_refusal(tool: &str, file_path: &str) -> Option<String> {
     ))
 }
 
+/// Whether the path is a format in which entity spelling is the NORM, so the hint would be noise.
+fn spells_entities(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("html" | "htm" | "xml" | "svg" | "md" | "markdown")
+    )
+}
+
+/// #939: ONE advisory line when `new_text` spells an entity the text before it did not, in a file
+/// whose format does not spell entities on purpose.
+///
+/// The usual case is a model writing `&amp;` into a `.rs` file where a literal `&` was meant. The
+/// FIRST entity found wins, so the line stays one line. It never changes the text and never refuses
+/// — the write has already happened by the time this is called.
+pub(crate) fn entity_hint(new_text: &str, prior: &str, path: &std::path::Path) -> Option<String> {
+    if spells_entities(path) {
+        return None;
+    }
+    const ENTITIES: &[(&str, char)] = &[
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+    ];
+    ENTITIES.iter().find_map(|(entity, meant)| {
+        (new_text.contains(entity) && !prior.contains(entity))
+            .then(|| format!("\nThis text contains `{entity}`: was `{meant}` meant?"))
+    })
+}
+
 /// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
 ///
 /// The refusal itself is byte-pinned, so the evidence cannot live in it. This names the path the
@@ -454,8 +487,10 @@ impl Tool for Edit {
             ledger::line_span(old_string),
             ledger::line_span(new_string),
         );
+        // #939: advisory only, so it is appended AFTER the write has landed and never refuses.
+        let hint = entity_hint(new_string, old_string, &path).unwrap_or_default();
         Outcome::Ok {
-            content: format!("The file {file_path} has been updated successfully."),
+            content: format!("The file {file_path} has been updated successfully.{hint}"),
             data: Some(json!({
                 "filePath": file_path,
                 "oldString": old_string,
@@ -833,6 +868,98 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "now-present\n");
+    }
+
+    /// #939 part 2: a new string that spells an entity the old one did not, in a plain-source
+    /// file, gets ONE advisory line. The write still lands and the text itself is untouched.
+    #[tokio::test]
+    async fn an_entity_in_the_new_text_gets_one_advisory_line() {
+        let path = file("hint.rs", "let a = 1 + 2;\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("an advisory line never refuses: {out:?}");
+        };
+        assert!(content.contains("was `&` meant?"), "{content}");
+        assert_eq!(
+            content.lines().count(),
+            2,
+            "exactly one added line: {content}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let a = a &amp; b;\n",
+            "the text is written as given, the hint changes nothing"
+        );
+    }
+
+    /// The mirror: text with no entity gets no extra line, so the hint is not permanent noise.
+    #[tokio::test]
+    async fn a_new_text_without_an_entity_gets_no_line() {
+        let path = file("noent.rs", "let a = 1;\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "1", "new_string": "2" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("expected Ok, got {out:?}")
+        };
+        assert_eq!(
+            content.as_str(),
+            format!("The file {} has been updated successfully.", path.display())
+        );
+    }
+
+    /// A file that ALREADY spells the entity is where the model meant it, so no line.
+    #[tokio::test]
+    async fn an_entity_already_in_the_old_text_gets_no_line() {
+        let path = file("hadent.rs", "let a = x &amp;&amp; y;\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "&amp;&amp;", "new_string": "&amp;&amp; z" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("expected Ok, got {out:?}")
+        };
+        assert_eq!(
+            content.as_str(),
+            format!("The file {} has been updated successfully.", path.display())
+        );
+    }
+
+    /// In HTML/XML/SVG/Markdown an entity is the NORM, so the hint would be noise and stays off.
+    #[tokio::test]
+    async fn an_entity_in_a_markup_file_gets_no_line() {
+        let path = file("page.html", "a\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "a", "new_string": "a &amp; b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("expected Ok, got {out:?}")
+        };
+        assert_eq!(
+            content.as_str(),
+            format!("The file {} has been updated successfully.", path.display())
+        );
     }
 
     /// #895 repro: a real `Read` THROUGH THE TOOL, sharing the ledger, must license the `Edit`.
