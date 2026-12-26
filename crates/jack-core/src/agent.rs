@@ -3457,6 +3457,159 @@ fn latest_user_task(messages: &[Message]) -> String {
     latest_user_task_skipping(messages).0
 }
 
+/// The folded peer-inbox opener (`fold_peer_inbox`). A peer delivery, but never one of
+/// [`MACHINE_DELIVERIES`]: the fold replaces the wire frame with a rendered SECTION, so the frame
+/// test cannot see it and the block would otherwise read as an unknown frame.
+const PEER_INBOX_FOLD: &str = "[peer inbox]";
+
+/// Who a delivery frame says asked, or `None` when the opening bytes are not a delivery at all.
+fn delivery_source(head: &str) -> Option<crate::graph_workers::AskSource> {
+    use crate::graph_workers::AskSource;
+    if head.starts_with("<peer-message from=")
+        || head.starts_with("<cross-session-message")
+        || head.starts_with(PEER_INBOX_FOLD)
+    {
+        Some(AskSource::Peer)
+    } else if MACHINE_DELIVERIES
+        .iter()
+        .any(|delivery| head.starts_with(delivery))
+    {
+        Some(AskSource::Machine)
+    } else {
+        None
+    }
+}
+
+/// #924 review (F-1'): whether the lead was AT REST before `index` — i.e. whether the delivery at
+/// `index` OPENS a turn rather than being folded into one already running.
+///
+/// The one-step neighbour test this replaces was blind on every iteration after the first. A fold
+/// runs in the TOOL ROUND, never at a turn boundary, so the message just before the pushed block is
+/// that round's tool result — the old guard asked for an operator message there and missed, and the
+/// peer's text then became the ask for every row planned later in the same turn. The label stayed
+/// honest (it said `Peer`); the brief's content did not.
+///
+/// "At rest" is read from the nearest earlier message that says something about the turn at all. A
+/// delivery, a report or a harness line are exactly the things that arrive DURING a turn, so they are
+/// walked past rather than consulted. What is left decides: an assistant message with no tool call
+/// (the lead answering, so the turn ended) or nothing earlier at all is at rest; a tool result, or an
+/// operator message with no answer after it, is a turn still running.
+fn lead_was_at_rest_before(messages: &[Message], index: usize) -> bool {
+    for earlier in messages[..index].iter().rev() {
+        // A turn is still running: the fold continues it rather than opening one.
+        if earlier.is_tool_result() || (earlier.is_user_turn() && !earlier.is_meta) {
+            return false;
+        }
+        // An earlier delivery, report or harness line says nothing either way.
+        if earlier.is_meta {
+            continue;
+        }
+        // The lead's own reply. Without a call it is the turn ending; with one, a round is running.
+        return !earlier
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+    }
+    true
+}
+
+/// #924 (3): the ask that OPENED the turn being planned, and who asked it, for the subtree brief.
+///
+/// [`latest_user_task`] deliberately SKIPS a machine delivery so the task identity does not flip on
+/// a peer's arrival. The BRIEF has the opposite need: it must describe the turn that actually opened
+/// this one, because that is the text the plan was made from — and a peer's "merge it" reported as
+/// the operator's own words is what mislabelled the whole tree below it.
+///
+/// #924 review (F-1): on every live route a delivery is META (`fold_peer_inbox`, `peer_wake`'s
+/// `as_message` and `fold_background_reports` all push `is_meta: true`), so requiring a non-meta
+/// turn stepped over them all and stamped the row with the OLDER operator request — the label
+/// machinery was inert on the live path. A peer delivery or a schedule IS an opening here and is
+/// labelled for what it is. What is NOT an opening is a harness line (a reminder, a planner steer, a
+/// `[report-back]`) — those are the harness speaking *during* a turn, so they are walked past.
+///
+/// #924 review (second pass): **the lead's own reports are walked past too.** A report from the
+/// lead's own helper or background shell (`REPORT_MARKER`, `SHELL_REPORT_MARKER`) looked like an
+/// opening and was labelled `Machine` with the report as the ask — but the lead then goes on with the
+/// operator's request, and a row planned after it carried the report text and LOST the request. A
+/// helper without the request is the very defect #924 is about. So a report is no opening: the walk
+/// continues and the row keeps the request the work belongs to, with that request's own label. A
+/// report that lands while an operator turn is open is merged into that turn's blocks anyway, and one
+/// arriving with no turn open pushes its own meta turn whose head is the marker, so the harness skip
+/// below already carries it past. Peer and schedule/cross-session openings keep their label.
+///
+/// **Order, and why a folded peer stays the operator's.** A turn the operator opened, into which a
+/// peer inbox is folded AFTER their message, is still the operator's turn. An earlier revision
+/// claimed that falls out of the SEAM and needed nothing here — the install runs at the top of the
+/// lead turn (`apply_planner_split`) while both folds run in the tool rounds after it. That held only
+/// for the FIRST round. The install runs before EVERY request, so on the second round onward the
+/// install sees the fold already in place, and with the previous message being that round's tool
+/// result the one-step test missed and the peer's text replaced the operator's request for every row
+/// planned later in the turn (#924 review F-1').
+///
+/// So the scan decides it, by [`lead_was_at_rest_before`]: a delivery OPENS a turn only when the
+/// lead had come to rest. A fold after a tool result, or after an unanswered operator message, is
+/// walked past and the row keeps the request the work belongs to. Only where the lead had answered
+/// and stopped does a delivery become the ask, with its own label.
+///
+/// META is still honoured where it means authorship: the label never claims the operator's own words
+/// for a meta turn. A meta turn that is neither a delivery nor a harness marker is a frame or a
+/// merge this code does not know, and falls to the cautious `Session` label (#924 review (4)).
+///
+/// The LABEL is all this decides. What counts as operator WORDS for #915 and #932 is unchanged:
+/// `live_ask_index` still excludes `is_meta`, so the planner's arrival seats exactly where it did.
+fn latest_task_and_source(
+    messages: &[Message],
+) -> Option<(String, crate::graph_workers::AskSource)> {
+    use crate::graph_workers::AskSource;
+    let digest_bound = transcript_has_monitor_digest(messages);
+    for (index, message) in messages.iter().enumerate().rev() {
+        if !message.is_user_turn() || message.is_tool_result() {
+            continue;
+        }
+        let head = match message.content.first() {
+            Some(ContentBlock::Text { text }) => text.trim_start().to_string(),
+            _ => String::new(),
+        };
+        // A delivery is an OPENING and is labelled for what it is. This has to come BEFORE the
+        // harness skip below, because every delivery prefix is also a `HARNESS_MARKERS` entry —
+        // ordered the other way the skip walks past every live route and stamps the older operator
+        // request, which is exactly the mislabelling #924 exists to stop.
+        if let Some(source) = delivery_source(&head) {
+            let ask = head.trim_end().to_string();
+            // …unless it was folded into a turn the operator already had open (#924 review,
+            // second pass). The fold pushes its block AFTER their message, so the previous message
+            // being their own UN-ANSWERED turn is what says the delivery continued the turn rather
+            // than opening one. The seam order bears this out: the install runs at the top of the
+            // lead turn and both folds run later, in the tool round.
+            if !lead_was_at_rest_before(messages, index) {
+                continue;
+            }
+            if !ask.trim().is_empty() {
+                return Some((ask, source));
+            }
+            continue;
+        }
+        // A harness line landed during this turn: keep walking back to the opening.
+        if message.is_meta
+            && message
+                .content
+                .first()
+                .is_some_and(block_opens_with_harness_marker)
+        {
+            continue;
+        }
+        if message.is_meta {
+            let ask = head.trim_end().to_string();
+            return (!ask.trim().is_empty()).then_some((ask, AskSource::Session));
+        }
+        let ask = operator_words_of(message, digest_bound);
+        if !ask.trim().is_empty() {
+            return Some((ask, AskSource::Operator));
+        }
+    }
+    None
+}
+
 /// [`latest_user_task`], and whether the search had to step OVER a machine delivery to reach the
 /// turn it returned (#819 security review, MEDIUM).
 ///
@@ -14900,11 +15053,37 @@ impl Agent {
         // measured as `trigger=arrival stalled=6` → `auto-dispatch reason=worker-loop`. The planner
         // itself still may not fire on turn 0 (that rule is about the bootstrap request, and it is
         // still enforced below); only the arrival bookkeeping moves ahead of it.
+        // #924 (1)-(3): the opening request of THIS turn, so a row planned in it is stamped with
+        // what actually asked for it — and the folders it names reach the children that serve it.
+        //
+        // #924 review (F-1): at the START of every lead turn, not only on an operator arrival. A
+        // turn a peer or a machine opened never fires `take_arrival` (`live_ask_index` excludes
+        // `is_meta`, and every live delivery is meta), so inside the arrival arm the brief was
+        // never installed from one at all — the row kept the older operator ask, or carried none.
+        // Installing here is a cell write and no model call, so a turn that plans nothing pays
+        // nothing. Only the LABEL is decided here: `take_arrival` still seats where it did, so
+        // #915, #932 and the planner's arrival treat exactly the words they treated before.
+        //
+        // #924 (3): LEAD ONLY. The cell is one for the whole process, so a CHILD's turn used to
+        // overwrite the operator's request with the model-written spawn prompt and then call it
+        // "the operator asked for this, in their own words". A child does not install at all; a
+        // lead installs, and says who asked when the turn was a peer's or a machine's.
+        //
+        // Lifting a ctrl+k hold is no longer done here (#932): the dispatch seam owns that, and
+        // only after the lead has read a message that came after the key.
+        if self.config.agent_id.is_none() {
+            if let Some((ask, source)) = latest_task_and_source(messages) {
+                crate::graph_workers::install_session_brief(&ask, source);
+                jack_graph::workers::set_current_ask(&ask, source.label());
+            } else {
+                jack_graph::workers::clear_current_ask();
+            }
+        }
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
             self.quarantine_superseded(observer, turns);
-            // #796: the brief IS the goal, and it is written here — before the gate is ever asked,
-            // so the plan the arrival trigger buys has an anchor to spawn against. Without it the
+            // #796: the brief IS the goal, and it must be written before the gate is ever asked, so
+            // the plan the arrival trigger buys has an anchor to spawn against. Without it the
             // inference is spent and dropped: `spend_decomposition` finds no goal, cannot write the
             // spawn edge, and reports the plan as prose only. That was the measured shape
             // (`inference trigger=stagnation ready=0`, zero graph subtasks in 3h20m).
@@ -45736,6 +45915,488 @@ mod tests {
             !pins[0].text.contains("do not merge"),
             "the peer's constraint was not adopted as the user's objective"
         );
+    }
+
+    /// A plain user turn, as the operator's own ask arrives.
+    fn operator_turn(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    /// A meta user turn — how every live delivery arrives.
+    fn delivered_turn(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: true,
+        }
+    }
+
+    /// #924 review (F-1) route 1 of 3 — `fold_peer_inbox`. A turn a PEER opened must be labelled
+    /// for the peer, never stamped with the older operator request as "in their own words".
+    ///
+    /// Before the fix the picker required a non-meta turn, and every live delivery is meta, so it
+    /// stepped straight over this block and returned the operator's older ask — which is the whole
+    /// mislabelling. The row is built on the REAL fold, not a hand-made meta message.
+    ///
+    /// The operator's turn is ANSWERED here (an assistant message follows it), which is what makes
+    /// the peer block its own opening rather than a continuation of theirs — see
+    /// `a_peer_folded_after_the_operator_turn_leaves_it_the_operators` for the other side.
+    #[tokio::test]
+    async fn a_turn_opened_by_a_peer_inbox_fold_is_labelled_for_the_peer() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-924-f1-peer".into()),
+                ..Default::default()
+            },
+        );
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        let agent = agent.with_peer_inbox(inbox.clone());
+
+        let mut messages = vec![
+            operator_turn("rename the crate"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done.".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
+        agent.fold_peer_inbox(&mut messages, &[]);
+        let folded = messages.last().expect("the fold pushed a turn");
+        assert!(
+            folded.is_meta,
+            "precondition: the fold's block is meta, which is why the old picker skipped it"
+        );
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Peer,
+            "the peer opened this turn, so the label says peer: {ask:?}"
+        );
+        assert!(
+            ask.contains("do not merge"),
+            "and the ask is the peer's, not the operator's older one: {ask:?}"
+        );
+        // The label only: what counts as operator WORDS is untouched (#915/#932).
+        assert_eq!(
+            latest_user_task(&messages),
+            "rename the crate",
+            "the operator's words are still the objective the arrival seats on"
+        );
+    }
+
+    /// #924 review (F-1) route 2 of 3 — a machine delivery that is NOT one of the peer frames. The
+    /// turn is a schedule's or another session's, so it may never be called the operator's own words,
+    /// and it must still beat the older operator ask as the OPENING of this turn.
+    #[tokio::test]
+    async fn a_turn_opened_by_a_machine_delivery_is_labelled_for_the_machine() {
+        // The lead ANSWERED and stopped, so the delivery opens a turn of its own — the same at-rest
+        // boundary the fold row uses. Without the answer the delivery reads as folded into the
+        // operator's still-open turn and this row would be asserting the wrong thing.
+        let messages = vec![
+            operator_turn("rename the crate"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done.".into(),
+                }],
+                is_meta: false,
+            },
+            delivered_turn("<task-notification id=\"t1\">build 42 failed</task-notification>"),
+        ];
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Machine,
+            "a schedule or another session opened this turn: {ask:?}"
+        );
+        assert!(
+            ask.contains("build 42 failed"),
+            "the ask is the delivery's: {ask:?}"
+        );
+    }
+
+    /// #924 review (F-1) route 3 of 3 — `fold_background_reports`, the live report route.
+    ///
+    /// A report that arrives with no user turn open becomes a NEW meta turn. It is NOT an opening:
+    /// the lead goes on with the operator's request after reading it, and a row planned then would
+    /// carry the report and lose the request (a helper without the request is the #924 defect). So
+    /// the walk goes past the report and the row keeps the operator's ask and the operator label.
+    #[tokio::test]
+    async fn a_background_report_does_not_become_the_ask() {
+        let channel = NotificationChannel::new();
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-924-f1-report".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel.clone());
+
+        // The operator asked; the model has answered, so no user turn is open for the fold to merge
+        // into and the report pushes its own turn.
+        let mut messages = vec![
+            operator_turn("rename the crate"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done.".into(),
+                }],
+                is_meta: false,
+            },
+        ];
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-924-f1", "rename the crate"),
+            report: "the crate is renamed and builds".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: None,
+        });
+        let folded = agent.fold_background_reports(&mut messages);
+        assert!(folded.is_some(), "precondition: the report folded in");
+        assert!(
+            messages.last().is_some_and(|last| last.is_meta),
+            "precondition: a report with no open turn lands as its own META turn"
+        );
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Operator,
+            "the operator's request is kept, not replaced by the report: {ask:?}"
+        );
+        assert!(
+            ask.contains("rename the crate"),
+            "the request the work belongs to is the ask: {ask:?}"
+        );
+        assert!(
+            !ask.contains("crate is renamed"),
+            "and the report text did not become the ask: {ask:?}"
+        );
+    }
+
+    /// #924 review (second pass): a turn the OPERATOR opened, into which a peer inbox is folded
+    /// after their message, stays the operator's turn.
+    ///
+    /// The order does this, and it is the real seam order: the install runs at the top of the lead
+    /// turn while both folds run later, in the tool round (`fold_background_reports` then
+    /// `fold_peer_inbox`). So the ask is installed from the operator's message before the peer block
+    /// exists. Row through the REAL fold: the peer block is the newest user turn and the label must
+    /// still be the operator's.
+    #[tokio::test]
+    async fn a_peer_folded_after_the_operator_turn_leaves_it_the_operators() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-924-order".into()),
+                ..Default::default()
+            },
+        );
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        let agent = agent.with_peer_inbox(inbox.clone());
+
+        let mut messages = vec![operator_turn("rename the crate")];
+        inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
+        agent.fold_peer_inbox(&mut messages, &[]);
+        assert!(
+            messages[1]
+                .user_text()
+                .starts_with(crate::peer_inbox::PEER_INBOX_PREFIX),
+            "precondition: the peer block is folded in and is the newest user turn"
+        );
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Operator,
+            "the operator opened this turn; the folded peer did not: {ask:?}"
+        );
+        assert!(
+            ask.contains("rename the crate") && !ask.contains("do not merge"),
+            "the ask is the operator's, not the folded peer's: {ask:?}"
+        );
+    }
+
+    /// #924 review (F-1'): the same rule, but through the REAL LOOP, where the install runs on every
+    /// request rather than once.
+    ///
+    /// This is the row the earlier revision could not have: `a_peer_folded_after_the_operator_turn…`
+    /// folds by hand and reads once, so it never reaches a second `apply_planner_split` and the
+    /// one-step neighbour test looks correct. Live, the install runs before EVERY lead request, so on
+    /// the round after the fold it sees the peer block with that round's tool result before it,
+    /// misses the operator message, and the peer's text becomes the ask for every row planned later
+    /// in the turn. The label stayed honest; the brief's content did not.
+    ///
+    /// The shape is the measured one: the operator asks, one tool round runs, a peer item is folded
+    /// in that round, and the next round plans a row. That row must carry the operator's request and
+    /// the operator label.
+    #[tokio::test]
+    async fn a_peer_folded_after_a_tool_round_does_not_take_the_ask_for_the_next_round() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-924-f1p-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_ready(2, &dir);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Round 1 is a TOOL round, so the fold seam is reached at all; round 2 is the round
+                // that plans, and is where the defect showed.
+                .with_script(probe_tool_round())
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("done")),
+        );
+        let split = RecordingSplit::new(Some("do s0 first, then s1"));
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+        .with_planner_split(Some(split))
+        .with_peer_inbox(inbox.clone());
+
+        // Queued BEFORE the run: the fold runs in the tool round, which is the position under test —
+        // the peer block lands after the operator's message and after that round's tool result.
+        inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
+
+        let run = agent
+            .run_with(vec![operator_turn("rename the crate")], None)
+            .await
+            .expect("the turn completes");
+
+        assert!(
+            run.messages.iter().skip(1).any(|message| message
+                .user_text()
+                .starts_with(crate::peer_inbox::PEER_INBOX_PREFIX)),
+            "precondition: the peer really was folded mid-turn, after a tool result"
+        );
+        // Resolved off the run's OWN messages rather than the process-wide brief cell: other tests in
+        // this binary install and clear that cell in parallel, so a global read is a race and this
+        // row went red once for it. `latest_task_and_source` is the exact function the install
+        // calls, so the assertion still lands on the seam under test.
+        let (ask, label) = latest_task_and_source(&run.messages).expect("the turn has an opener");
+        assert_eq!(
+            label,
+            crate::graph_workers::AskSource::Operator,
+            "the operator opened this turn and never answered; the folded peer did not open one: {ask:?}"
+        );
+        assert!(
+            ask.contains("rename the crate") && !ask.contains("do not merge"),
+            "the row planned in the next round carries the operator's request: {ask:?}"
+        );
+
+        // The cell itself is still process-wide and the run installs it, so clear it for whatever
+        // runs next.
+        crate::graph_workers::clear_session_brief();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #924 review (F-1'): TWO folds in a running turn, one round apart. The walk-back must step over
+    /// both deliveries rather than stop on the first — the second fold's nearest predecessor is
+    /// another delivery, which is exactly the case a one-step test cannot see.
+    ///
+    /// One item per fold, not two pre-queued: `fold_peer_inbox` renders EVERY unpresented item into a
+    /// single block, so two queued before the run would arrive as one message and the second fold
+    /// position would never exist. The second item is therefore recorded from the tool runner during
+    /// the first round, which puts it after the first fold and makes the next round's fold a second
+    /// one.
+    #[tokio::test]
+    async fn two_peer_folds_in_a_running_turn_are_both_walked_past() {
+        /// Records the second peer item while the first round's tool runs.
+        struct SecondItemRunner(
+            crate::peer_inbox::PeerInboxState,
+            std::sync::atomic::AtomicBool,
+        );
+
+        #[async_trait]
+        impl ToolRunner for SecondItemRunner {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.0.record("beta", "/tmp/beta.sock", "also rebase");
+                }
+                ToolOutput {
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                    content: "ok".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-924-f1p2-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_ready(2, &dir);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(probe_tool_round())
+                .with_script(probe_tool_round())
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("done")),
+        );
+        let split = RecordingSplit::new(Some("do s0 first, then s1"));
+        let inbox = crate::peer_inbox::PeerInboxState::new();
+        // Read-only because the runner's second `record` mutates it under test.
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![budget_tool("Read")],
+            Box::new(SecondItemRunner(inbox.clone(), Default::default())),
+        )
+        .with_graph_journal(Some(journal))
+        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+        .with_planner_split(Some(split))
+        .with_peer_inbox(inbox.clone());
+
+        inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
+
+        let run = agent
+            .run_with(vec![operator_turn("rename the crate")], None)
+            .await
+            .expect("the turn completes");
+
+        let folded = run
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .user_text()
+                    .starts_with(crate::peer_inbox::PEER_INBOX_PREFIX)
+            })
+            .count();
+        assert_eq!(
+            folded, 2,
+            "precondition: two folds, one round apart, so the walk-back meets a delivery behind the \
+             first"
+        );
+
+        // Resolved off the run's OWN messages, not the process-wide brief cell: other tests in this
+        // binary install and clear that cell in parallel, so a global read races.
+        let (ask, label) = latest_task_and_source(&run.messages).expect("the turn has an opener");
+        assert_eq!(
+            label,
+            crate::graph_workers::AskSource::Operator,
+            "two deliveries back to back are both in-turn folds: {ask:?}"
+        );
+        assert!(
+            ask.contains("rename the crate")
+                && !ask.contains("do not merge")
+                && !ask.contains("also rebase"),
+            "the ask is the operator's, past both folds: {ask:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #924 review (4): a meta turn that is neither a delivery nor a harness marker is a frame this
+    /// code cannot place, so it gets the CAUTIOUS label — never the strong "in their own words".
+    /// A row written before the field kept the label would otherwise inherit the operator claim.
+    #[tokio::test]
+    async fn an_unplaceable_opening_is_labelled_session_not_operator() {
+        let messages = vec![
+            operator_turn("rename the crate"),
+            delivered_turn("<something-new>whichever</something-new>"),
+        ];
+
+        let (_, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Session,
+            "an unknown frame claims only that it was asked in the session"
+        );
+    }
+
+    /// #924 review (F-1): a HARNESS line is not an opening — it speaks during a turn the operator
+    /// opened. Walking past it must reach the operator's words, not stop on the planner steer.
+    #[tokio::test]
+    async fn a_harness_line_is_walked_past_to_the_operator_opening() {
+        let messages = vec![
+            operator_turn("rename the crate"),
+            delivered_turn("[planner] the split is ready"),
+        ];
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Operator,
+            "the harness line is not the opening: {ask:?}"
+        );
+        assert_eq!(ask, "rename the crate");
+    }
+
+    /// #924 review (F-1) route 3 of 3 — `peer_wake`. A wake becomes the next turn's input through
+    /// `PeerMsg::as_message`, whose body is the REAL `<peer-message …>` frame the transport renders
+    /// (it is not hand-made here). That turn is meta, so the old non-meta picker stepped over it and
+    /// stamped the row with the operator's older ask as "in their own words".
+    #[tokio::test]
+    async fn a_turn_opened_by_a_peer_wake_is_labelled_for_the_peer() {
+        let body = crate::session::peer_message_text_for_sender(
+            "beta",
+            "the bench is red, do not merge",
+            "/tmp/beta.sock",
+            None,
+            crate::session::PeerSender::Unverified,
+        );
+        // The lead ANSWERED and stopped, so the wake opens a turn of its own. Without the answer it
+        // reads as folded into the operator's still-open turn and the row would assert the opposite.
+        let messages = vec![
+            operator_turn("rename the crate"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done.".into(),
+                }],
+                is_meta: false,
+            },
+            delivered_turn(&body),
+        ];
+
+        let (ask, source) = latest_task_and_source(&messages).expect("the turn has an opener");
+        assert_eq!(
+            source,
+            crate::graph_workers::AskSource::Peer,
+            "the wake opened this turn, so the label says peer: {ask:?}"
+        );
+        assert!(
+            ask.contains("do not merge"),
+            "and the ask is the wake's, not the operator's older one: {ask:?}"
+        );
+        // The label only: the operator's words are still what the arrival seats on (#915/#932).
+        assert_eq!(latest_user_task(&messages), "rename the crate");
     }
 
     /// #474 review finding 3: the fold marks a peer item presented only once the request carrying

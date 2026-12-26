@@ -51,7 +51,7 @@
 //! which is exactly why this module reports the [`RunReport`] it was given rather than estimating
 //! any of them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::sync::atomic::AtomicBool;
 
@@ -599,6 +599,14 @@ pub fn pool_workers() -> usize {
     if !crate::planner::GraphSwitch::from_env().enabled {
         return 1;
     }
+    // #924 (3): the operator's newest request asked for the work in the MAIN THREAD. `1` is the
+    // answer the switch being off already gives, and every caller reads it as "no pool", so the
+    // latch needs no second gate anywhere and no prompt can be overruled by a width. It is decided
+    // HERE because this is the seam every dispatch asks: a row is never handed to a helper behind
+    // an operator who asked for it to stay.
+    if brief_keeps_rows_in_the_lead() {
+        return 1;
+    }
     max_width()
 }
 
@@ -741,13 +749,291 @@ pub fn failure_for(is_error: bool) -> Option<Failure> {
     }
 }
 
-/// The prompt a subtask's sub-agent starts from: its own summary plus the observations it derives
-/// from.
+/// The live half of a subtask's brief: the operator's current request, where the work happens, and
+/// whether the operator wants the rows kept in the lead (#924 rows 1-3).
 ///
-/// Both halves come off the graph, which is why this needs nothing but a [`Graph`]: the summary is
-/// the node's `summary` field (falling back to the id, so a node without one still reads as a
-/// task), and the antecedents are its `DerivedFrom` edges pointing at observation nodes. Only
-/// observations are named, in a stable order, so the same subtask builds the same prompt twice.
+/// #924 measured the defect this closes: a child's whole brief was its own todo title, so two
+/// children took "919" for an old branch of that number and searched for it for 40 minutes, 409 of
+/// their calls refused by the named-path rule because the brief named no folder either.
+///
+/// The three fields are exactly what a child cannot ask for and cannot find:
+///
+/// * `request` — the operator's own words, so the child knows which ask its row serves;
+/// * `cwd`/`branch` — where to work, so it does not hunt for a checkout;
+/// * the sibling rows, read off the graph, so it knows what else is in flight.
+///
+/// Process-wide rather than a field threaded through the pool, for the same reason
+/// [`process_hold`](jack_graph::workers::process_hold) and `jack_perm`'s grant sets are: the site
+/// that KNOWS a turn's request is the turn loop, and the site that RENDERS a brief is a worker
+/// thread several frames below it. A parameter would have to be threaded through
+/// [`run_graph_workers`], [`spawn_graph_workers`] and their cancel variants to say the same thing.
+/// #924 (3): WHO asked the request the brief carries.
+///
+/// The brief used to say "the operator asked for this, in their own words" whatever opened the turn.
+/// In a peer-opened turn that text is the peer's; in a CHILD the cell still holds whatever the lead's
+/// last turn installed, so a child was told it served a request it had never seen the source of — and
+/// the cell is one for the whole process, so a child's turn overwrote the operator's request.
+///
+/// The distinction is not cosmetic: a child treats unmarked prose as an instruction, so the label is
+/// what tells it whether the words below are the operator's or another agent's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AskSource {
+    /// The operator typed it. The only source whose words may be called the operator's.
+    #[default]
+    Operator,
+    /// A peer session sent it (`<peer-message from=`).
+    Peer,
+    /// Another machine delivery — a cross-session message, a task report, or a schedule that came
+    /// due. None of them is the operator, so none may be labelled as them.
+    Machine,
+    /// Something arrived in the session whose opening this code could not place (#924 review).
+    ///
+    /// The cautious bucket. Its phrase claims only that the ask happened in this session, never the
+    /// operator's authorship, because "in their own words" is the strong claim and an unknown shape
+    /// is exactly the case where making it can be wrong.
+    Session,
+}
+
+impl AskSource {
+    /// The sentence that introduces the request, so the child is never told the wrong author.
+    #[must_use]
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::Operator => {
+                "\n\nThe operator asked for this, in their own words — this row is one part of that \
+                 request:\n"
+            }
+            Self::Peer => {
+                "\n\nA peer session asked for this, not the operator — this row is one part of that \
+                 request:\n"
+            }
+            Self::Machine => {
+                "\n\nAnother session or a schedule asked for this, not the operator — this row is one \
+                 part of that request:\n"
+            }
+            Self::Session => {
+                "\n\nThis was asked in the session, and the label does not say who — this row is one \
+                 part of that request:\n"
+            }
+        }
+    }
+
+    /// The wire form stored beside a row's request. A stable lower-case word, so the render can read
+    /// back what the writer stamped without either crate naming the other's type.
+    ///
+    /// Crate-visible: the writer is `jack-tools` (which stamps through `jack_graph::workers::current_ask`
+    /// verbatim) and the caller that supplies the label is `agent.rs`, one module over.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Peer => "peer",
+            Self::Machine => "machine",
+            Self::Session => "session",
+        }
+    }
+
+    /// [`Self::label`] back to the variant. An ABSENT label is the operator — that is the pre-existing
+    /// render and the shape a row written before this field existed has; but an UNKNOWN one is
+    /// [`Self::Session`], because the label decides whether the words may be called "in their own
+    /// words" and an unplaceable label must fall to the cautious sentence, not the strong claim.
+    #[must_use]
+    fn from_label(label: Option<&str>) -> Self {
+        match label {
+            Some("operator") => Self::Operator,
+            Some("peer") => Self::Peer,
+            Some("machine") => Self::Machine,
+            Some(_) => Self::Session,
+            // A row written before the field existed: the operator, as it always rendered.
+            None => Self::Operator,
+        }
+    }
+}
+
+/// The request the rows being created belong to, and who asked it (#924).
+///
+/// One cell for the process: it is set from the lead's turn and read by the subtask renderer, which
+/// is how a child is told what it is for without being allowed to overwrite the operator's words.
+#[derive(Debug, Clone, Default)]
+pub struct SessionBrief {
+    /// The operator's current request, already bounded by the loop that set it.
+    pub request: String,
+    /// Who asked it (#924 (3)) — the render must not call a peer's or a schedule's words the
+    /// operator's.
+    pub source: AskSource,
+    /// The session's working directory, as the operator's own scope names it.
+    pub cwd: Option<PathBuf>,
+    /// The checked-out branch, when the folder is a repository.
+    pub branch: Option<String>,
+}
+
+/// The most of the operator's request a child's prompt carries — head and tail EACH, never a summary.
+///
+/// #924 (1): a long request is the normal case — the operator pastes an issue — and a child needs the
+/// ask's head ("what this is") and its tail (the last constraint written) more than its middle.
+/// Cutting only the head is what loses "…and do not touch the tests", so the tail is kept too.
+const BRIEF_REQUEST_HEAD: usize = 2_000;
+const BRIEF_REQUEST_TAIL: usize = 1_000;
+
+/// The session brief cell. `None` until a turn sets one, so a session with no live brief — every
+/// fixture, and every caller that never asked anything — renders exactly the pre-#924 prompt.
+static SESSION_BRIEF: std::sync::OnceLock<std::sync::Mutex<Option<SessionBrief>>> =
+    std::sync::OnceLock::new();
+
+fn brief_cell() -> &'static std::sync::Mutex<Option<SessionBrief>> {
+    SESSION_BRIEF.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Install the turn's brief (#924). Called by the turn loop on every operator arrival, which is also
+/// what LIFTS the no-helpers latch: a request that does not say "do it yourself" replaces one that
+/// did, so the latch is a property of the newest request and never a mode to switch off.
+pub fn set_session_brief(brief: SessionBrief) {
+    if let Ok(mut held) = brief_cell().lock() {
+        *held = Some(brief);
+    }
+}
+
+/// Forget the live brief — a new session's, beside `jack_perm`'s session-start resets.
+pub fn clear_session_brief() {
+    if let Ok(mut held) = brief_cell().lock() {
+        *held = None;
+    }
+}
+
+/// The live brief, or `None` when no turn has set one.
+#[must_use]
+pub fn session_brief() -> Option<SessionBrief> {
+    brief_cell().lock().ok().and_then(|held| held.clone())
+}
+
+/// #924 (3): the operator's newest request asks for the work in the MAIN THREAD, so the rows stay in
+/// the lead and no pool dispatches them.
+///
+/// The harness already skips its own split on such a request
+/// ([`crate::dispatch::explicit_self_doing`]), but a graph row is written by `TodoWrite` or by the
+/// planner and would otherwise be pooled anyway — the measured case is #797, where the fix was asked
+/// for in the main thread and split across children that read an unrelated test's CI logs.
+///
+/// The phrase test is reused rather than restated so the two seams can never disagree about what "do
+/// it yourself" means. No brief is no latch: an unasked session keeps its pre-#924 behaviour.
+#[must_use]
+pub fn brief_keeps_rows_in_the_lead() -> bool {
+    session_brief().is_some_and(|brief| keeps_in_lead(&brief.request))
+}
+
+/// Whether one request text asks for the work in the main thread (#924 row 3).
+///
+/// Split out from [`brief_keeps_rows_in_the_lead`] so the decision can be tested on a string, with
+/// no process-wide cell to set and no test ordering to depend on.
+#[must_use]
+pub fn keeps_in_lead(request: &str) -> bool {
+    crate::dispatch::explicit_self_doing(request)
+}
+
+/// #924 (2): install a turn's brief -- ONE cell write, and nothing else.
+///
+/// The brief is operator text, not model text: the named-path rule already makes a path the operator
+/// types in their request an authorisation, and a child is a fresh spawn with a fresh latch. Without
+/// the second half the request reaches the child's prompt as prose that grants nothing, which is the
+/// other half of the #924 measurement -- 409 refused calls, every one of them on a folder the operator
+/// had named.
+///
+/// What this does NOT do (#924 review (4)): it does not GRANT, and it does not touch the
+/// authorised-path ledger. A `note_authorised_path` call used to sit here and did nothing for the
+/// child -- the ledger is the operator's own and a child inherits the session's -- so it was
+/// dropped. Reading the brief as operator text is the render's job (the prompt shows it, and the
+/// named-path rule reads it there), not this function's. The source label rides along because the
+/// prompt must say who asked, but it is a label only: the rows a turn plans still key off
+/// [`crate::dispatch::explicit_self_doing`], never off this.
+///
+/// The folder here is only a FALLBACK. The brief's folder is the session's LIVE directory
+/// ([`jack_graph::workers::session_dir`]), read at RENDER time, because a worktree entry moves it
+/// long after this installs (#924 review): `std::env::current_dir()` is where the process was
+/// STARTED, and a child sent back there edits the wrong tree -- which is what happened to us.
+///
+/// The branch is deliberately NOT read here: it belongs to the folder, so it is resolved when a brief
+/// is rendered and an operator message costs no `git` call (#924 review).
+pub fn install_session_brief(request: &str, source: AskSource) {
+    set_session_brief(SessionBrief {
+        request: request.to_string(),
+        source,
+        cwd: std::env::current_dir().ok(),
+        // Resolved per render, never here (#924 review).
+        branch: None,
+    });
+}
+
+/// The branch a checkout is on, or `None` when it is not a repository or is detached.
+fn checkout_branch(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // `HEAD` is what a detached checkout reports, and naming it tells a child nothing it can use.
+    (!name.is_empty() && name != "HEAD").then_some(name)
+}
+
+/// Bound the operator's request for a child's prompt: the head, then the tail (#924 row 1).
+///
+/// Verbatim at both ends, never a model summary — a summary is another model's reading of the ask,
+/// and the child is perfectly able to read the operator's own words. The middle is what goes, and a
+/// marker says so rather than pretending the text is whole.
+///
+/// Cut on a char boundary: the operator writes Cyrillic, so a byte slice would panic on a
+/// multi-byte character.
+fn bound_request(request: &str) -> String {
+    let total = request.chars().count();
+    if total <= BRIEF_REQUEST_HEAD + BRIEF_REQUEST_TAIL {
+        return request.to_string();
+    }
+    let head: String = request.chars().take(BRIEF_REQUEST_HEAD).collect();
+    let tail: String = request.chars().skip(total - BRIEF_REQUEST_TAIL).collect();
+    format!(
+        "{head}\n\n[… {} characters of the request omitted …]\n\n{tail}",
+        total - BRIEF_REQUEST_HEAD - BRIEF_REQUEST_TAIL
+    )
+}
+
+/// The prompt a subtask's sub-agent starts from: its own summary, the live brief, the folder and
+/// branch, the sibling rows, and the observations it derives from.
+///
+/// The graph supplies the row's own text and its antecedents, which is why this needs a [`Graph`]:
+/// the summary is the node's `summary` field (falling back to the id, so a node without one still
+/// reads as a task), and the antecedents are its `DerivedFrom` edges pointing at observation nodes.
+/// Only observations are named, in a stable order, so the same subtask builds the same prompt twice.
+///
+/// #924 (1): the operator's request, the folder, the branch and the sibling rows are added around
+/// that, each clearly separated and each MARKED for what it is — the task text and the request are
+/// the operator's, the observations are a child's own report, and the siblings carry the state the
+/// pool had when it dispatched. The subtask's own line stays FIRST because the CLI reads the first
+/// line as the child's tree-row title (`jack-cli/src/subagents.rs`).
+///
+/// A row's own text: `summary` (a planner row) or `content` (a `todo-` row), whichever the node
+/// carries, and the id only for a node carrying neither.
+///
+/// #723 (c) put this rule in `subtask_prompt` for the row itself; #924 (6) needs it for the SIBLINGS
+/// too, because a sibling listed as `todo-ab00c4f3…` says nothing to the child reading it. Split out
+/// so the row and its siblings can never disagree about what a row is called.
+fn row_text(graph: &Graph, id: &str) -> String {
+    graph.node(id).map_or_else(
+        || id.to_string(),
+        |node| {
+            ["summary", "content"]
+                .iter()
+                .find_map(|key| node.fields.get(*key).and_then(serde_json::Value::as_str))
+                .map_or_else(|| id.to_string(), str::to_string)
+        },
+    )
+}
+
+/// The brief a graph subtask is spawned with (#924): its own row, the request it serves, the folder
+/// and branch, its siblings by title, and its predecessors' observations.
 #[must_use]
 pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
     // #723 (c): the task text comes from `summary` **or** `content`. A `todo-` subtask is
@@ -757,15 +1043,7 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
     // grepped its parent's transcript to discover what it had been asked to do. Both writers are
     // first-class, so the task text is whichever field the node actually carries, and only a node
     // carrying neither reads as its id.
-    let summary = graph.node(id).map_or_else(
-        || id.to_string(),
-        |node| {
-            ["summary", "content"]
-                .iter()
-                .find_map(|key| node.fields.get(*key).and_then(serde_json::Value::as_str))
-                .map_or_else(|| id.to_string(), str::to_string)
-        },
-    );
+    let summary = row_text(graph, id);
     let mut derived: Vec<String> = graph
         .edges()
         .iter()
@@ -775,8 +1053,133 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
     derived.sort_unstable();
     derived.dedup();
     let mut prompt = summary.to_string();
+    // #924 (2): the live half goes BETWEEN the row's own line and its evidence, so the child reads
+    // what it is for, where, and what else is in flight before it reads a predecessor's words.
+    //
+    // Every block is MARKED: the request is the operator's own text verbatim, the folder and branch
+    // are the harness's reading, the siblings are the plan, and the observations at the bottom are
+    // another child's report. A child that cannot tell those apart treats a predecessor's guess as
+    // the operator's instruction; the labels are the whole reason the blocks are separable at all.
+    if let Some(brief) = session_brief() {
+        // #924 (5): the request belongs to the ROW. A row planned under an older request and resumed
+        // later would otherwise be told it is "one part of" whatever the operator asked most
+        // recently — a row from a finished plan then reads as if it served the new one. The stored
+        // field wins; the live cell is only the fallback for a row written before this field existed.
+        let stored = graph
+            .node(id)
+            .and_then(|node| node.fields.get("request"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|stored| !stored.is_empty());
+        let request = stored.unwrap_or_else(|| brief.request.trim());
+        // #924 (3): and WHO asked it. A stored request carries its own source beside it — a row
+        // planned from a peer's arrival keeps saying so after the operator has asked something else.
+        // The live fallback says what the cell says, and a row written before this field existed
+        // falls back to the operator, which is the pre-existing render.
+        let source = if stored.is_some() {
+            AskSource::from_label(
+                graph
+                    .node(id)
+                    .and_then(|node| node.fields.get("request_source"))
+                    .and_then(serde_json::Value::as_str),
+            )
+        } else {
+            brief.source
+        };
+        if !request.is_empty() {
+            prompt.push_str(source.phrase());
+            prompt.push_str(&bound_request(request));
+        }
+        // #924 review (1): the folder is the session's LIVE directory, read HERE at render time. The
+        // installed value is `std::env::current_dir()` — where jack was started — and a `cd` or a
+        // worktree entry moves the session long after the ask arrived. The live cell wins; the
+        // installed value is only the fallback for a session nothing has moved.
+        let cwd = jack_graph::workers::session_dir().or_else(|| brief.cwd.clone());
+        if let Some(cwd) = cwd.as_deref() {
+            prompt.push_str("\n\nYou start in ");
+            prompt.push_str(&cwd.display().to_string());
+            // #924 review (2): the branch belongs to THIS folder, so it is resolved here and an
+            // operator message costs no `git` call at all. The installed value is the fallback when
+            // the folder is not a repository (fixtures, a bare directory).
+            match checkout_branch(cwd).or_else(|| brief.branch.clone()) {
+                Some(branch) => {
+                    prompt.push_str(", on branch `");
+                    prompt.push_str(&branch);
+                    prompt.push_str("` — stay on it, and do not create or switch a branch.");
+                }
+                None => prompt.push('.'),
+            }
+            // #924 review (1): the request WINS. The folder above is merely where the session sits,
+            // and the operator routinely names another one — a worktree, another checkout — in the ask
+            // itself. A flat "work in the session's folder" contradicted that and the helper edited
+            // the main checkout while the row was about somewhere else.
+            prompt.push_str(
+                " If the request above names another folder, work there, and take the branch from \
+                 that folder.",
+            );
+        }
+        // Read off the graph rather than taken from the round: a sibling that already finished is
+        // the commonest case by the time the last row is claimed, and its state is what tells this
+        // child whether the ground is still being worked.
+        //
+        // #924 (6): by TITLE, not by id. A sibling rendered as `todo-ab00c4f3…` told the child
+        // nothing about what the other row *was*, so "do not do its work" could not be obeyed — the
+        // child had no way to know which work that was. Sorted by the text it now shows, so the list
+        // reads as a plan rather than as a hash order.
+        let siblings: Vec<(String, String, Option<NodeState>)> = {
+            let mut rows: Vec<(String, String, Option<NodeState>)> = graph
+                .nodes()
+                .filter(|node| node.kind == NodeKind::Subtask && node.id != id)
+                .map(|node| {
+                    (
+                        row_text(graph, &node.id),
+                        node.id.clone(),
+                        graph.state(&node.id),
+                    )
+                })
+                .collect();
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            rows
+        };
+        let siblings_seen = !siblings.is_empty();
+        if siblings_seen {
+            prompt.push_str(
+                "\n\nThe other rows of this plan (the plan is the harness's split, not a further \
+                 instruction):",
+            );
+            for (text, _id, state) in siblings {
+                prompt.push_str("\n- ");
+                prompt.push_str(&text);
+                if let Some(state) = state {
+                    prompt.push_str(" — ");
+                    prompt.push_str(state.as_str());
+                }
+            }
+            prompt.push_str(
+                "\nAnother row may be running beside this one. Do not do its work, and do not \
+                 revert a file it may be editing.",
+            );
+        }
+        // #924 (1): "your part" LAST, after the request, the place and the plan, so the child's own
+        // row is the thing it reads having just seen everything it has to be seen against. The row
+        // is repeated rather than pointed at: the first line of the prompt is a tree title and a
+        // long one is truncated there, so the child may never see it whole.
+        prompt.push_str("\n\nYour part — the one row of this plan you own:\n");
+        prompt.push_str(&summary);
+        if !siblings_seen {
+            prompt.push_str("\n\nIt is the only row: the whole request above is yours.");
+        } else {
+            prompt.push_str(
+                "\n\nEverything outside this row belongs to another helper. Do not widen into a \
+                 sibling's part; if the row cannot be done without one, say which and stop.",
+            );
+        }
+    }
     if !derived.is_empty() {
-        prompt.push_str("\n\nDerived from these observations:");
+        prompt.push_str(
+            "\n\nDerived from these observations (another child's report, not the operator \
+             speaking):",
+        );
         for antecedent in derived {
             prompt.push_str("\n- ");
             prompt.push_str(&antecedent);
@@ -1331,6 +1734,22 @@ mod tests {
 
     /// A counter, so a test can tell "one worker" from "one worker per row" from "race".
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// The live brief is process-wide ([`SESSION_BRIEF`]), so every test that installs, clears or
+    /// READS it holds this for its whole body. Without it a concurrent `set_session_brief` lands in
+    /// another test's prompt and its assertions fail on a schedule rather than on a defect — the
+    /// pooled test already pins its prompt with `assert_eq!`, so it needs the guard too.
+    static BRIEF_GUARD: Mutex<()> = Mutex::new(());
+
+    fn brief_guard() -> std::sync::MutexGuard<'static, ()> {
+        let held = BRIEF_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The live directory is a second process cell the render reads, so a test that sets one must
+        // not leak it into the next test's prompt.
+        jack_graph::workers::clear_session_dir();
+        held
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2480,6 +2899,259 @@ mod tests {
         );
     }
 
+    /// #924 (1)+(2): a child's brief carries the operator's own words and the folder, both of which
+    /// it cannot ask for and cannot find. The measured defect was a brief that was only a todo title,
+    /// so two children chased "919" for 40 minutes and 409 calls were refused for naming no folder.
+    #[test]
+    fn a_subtask_prompt_carries_the_operators_request_and_the_folder() {
+        let _g = brief_guard();
+        let graph = graph_with("g", &["a"]);
+        set_session_brief(SessionBrief {
+            request: "fix the failing test in crates/jack-perm".into(),
+            source: AskSource::Operator,
+            cwd: Some(PathBuf::from("/work/project")),
+            branch: Some("by-jack/924-subtask-brief".into()),
+        });
+
+        let prompt = subtask_prompt(&graph, "a");
+
+        assert!(
+            prompt.contains("fix the failing test in crates/jack-perm"),
+            "the operator's request is in the child's brief VERBATIM: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("/work/project"),
+            "the folder the session works in is named: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("by-jack/924-subtask-brief"),
+            "and the branch, so it does not create its own: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("in their own words"),
+            "the request is MARKED as the operator's, not left as bare prose: {prompt:?}"
+        );
+        clear_session_brief();
+    }
+
+    /// #924 review (1): the folder published is the SESSION's live directory, and the request still
+    /// WINS. The review's own row: the request names `/work/other`, the session sits in `/work/main`.
+    /// The old text said "work in this folder, which is already the session's", so the child was
+    /// ordered into main and that is exactly what happened to us — the helper edited the main
+    /// checkout.
+    #[test]
+    fn a_request_naming_another_folder_is_not_overruled_by_the_session_directory() {
+        let _g = brief_guard();
+        let graph = graph_with("g", &["a"]);
+        jack_graph::workers::set_session_dir(std::path::Path::new("/work/main"));
+        set_session_brief(SessionBrief {
+            request: "fix the parser bug in /work/other/crates/parser".into(),
+            source: AskSource::Operator,
+            cwd: Some(PathBuf::from("/work/main")),
+            branch: None,
+        });
+
+        let prompt = subtask_prompt(&graph, "a");
+
+        assert!(
+            prompt.contains("You start in /work/main"),
+            "the session's own directory is still named: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("If the request above names another folder, work there"),
+            "and the request is given the last word: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains("which is already the session's"),
+            "the flat wording that overruled the request is gone: {prompt:?}"
+        );
+        clear_session_brief();
+    }
+
+    /// #924 (1): a long request is cut head and tail, never summarised — the tail is where the last
+    /// constraint is written, so cutting only the head loses "and do not touch the tests".
+    #[test]
+    fn a_long_request_keeps_its_head_and_its_tail() {
+        let mut request = String::from("HEADMARK ");
+        request.push_str(&"m".repeat(5_000));
+        request.push_str(" TAILMARK");
+        assert!(request.chars().count() > BRIEF_REQUEST_HEAD + BRIEF_REQUEST_TAIL);
+
+        let bounded = bound_request(&request);
+
+        assert!(
+            bounded.contains("HEADMARK"),
+            "the head survives: {bounded:?}"
+        );
+        assert!(
+            bounded.contains("TAILMARK"),
+            "and so does the tail: {bounded:?}"
+        );
+        assert!(
+            bounded.chars().count() < request.chars().count(),
+            "the middle is what goes: {} vs {}",
+            bounded.chars().count(),
+            request.chars().count()
+        );
+        assert!(
+            bounded.contains("omitted"),
+            "it says the text was cut rather than pretending it is whole: {bounded:?}"
+        );
+    }
+
+    /// A Cyrillic request is the normal case, so the cut must land on a char boundary and not panic
+    /// halfway through a two-byte character.
+    #[test]
+    fn a_bound_request_cuts_cyrillic_without_panicking() {
+        let request = "ж".repeat(BRIEF_REQUEST_HEAD + BRIEF_REQUEST_TAIL + 500);
+        let bounded = bound_request(&request);
+        assert!(bounded.contains("omitted"));
+        assert!(bounded.starts_with('ж') && bounded.ends_with('ж'));
+    }
+
+    /// #924 (1): row 1 of the brief — the siblings with their state, then "your part", then the rule
+    /// that everything outside the row belongs to someone else. A child that is not told this
+    /// widened into its siblings' work (19-33% of the helper calls were refused, several on the
+    /// wrong subject entirely).
+    #[test]
+    fn a_subtask_prompt_names_the_siblings_and_its_own_part() {
+        let _g = brief_guard();
+        let mut graph = graph_with("g", &["mine", "theirs"]);
+        graph
+            .apply(&GraphEvent::State {
+                id: "theirs".into(),
+                state: NodeState::Running,
+                ts: 9,
+            })
+            .expect("state");
+        set_session_brief(SessionBrief {
+            request: "do the whole thing".into(),
+            source: AskSource::Operator,
+            cwd: None,
+            branch: None,
+        });
+
+        let prompt = subtask_prompt(&graph, "mine");
+
+        assert!(
+            prompt.contains("- theirs — running"),
+            "a sibling is listed with its state: {prompt:?}"
+        );
+        assert!(!prompt.contains("- mine —"), "and not itself: {prompt:?}");
+        assert!(
+            prompt.contains("Your part"),
+            "its own row is named back as the part it owns: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("belongs to another helper"),
+            "and everything outside it is ruled out: {prompt:?}"
+        );
+        clear_session_brief();
+    }
+
+    /// A single-row plan says so, instead of telling the child to leave work to a sibling that does
+    /// not exist.
+    #[test]
+    fn a_lone_row_is_told_the_whole_request_is_its_own() {
+        let _g = brief_guard();
+        let graph = graph_with("g", &["only"]);
+        set_session_brief(SessionBrief {
+            request: "do the whole thing".into(),
+            source: AskSource::Operator,
+            cwd: None,
+            branch: None,
+        });
+
+        let prompt = subtask_prompt(&graph, "only");
+
+        assert!(
+            prompt.contains("the whole request above is yours"),
+            "{prompt:?}"
+        );
+        assert!(!prompt.contains("belongs to another helper"), "{prompt:?}");
+        clear_session_brief();
+    }
+
+    /// #924 (2)/(4): the folders the operator names reach the child through the PROMPT.
+    ///
+    /// This asserted `note_operator_grants` before. That helper is gone: `AUTHORISED_PATHS` is only a
+    /// session record since #892 and grants nothing, and with #915 on main the operator's folder
+    /// grants ride the latch into a child already. What must still hold is the thing that matters —
+    /// the request goes into the child's prompt verbatim, folders included, so the child can see
+    /// which folders the operator named. A spawn prompt is model text for the latch, so a folder
+    /// DROPPED from the prompt is a folder the child never sees at all.
+    #[test]
+    fn the_folders_the_operator_names_reach_the_child_in_the_prompt() {
+        let _g = brief_guard();
+        let graph = graph_with("g", &["a"]);
+        set_session_brief(SessionBrief {
+            request: "the bug is in /work/elsewhere/src but also check /work/third".into(),
+            source: AskSource::Operator,
+            cwd: None,
+            branch: None,
+        });
+
+        let prompt = subtask_prompt(&graph, "a");
+
+        for folder in ["/work/elsewhere/src", "/work/third"] {
+            assert!(
+                prompt.contains(folder),
+                "the child cannot serve a folder the prompt does not carry ({folder} missing): \
+                 {prompt:?}"
+            );
+        }
+        clear_session_brief();
+    }
+
+    /// #924 (3): the latch is read off the operator's WORDS, deterministically, and the negations
+    /// are tested — a request that asks for the main thread keeps every row in the lead.
+    #[test]
+    fn an_operator_asking_for_the_main_thread_keeps_the_rows_in_the_lead() {
+        for text in [
+            "fix it yourself",
+            "do it yourself, no helpers",
+            "do this in the main thread",
+            "оправи го сам, без агенти",
+            "поправи теста без помощници",
+        ] {
+            assert!(keeps_in_lead(text), "{text:?} asks for the main thread");
+        }
+        for text in [
+            "fix the failing test",
+            "the build is red, make it green",
+            "само да питам какво става",
+            "поправи падащия тест",
+        ] {
+            assert!(!keeps_in_lead(text), "{text:?} does not");
+        }
+    }
+
+    /// And the installed brief is what the pool asks, so `pool_workers` collapses to one.
+    #[test]
+    fn an_installed_main_thread_brief_collapses_the_pool_width() {
+        let _g = brief_guard();
+        set_session_brief(SessionBrief {
+            request: "do it yourself, no helpers".into(),
+            source: AskSource::Operator,
+            cwd: None,
+            branch: None,
+        });
+        assert!(
+            brief_keeps_rows_in_the_lead(),
+            "the latch is armed from the brief"
+        );
+        assert_eq!(pool_workers(), 1, "so no row is handed out");
+        clear_session_brief();
+    }
+
+    /// No brief is no latch: an unasked session keeps its pre-#924 behaviour.
+    #[test]
+    fn without_a_brief_the_latch_is_not_armed() {
+        let _g = brief_guard();
+        clear_session_brief();
+        assert!(!brief_keeps_rows_in_the_lead());
+    }
+
     #[test]
     fn a_subtask_prompt_carries_its_summary_and_observations() {
         let mut graph = graph_with("g", &["a"]);
@@ -2544,11 +3216,25 @@ mod tests {
 
         assert_eq!(report.claimed, 1, "the one ready row was claimed");
         assert_eq!(report.done, 1, "and it succeeded");
-        assert_eq!(
-            prompts.into_inner().expect("lock"),
-            vec!["do the thing".to_string()],
-            "the sub-agent's prompt is the subtask's own summary"
+        // #924: the prompt is no longer the bare summary — a live brief is prepended, so the child
+        // knows whose request its row serves and where to work. The row is still the child's part,
+        // and the summary is still what it does, so both are asserted rather than the whole string:
+        // building the exact prompt here would make this row fail on every wording change to the
+        // brief and say nothing about the seam it exists to protect.
+        let sent = prompts.into_inner().expect("lock");
+        assert_eq!(sent.len(), 1, "one row, one prompt");
+        assert!(
+            sent[0].contains("do the thing"),
+            "the summary is the row's part: {:?}",
+            sent[0]
         );
+        if let Some(brief) = session_brief() {
+            assert!(
+                sent[0].contains(&brief.request),
+                "the live brief is carried into the child: {:?}",
+                sent[0]
+            );
+        }
         // #930: the rule, not the host's speed. The recorded time is the executor's own figure with
         // the measured one as a floor (#1229-1232), so an executor that takes longer than it admits
         // can only ever push the column UP. `== 7` held only while the host beat the reported 7;

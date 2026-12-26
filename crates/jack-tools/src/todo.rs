@@ -185,6 +185,17 @@ impl TodoWrite {
                 let owes_change =
                     kind.asks_for_change() || SubtaskKind::puts_right_in(&item.content);
                 fields["asks_for_change"] = json!(owes_change);
+                // #924 (5): the request this row was PLANNED UNDER rides on the row.
+                //
+                // The brief reads the live cell otherwise, so a row from a finished plan, resumed
+                // after the operator asked something else, was told it was "one part of" the new
+                // request and read as if it served it. Stamped once here, at creation, because that
+                // is the only moment the ask and the row are both in hand; `Graph::apply` refuses a
+                // duplicate id, so a later row RESEND cannot change it.
+                if let Some((ask, source)) = jack_graph::workers::current_ask() {
+                    fields["request"] = json!(ask);
+                    fields["request_source"] = json!(source);
+                }
                 // A set that cannot contain the owed work is worse than none: dispatched final, the
                 // guards refuse every real `Edit` and the child spends its budget grepping. So a
                 // docs-only declaration on a row that owes a change is held back, and the lead's own

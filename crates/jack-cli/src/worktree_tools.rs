@@ -129,6 +129,15 @@ pub struct EnterWorktreeTool {
     /// the tool widens the read gate to it (and to the origin it came from) on success. `None`
     /// in a host that owns no scope cell; the checkout is still grown and re-rooted.
     scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    /// #924 review (F-2): whether this instance is the LEAD's and may publish the process-wide
+    /// session directory.
+    ///
+    /// The cell is one for the whole process, and a child is an `Agent` in the same process whose
+    /// `EnterWorktree` sets its OWN cwd cell, then wrote this shared one — so a child entering a
+    /// worktree redirected the LEAD's next brief into the child's checkout. Only the lead writes
+    /// it. `false` in `new()`, so every child-side and test instance is inert until a caller that
+    /// is known to be the lead says otherwise.
+    publishes_session_dir: bool,
 }
 
 impl EnterWorktreeTool {
@@ -140,7 +149,16 @@ impl EnterWorktreeTool {
             cwd: None,
             announce: None,
             scope: None,
+            publishes_session_dir: false,
         }
+    }
+
+    /// #924 review (F-2): this instance is the LEAD's, so it owns the process-wide session
+    /// directory cell as well as its own. A child's instance leaves it alone.
+    #[must_use]
+    pub fn publishing_session_dir(mut self) -> Self {
+        self.publishes_session_dir = true;
+        self
     }
 
     /// Re-root the shared cwd cell on entry, and hand the new root to `announce` for display.
@@ -264,6 +282,15 @@ impl Tool for EnterWorktreeTool {
         if let Some(cell) = &self.cwd {
             *cell.lock().unwrap_or_else(PoisonError::into_inner) = path.clone();
         }
+        // #924 review (1): and the brief's own cell, so a row rendered after this entry is told the
+        // worktree rather than the tree the session was launched in.
+        //
+        // #924 review (F-2): only from the LEAD. A child's `EnterWorktree` sets its own cell above,
+        // but the brief's cell is one for the whole process — so a child writing it moved the
+        // lead's next brief into the child's checkout.
+        if self.publishes_session_dir {
+            jack_graph::workers::set_session_dir(&path);
+        }
         let moved = format!("jack: worktree {} (branch {branch})", path.display());
         if let Some(announce) = &self.announce {
             announce(&path, &moved);
@@ -288,6 +315,11 @@ pub struct ExitWorktreeTool {
     /// #492: the session's readable-scope cell. Leaving a checkout always restores the origin,
     /// which must stay readable even when the session's own checkout is removed.
     scope: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    /// #924 review (F-2'): the same lead-only publish as [`EnterWorktreeTool`]. Leaving restored the
+    /// cwd cell but left the published directory pointing INTO the checkout just left, so a brief
+    /// rendered between the leave and the next tool call ordered the helper back into a tree the
+    /// session had already quit. `false` in `new()`, so child-side and test instances are inert.
+    publishes_session_dir: bool,
 }
 
 impl ExitWorktreeTool {
@@ -299,7 +331,15 @@ impl ExitWorktreeTool {
             cwd: None,
             announce: None,
             scope: None,
+            publishes_session_dir: false,
         }
+    }
+
+    /// #924 review (F-2'): this instance is the LEAD's, so leaving publishes the restored folder too.
+    #[must_use]
+    pub fn publishing_session_dir(mut self) -> Self {
+        self.publishes_session_dir = true;
+        self
     }
 
     /// Restore the shared cwd cell on exit, and hand the restored root to `announce`.
@@ -324,6 +364,12 @@ impl ExitWorktreeTool {
         widen_scope(&self.scope, root);
         if let Some(cell) = &self.cwd {
             *cell.lock().unwrap_or_else(PoisonError::into_inner) = root.to_path_buf();
+        }
+        // #924 review (F-2'): publish the RESTORED folder, for the same reason entry publishes the
+        // entered one — a brief rendered after this call must read where the session now runs, and
+        // until now the cell still named the checkout just left. Lead only, like entry.
+        if self.publishes_session_dir {
+            jack_graph::workers::set_session_dir(root);
         }
         if let Some(announce) = &self.announce {
             let moved = format!("jack: left worktree — back in {}", root.display());
@@ -1217,6 +1263,51 @@ mod tests {
         assert!(matches!(removed, Outcome::Ok { .. }), "{removed:?}");
         assert!(!checkout.exists(), "the checkout must be gone");
         assert_eq!(*cell.lock().unwrap(), dir, "the cwd must be restored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #924 review (F-2): only the LEAD's tool instance publishes the process-wide session cell. A
+    /// child is another `Agent` in the same process, so without the gate its own `EnterWorktree`
+    /// rewrote the cell the lead's next brief was rendered from — the lead then ordered the next
+    /// helper into the CHILD's checkout.
+    #[tokio::test]
+    async fn a_childs_enter_does_not_move_the_leads_cell() {
+        let Some(dir) = repo("child-publish") else {
+            eprintln!("skipping: no usable git on this machine");
+            return;
+        };
+        jack_graph::workers::clear_session_dir();
+
+        // The CHILD shape: the same tool, without `.publishing_session_dir()`.
+        let child_cell = Arc::new(Mutex::new(dir.clone()));
+        let child = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()))
+            .with_cwd(Arc::clone(&child_cell), None);
+        let entered = child.call(json!({"name": "child"}), &ctx(&dir)).await;
+        assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
+        assert!(
+            *child_cell.lock().unwrap() != dir,
+            "precondition: the child really did move, so this row is not vacuous"
+        );
+        assert_eq!(
+            jack_graph::workers::session_dir(),
+            None,
+            "and the lead's cell is untouched by it"
+        );
+
+        // The LEAD shape publishes, and the cell follows the lead's own move.
+        let lead_cell = Arc::new(Mutex::new(dir.clone()));
+        let lead = EnterWorktreeTool::new(Arc::new(WorktreeSession::new()))
+            .with_cwd(Arc::clone(&lead_cell), None)
+            .publishing_session_dir();
+        let entered = lead.call(json!({"name": "lead"}), &ctx(&dir)).await;
+        assert!(matches!(entered, Outcome::Ok { .. }), "{entered:?}");
+        assert_eq!(
+            jack_graph::workers::session_dir(),
+            Some(lead_cell.lock().unwrap().clone()),
+            "the lead's own entry is what a later brief is rendered from"
+        );
+
+        jack_graph::workers::clear_session_dir();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

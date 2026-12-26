@@ -530,6 +530,84 @@ pub fn process_hold() -> &'static PoolHold {
     &PROCESS_HOLD
 }
 
+/// #924 (5): the request a row being created RIGHT NOW belongs to.
+///
+/// A row has to carry the ask it was planned under, not whatever is current when it eventually
+/// runs. Without it a row from a finished plan, resumed after the operator asked something new, is
+/// told it is "one part of" the new request and reads as if it served it.
+///
+/// The site that creates a row is `TodoWrite` (in `jack-tools`) and the planner; the site that
+/// KNOWS the request is the turn loop (in `jack-core`), which `jack-tools` cannot name. So the ask
+/// travels through a process cell, exactly as the hold above does, and the row is stamped once on
+/// creation — `Graph::apply` refuses a duplicate id, so later rewrites of the same row cannot
+/// change it.
+static CURRENT_ASK: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Record the request the rows about to be created belong to, and its author label.
+///
+/// The label rides beside the text because the crate that stamps a row (`jack-tools`) cannot name
+/// `jack-core`'s `AskSource`; it writes the label through verbatim and the render parses it.
+pub fn set_current_ask(request: &str, source: &str) {
+    if let Ok(mut held) = CURRENT_ASK.lock() {
+        *held = Some((request.to_string(), source.to_string()));
+    }
+}
+
+/// The request rows are currently being created under, with its author label, or `None` between
+/// requests.
+#[must_use]
+pub fn current_ask() -> Option<(String, String)> {
+    // Cloned THROUGH the guard, not cloned off it: `lock().ok()` is an `Option<MutexGuard>`, so a
+    // bare `Clone::clone` would want to clone the guard, not the `Option` it holds.
+    CURRENT_ASK.lock().ok().and_then(|held| held.clone())
+}
+
+/// Forget the live request — a new session's, or a turn that had no operator text.
+pub fn clear_current_ask() {
+    if let Ok(mut held) = CURRENT_ASK.lock() {
+        *held = None;
+    }
+}
+
+/// The directory the SESSION currently works in (#924 review), as a process cell.
+///
+/// The brief's folder was `std::env::current_dir()`, which is where jack was STARTED. A worktree
+/// entry moves the session long after that, so a child was told to work in a tree the operator had
+/// already left — the same defect #743 fixed for spawn roots, and what made a helper edit the main
+/// checkout. The live cell is written by the tool that moves the session and read when a brief is
+/// RENDERED.
+///
+/// #924 review (F-3): a `cd` typed INSIDE a command does **not** move this cell. `run_shell` takes
+/// the directory by value and the `cd` changes only that child shell, so the cell still holds the
+/// directory the session was launched in or last moved to. Only two things move it: `EnterWorktree`,
+/// and the slash-command path. A row pins that
+/// (`a_cd_inside_a_command_does_not_move_the_session_dir`).
+///
+/// #924 review (F-2): written by the LEAD only. A child is an `Agent` in the same process, so its
+/// own `EnterWorktree` used to rewrite the cell the lead's next brief was rendered from.
+static SESSION_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Record where the session works now. Called only where the session actually moves.
+pub fn set_session_dir(dir: &std::path::Path) {
+    if let Ok(mut held) = SESSION_DIR.lock() {
+        *held = Some(dir.to_path_buf());
+    }
+}
+
+/// The directory the session works in, or `None` before anything has moved it (the caller then
+/// falls back to the process directory, which is correct for the launch tree).
+#[must_use]
+pub fn session_dir() -> Option<std::path::PathBuf> {
+    SESSION_DIR.lock().ok().and_then(|held| held.clone())
+}
+
+/// Forget the live directory — a new session's, and beside `clear_session_brief`.
+pub fn clear_session_dir() {
+    if let Ok(mut held) = SESSION_DIR.lock() {
+        *held = None;
+    }
+}
+
 /// #932: the ctrl+k half — stop every pool in this process. `at_seq` is the `seq` of the most
 /// recent operator prompt, recorded so a later one can lift the stop. Idempotent.
 pub fn stop_pool(at_seq: u64) {
@@ -1186,6 +1264,33 @@ mod tests {
             self.waits.fetch_add(1, Ordering::Relaxed);
             // No sleep: waiting on this clock costs nothing and moves time deterministically.
         }
+    }
+
+    /// #924 review (F-3): a `cd` typed INSIDE a command moves only the child shell, so the cell a
+    /// brief is rendered from keeps the directory the session actually works in. Pinned at the root
+    /// cause — the directory is handed to the child by value — rather than through the tool.
+    #[test]
+    fn a_cd_inside_a_command_does_not_move_the_session_dir() {
+        let here = scratch("cd-here");
+        let there = scratch("cd-there");
+        set_session_dir(&here);
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("cd {} && pwd", there.display())])
+            .current_dir(&here)
+            .output()
+            .expect("sh runs");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim() == there.display().to_string(),
+            "precondition: the CHILD shell did move, which is the trap this row guards"
+        );
+        assert_eq!(
+            session_dir(),
+            Some(here.clone()),
+            "the session's cell still holds the directory the session works in"
+        );
+        clear_session_dir();
+        let _ = std::fs::remove_dir_all(&here);
+        let _ = std::fs::remove_dir_all(&there);
     }
 
     fn scratch(tag: &str) -> PathBuf {
