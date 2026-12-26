@@ -4099,7 +4099,9 @@ mod lock_tests {
                 .record_prompt("written by an earlier launch")
                 .expect("record");
         }
-        let mut resumed = store.resume(&id).expect("resume");
+        // `reopen_when_free`, not a bare `resume`: a concurrently starting test's child can be
+        // holding the fd it just forked, and this row asserts an append, not a lock win (#932).
+        let mut resumed = reopen_when_free(&store, &id);
         // The eager half: the file is held BEFORE any record is written by this session.
         assert!(store.transcript_path(&id).is_file());
         // And still appends where it left off rather than truncating.

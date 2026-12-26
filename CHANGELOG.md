@@ -90,6 +90,15 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
 
 ### Changed
 
+- **`ctrl+k` now stops the running helpers and keeps the pool from starting the next one (#924, #932).**
+  It used to stop whichever child was running and let the planner start the next row at once, so the
+  delegation could only ever be stopped one child at a time. A pool now claims nothing while the hold
+  is in force, and the rows it was working are still there afterwards. The stop is lifted only once the
+  lead has **read** an operator message sent after the key — not at the moment you send it, or a row
+  would start on text still sitting in the queue (#932). An empty `TodoWrite` goes further: the plan
+  those rows came from is gone, so it retires the running pass at once, but it is the model's call and
+  it leaves your stop in force.
+
 - **A folder you have not trusted no longer contributes plugins to `agents`, `skills`, `commands` or
   `hooks` (#866).** Settings and hooks already followed workspace trust, but the plugin tier and the
   project's own plugin store did not, so opening a fresh clone listed whatever plugins it carried
